@@ -687,6 +687,7 @@ fn send_shape_error(mail: &str, group: Option<&str>) -> Option<String> {
     match group {
         Some(_) if mail.is_empty() => Some("expected a non-empty mail id, saw none".to_string()),
         Some("") => Some("expected a non-empty group, saw none".to_string()),
+        Some(g) => roger_wire::wire::validate_concrete_group(g).err(),
         _ => None,
     }
 }
@@ -997,6 +998,8 @@ fn serve_link(
                 let latest = v.get("latest") == Some(&Value::Bool(true));
                 let refusal = if group.is_empty() {
                     Some("expected a non-empty group, saw none".to_string())
+                } else if let Err(reason) = roger_wire::wire::validate_group_pattern(&group) {
+                    Some(reason)
                 } else {
                     match after {
                         Some(None) | Some(Some(i64::MIN..=-1)) => Some(
@@ -1033,6 +1036,17 @@ fn serve_link(
                 let req = req_of(&v);
                 let session = net::field(&v, "session")?.to_string();
                 let group = net::field(&v, "group")?.to_string();
+                if group.is_empty() {
+                    net::send(
+                        &writer,
+                        &error_reply(req, None, "expected a non-empty group, saw none"),
+                    )?;
+                    continue;
+                }
+                if let Err(reason) = roger_wire::wire::validate_group_pattern(&group) {
+                    net::send(&writer, &error_reply(req, None, &reason))?;
+                    continue;
+                }
                 stamp(&mut state.lock().unwrap(), &session);
                 let position = written(store.unsubscribe(&session, &group, now_ms()))?;
                 net::send(
@@ -1095,6 +1109,10 @@ fn serve_link(
                     )?;
                     continue;
                 }
+                if let Err(reason) = roger_wire::wire::validate_concrete_group(&group) {
+                    net::send(&writer, &error_reply(req, None, &reason))?;
+                    continue;
+                }
                 if follow {
                     let mut st = state.lock().unwrap();
                     let entry = st.article_watchers.entry(group.clone()).or_default();
@@ -1123,6 +1141,10 @@ fn serve_link(
                         &writer,
                         &error_reply(req, None, "expected a non-empty group, saw none"),
                     )?;
+                    continue;
+                }
+                if let Err(reason) = roger_wire::wire::validate_concrete_group(&group) {
+                    net::send(&writer, &error_reply(req, None, &reason))?;
                     continue;
                 }
                 let parse_opt_nonneg = |field: &str| -> Result<Option<Option<i64>>, String> {

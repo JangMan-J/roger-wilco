@@ -400,7 +400,34 @@ pub fn tool_schema(groups: bool, name: &str) -> Option<Value> {
         })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundClient {
+    pub id: Option<String>,
+    pub label: Option<String>,
+}
+
+impl BoundClient {
+    pub fn is_bound(&self) -> bool {
+        self.id.is_some()
+    }
+}
+
+fn make_session_optional(schema: &mut Value) {
+    if let Some(obj) = schema.as_object_mut() {
+        if let Some(Value::Array(req)) = obj.get_mut("required") {
+            req.retain(|v| v.as_str() != Some("session"));
+            if req.is_empty() {
+                obj.remove("required");
+            }
+        }
+    }
+}
+
 pub fn tools_list_paged(groups: bool, params: &Value) -> Result<Value, RpcErr> {
+    tools_list_for_client(groups, false, params)
+}
+
+pub fn tools_list_for_client(groups: bool, bound: bool, params: &Value) -> Result<Value, RpcErr> {
     let mut tools = vec![
         serde_json::json!({
             "name": "roger_register",
@@ -488,6 +515,11 @@ pub fn tools_list_paged(groups: bool, params: &Value) -> Result<Value, RpcErr> {
     }
 
     for tool in &mut tools {
+        if bound {
+            if let Some(schema) = tool.get_mut("inputSchema") {
+                make_session_optional(schema);
+            }
+        }
         if let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) {
             if let Some(obj) = tool.as_object_mut() {
                 obj.insert("annotations".into(), tool_annotations(&name));
@@ -648,6 +680,14 @@ fn check_no_extra_keys(
 
 /// Dispatch one `tools/call` invocation concurrently via `SessionManager`.
 pub async fn call_tool(sessions: &Arc<SessionManager>, params: &Value) -> Result<Value, String> {
+    call_tool_with_bound(sessions, params, None).await
+}
+
+pub async fn call_tool_with_bound(
+    sessions: &Arc<SessionManager>,
+    params: &Value,
+    bound: Option<&BoundClient>,
+) -> Result<Value, String> {
     let name = match params.get("name") {
         Some(Value::String(n)) => n.as_str(),
         other => return Err(wrong("tools/call", "name", "a string", other)),
@@ -676,13 +716,19 @@ pub async fn call_tool(sessions: &Arc<SessionManager>, params: &Value) -> Result
         ));
     }
     let io_err = |e: io::Error| e.to_string();
+    let bound_id = bound.and_then(|b| b.id.as_deref());
+    let bound_label = bound.and_then(|b| b.label.as_deref());
 
     if name == "roger_register" {
         if let Some(m) = args.as_object() {
             check_no_extra_keys(name, m, &["id", "label", "declare", "watch"])?;
         }
-        let address = opt_str(name, args, "id")?.map(str::to_string);
-        let label = opt_str(name, args, "label")?.map(str::to_string);
+        let address = opt_str(name, args, "id")?
+            .map(str::to_string)
+            .or_else(|| bound_id.map(str::to_string));
+        let label = opt_str(name, args, "label")?
+            .map(str::to_string)
+            .or_else(|| bound_label.map(str::to_string));
         let declared = opt_str(name, args, "declare")?.map(str::to_string);
         let watch = opt_bool(name, args, "watch")?;
         let sess = sessions
@@ -704,11 +750,24 @@ pub async fn call_tool(sessions: &Arc<SessionManager>, params: &Value) -> Result
         if let Some(m) = args.as_object() {
             check_no_extra_keys(name, m, &["session"])?;
         }
-        let handle = need_str(name, args, "session")?;
-        let Some(address) = sessions.unregister(handle).await else {
-            return Err(format!(
-                "{name}: unknown or expired session handle {handle}; call roger_register"
-            ));
+        let address = match opt_str(name, args, "session")? {
+            Some(handle) => {
+                let Some(addr) = sessions.unregister(handle).await else {
+                    return Err(format!(
+                        "{name}: unknown or expired session handle {handle}; call roger_register"
+                    ));
+                };
+                addr
+            }
+            None => {
+                let Some(addr) = bound_id else {
+                    return Err(wrong(name, "session", "a string", None));
+                };
+                let Some(removed) = sessions.unregister_by_address(addr).await else {
+                    return Err(format!("{name}: no active bound session for {addr}"));
+                };
+                removed
+            }
         };
         return Ok(serde_json::json!({
             "ok": true,
@@ -716,11 +775,24 @@ pub async fn call_tool(sessions: &Arc<SessionManager>, params: &Value) -> Result
         }));
     }
 
-    let handle = need_str(name, args, "session")?;
-    let Some(session) = sessions.get(handle) else {
-        return Err(format!(
-            "{name}: unknown or expired session handle {handle}; call roger_register"
-        ));
+    let session = match opt_str(name, args, "session")? {
+        Some(handle) => {
+            let Some(session) = sessions.get(handle) else {
+                return Err(format!(
+                    "{name}: unknown or expired session handle {handle}; call roger_register"
+                ));
+            };
+            session
+        }
+        None => {
+            let Some(addr) = bound_id else {
+                return Err(wrong(name, "session", "a string", None));
+            };
+            sessions
+                .get_or_register_bound(addr, bound_label, false)
+                .await
+                .map_err(io_err)?
+        }
     };
     call_session_tool(&session, name, args).await
 }
@@ -758,6 +830,7 @@ pub async fn call_session_tool(
                 if group.is_empty() {
                     return Err("expected non-empty group, saw empty string".into());
                 }
+                roger_wire::wire::validate_concrete_group(group)?;
                 let body = need_str(name, args, "body")?;
                 let mail = match opt_str(name, args, "mail")? {
                     Some(m) => m.to_owned(),
@@ -803,6 +876,7 @@ pub async fn call_session_tool(
             if group.is_empty() {
                 return Err("expected a non-empty group, saw none".into());
             }
+            roger_wire::wire::validate_concrete_group(group)?;
             let mut req =
                 serde_json::json!({"type":name.strip_prefix("roger_").unwrap(), "group":group});
             if name == "roger_articles" {
@@ -867,6 +941,7 @@ pub async fn call_session_tool(
                 if group.is_empty() {
                     return Err("expected non-empty group, saw empty string".into());
                 }
+                let _ = roger_wire::wire::validate_group_pattern(group)?;
                 req["group"] = Value::String(group.into());
             } else {
                 if let Some(m) = args.as_object() {
@@ -937,6 +1012,7 @@ pub async fn call_session_tool(
                 .registered_status(Duration::from_secs(wait as u64))
                 .await;
             let mut out = Map::new();
+            out.insert("address".into(), Value::String(session.address.clone()));
             out.insert("registered".into(), Value::Bool(registered));
             out.insert("superseded".into(), superseded.unwrap_or(Value::Null));
             Ok(Value::Object(out))
@@ -1164,12 +1240,23 @@ pub fn event_schema(name: &str) -> Option<Value> {
 }
 
 pub fn events_list_paged(params: &Value) -> Result<Value, RpcErr> {
+    events_list_for_client(false, params)
+}
+
+pub fn events_list_for_client(bound: bool, params: &Value) -> Result<Value, RpcErr> {
     let base = events_list_result();
-    let all = base
+    let mut all = base
         .get("events")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if bound {
+        for ev in &mut all {
+            if let Some(schema) = ev.get_mut("inputSchema") {
+                make_session_optional(schema);
+            }
+        }
+    }
     let (paged, next_cursor) = paginate_values(all, params, 100)?;
     let mut res = Map::new();
     res.insert("resultType".into(), Value::String("complete".into()));
@@ -1213,7 +1300,11 @@ pub struct MailFilter {
 impl MailFilter {
     pub fn matches(&self, entry: &Value) -> bool {
         if let Some(g) = &self.group {
-            if entry.get("group").and_then(Value::as_str) != Some(g.as_str()) {
+            if !entry
+                .get("group")
+                .and_then(Value::as_str)
+                .is_some_and(|eg| roger_wire::wire::group_matches_pattern(eg, g))
+            {
                 return false;
             }
         }
@@ -1245,13 +1336,16 @@ pub struct ValidatedEventReq {
     pub heartbeat_ms: i64,
 }
 
-fn parse_event_args(
-    sessions: &Arc<SessionManager>,
+fn parse_event_args_raw<'a>(
     event_name: &str,
-    params: &Value,
-) -> Result<(Arc<GatewaySession>, MailFilter), RpcErr> {
+    params: &'a Value,
+    allow_missing_arguments: bool,
+) -> Result<(Option<&'a str>, MailFilter), RpcErr> {
     let args = match params.get("arguments") {
         Some(Value::Object(m)) => m,
+        None | Some(Value::Null) if allow_missing_arguments => {
+            return Ok((None, MailFilter::default()));
+        }
         other => {
             return Err(RpcErr::invalid_params(format!(
                 "expected arguments to be an object carrying session, saw {}",
@@ -1279,21 +1373,24 @@ fn parse_event_args(
                         type_name(Some(v))
                     )));
                 };
+                if g.contains('*') {
+                    roger_wire::wire::validate_group_pattern(g).map_err(RpcErr::invalid_params)?;
+                }
                 filter.group = Some(g.to_string());
             }
             ("roger.mail", "groupPrefix") => {
-                let Some(p) = v.as_str() else {
+                let Some(prefix) = v.as_str() else {
                     return Err(RpcErr::invalid_params(format!(
                         "expected arguments.groupPrefix to be a string, saw {}",
                         type_name(Some(v))
                     )));
                 };
-                if p.is_empty() {
+                if prefix.is_empty() {
                     return Err(RpcErr::invalid_params(
                         "expected arguments.groupPrefix to be non-empty, saw empty string",
                     ));
                 }
-                filter.group_prefix = Some(p.to_string());
+                filter.group_prefix = Some(prefix.to_string());
             }
             ("roger.mail", "kind") => {
                 let Some(kind) = v.as_str() else {
@@ -1316,25 +1413,10 @@ fn parse_event_args(
             }
         }
     }
-    let Some(handle) = handle else {
-        return Err(RpcErr::invalid_params(
-            "expected arguments.session to be a string, saw nothing",
-        ));
-    };
-    let Some(session) = sessions.get(handle) else {
-        return Err(RpcErr::not_found(
-            "session",
-            format!("unknown or expired session handle {handle}"),
-        ));
-    };
-    Ok((session, filter))
+    Ok((handle, filter))
 }
 
-pub fn validate_event_req(
-    sessions: &Arc<SessionManager>,
-    params: &Value,
-    is_poll: bool,
-) -> Result<ValidatedEventReq, RpcErr> {
+fn validate_event_name(params: &Value) -> Result<String, RpcErr> {
     let name = match params.get("name") {
         Some(Value::String(n)) => n.clone(),
         other => {
@@ -1350,7 +1432,76 @@ pub fn validate_event_req(
     ) {
         return Err(RpcErr::not_found("event", format!("unknown event {name}")));
     }
-    let (session, filter) = parse_event_args(sessions, &name, params)?;
+    Ok(name)
+}
+
+pub fn validate_event_req(
+    sessions: &Arc<SessionManager>,
+    params: &Value,
+    is_poll: bool,
+) -> Result<ValidatedEventReq, RpcErr> {
+    let name = validate_event_name(params)?;
+    let (handle, filter) = parse_event_args_raw(&name, params, false)?;
+    let Some(handle) = handle else {
+        return Err(RpcErr::invalid_params(
+            "expected arguments.session to be a string, saw nothing",
+        ));
+    };
+    let Some(session) = sessions.get(handle) else {
+        return Err(RpcErr::not_found(
+            "session",
+            format!("unknown or expired session handle {handle}"),
+        ));
+    };
+    finish_validate_event_req(name, session, filter, params, is_poll)
+}
+
+pub async fn validate_event_req_with_bound(
+    sessions: &Arc<SessionManager>,
+    params: &Value,
+    is_poll: bool,
+    bound: Option<&BoundClient>,
+) -> Result<ValidatedEventReq, RpcErr> {
+    let name = validate_event_name(params)?;
+    let is_bound = bound.is_some_and(BoundClient::is_bound);
+    let (handle, filter) = parse_event_args_raw(&name, params, is_bound)?;
+    let session = match handle {
+        Some(handle) => {
+            let Some(session) = sessions.get(handle) else {
+                return Err(RpcErr::not_found(
+                    "session",
+                    format!("unknown or expired session handle {handle}"),
+                ));
+            };
+            session
+        }
+        None => {
+            let Some(b) = bound.filter(|b| b.is_bound()) else {
+                return Err(RpcErr::invalid_params(
+                    "expected arguments.session to be a string, saw nothing",
+                ));
+            };
+            let addr = b.id.as_deref().expect("bound client has id");
+            sessions
+                .get_or_register_bound(addr, b.label.as_deref(), name == "roger.board")
+                .await
+                .map_err(|e| RpcErr {
+                    code: -32603,
+                    message: e.to_string(),
+                    data: None,
+                })?
+        }
+    };
+    finish_validate_event_req(name, session, filter, params, is_poll)
+}
+
+fn finish_validate_event_req(
+    name: String,
+    session: Arc<GatewaySession>,
+    filter: MailFilter,
+    params: &Value,
+    is_poll: bool,
+) -> Result<ValidatedEventReq, RpcErr> {
     if is_poll && name != "roger.mail" {
         return Err(RpcErr::unsupported(
             "deliveryMode",
@@ -1516,7 +1667,15 @@ pub fn mail_occurrence(e: &Value, include_cursor: bool) -> Value {
 }
 
 pub async fn events_poll(sessions: &Arc<SessionManager>, params: &Value) -> Result<Value, RpcErr> {
-    let req = validate_event_req(sessions, params, true)?;
+    events_poll_with_bound(sessions, params, None).await
+}
+
+pub async fn events_poll_with_bound(
+    sessions: &Arc<SessionManager>,
+    params: &Value,
+    bound: Option<&BoundClient>,
+) -> Result<Value, RpcErr> {
+    let req = validate_event_req_with_bound(sessions, params, true, bound).await?;
     let cache_arc = Arc::clone(&req.session.store_cache);
     let filter = req.filter;
     let cursor = req.cursor;
@@ -1859,6 +2018,17 @@ mod tests {
         let g_list = tools_list(true);
         let g_tools = g_list["tools"].as_array().unwrap();
         assert_eq!(g_tools.len(), 16);
+
+        let b_list = tools_list_for_client(true, true, &Value::Object(Map::new())).unwrap();
+        for t in b_list["tools"].as_array().unwrap() {
+            if let Some(req) = t["inputSchema"].get("required").and_then(Value::as_array) {
+                assert!(!req.contains(&Value::String("session".into())), "{t}");
+            }
+        }
+        let b_events = events_list_for_client(true, &Value::Object(Map::new())).unwrap();
+        for ev in b_events["events"].as_array().unwrap() {
+            assert!(ev["inputSchema"].get("required").is_none(), "{ev}");
+        }
     }
 
     #[test]

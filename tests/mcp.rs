@@ -2115,3 +2115,72 @@ fn mcp_groups_articles_and_group_policy_against_real_core() {
         .fails("roger_articles", r#"{"group":5}"#)
         .contains("group"));
 }
+
+#[test]
+fn mcp_stdio_usenet_wildcards_deliver_and_reject_left_wildcard() {
+    let rig = Rig::new("stdio-wildcards");
+    let mut sub = rig.session("sub", "sub1", &["--groups"]);
+    let mut pub_s = rig.session("pub", "pub1", &["--groups"]);
+
+    assert!(sub
+        .fails("roger_subscribe", r#"{"group":"*.foo"}"#)
+        .contains("root segment"));
+    assert!(pub_s
+        .fails("roger_send", r#"{"group":"cellar.*.run","body":"nope"}"#)
+        .contains("concrete group"));
+
+    sub.ok(
+        "roger_subscribe",
+        r#"{"group":"cellar.*.run","latest":true}"#,
+    );
+
+    pub_s.ok(
+        "roger_send",
+        r#"{"group":"cellar.alpha.run","mail":"w1","body":"hit-1"}"#,
+    );
+    pub_s.ok(
+        "roger_send",
+        r#"{"group":"cellar.a.b.run","mail":"w2","body":"miss-deep"}"#,
+    );
+    pub_s.ok(
+        "roger_send",
+        r#"{"group":"cellar.beta.run","mail":"w3","body":"hit-2"}"#,
+    );
+
+    let mut got = Vec::new();
+    for _ in 0..10 {
+        let inbox = sub.ok("roger_inbox", r#"{"wait_seconds":1}"#);
+        for m in arr(&inbox, "mail") {
+            got.push((s(m, "group"), s(m, "body")));
+        }
+        if got.len() >= 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        got,
+        vec![
+            ("cellar.alpha.run".to_string(), "hit-1".to_string()),
+            ("cellar.beta.run".to_string(), "hit-2".to_string()),
+        ]
+    );
+
+    // events/poll on roger.mail supports single-segment wildcard group filter and rejects *.foo.
+    let bad_id = sub.send_request(
+        "events/poll",
+        r#"{"name":"roger.mail","arguments":{"group":"*.foo"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}"#,
+    );
+    let bad = sub.response(bad_id, 5);
+    assert_eq!(
+        bad.get("error").and_then(|e| e.get("code")),
+        Some(&Value::Int(-32602)),
+        "{bad:?}"
+    );
+    let poll_id = sub.send_request(
+        "events/poll",
+        r#"{"name":"roger.mail","cursor":"r-0","arguments":{"group":"cellar.*.run"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}"#,
+    );
+    let polled = sub.response(poll_id, 5);
+    let evs = arr(polled.get("result").unwrap(), "events");
+    assert_eq!(evs.len(), 2, "{polled:?}");
+}

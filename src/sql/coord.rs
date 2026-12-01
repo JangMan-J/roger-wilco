@@ -320,12 +320,21 @@ struct Shard {
     reads: std::sync::atomic::AtomicUsize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WildcardSub {
+    pattern: String,
+    reader: String,
+    from_latest: bool,
+    after_article: Option<i64>,
+}
+
 struct Inner {
     cfg: Config,
     slices: Vec<Shard>,
     next_seq: AtomicI64,
     in_flight: (Mutex<HashSet<String>>, Condvar),
     subscribed_groups: Mutex<HashMap<String, HashMap<usize, HashSet<String>>>>,
+    wildcard_subs: Mutex<Vec<WildcardSub>>,
     last_swept_day: AtomicI64,
     next_sweep_due_ms: AtomicI64,
     sweep_running: std::sync::atomic::AtomicBool,
@@ -592,11 +601,11 @@ fn query_broadcast(c: &Connection, mail_id: &str) -> rusqlite::Result<Option<See
     .optional()
 }
 
-fn subscribers_of(c: &Connection, stream: &str) -> rusqlite::Result<Vec<String>> {
+fn subscribers_of(c: &Connection, stream: &str, article_num: i64) -> rusqlite::Result<Vec<String>> {
     let mut st = c.prepare(
-        "SELECT reader FROM positions WHERE stream = ?1 AND subscribed = 1 ORDER BY reader",
+        "SELECT reader FROM positions WHERE stream = ?1 AND subscribed = 1 AND position < ?2 ORDER BY reader",
     )?;
-    let rows = st.query_map([stream], |r| r.get(0))?;
+    let rows = st.query_map(params![stream, article_num], |r| r.get(0))?;
     rows.collect()
 }
 
@@ -1455,12 +1464,33 @@ impl Store {
                 reads: std::sync::atomic::AtomicUsize::new(0),
             });
         }
+        let mut wildcard_subs = Vec::new();
+        {
+            let conn = slices[0].read.lock().unwrap();
+            let mut st = conn
+                .prepare("SELECT pattern, reader, from_latest, after_article FROM group_wildcards WHERE subscribed = 1")
+                .map_err(sq)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(WildcardSub {
+                        pattern: r.get(0)?,
+                        reader: r.get(1)?,
+                        from_latest: r.get::<_, i64>(2)? != 0,
+                        after_article: r.get(3)?,
+                    })
+                })
+                .map_err(sq)?;
+            for row in rows {
+                wildcard_subs.push(row.map_err(sq)?);
+            }
+        }
         let inner = Inner {
             cfg,
             slices,
             next_seq: AtomicI64::new(top + 1),
             in_flight: (Mutex::new(HashSet::new()), Condvar::new()),
             subscribed_groups: Mutex::new(sub_map),
+            wildcard_subs: Mutex::new(wildcard_subs),
             last_swept_day: AtomicI64::new(i64::MIN),
             next_sweep_due_ms: AtomicI64::new(i64::MIN),
             sweep_running: std::sync::atomic::AtomicBool::new(false),
@@ -1543,8 +1573,28 @@ impl Store {
         let same = st_idx == seen_idx;
         let target = env.recipient.clone();
         let mail_id = env.mail_id.clone();
+        let is_group = env.kind == "group";
+        let stream_for_subs = env.stream.clone();
+        let wildcards: Vec<(String, i64)> = if is_group {
+            let ws = inner.wildcard_subs.lock().unwrap();
+            let mut by_reader: HashMap<String, i64> = HashMap::new();
+            for w in ws.iter() {
+                if roger_wire::wire::group_matches_pattern(&target, &w.pattern) {
+                    let pos = w.after_article.map(|a| a.max(0)).unwrap_or(0);
+                    by_reader
+                        .entry(w.reader.clone())
+                        .and_modify(|cur| *cur = (*cur).min(pos))
+                        .or_insert(pos);
+                }
+            }
+            by_reader.into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        let wildcards_c = wildcards.clone();
+        let upd_ms = env.accepted_at_ms.unwrap_or_else(now_ms);
         if same {
-            return inner.slices[st_idx].writer.exec(move |c| {
+            let outcome = inner.slices[st_idx].writer.exec(move |c| {
                 if let Some(s) = query_seen(c, &mail_id)? {
                     return Ok(
                         match s.differs(
@@ -1574,13 +1624,31 @@ impl Store {
                     }
                 };
                 insert_seen(c, &seen, art)?;
-                let subs = if env.kind == "group" {
-                    subscribers_of(c, &env.stream)?
+                let subs = if is_group {
+                    for (reader, init_pos) in &wildcards_c {
+                        c.execute(
+                            "INSERT OR IGNORE INTO positions (stream, reader, subscribed, position, updated_at_ms)
+                             VALUES (?1, ?2, 1, ?3, ?4)",
+                            params![&env.stream, reader, init_pos, upd_ms],
+                        )?;
+                    }
+                    subscribers_of(c, &env.stream, art)?
                 } else {
                     vec![env.recipient.clone()]
                 };
                 Ok(SingleWrite::Committed(art, subs))
-            });
+            })?;
+            if matches!(outcome, SingleWrite::Committed(..)) && !wildcards.is_empty() {
+                let mut sg = inner.subscribed_groups.lock().unwrap();
+                for (reader, _) in &wildcards {
+                    sg.entry(reader.clone())
+                        .or_default()
+                        .entry(st_idx)
+                        .or_default()
+                        .insert(stream_for_subs.clone());
+                }
+            }
+            return Ok(outcome);
         }
         let res = inner.slices[st_idx].writer.exec(move |c| {
             let art = match insert_envelope(c, &env)? {
@@ -1592,8 +1660,15 @@ impl Store {
                     )));
                 }
             };
-            let subs = if env.kind == "group" {
-                subscribers_of(c, &env.stream)?
+            let subs = if is_group {
+                for (reader, init_pos) in &wildcards_c {
+                    c.execute(
+                        "INSERT OR IGNORE INTO positions (stream, reader, subscribed, position, updated_at_ms)
+                         VALUES (?1, ?2, 1, ?3, ?4)",
+                        params![&env.stream, reader, init_pos, upd_ms],
+                    )?;
+                }
+                subscribers_of(c, &env.stream, art)?
             } else {
                 vec![env.recipient.clone()]
             };
@@ -1602,6 +1677,16 @@ impl Store {
         match res {
             Err(reason) => Ok(SingleWrite::Conflict(reason)),
             Ok((art, subs)) => {
+                if !wildcards.is_empty() {
+                    let mut sg = inner.subscribed_groups.lock().unwrap();
+                    for (reader, _) in &wildcards {
+                        sg.entry(reader.clone())
+                            .or_default()
+                            .entry(st_idx)
+                            .or_default()
+                            .insert(stream_for_subs.clone());
+                    }
+                }
                 inner.slices[seen_idx]
                     .writer
                     .exec(move |c| insert_seen(c, &seen, art))?;
@@ -1624,6 +1709,9 @@ impl Store {
     }
 
     pub fn send_group(&self, req: GroupMail) -> io::Result<Status> {
+        if let Err(reason) = roger_wire::wire::validate_concrete_group(&req.group) {
+            return Ok(Status::Conflict(reason));
+        }
         self.send_single(
             req.mail_id,
             req.from,
@@ -2219,7 +2307,91 @@ impl Store {
         from_latest: bool,
         now_ms: i64,
     ) -> io::Result<(i64, i64, Vec<Delivery>)> {
+        let is_wildcard = roger_wire::wire::validate_group_pattern(group)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let inner = &self.inner;
+        if is_wildcard {
+            let pat = group.to_string();
+            let reader = session.to_string();
+            let after_norm = after_article.map(|a| a.max(0));
+            inner.slices[0].writer.exec(move |c| {
+                c.execute(
+                    "INSERT INTO group_wildcards (pattern, reader, subscribed, from_latest, after_article, updated_at_ms)
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5)
+                     ON CONFLICT(pattern, reader) DO UPDATE SET
+                        subscribed = 1,
+                        from_latest = excluded.from_latest,
+                        after_article = excluded.after_article,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![pat, reader, i64::from(from_latest), after_norm, now_ms],
+                )?;
+                Ok(())
+            })?;
+            {
+                let mut ws = inner.wildcard_subs.lock().unwrap();
+                ws.retain(|w| !(w.pattern == group && w.reader == session));
+                ws.push(WildcardSub {
+                    pattern: group.to_string(),
+                    reader: session.to_string(),
+                    from_latest,
+                    after_article: after_norm,
+                });
+            }
+            let mut all_pending = Vec::new();
+            for idx in 0..inner.slices.len() {
+                let pat = group.to_string();
+                let reader = session.to_string();
+                let matched_streams: Vec<String> = inner.slices[idx].writer.exec(move |c| {
+                    let mut st = c.prepare("SELECT stream, next_article - 1 FROM streams WHERE kind = 'group'")?;
+                    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        let (s, hw) = row?;
+                        if s.strip_prefix("g:")
+                            .is_some_and(|g| roger_wire::wire::group_matches_pattern(g, &pat))
+                        {
+                            let existing: Option<i64> = c
+                                .query_row(
+                                    "SELECT position FROM positions WHERE stream = ?1 AND reader = ?2",
+                                    params![s, reader],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            let pos = match (after_norm, from_latest) {
+                                (Some(a), _) => a,
+                                (None, true) => hw,
+                                (None, false) => existing.unwrap_or(0),
+                            };
+                            c.execute(
+                                "INSERT INTO positions (stream, reader, subscribed, position, updated_at_ms) VALUES (?1, ?2, 1, ?3, ?4)
+                                 ON CONFLICT(stream, reader) DO UPDATE SET subscribed = 1, position = excluded.position, updated_at_ms = excluded.updated_at_ms",
+                                params![s, reader, pos, now_ms],
+                            )?;
+                            out.push(s);
+                        }
+                    }
+                    Ok(out)
+                })?;
+                if !matched_streams.is_empty() {
+                    let mut subs = inner.subscribed_groups.lock().unwrap();
+                    let entry = subs
+                        .entry(session.to_string())
+                        .or_default()
+                        .entry(idx)
+                        .or_default();
+                    for s in &matched_streams {
+                        entry.insert(s.clone());
+                    }
+                    drop(subs);
+                    for s in &matched_streams {
+                        all_pending.extend(inner.group_pending(idx, session, Some(s))?);
+                    }
+                }
+            }
+            all_pending.sort_by_key(|d| d.seq);
+            return Ok((0, 0, all_pending));
+        }
+
         let stream = format!("g:{group}");
         let idx = inner.shard(&stream);
         let (s, reader) = (stream.clone(), session.to_string());
@@ -2265,6 +2437,74 @@ impl Store {
     }
 
     pub fn unsubscribe(&self, session: &str, group: &str, now_ms: i64) -> io::Result<i64> {
+        let is_wildcard = roger_wire::wire::validate_group_pattern(group)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        if is_wildcard {
+            let pat = group.to_string();
+            let reader = session.to_string();
+            self.inner.slices[0].writer.exec(move |c| {
+                c.execute(
+                    "UPDATE group_wildcards SET subscribed = 0, updated_at_ms = ?3 WHERE pattern = ?1 AND reader = ?2",
+                    params![pat, reader, now_ms],
+                )?;
+                Ok(())
+            })?;
+            let remaining_patterns: Vec<String> = {
+                let mut ws = self.inner.wildcard_subs.lock().unwrap();
+                ws.retain(|w| !(w.pattern == group && w.reader == session));
+                ws.iter()
+                    .filter(|w| w.reader == session)
+                    .map(|w| w.pattern.clone())
+                    .collect()
+            };
+            for idx in 0..self.inner.slices.len() {
+                let pat = group.to_string();
+                let reader = session.to_string();
+                let keep = remaining_patterns.clone();
+                let removed_streams: Vec<String> = self.inner.slices[idx].writer.exec(move |c| {
+                    let mut st = c.prepare(
+                        "SELECT stream FROM positions WHERE reader = ?1 AND subscribed = 1 AND substr(stream, 1, 2) = 'g:'",
+                    )?;
+                    let rows = st.query_map([&reader], |r| r.get::<_, String>(0))?;
+                    let mut to_drop = Vec::new();
+                    for row in rows {
+                        let s = row?;
+                        if let Some(g) = s.strip_prefix("g:") {
+                            if roger_wire::wire::group_matches_pattern(g, &pat)
+                                && !keep.iter().any(|kp| roger_wire::wire::group_matches_pattern(g, kp))
+                            {
+                                to_drop.push(s);
+                            }
+                        }
+                    }
+                    for s in &to_drop {
+                        c.execute(
+                            "UPDATE positions SET subscribed = 0, updated_at_ms = ?3 WHERE stream = ?1 AND reader = ?2",
+                            params![s, reader, now_ms],
+                        )?;
+                    }
+                    Ok(to_drop)
+                })?;
+                if !removed_streams.is_empty() {
+                    let mut subs = self.inner.subscribed_groups.lock().unwrap();
+                    if let Some(by_shard) = subs.get_mut(session) {
+                        if let Some(streams) = by_shard.get_mut(&idx) {
+                            for s in &removed_streams {
+                                streams.remove(s);
+                            }
+                            if streams.is_empty() {
+                                by_shard.remove(&idx);
+                            }
+                        }
+                        if by_shard.is_empty() {
+                            subs.remove(session);
+                        }
+                    }
+                }
+            }
+            return Ok(0);
+        }
+
         let stream = format!("g:{group}");
         let idx = self.inner.shard(&stream);
         let reader = session.to_string();
@@ -3761,5 +4001,123 @@ mod tests {
         store.ack("q5", "r", "rec-5", 4).unwrap();
         assert_eq!(pos(&store), 5);
         assert!(store.pending_session("r").unwrap().is_empty());
+    }
+
+    #[test]
+    fn usenet_wildcard_group_subscriptions_span_slices_survive_reopen_and_reject_left_star() {
+        let dir = tempdir("wildcards");
+        let (store, _) = Store::open(cfg(&dir, 3)).unwrap();
+
+        // Pre-existing groups before subscribe.
+        committed(
+            store
+                .send_group(group("g1", "s", "cellar.old.run", "old-1"))
+                .unwrap(),
+        );
+        committed(
+            store
+                .send_group(group("g2", "s", "cellar.a.b.run", "deep-nope"))
+                .unwrap(),
+        );
+        committed(
+            store
+                .send_group(group("g3", "s", "foo.a", "foo-old"))
+                .unwrap(),
+        );
+        committed(
+            store
+                .send_group(group("g4", "s", "ops.alerts", "ops-1"))
+                .unwrap(),
+        );
+
+        // Invalid left-wildcard / partial / concrete-send patterns are explicitly refused.
+        assert!(store.subscribe("r1", "*.foo", None, false, 1).is_err());
+        assert!(store.subscribe("r1", "*", None, false, 1).is_err());
+        assert!(store.subscribe("r1", "foo.bar*", None, false, 1).is_err());
+        assert!(matches!(
+            store
+                .send_group(group("bad", "s", "cellar.*.run", "nope"))
+                .unwrap(),
+            Status::Conflict(_)
+        ));
+
+        // Exact subscription on ops.alerts plus wildcard on cellar.*.run (catch-up) and foo.* (latest).
+        store.subscribe("r1", "ops.alerts", None, false, 2).unwrap();
+        let (_, _, catchup) = store
+            .subscribe("r1", "cellar.*.run", Some(0), false, 3)
+            .unwrap();
+        let catchup_groups: Vec<&str> = catchup.iter().filter_map(|d| d.group.as_deref()).collect();
+        assert_eq!(catchup_groups, ["cellar.old.run"]);
+
+        let (_, _, foo_catchup) = store.subscribe("r1", "foo.*", None, true, 4).unwrap();
+        assert!(
+            foo_catchup.is_empty(),
+            "latest skips pre-existing foo.a article"
+        );
+
+        // Newly created matching groups deliver immediately; non-matching segment counts do not.
+        match store
+            .send_group(group("g5", "s", "cellar.new.run", "new-1"))
+            .unwrap()
+        {
+            Status::Committed { subscribers, .. } => assert_eq!(subscribers, ["r1"]),
+            other => panic!("expected committed, saw {other:?}"),
+        }
+        match store
+            .send_group(group("g6", "s", "cellar.run", "too-short"))
+            .unwrap()
+        {
+            Status::Committed { subscribers, .. } => assert!(subscribers.is_empty()),
+            other => panic!("expected committed, saw {other:?}"),
+        }
+        match store
+            .send_group(group("g7", "s", "foo.b", "foo-new-group"))
+            .unwrap()
+        {
+            Status::Committed { subscribers, .. } => assert_eq!(subscribers, ["r1"]),
+            other => panic!("expected committed, saw {other:?}"),
+        }
+        match store
+            .send_group(group("g8", "s", "foo.a.deep", "too-deep"))
+            .unwrap()
+        {
+            Status::Committed { subscribers, .. } => assert!(subscribers.is_empty()),
+            other => panic!("expected committed, saw {other:?}"),
+        }
+        match store
+            .send_group(group("g9", "s", "foo.a", "foo-a-next"))
+            .unwrap()
+        {
+            Status::Committed { subscribers, .. } => assert_eq!(subscribers, ["r1"]),
+            other => panic!("expected committed, saw {other:?}"),
+        }
+
+        // Wildcard subscriptions survive CoordinatorStore reopen.
+        drop(store);
+        let (store, _) = Store::open(cfg(&dir, 3)).unwrap();
+        match store
+            .send_group(group("g10", "s", "cellar.reopen.run", "after-reopen"))
+            .unwrap()
+        {
+            Status::Committed { subscribers, .. } => assert_eq!(subscribers, ["r1"]),
+            other => panic!("expected committed, saw {other:?}"),
+        }
+
+        // Unsubscribing cellar.*.run stops future matches without touching ops.alerts or foo.*.
+        store.unsubscribe("r1", "cellar.*.run", 10).unwrap();
+        match store
+            .send_group(group("g11", "s", "cellar.after_unsub.run", "nope"))
+            .unwrap()
+        {
+            Status::Committed { subscribers, .. } => assert!(subscribers.is_empty()),
+            other => panic!("expected committed, saw {other:?}"),
+        }
+        match store
+            .send_group(group("g12", "s", "ops.alerts", "still-subscribed"))
+            .unwrap()
+        {
+            Status::Committed { subscribers, .. } => assert_eq!(subscribers, ["r1"]),
+            other => panic!("expected committed, saw {other:?}"),
+        }
     }
 }

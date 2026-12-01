@@ -278,6 +278,15 @@ CREATE TABLE IF NOT EXISTS hot_bodies (
     mail_id TEXT PRIMARY KEY,
     body TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS group_wildcards (
+    pattern TEXT NOT NULL,
+    reader TEXT NOT NULL,
+    subscribed INTEGER NOT NULL DEFAULT 1,
+    from_latest INTEGER NOT NULL DEFAULT 0,
+    after_article INTEGER,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (pattern, reader)
+);
 CREATE TABLE IF NOT EXISTS positions (
     stream TEXT NOT NULL,
     reader TEXT NOT NULL,

@@ -1010,6 +1010,7 @@ fn call_tool_cancellable(
                 Ok(obj(vec![("mail", s(&mail))]))
             } else {
                 let group = group.expect("checked group.is_some()");
+                roger_wire::wire::validate_concrete_group(group)?;
                 let (mail, grp, article) = {
                     let mut client = ctx.client.lock().unwrap();
                     session::send_group_mail_on(
@@ -1032,6 +1033,7 @@ fn call_tool_cancellable(
         }
         "roger_subscribe" => {
             let group = need_str(name, args, "group")?;
+            let _ = roger_wire::wire::validate_group_pattern(group)?;
             let after = match args.get("after") {
                 None => None,
                 Some(_) => Some(opt_int(name, args, "after", 0, (0, i64::MAX), false)?),
@@ -1048,6 +1050,7 @@ fn call_tool_cancellable(
         }
         "roger_unsubscribe" => {
             let group = need_str(name, args, "group")?;
+            let _ = roger_wire::wire::validate_group_pattern(group)?;
             let reply = {
                 let mut client = ctx.client.lock().unwrap();
                 session::unsubscribe_req_on(&mut client, &ctx.me, group).map_err(io)?
@@ -1066,6 +1069,7 @@ fn call_tool_cancellable(
         }
         "roger_articles" => {
             let group = need_str(name, args, "group")?;
+            roger_wire::wire::validate_concrete_group(group)?;
             let after = opt_int(name, args, "after", 0, (0, i64::MAX), false)?;
             let limit = opt_int(name, args, "limit", 100, (1, 500), false)?;
             let reply = {
@@ -1085,6 +1089,7 @@ fn call_tool_cancellable(
         }
         "roger_group_policy" => {
             let group = need_str(name, args, "group")?;
+            roger_wire::wire::validate_concrete_group(group)?;
             let mut ask = vec![("type", s("group_policy")), ("group", s(group))];
             for key in ["keep_last", "ttl_ms"] {
                 match args.get(key) {
@@ -1451,7 +1456,11 @@ struct MailFilter {
 impl MailFilter {
     fn matches(&self, entry: &Value) -> bool {
         if let Some(g) = &self.group {
-            if entry.get("group").and_then(Value::as_str) != Some(g.as_str()) {
+            if !entry
+                .get("group")
+                .and_then(Value::as_str)
+                .is_some_and(|eg| roger_wire::wire::group_matches_pattern(eg, g))
+            {
                 return false;
             }
         }
@@ -1525,6 +1534,9 @@ fn parse_event_args(ctx: &Ctx, event_name: &str, params: &Value) -> Result<MailF
                         type_name(Some(v))
                     )));
                 };
+                if g.contains('*') {
+                    roger_wire::wire::validate_group_pattern(g).map_err(RpcErr::invalid_params)?;
+                }
                 filter.group = Some(g.clone());
             }
             ("roger.mail", "groupPrefix") => {

@@ -841,6 +841,93 @@ fn validate_request_headers(
     Ok(hdr_pv)
 }
 
+fn decode_query_component(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("expected two hex digits after % in query parameter".into());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "invalid percent-escape in query parameter".to_string())?;
+            let byte = u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid percent-escape %{hex} in query parameter"))?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "expected UTF-8 in query parameter".to_string())
+}
+
+fn validate_bound_id(raw: &str) -> Result<(), RpcErr> {
+    if raw == "*" {
+        return Err(RpcErr::invalid_params(
+            "X-Roger-Id / ?id= cannot be the broadcast address \"*\"",
+        ));
+    }
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(RpcErr::invalid_params(
+            "X-Roger-Id / ?id= cannot contain control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn extract_bound_client(uri: &http::Uri, hdrs: &HeaderMap) -> Result<mcp::BoundClient, RpcErr> {
+    let hdr_id = header_utf8(hdrs, "x-roger-id").map_err(RpcErr::header_mismatch)?;
+    let hdr_label = header_utf8(hdrs, "x-roger-label").map_err(RpcErr::header_mismatch)?;
+
+    let mut q_id: Option<String> = None;
+    let mut q_label: Option<String> = None;
+    if let Some(query) = uri.query() {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = decode_query_component(k_raw).map_err(RpcErr::invalid_params)?;
+            let v = decode_query_component(v_raw).map_err(RpcErr::invalid_params)?;
+            match k.as_str() {
+                "id" if !v.is_empty() => q_id = Some(v),
+                "label" if !v.is_empty() => q_label = Some(v),
+                _ => {}
+            }
+        }
+    }
+
+    let id = match (hdr_id, q_id) {
+        (Some(h), Some(q)) if h != q => {
+            return Err(RpcErr::header_mismatch(format!(
+                "Header mismatch: X-Roger-Id '{h}' does not match query ?id='{q}'"
+            )));
+        }
+        (Some(h), _) => Some(h),
+        (None, Some(q)) => Some(q),
+        (None, None) => None,
+    };
+    if let Some(ref val) = id {
+        validate_bound_id(val)?;
+    }
+
+    let label = match (hdr_label, q_label) {
+        (Some(h), Some(q)) if h != q => {
+            return Err(RpcErr::header_mismatch(format!(
+                "Header mismatch: X-Roger-Label '{h}' does not match query ?label='{q}'"
+            )));
+        }
+        (Some(h), _) => Some(h),
+        (None, Some(q)) => Some(q),
+        (None, None) => None,
+    };
+
+    Ok(mcp::BoundClient { id, label })
+}
+
 async fn handle_post(state: Arc<GatewayState>, req: Request<Incoming>) -> Response<GatewayBody> {
     if let Some(cl) = req.headers().get(http::header::CONTENT_LENGTH) {
         if let Ok(s) = cl.to_str() {
@@ -931,6 +1018,10 @@ async fn handle_post(state: Arc<GatewayState>, req: Request<Incoming>) -> Respon
         Ok(v) => v,
         Err(err) => return rpc_err_response(StatusCode::BAD_REQUEST, &id, err),
     };
+    let bound = match extract_bound_client(&parts.uri, &parts.headers) {
+        Ok(b) => b,
+        Err(err) => return rpc_err_response(StatusCode::BAD_REQUEST, &id, err),
+    };
 
     if matches!(
         method.as_str(),
@@ -994,7 +1085,7 @@ async fn handle_post(state: Arc<GatewayState>, req: Request<Incoming>) -> Respon
             StatusCode::OK,
             &mcp::reply_ok(&id, mcp::discover_result()),
         ),
-        "tools/list" => match mcp::tools_list_paged(state.sessions.groups(), &params) {
+        "tools/list" => match mcp::tools_list_for_client(state.sessions.groups(), bound.is_bound(), &params) {
             Ok(v) => json_value_response(StatusCode::OK, &mcp::reply_ok(&id, v)),
             Err(err) => rpc_err_response(StatusCode::BAD_REQUEST, &id, err),
         },
@@ -1017,12 +1108,12 @@ async fn handle_post(state: Arc<GatewayState>, req: Request<Incoming>) -> Respon
                 .and_then(|m| m.get("io.modelcontextprotocol/task"))
                 == Some(&Value::Bool(true))
             {
-                return match spawn_gateway_tool_task(&state, &params) {
+                return match spawn_gateway_tool_task(&state, &params, bound.clone()) {
                     Ok(v) => json_value_response(StatusCode::OK, &mcp::reply_ok(&id, v)),
                     Err(err) => rpc_err_response(StatusCode::BAD_REQUEST, &id, err),
                 };
             }
-            let result = match mcp::call_tool(&state.sessions, &params).await {
+            let result = match mcp::call_tool_with_bound(&state.sessions, &params, Some(&bound)).await {
                 Ok(v) => {
                     let rendered =
                         serde_json::to_string(&v).expect("tool output serializes as JSON");
@@ -1068,7 +1159,7 @@ async fn handle_post(state: Arc<GatewayState>, req: Request<Incoming>) -> Respon
             Ok(v) => json_value_response(StatusCode::OK, &mcp::reply_ok(&id, v)),
             Err(err) => rpc_err_response(StatusCode::BAD_REQUEST, &id, err),
         },
-        "events/list" => match mcp::events_list_paged(&params) {
+        "events/list" => match mcp::events_list_for_client(bound.is_bound(), &params) {
             Ok(v) => json_value_response(StatusCode::OK, &mcp::reply_ok(&id, v)),
             Err(err) => rpc_err_response(StatusCode::BAD_REQUEST, &id, err),
         },
@@ -1081,7 +1172,7 @@ async fn handle_post(state: Arc<GatewayState>, req: Request<Incoming>) -> Respon
             };
             rpc_err_response(status, &id, err)
         }
-        "events/poll" => match mcp::events_poll(&state.sessions, &params).await {
+        "events/poll" => match mcp::events_poll_with_bound(&state.sessions, &params, Some(&bound)).await {
             Ok(v) => json_value_response(StatusCode::OK, &mcp::reply_ok(&id, v)),
             Err(err) => {
                 let status = if err.code == -32602 {
@@ -1093,7 +1184,7 @@ async fn handle_post(state: Arc<GatewayState>, req: Request<Incoming>) -> Respon
             }
         },
         "events/stream" => {
-            let req = match mcp::validate_event_req(&state.sessions, &params, false) {
+            let req = match mcp::validate_event_req_with_bound(&state.sessions, &params, false, Some(&bound)).await {
                 Ok(r) => r,
                 Err(err) => {
                     let status = if err.code == -32602 {
@@ -1220,7 +1311,11 @@ fn stream_terminated_frame(id: &Value, reason: &str) -> Bytes {
     ))
 }
 
-fn spawn_gateway_tool_task(state: &Arc<GatewayState>, params: &Value) -> Result<Value, RpcErr> {
+fn spawn_gateway_tool_task(
+    state: &Arc<GatewayState>,
+    params: &Value,
+    bound: mcp::BoundClient,
+) -> Result<Value, RpcErr> {
     if !mcp::client_declares_ext(params, "io.modelcontextprotocol/tasks") {
         return Err(RpcErr::missing_capability(serde_json::json!({
             "extensions": { "io.modelcontextprotocol/tasks": {} }
@@ -1255,7 +1350,7 @@ fn spawn_gateway_tool_task(state: &Arc<GatewayState>, params: &Value) -> Result<
 
         let outcome = tokio::select! {
             _ = &mut notified => None,
-            res = mcp::call_tool(&state_c.sessions, &params_c) => Some(res),
+            res = mcp::call_tool_with_bound(&state_c.sessions, &params_c, Some(&bound)) => Some(res),
         };
 
         let snap = {

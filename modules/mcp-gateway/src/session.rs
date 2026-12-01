@@ -361,6 +361,54 @@ impl SessionManager {
         Some(address)
     }
 
+    pub async fn unregister_by_address(&self, address: &str) -> Option<String> {
+        let handle = {
+            let maps = self.maps.lock().unwrap();
+            maps.id_by_address.get(address).cloned()
+        }?;
+        self.unregister(&handle).await
+    }
+
+    /// Return the live session for `address`, or register it on demand without
+    /// tearing down an already-active session for that same `Address`.
+    pub async fn get_or_register_bound(
+        self: &Arc<Self>,
+        address: &str,
+        label: Option<&str>,
+        watch: bool,
+    ) -> io::Result<Arc<GatewaySession>> {
+        if let Some(existing) = {
+            let maps = self.maps.lock().unwrap();
+            maps.id_by_address
+                .get(address)
+                .and_then(|id| maps.by_id.get(id).cloned())
+        } {
+            if watch {
+                existing.ensure_watch().await?;
+            }
+            return Ok(existing);
+        }
+        let _guard = self.init_lock.lock().await;
+        if let Some(existing) = {
+            let maps = self.maps.lock().unwrap();
+            maps.id_by_address
+                .get(address)
+                .and_then(|id| maps.by_id.get(id).cloned())
+        } {
+            if watch {
+                existing.ensure_watch().await?;
+            }
+            return Ok(existing);
+        }
+        self.register_locked(RegisterParams {
+            address: Some(address.to_string()),
+            label: label.map(str::to_string),
+            declared: None,
+            watch,
+        })
+        .await
+    }
+
     /// Register or reattach a session handle, cleanly dropping any older session in this
     /// gateway process that holds the same `Address` before opening the durable Store.
     pub async fn register(
@@ -368,7 +416,13 @@ impl SessionManager {
         params: RegisterParams,
     ) -> io::Result<Arc<GatewaySession>> {
         let _guard = self.init_lock.lock().await;
+        self.register_locked(params).await
+    }
 
+    async fn register_locked(
+        self: &Arc<Self>,
+        params: RegisterParams,
+    ) -> io::Result<Arc<GatewaySession>> {
         let address = match params.address.filter(|a| !a.is_empty()) {
             Some(a) => a,
             None => blocking_io(gen_uuid)?,

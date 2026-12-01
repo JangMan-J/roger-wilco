@@ -213,9 +213,11 @@ pub const ROGER_SKILL_REF_MD: &str = "\
 
 ## Tools
 
+- `roger_register` / `roger_unregister` (`mcp-gateway`): Register or close a multiplexed session and obtain the `session` handle passed to other tools (single-session `roger mcp` binds one session at startup).
 - `roger_send`: Send directed (`to`), broadcast (`to: \"*\"`), or group (`group`, optional `expected_article` CAS) Mail with optional opaque string `headers`.
 - `roger_inbox`: Read Mail after the durable Store read position (`limit`, `wait_seconds`, `peek`).
 - `roger_board`: Inspect connected or recently active sessions (`window_seconds`, `all`) and live Claims.
+- `roger_label`: Set this session's display label without changing its Address.
 - `roger_claim` / `roger_renew` / `roger_release`: Acquire, extend, or release an exclusive coordinator key.
 - `roger_receipt`: Inspect Accepted and Receipted timestamps and recipient Record id for a Mail id.
 - `roger_registered`: Confirm coordinator registration and check sticky `superseded` state.
@@ -227,6 +229,78 @@ pub const ROGER_SKILL_REF_MD: &str = "\
 - `roger.board` & `roger.registration` (`push`): Real-time Board and registration transitions.
 - Pass `_meta[\"io.modelcontextprotocol/task\"]: true` on `tools/call` (with `io.modelcontextprotocol/tasks` in `clientCapabilities.extensions`) to run a tool asynchronously as a SEP-2663 task (`tasks/get`, `tasks/cancel`, `tasks/update`, and `notifications/tasks` via `subscriptions/listen`).
 ";
+
+/// Validate a Usenet group subscription pattern (dot-separated segments).
+/// Concrete names without `*` return `Ok(false)`. Patterns containing `*`
+/// return `Ok(true)` only when the leftmost root segment is concrete, every
+/// segment is non-empty, and every wildcard segment is a full `*` segment.
+pub fn validate_group_pattern(group: &str) -> Result<bool, String> {
+    if group.is_empty() {
+        return Err("expected non-empty group, saw none".into());
+    }
+    if !group.contains('*') {
+        return Ok(false);
+    }
+    let mut segs = group.split('.');
+    let first = segs.next().unwrap_or("");
+    if first.is_empty() {
+        return Err(format!(
+            "expected non-empty dot-separated segments in group pattern, saw {group}"
+        ));
+    }
+    if first.contains('*') {
+        return Err(format!(
+            "expected concrete left root segment before '*', saw {group}"
+        ));
+    }
+    for seg in segs {
+        if seg.is_empty() {
+            return Err(format!(
+                "expected non-empty dot-separated segments in group pattern, saw {group}"
+            ));
+        }
+        if seg.contains('*') && seg != "*" {
+            return Err(format!(
+                "expected '*' as a full dot-separated segment in group pattern, saw {group}"
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// Validate a concrete Group name (no `*` wildcards allowed).
+pub fn validate_concrete_group(group: &str) -> Result<(), String> {
+    if group.is_empty() {
+        return Err("expected non-empty group, saw none".into());
+    }
+    if group.contains('*') {
+        return Err(format!(
+            "expected concrete group name without '*', saw {group}"
+        ));
+    }
+    Ok(())
+}
+
+/// Match a concrete dot-separated Group name against a validated pattern.
+/// Each `*` segment matches exactly one non-empty dot-separated segment.
+pub fn group_matches_pattern(group: &str, pattern: &str) -> bool {
+    if !pattern.contains('*') {
+        return group == pattern;
+    }
+    let mut g_segs = group.split('.');
+    let mut p_segs = pattern.split('.');
+    loop {
+        match (g_segs.next(), p_segs.next()) {
+            (Some(g), Some(p)) => {
+                if g.is_empty() || (p != "*" && g != p) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
 
 pub fn roger_skill_digests() -> (String, String) {
     (
@@ -267,5 +341,32 @@ mod tests {
             format_iso8601_utc(1_700_000_000_123),
             "2023-11-14T22:13:20.123Z"
         );
+    }
+
+    #[test]
+    fn usenet_group_wildcards_require_concrete_left_root_and_single_segments() {
+        assert_eq!(validate_group_pattern("foo.bar"), Ok(false));
+        assert_eq!(validate_group_pattern("foo.*"), Ok(true));
+        assert_eq!(validate_group_pattern("cellar.*.run"), Ok(true));
+        assert_eq!(validate_group_pattern("cellar.*.*"), Ok(true));
+
+        assert!(validate_group_pattern("").is_err());
+        assert!(validate_group_pattern("*").is_err());
+        assert!(validate_group_pattern("*.foo").is_err());
+        assert!(validate_group_pattern("*.*").is_err());
+        assert!(validate_group_pattern("foo*.bar").is_err());
+        assert!(validate_group_pattern("foo.bar*").is_err());
+        assert!(validate_group_pattern("foo..*").is_err());
+        assert!(validate_group_pattern("foo.*.").is_err());
+
+        assert!(validate_concrete_group("cellar.abc.run").is_ok());
+        assert!(validate_concrete_group("cellar.*.run").is_err());
+
+        assert!(group_matches_pattern("foo.bar", "foo.*"));
+        assert!(!group_matches_pattern("foo", "foo.*"));
+        assert!(!group_matches_pattern("foo.bar.baz", "foo.*"));
+        assert!(group_matches_pattern("cellar.abc.run", "cellar.*.run"));
+        assert!(!group_matches_pattern("cellar.run", "cellar.*.run"));
+        assert!(!group_matches_pattern("cellar.a.b.run", "cellar.*.run"));
     }
 }

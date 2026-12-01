@@ -2343,3 +2343,234 @@ async fn server_cards_rfc9728_auth_mrtr_ops_and_legacy_tolerance_boundary() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bound_client_headers_and_query_omit_session_and_auto_register() {
+    let mut rig = TestRig::start("bound-client").await;
+    let (_, gw_port) = rig.spawn_gateway(&[], &[]).await;
+
+    let bound_a_hdrs = [("X-Roger-Id", "bound-a"), ("X-Roger-Label", "Bound A")];
+
+    // 1. tools/list and events/list omit `session` from `required` when X-Roger-Id is present.
+    let (st_tl, _, tl_b) = h1_request(
+        gw_port,
+        Method::POST,
+        "/mcp",
+        &rpc_headers("tools/list", None, &bound_a_hdrs),
+        rpc_body(json!(1), "tools/list", json!({})),
+    )
+    .await;
+    assert_eq!(st_tl, StatusCode::OK);
+    let tl_v: Value = serde_json::from_slice(&tl_b).unwrap();
+    for t in tl_v["result"]["tools"].as_array().unwrap() {
+        if let Some(req) = t["inputSchema"].get("required").and_then(Value::as_array) {
+            assert!(!req.contains(&Value::String("session".into())), "{t}");
+        }
+    }
+
+    let (st_el, _, el_b) = h1_request(
+        gw_port,
+        Method::POST,
+        "/mcp",
+        &rpc_headers("events/list", None, &bound_a_hdrs),
+        rpc_body(json!(2), "events/list", json!({})),
+    )
+    .await;
+    assert_eq!(st_el, StatusCode::OK);
+    let el_v: Value = serde_json::from_slice(&el_b).unwrap();
+    for ev in el_v["result"]["events"].as_array().unwrap() {
+        assert!(ev["inputSchema"].get("required").is_none(), "{ev}");
+    }
+
+    // 2. Open events/stream for roger.mail with NO arguments at all — auto-registers `bound-a`.
+    let (st_sse, _, mut sse) = h1_open_post_sse(
+        gw_port,
+        "/mcp",
+        "events/stream",
+        Some("roger.mail"),
+        &bound_a_hdrs,
+        json!({ "name": "roger.mail" }),
+    )
+    .await;
+    assert_eq!(st_sse, StatusCode::OK);
+    assert_eq!(
+        sse.next_frame().await.unwrap().data["method"],
+        "notifications/events/active"
+    );
+
+    // 3. Another bound client via ?id=bound-b sends Mail to bound-a with NO `session`.
+    let send_res = h1_call(
+        gw_port,
+        "/mcp?id=bound-b",
+        &[],
+        "roger_send",
+        json!({ "to": "bound-a", "body": "hello bound" }),
+    )
+    .await;
+    assert!(send_res["mail"].as_str().is_some(), "{send_res}");
+
+    let ev = sse.next_frame().await.unwrap();
+    assert_eq!(ev.data["method"], "notifications/events/event");
+    assert_eq!(ev.data["params"]["data"]["from"], "bound-b");
+    assert_eq!(ev.data["params"]["data"]["body"], "hello bound");
+
+    // 4. bound-a calls roger_inbox, roger_board, roger_registered, and roger_unregister without session.
+    let inbox = h1_call(gw_port, "/mcp", &bound_a_hdrs, "roger_inbox", json!({})).await;
+    assert_eq!(inbox["mail"].as_array().unwrap().len(), 1);
+    assert_eq!(inbox["mail"][0]["body"], "hello bound");
+
+    let board = h1_call(gw_port, "/mcp", &bound_a_hdrs, "roger_board", json!({})).await;
+    assert_eq!(board["me"], "bound-a");
+
+    let reg = h1_call(
+        gw_port,
+        "/mcp",
+        &bound_a_hdrs,
+        "roger_registered",
+        json!({ "wait_seconds": 5 }),
+    )
+    .await;
+    assert_eq!(reg["address"], "bound-a");
+    assert_eq!(reg["registered"], Value::Bool(true));
+
+    // 5. Reject broadcast `*` and mismatched header vs query.
+    let (st_star, _, _) = h1_request(
+        gw_port,
+        Method::POST,
+        "/mcp",
+        &rpc_headers("tools/list", None, &[("X-Roger-Id", "*")]),
+        rpc_body(json!(9), "tools/list", json!({})),
+    )
+    .await;
+    assert_eq!(st_star, StatusCode::BAD_REQUEST);
+
+    let (st_mis, _, _) = h1_request(
+        gw_port,
+        Method::POST,
+        "/mcp?id=other",
+        &rpc_headers("tools/list", None, &[("X-Roger-Id", "bound-a")]),
+        rpc_body(json!(10), "tools/list", json!({})),
+    )
+    .await;
+    assert_eq!(st_mis, StatusCode::BAD_REQUEST);
+
+    let unreg_a = h1_call(
+        gw_port,
+        "/mcp",
+        &bound_a_hdrs,
+        "roger_unregister",
+        json!({}),
+    )
+    .await;
+    assert_eq!(unreg_a["address"], "bound-a");
+    let unreg_b = h1_call(
+        gw_port,
+        "/mcp?id=bound-b",
+        &[],
+        "roger_unregister",
+        json!({}),
+    )
+    .await;
+    assert_eq!(unreg_b["address"], "bound-b");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bound_gateway_usenet_wildcards_push_matching_groups_and_reject_left_star() {
+    let mut rig = TestRig::start("gw-wildcards").await;
+    let (_, gw_port) = rig.spawn_gateway(&["--groups"], &[]).await;
+
+    let sub_hdrs = [("X-Roger-Id", "wc-sub")];
+    let pub_hdrs = [("X-Roger-Id", "wc-pub")];
+
+    // Explicitly reject *.foo on roger_subscribe, roger_send, and events/stream.
+    let (st_sub_bad, _, sub_bad_b) = h1_request(
+        gw_port,
+        Method::POST,
+        "/mcp",
+        &rpc_headers("tools/call", Some("roger_subscribe"), &sub_hdrs),
+        rpc_body(
+            json!(1),
+            "tools/call",
+            json!({ "name": "roger_subscribe", "arguments": { "group": "*.foo" } }),
+        ),
+    )
+    .await;
+    assert_eq!(st_sub_bad, StatusCode::OK);
+    let sub_bad_v: Value = serde_json::from_slice(&sub_bad_b).unwrap();
+    assert_eq!(sub_bad_v["result"]["isError"], Value::Bool(true));
+
+    let (st_ev_bad, _, _) = h1_request(
+        gw_port,
+        Method::POST,
+        "/mcp",
+        &rpc_headers("events/stream", Some("roger.mail"), &sub_hdrs),
+        rpc_body(
+            json!(2),
+            "events/stream",
+            json!({ "name": "roger.mail", "arguments": { "group": "*.foo" } }),
+        ),
+    )
+    .await;
+    assert_eq!(st_ev_bad, StatusCode::BAD_REQUEST);
+
+    // Subscribe to cellar.*.run and open SSE filtered by cellar.*.run.
+    let sub_res = h1_call(
+        gw_port,
+        "/mcp",
+        &sub_hdrs,
+        "roger_subscribe",
+        json!({ "group": "cellar.*.run", "latest": true }),
+    )
+    .await;
+    assert_eq!(sub_res["group"], "cellar.*.run");
+
+    let (st_sse, _, mut sse) = h1_open_post_sse(
+        gw_port,
+        "/mcp",
+        "events/stream",
+        Some("roger.mail"),
+        &sub_hdrs,
+        json!({ "name": "roger.mail", "arguments": { "group": "cellar.*.run" } }),
+    )
+    .await;
+    assert_eq!(st_sse, StatusCode::OK);
+    assert_eq!(
+        sse.next_frame().await.unwrap().data["method"],
+        "notifications/events/active"
+    );
+
+    h1_call(
+        gw_port,
+        "/mcp",
+        &pub_hdrs,
+        "roger_send",
+        json!({ "group": "cellar.job1.run", "body": "one" }),
+    )
+    .await;
+    h1_call(
+        gw_port,
+        "/mcp",
+        &pub_hdrs,
+        "roger_send",
+        json!({ "group": "cellar.a.b.run", "body": "skip-deep" }),
+    )
+    .await;
+    h1_call(
+        gw_port,
+        "/mcp",
+        &pub_hdrs,
+        "roger_send",
+        json!({ "group": "cellar.job2.run", "body": "two" }),
+    )
+    .await;
+
+    let ev1 = sse.next_frame().await.unwrap();
+    let ev2 = sse.next_frame().await.unwrap();
+    assert_eq!(ev1.data["params"]["data"]["group"], "cellar.job1.run");
+    assert_eq!(ev1.data["params"]["data"]["body"], "one");
+    assert_eq!(ev2.data["params"]["data"]["group"], "cellar.job2.run");
+    assert_eq!(ev2.data["params"]["data"]["body"], "two");
+
+    h1_call(gw_port, "/mcp", &sub_hdrs, "roger_unregister", json!({})).await;
+    h1_call(gw_port, "/mcp", &pub_hdrs, "roger_unregister", json!({})).await;
+}
