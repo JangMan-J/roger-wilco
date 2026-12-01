@@ -1464,7 +1464,8 @@ pub async fn validate_event_req_with_bound(
 ) -> Result<ValidatedEventReq, RpcErr> {
     let name = validate_event_name(params)?;
     let is_bound = bound.is_some_and(BoundClient::is_bound);
-    let (handle, filter) = parse_event_args_raw(&name, params, is_bound)?;
+    // A push stream (not poll) may arrive from a new client with no arguments at all.
+    let (handle, filter) = parse_event_args_raw(&name, params, is_bound || !is_poll)?;
     let session = match handle {
         Some(handle) => {
             let Some(session) = sessions.get(handle) else {
@@ -1476,14 +1477,25 @@ pub async fn validate_event_req_with_bound(
             session
         }
         None => {
-            let Some(b) = bound.filter(|b| b.is_bound()) else {
-                return Err(RpcErr::invalid_params(
-                    "expected arguments.session to be a string, saw nothing",
-                ));
+            let label = bound.and_then(|b| b.label.as_deref());
+            let addr = match bound.filter(|b| b.is_bound()).and_then(|b| b.id.as_deref()) {
+                Some(addr) => addr.to_string(),
+                // A new push-stream client with no Address yet: mint one with the same
+                // generator stdio uses (gen_uuid) and hand it back in the X-Roger-Id
+                // response header so the client echoes it on later requests (SEP-2567).
+                None if !is_poll => blocking_io(gen_uuid).map_err(|e| RpcErr {
+                    code: -32603,
+                    message: e.to_string(),
+                    data: None,
+                })?,
+                None => {
+                    return Err(RpcErr::invalid_params(
+                        "expected arguments.session to be a string, saw nothing",
+                    ));
+                }
             };
-            let addr = b.id.as_deref().expect("bound client has id");
             sessions
-                .get_or_register_bound(addr, b.label.as_deref(), name == "roger.board")
+                .get_or_register_bound(&addr, label, name == "roger.board")
                 .await
                 .map_err(|e| RpcErr {
                     code: -32603,

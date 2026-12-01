@@ -1208,7 +1208,16 @@ async fn handle_post(state: Arc<GatewayState>, req: Request<Incoming>) -> Respon
                     );
                 }
             }
-            sse_response(spawn_events_stream(req, id, state.shutdown_rx.clone()))
+            let addr = req.session.address.clone();
+            let mut resp = sse_response(spawn_events_stream(req, id, state.shutdown_rx.clone()));
+            // SEP-2567: a client that sent no X-Roger-Id learns its (possibly freshly
+            // minted) Address from this response header and echoes it on later requests.
+            if !bound.is_bound() {
+                if let Ok(v) = HeaderValue::from_str(&addr) {
+                    resp.headers_mut().insert("x-roger-id", v);
+                }
+            }
+            resp
         }
         "subscriptions/listen" => {
             let mut task_ids: Vec<String> = Vec::new();

@@ -2574,3 +2574,112 @@ async fn bound_gateway_usenet_wildcards_push_matching_groups_and_reject_left_sta
     h1_call(gw_port, "/mcp", &sub_hdrs, "roger_unregister", json!({})).await;
     h1_call(gw_port, "/mcp", &pub_hdrs, "roger_unregister", json!({})).await;
 }
+
+// ---- SEP-2567: a new push-stream client is minted an Address via gen_uuid and echoes it back ----
+
+/// Assert the lowercase RFC 4122 UUIDv4 shape that `roger_wire::wire::gen_uuid` emits.
+fn assert_uuid_v4(s: &str) {
+    let parts: Vec<&str> = s.split('-').collect();
+    assert_eq!(parts.len(), 5, "expected 8-4-4-4-12 UUID, saw {s}");
+    for (p, n) in parts.iter().zip([8, 4, 4, 4, 12]) {
+        assert_eq!(p.len(), n, "bad UUID group length in {s}");
+        assert!(
+            p.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "expected lowercase hex in {s}"
+        );
+    }
+    assert!(
+        parts[2].starts_with('4'),
+        "expected version 4 UUID, saw {s}"
+    );
+    assert!(
+        matches!(parts[3].chars().next(), Some('8' | '9' | 'a' | 'b')),
+        "expected RFC 4122 variant, saw {s}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_events_stream_client_is_minted_uuid_address_and_echoes_it_back() {
+    let mut rig = TestRig::start("mint-uuid").await;
+    let (_, gw_port) = rig.spawn_gateway(&[], &[]).await;
+
+    // A brand-new client opens a roger.mail push stream with no X-Roger-Id and no
+    // session handle. The gateway mints an Address with the same generator stdio
+    // uses (gen_uuid -> RFC 4122 UUIDv4) and returns it in the X-Roger-Id header.
+    let (st, hdrs, mut sse) = h1_open_post_sse(
+        gw_port,
+        "/mcp",
+        "events/stream",
+        Some("roger.mail"),
+        &[],
+        json!({ "name": "roger.mail", "arguments": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let minted = hdrs
+        .get("x-roger-id")
+        .expect("gateway must return the minted Address in X-Roger-Id")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_uuid_v4(&minted);
+
+    let active = sse.next_frame().await.unwrap();
+    assert_eq!(active.data["method"], "notifications/events/active");
+
+    // Mail addressed to the minted UUID reaches the open stream.
+    let out = Command::new(roger_bin())
+        .args([
+            "send",
+            "--socket",
+            rig.daemon_sock().to_str().unwrap(),
+            "--from",
+            "external-sender",
+            "--to",
+            &minted,
+            "--mail",
+            "mint-mail-1",
+            "--body",
+            "hello minted",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let ev = sse.next_frame().await.unwrap();
+    assert_eq!(ev.data["method"], "notifications/events/event");
+    assert_eq!(ev.data["params"]["eventId"], "mint-mail-1");
+
+    // The client echoes the minted id back as X-Roger-Id on a later request and
+    // binds the same durable session: events/poll replays mint-mail-1.
+    let (pst, _, pb) = h1_request(
+        gw_port,
+        Method::POST,
+        "/mcp",
+        &rpc_headers(
+            "events/poll",
+            Some("roger.mail"),
+            &[("x-roger-id", minted.as_str())],
+        ),
+        rpc_body(
+            json!(7),
+            "events/poll",
+            json!({ "name": "roger.mail", "arguments": {}, "cursor": "r-0" }),
+        ),
+    )
+    .await;
+    assert_eq!(pst, StatusCode::OK, "{}", String::from_utf8_lossy(&pb));
+    let poll: Value = serde_json::from_slice(&pb).unwrap();
+    assert!(
+        poll.get("error").is_none(),
+        "echo-back poll errored: {poll}"
+    );
+    assert!(
+        poll["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["eventId"] == "mint-mail-1"),
+        "echoed id must bind the same session and replay mint-mail-1: {poll}"
+    );
+}
