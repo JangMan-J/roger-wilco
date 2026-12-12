@@ -1,241 +1,317 @@
-//! Decision-host `op` handling and `op_status` reads (`protocol.md` §5).
-//!
-//! S5 carries the spooled `op` transport and verifies `op_result` proofs; the
-//! single-decision offer state machine (claim/close/TTL) is refined in S7. This
-//! slice opens offers with idempotent `(from, id)` decisions and signed outcomes.
+//! Decision host (§5). The single redb writer serializes claim, close and custody checks.
 use crate::link::{
     Code, Reject, invalid_frame, obj, req_field, req_str, req_u64, unauthorized, unavailable,
 };
 use crate::peer::Node;
+use crate::peer_db::{META, OFFERS, OPS, PINS, db_err, decode, merge_pin};
+use redb::{ReadableTable, WriteTransaction};
 use roger_crypto::ed25519_strict::{b64_decode_fixed, b64_encode};
 use roger_crypto::keychain::KeyChain;
-use roger_crypto::sig::{op_signing_input, outcome_signing_input};
-use roger_wire::canon::Value;
-use roger_wire::wire::{DEFAULT_OFFER_TTL_MS, now_unix_ms};
-use std::sync::Arc;
+use roger_crypto::sig::{MailClaimRef, op_signing_input, outcome_signing_input};
+use roger_wire::canon::{Value, canon_bytes};
+use roger_wire::wire::{check_id32, check_token_id, is_valid_local_group_name, now_unix_ms};
+use std::io;
 
-fn with_req(mut frame: Value, req: i64) -> Value {
-    if let Value::Obj(ref mut pairs) = frame {
-        pairs.retain(|(k, _)| k != "req");
-        pairs.push(("req".into(), Value::Int(req)));
+const CLOCK: &str = "host_clock_hwm_ms";
+fn observe(txn: &WriteTransaction) -> io::Result<i64> {
+    let mut meta = txn.open_table(META).map_err(db_err)?;
+    let now = now_unix_ms()?;
+    if let Some(row) = meta.get(CLOCK).map_err(db_err)?
+        && now < i64::from_be_bytes(row.value().try_into().map_err(db_err)?)
+    {
+        return Err(io::Error::other(
+            "host clock behind last decision or validity check",
+        ));
     }
-    frame
+    meta.insert(CLOCK, now.to_be_bytes().as_slice())
+        .map_err(db_err)?;
+    Ok(now)
 }
 
-fn op_result_reply(proof: &Value, actor: Option<&KeyChain>, host: &KeyChain, req: i64) -> Value {
-    let mut chains = vec![host.to_value()];
-    if let Some(actor) = actor {
-        chains.push(actor.to_value());
+/// Called only for unseen, verified Mail after all file I/O. A false result
+/// commits the observation alone, preventing a clock correction reopening a window.
+pub(crate) fn check_claim(txn: &WriteTransaction, envelope: &Value) -> io::Result<bool> {
+    let Some(claim) = envelope.get("claim") else {
+        return Ok(true);
+    };
+    let claim = MailClaimRef::from_value(claim)?;
+    let now = observe(txn)?;
+    let offers = txn.open_table(OFFERS).map_err(db_err)?;
+    let Some(row) = offers
+        .get((claim.issuer.as_str(), claim.offer.as_str()))
+        .map_err(db_err)?
+    else {
+        return Ok(false);
+    };
+    let offer = decode(row.value())?;
+    let Some(d) = offer.get("proof").and_then(|p| p.get("body")) else {
+        return Ok(false);
+    };
+    if d.get("status").and_then(Value::as_str) != Some("claimed") {
+        return Ok(false);
     }
-    obj(vec![
+    let stamp = |k| {
+        d.get(k)
+            .and_then(Value::as_i64)
+            .ok_or_else(|| db_err("invalid claim clock"))
+    };
+    if now < stamp("at_ms")? {
+        return Err(io::Error::other("host clock before claim"));
+    }
+    Ok(d.get("actor") == envelope.get("from") && now < stamp("expires_ms")?)
+}
+
+fn result(node: &Node, proof: &Value, opening: Option<&Value>, req: i64) -> Result<Value, Reject> {
+    let mut chains = vec![node.chain().to_value()];
+    let mut actors = std::collections::HashSet::new();
+    for p in std::iter::once(proof).chain(opening) {
+        let actor = req_str(req_field(p, "body")?, "actor")?;
+        if actors.insert(actor) {
+            chains.push(
+                node.db()
+                    .pin(actor)?
+                    .ok_or_else(|| unavailable("actor chain missing"))?
+                    .to_value(),
+            );
+        }
+    }
+    let mut fields = vec![
         ("type", Value::str("op_result")),
         ("proof", proof.clone()),
         ("chains", Value::Arr(chains)),
         ("req", Value::Int(req)),
-    ])
+    ];
+    if let Some(o) = opening {
+        fields.push(("opening", o.clone()))
+    }
+    Ok(obj(fields))
 }
 
-/// Decide an unseen `op` (or return its recorded proof on an identical retry).
-pub(crate) async fn handle(node: &Arc<Node>, frame: &Value, req: i64) -> Result<Value, Reject> {
+fn stored(node: &Node, record: &Value, req: i64) -> Result<Value, Reject> {
+    result(
+        node,
+        req_field(record, "op_result")?,
+        record.get("opening"),
+        req,
+    )
+}
+
+/// The offer ID addresses its current terminal outcome. The accepted claim/close
+/// ID addresses that same proof. A competing request created no OPS row.
+pub(crate) fn status(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
+    if req_str(frame, "host")? != node.id32() {
+        return Err(unavailable("wrong decision host"));
+    }
+    let from = req_str(frame, "from")?;
+    let id = req_str(frame, "id")?;
+    if let Some(offer) = node.db().offer(from, id)?
+        && let Some(proof) = offer.get("proof")
+    {
+        return result(node, proof, offer.get("opening"), req);
+    }
+    let record = node
+        .db()
+        .op(from, id)?
+        .ok_or_else(|| Reject::new(Code::NotFound, "unknown operation"))?;
+    stored(node, &record, req)
+}
+
+struct Request<'a> {
+    node: &'a Node,
+    body: &'a Value,
+    sig: &'a str,
+    from: &'a str,
+    id: &'a str,
+    hash: String,
+}
+impl Request<'_> {
+    fn proof(&self, status: &str, now: i64, mut extra: Vec<(&str, Value)>) -> io::Result<Value> {
+        extra.extend([
+            ("host", Value::str(self.node.id32())),
+            ("actor", Value::str(self.from)),
+            ("id", Value::str(self.id)),
+            ("at_ms", Value::Int(now)),
+            (
+                "key_seq",
+                Value::Int(self.node.chain().active_key_seq() as i64),
+            ),
+            ("request_sha256", Value::str(&self.hash)),
+            ("status", Value::str(status)),
+        ]);
+        let decision = obj(extra);
+        let sig = self
+            .node
+            .identity()
+            .sign(&outcome_signing_input(&decision)?);
+        Ok(obj(vec![
+            (
+                "request",
+                obj(vec![
+                    ("body", self.body.clone()),
+                    ("sig", Value::str(self.sig)),
+                ]),
+            ),
+            ("body", decision),
+            ("sig", Value::str(b64_encode(&sig))),
+        ]))
+    }
+    fn replay(&self, existing: &Value, req: i64) -> Result<Value, Reject> {
+        if req_str(existing, "request_sha256")? != self.hash {
+            return Err(Reject::new(
+                Code::Conflict,
+                "operation ID already holds different content",
+            ));
+        }
+        stored(self.node, existing, req)
+    }
+}
+
+pub(crate) async fn handle(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
     let body = req_field(frame, "body")?;
     let op = req_str(body, "op")?;
-    let host = req_str(body, "host")?;
     let from = req_str(body, "from")?;
     let id = req_str(body, "id")?;
-    let key_seq = req_u64(body, "key_seq")?;
-    if host != node.id32() {
-        return Err(unavailable("op host is not this peer"));
+    check_token_id(id, "operation")?;
+    if req_str(body, "host")? != node.id32() {
+        return Err(unavailable("wrong decision host"));
     }
     let actor = match frame.get("chain") {
-        Some(c) => KeyChain::from_value(c).map_err(|e| unauthorized(format!("chain: {e}")))?,
+        Some(c) => KeyChain::from_value(c)?,
         None => node
             .db()
             .pin(from)?
             .ok_or_else(|| unauthorized("missing actor chain"))?,
     };
-    if actor.id32() != from {
-        return Err(unauthorized("op.from is not the authenticated actor"));
+    if actor.id32() != from || actor.home_peer().is_none() {
+        return Err(unauthorized("expected client signer"));
     }
-    let (preimage, request_sha256) =
-        op_signing_input(body).map_err(|e| invalid_frame(e.to_string()))?;
-    let sig_b64 = req_str(frame, "sig")?;
-    let sig = b64_decode_fixed::<64>(sig_b64).map_err(|e| invalid_frame(format!("sig: {e}")))?;
+    let key_seq = req_u64(body, "key_seq")?;
+    let (input, hash) = op_signing_input(body)?;
+    let sig = req_str(frame, "sig")?;
     actor
-        .verify_sig_at(key_seq, &preimage, &sig)
-        .map_err(|e| unauthorized(format!("op signature: {e}")))?;
-
+        .verify_sig_at(key_seq, &input, &b64_decode_fixed(sig)?)
+        .map_err(|e| unauthorized(e.to_string()))?;
+    let request = Request {
+        node,
+        body,
+        sig,
+        from,
+        id,
+        hash,
+    };
     if let Some(existing) = node.db().op(from, id)? {
-        let stored_sha = existing
-            .get("request_sha256")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if stored_sha != request_sha256 {
-            return Err(Reject::new(
-                Code::Conflict,
-                "different op body holds this identity",
-            ));
-        }
-        let proof = existing
-            .get("op_result")
-            .cloned()
-            .ok_or_else(|| unavailable("stored op lacks its proof"))?;
-        return Ok(op_result_reply(&proof, Some(&actor), node.chain(), req));
+        return request.replay(&existing, req);
     }
-
-    if op == "group_create" {
-        return group_create(node, body, sig_b64, &actor, &request_sha256, req);
-    }
-    if op != "offer" {
-        return Err(invalid_frame("only offer opening is decided in this slice"));
-    }
-    let ttl_ms = match body.get("ttl_ms") {
-        Some(v) => v
-            .as_i64()
-            .ok_or_else(|| invalid_frame("ttl_ms must be a positive integer"))?,
-        None => DEFAULT_OFFER_TTL_MS,
-    };
-    if ttl_ms <= 0 {
-        return Err(invalid_frame("ttl_ms must be positive"));
-    }
-    let at_ms = now_unix_ms()?;
-    at_ms
-        .checked_add(ttl_ms)
-        .ok_or_else(|| invalid_frame("open_at_ms + ttl_ms overflows"))?;
-    node.db().put_offer(
-        from,
-        id,
-        &obj(vec![
-            ("state", Value::str("open")),
-            ("ttl_ms", Value::Int(ttl_ms)),
-            ("open_at_ms", Value::Int(at_ms)),
-        ]),
-    )?;
-    let decision = obj(vec![
-        ("actor", Value::str(from)),
-        ("at_ms", Value::Int(at_ms)),
-        ("host", Value::str(node.id32())),
-        ("id", Value::str(id)),
-        (
-            "key_seq",
-            Value::Int(node.identity().active_key_seq() as i64),
-        ),
-        ("request_sha256", Value::str(request_sha256.clone())),
-        ("status", Value::str("opened")),
-        ("ttl_ms", Value::Int(ttl_ms)),
-    ]);
-    let outcome = outcome_signing_input(&decision).map_err(|e| invalid_frame(e.to_string()))?;
-    let host_sig = b64_encode(&node.identity().sign(&outcome));
-    let proof = obj(vec![
-        (
-            "request",
-            obj(vec![("body", body.clone()), ("sig", Value::str(sig_b64))]),
-        ),
-        ("body", decision),
-        ("sig", Value::str(host_sig)),
-    ]);
-    node.db().put_op(
-        from,
-        id,
-        &obj(vec![
-            ("request_sha256", Value::str(request_sha256)),
-            ("op_result", proof.clone()),
-            ("status", Value::str("opened")),
-        ]),
-    )?;
-    Ok(op_result_reply(&proof, Some(&actor), node.chain(), req))
-}
-
-/// Read a recorded decision proof by `(host, from, id)`.
-pub(crate) fn status(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
-    let host = req_str(frame, "host")?;
-    let from = req_str(frame, "from")?;
-    let id = req_str(frame, "id")?;
-    if host != node.id32() {
-        return Err(unavailable("op_status host is not this peer"));
-    }
-    let Some(record) = node.db().op(from, id)? else {
-        return Err(Reject::new(
-            Code::NotFound,
-            "no op committed under this identity",
+    if actor.active_key_seq() != key_seq {
+        return Err(unauthorized(
+            "unseen operation requires current signing key",
         ));
+    }
+    if op == "group_create" {
+        let name = req_str(body, "name")?;
+        if !is_valid_local_group_name(name) {
+            return Err(invalid_frame("invalid local name"));
+        }
+        if actor.home_peer() != Some(node.id32()) || !node.db().is_enrolled(from)? {
+            return Err(unauthorized("group creation requires home client"));
+        }
+        if name == "peer" {
+            return Err(Reject::new(Code::Conflict, "board already reserved"));
+        }
+        let group = format!("{}.{name}", node.id32());
+        let proof = node
+            .db()
+            .create_group(&group, from, id, &request.hash, || {
+                request.proof(
+                    "created",
+                    now_unix_ms()?,
+                    vec![("group", Value::str(&group))],
+                )
+            })?
+            .map_err(|_| Reject::new(Code::Conflict, "group or operation ID already reserved"))?;
+        return result(node, &proof, None, req);
+    }
+    let (issuer, offer) = match op {
+        "claim" => (req_str(body, "issuer")?, req_str(body, "offer")?),
+        "close" => (from, req_str(body, "offer")?),
+        "offer" => (from, id),
+        _ => return Err(invalid_frame("unknown operation")),
     };
-    let proof = record
-        .get("op_result")
-        .cloned()
-        .ok_or_else(|| unavailable("stored op lacks its proof"))?;
-    let actor = node.db().pin(from)?;
-    Ok(with_req(
-        op_result_reply(&proof, actor.as_ref(), node.chain(), req),
-        req,
-    ))
-}
-
-/// Sign the decision body `D` as `"rpp-outcome/1\n" || C(D)` and assemble the
-/// three-field proof `{request:{body,sig},body:D,sig}` (`protocol.md` §5).
-pub(crate) fn sign_proof(
-    node: &Node,
-    body: &Value,
-    sig_b64: &str,
-    decision: Value,
-) -> std::io::Result<Value> {
-    let outcome = outcome_signing_input(&decision)?;
-    let host_sig = b64_encode(&node.identity().sign(&outcome));
-    Ok(obj(vec![
-        (
-            "request",
-            obj(vec![("body", body.clone()), ("sig", Value::str(sig_b64))]),
-        ),
-        ("body", decision),
-        ("sig", Value::str(host_sig)),
-    ]))
-}
-
-/// `group_create`: an enrolled home client reserves `<P>.<name>` once; the
-/// reservation, request and signed `created` decision commit together.
-fn group_create(
-    node: &Arc<Node>,
-    body: &Value,
-    sig_b64: &str,
-    actor: &KeyChain,
-    request_sha256: &str,
-    req: i64,
-) -> Result<Value, Reject> {
-    let from = req_str(body, "from")?;
-    let id = req_str(body, "id")?;
-    let name = req_str(body, "name")?;
-    if !roger_wire::wire::is_valid_local_group_name(name) {
-        return Err(invalid_frame("invalid local group name"));
-    }
-    if actor.home_peer() != Some(node.id32()) || !node.db().is_enrolled(from)? {
-        return Err(unauthorized("group_create requires a principal homed here"));
-    }
-    let group = format!("{}.{name}", node.id32());
-    if name == "peer" {
-        return Err(Reject::new(Code::Conflict, "the .peer board is reserved"));
-    }
-    let created = node
-        .db()
-        .create_group(&group, from, id, request_sha256, || {
-            let decision = obj(vec![
-                ("actor", Value::str(from)),
-                ("at_ms", Value::Int(now_unix_ms()?)),
-                ("group", Value::str(group.clone())),
-                ("host", Value::str(node.id32())),
-                ("id", Value::str(id)),
-                (
-                    "key_seq",
-                    Value::Int(node.identity().active_key_seq() as i64),
-                ),
-                ("request_sha256", Value::str(request_sha256)),
-                ("status", Value::str("created")),
-            ]);
-            sign_proof(node, body, sig_b64, decision)
-        })?;
-    match created {
-        Ok(proof) => Ok(op_result_reply(&proof, Some(actor), node.chain(), req)),
-        Err(()) => Err(Reject::new(
-            Code::Conflict,
-            "the name is reserved by another creation, or this identity holds a different body",
-        )),
-    }
+    check_id32(issuer, "issuer")?;
+    check_token_id(offer, "offer")?;
+    let txn = node.db().db.begin_write().map_err(db_err)?;
+    let (proof, opening) = {
+        let mut ops = txn.open_table(OPS).map_err(db_err)?;
+        if let Some(row) = ops.get((from, id)).map_err(db_err)? {
+            return request.replay(&decode(row.value())?, req);
+        }
+        merge_pin(&mut txn.open_table(PINS).map_err(db_err)?, &actor)?;
+        let mut offers = txn.open_table(OFFERS).map_err(db_err)?;
+        let existing = offers
+            .get((issuer, offer))
+            .map_err(db_err)?
+            .map(|r| decode(r.value()))
+            .transpose()?;
+        if op != "offer" && existing.is_none() {
+            return Err(Reject::new(Code::NotFound, "offer not found"));
+        }
+        if let Some(held) = &existing
+            && let Some(terminal) = held.get("proof")
+        {
+            return result(node, terminal, held.get("opening"), req);
+        }
+        let now = observe(&txn)?;
+        let (proof, opening) = if op == "offer" {
+            let ttl = if body.get("ttl_ms").is_some() {
+                req_u64(body, "ttl_ms")? as i64
+            } else {
+                node.default_offer_ttl_ms
+            };
+            if ttl <= 0 || now.checked_add(ttl).is_none() {
+                return Err(invalid_frame("invalid or overflowing ttl_ms"));
+            }
+            (
+                request.proof("opened", now, vec![("ttl_ms", Value::Int(ttl))])?,
+                None,
+            )
+        } else {
+            let opening = req_field(existing.as_ref().unwrap(), "opening")?;
+            let d = req_field(opening, "body")?;
+            if now < req_u64(d, "at_ms")? as i64 {
+                return Err(unavailable("host clock before opening"));
+            }
+            let mut fields = vec![("issuer", Value::str(issuer)), ("offer", Value::str(offer))];
+            let status = if op == "claim" {
+                let ttl = req_u64(d, "ttl_ms")? as i64;
+                let expires = now
+                    .checked_add(ttl)
+                    .ok_or_else(|| invalid_frame("expiry overflow"))?;
+                fields.extend([
+                    ("ttl_ms", Value::Int(ttl)),
+                    ("expires_ms", Value::Int(expires)),
+                ]);
+                "claimed"
+            } else {
+                "closed"
+            };
+            (request.proof(status, now, fields)?, Some(opening.clone()))
+        };
+        let mut record = vec![
+            ("request_sha256", Value::str(&request.hash)),
+            ("op_result", proof.clone()),
+        ];
+        let mut state = vec![("opening", opening.as_ref().unwrap_or(&proof).clone())];
+        if let Some(open) = &opening {
+            record.push(("opening", open.clone()));
+            state.push(("proof", proof.clone()));
+        }
+        ops.insert((from, id), canon_bytes(&obj(record))?.as_slice())
+            .map_err(db_err)?;
+        offers
+            .insert((issuer, offer), canon_bytes(&obj(state))?.as_slice())
+            .map_err(db_err)?;
+        (proof, opening)
+    };
+    txn.commit().map_err(db_err)?;
+    result(node, &proof, opening.as_ref(), req)
 }

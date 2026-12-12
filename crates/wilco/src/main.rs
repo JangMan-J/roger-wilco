@@ -12,6 +12,7 @@ struct Args {
     data_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
     bind: SocketAddr,
+    default_offer_ttl_ms: i64,
 }
 
 fn usage() -> ! {
@@ -23,6 +24,7 @@ fn parse_args() -> Args {
     let mut args = Args {
         data_dir: None,
         socket: None,
+        default_offer_ttl_ms: roger_wire::wire::DEFAULT_OFFER_TTL_MS,
         bind: SocketAddr::from(([0, 0, 0, 0], roger_wire::wire::DEFAULT_QUIC_PORT)),
     };
     let mut it = std::env::args().skip(1);
@@ -32,6 +34,13 @@ fn parse_args() -> Args {
             "--data-dir" => args.data_dir = Some(PathBuf::from(value())),
             "--socket" => args.socket = Some(PathBuf::from(value())),
             "--bind" => args.bind = value().parse().unwrap_or_else(|_| usage()),
+            "--default-offer-ttl-ms" => {
+                args.default_offer_ttl_ms = value()
+                    .parse()
+                    .ok()
+                    .filter(|t| *t > 0)
+                    .unwrap_or_else(|| usage())
+            }
             "-h" | "--help" => {
                 println!(
                     "usage: wilco [--data-dir <dir>] [--socket <peer.sock>] [--bind <ip:port>]"
@@ -50,6 +59,7 @@ async fn run(args: Args) -> io::Result<()> {
     let node = Node::start(Config {
         data_dir,
         bind: args.bind,
+        default_offer_ttl_ms: args.default_offer_ttl_ms,
     })
     .await?;
     let listener = wilco::ipc_server::bind(&socket)?;

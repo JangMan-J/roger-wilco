@@ -288,7 +288,11 @@ async fn dispatch(
         },
         "op" => match session {
             Session::Client(chain) => {
-                let host = req_str(req_field(frame, "body")?, "host")?;
+                let body = req_field(frame, "body")?;
+                if req_str(body, "from")? != chain.id32() {
+                    return Err(unauthorized("op.from differs from session principal"));
+                }
+                let host = req_str(body, "host")?;
                 if host != node.id32() {
                     crate::spool::queue_op(node, chain, frame, req).await
                 } else {

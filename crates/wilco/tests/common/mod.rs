@@ -111,6 +111,11 @@ impl Ipc {
         ipc
     }
 
+    pub async fn submit_without_reading(mut self, mut pairs: Vec<(&str, Value)>) {
+        pairs.push(("req", Value::Int(self.next_req)));
+        write_frame(&mut self.writer, &obj(pairs)).await.unwrap();
+    }
+
     pub async fn request(&mut self, mut pairs: Vec<(&str, Value)>) -> Value {
         let req = self.next_req;
         self.next_req += 1;

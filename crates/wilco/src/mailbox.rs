@@ -92,6 +92,11 @@ pub(crate) async fn send(
             "unseen Mail must be signed under the current key",
         ));
     }
+    if let Some(claim) = record.get("claim")
+        && req_str(claim, "host")? != node.id32()
+    {
+        return Err(unauthorized("claim is not hosted by this authority"));
+    }
     let remote_hlc = record
         .get("hlc")
         .and_then(Value::as_i64)

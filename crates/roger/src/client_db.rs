@@ -18,8 +18,8 @@ const SEND_OUTBOX_INDEX: TableDefinition<(&str, &str), (&str, u64)> =
 const SENT_PROOFS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("SENT_PROOFS");
 /// `(host_peer, order)` -> `C({from,id,op_frame,request_sha256})`.
 const PENDING_OPS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("PENDING_OPS");
-/// `(from, id)` -> `C({op_result,target_peer})`.
-const OP_PROOFS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OP_PROOFS");
+/// `(host, from, id)` -> `C({request_sha256,op_result,target_peer})`.
+const OP_PROOFS: TableDefinition<(&str, &str, &str), &[u8]> = TableDefinition::new("OP_PROOFS");
 /// `seq` -> `C({ack_confirmed,delivery_frame,envelope_sha256})`.
 const INBOX_LOCAL: TableDefinition<u64, &[u8]> = TableDefinition::new("INBOX_LOCAL");
 /// `(from, mail)` -> `seq`.
@@ -233,10 +233,13 @@ impl ClientDb {
             let order = u64::try_from(meta_i64(&meta, META_NEXT_OUT_ORDER)?).map_err(db_err)?;
             let (from, id, request_sha256, op_frame) = build()?;
             let proofs = txn.open_table(OP_PROOFS).map_err(db_err)?;
-            if proofs
-                .get((from.as_str(), id.as_str()))
+            if let Some(prior) = proofs
+                .get((host, from.as_str(), id.as_str()))
                 .map_err(db_err)?
-                .is_some()
+                && decode(prior.value())?
+                    .get("request_sha256")
+                    .and_then(Value::as_str)
+                    != Some(&request_sha256)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -310,12 +313,17 @@ impl ClientDb {
         {
             let record = Value::Obj(vec![
                 ("op_result".to_string(), proof.clone()),
+                ("request_sha256".into(), Value::str(&pending.request_sha256)),
                 ("target_peer".to_string(), Value::str(pending.host.clone())),
             ]);
             txn.open_table(OP_PROOFS)
                 .map_err(db_err)?
                 .insert(
-                    (pending.from.as_str(), pending.id.as_str()),
+                    (
+                        pending.host.as_str(),
+                        pending.from.as_str(),
+                        pending.id.as_str(),
+                    ),
                     canon_bytes(&record)?.as_slice(),
                 )
                 .map_err(db_err)?;

@@ -13,7 +13,7 @@ use roger_crypto::ed25519_strict::{b64_encode, fill_os_random};
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
 use roger_crypto::sig::{
     article_signing_input, mail_signing_input, op_signing_input, sign_mail, verify_authority_sig,
-    verify_mail, verify_op_proof,
+    verify_mail, verify_op_result,
 };
 use roger_wire::blob::{BlobFiles, Descriptor};
 use roger_wire::canon::{Value, headers_to_value};
@@ -72,6 +72,16 @@ impl From<io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+pub use roger_crypto::sig::MailClaimRef;
+pub enum Destination<'a> {
+    Direct(&'a str),
+    Group(&'a str),
+}
+pub enum Payload<'a> {
+    Body(&'a str),
+    File(&'a Path),
+    Blob(&'a str),
+}
 
 /// A verified mailbox delivery.
 #[derive(Debug, Clone)]
@@ -293,49 +303,79 @@ impl Client {
         headers: &[(String, String)],
         body: &str,
     ) -> Result<String> {
-        let payload = if body.len() <= MAX_INLINE_BODY_BYTES {
-            ("body", Value::str(body))
-        } else {
-            let bytes = body.as_bytes().to_vec();
-            let files = self.local_files.clone();
-            (
-                "blob",
-                tokio::task::spawn_blocking(move || files.ingest(&bytes[..]))
-                    .await
-                    .map_err(io::Error::other)??,
+        Ok(self
+            .prepare_signed(
+                Destination::Direct(to),
+                Payload::Body(body),
+                mail,
+                headers,
+                None,
             )
+            .await?
+            .mail)
+    }
+
+    pub async fn send(
+        &self,
+        dest: Destination<'_>,
+        payload: Payload<'_>,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        claim: Option<&MailClaimRef>,
+    ) -> Result<Value> {
+        let pending = self
+            .prepare_signed(dest, payload, mail, headers, claim)
+            .await?;
+        self.submit(&pending).await
+    }
+    async fn prepare_signed(
+        &self,
+        dest: Destination<'_>,
+        payload: Payload<'_>,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        claim: Option<&MailClaimRef>,
+    ) -> Result<PendingSend> {
+        let (kind, field, to, authority) = match dest {
+            Destination::Direct(to) => ("direct", "to", to, self.resolve(to).await?),
+            Destination::Group(group) => (
+                "group",
+                "group",
+                group,
+                validate_group_name(group)?.to_string(),
+            ),
         };
-        Ok(self.prepare_payload(to, mail, headers, payload).await?.mail)
-    }
-
-    async fn prepare_payload(
-        &self,
-        to: &str,
-        mail: Option<&str>,
-        headers: &[(String, String)],
-        payload: (&str, Value),
-    ) -> Result<PendingSend> {
-        let authority = self.resolve(to).await?;
-        self.prepare_signed(("direct", "to", to), &authority, mail, headers, payload)
-    }
-
-    /// Sign and commit a Mail for `(kind, target field, target)` accepted by `authority`.
-    fn prepare_signed(
-        &self,
-        target: (&str, &str, &str),
-        authority: &str,
-        mail: Option<&str>,
-        headers: &[(String, String)],
-        payload: (&str, Value),
-    ) -> Result<PendingSend> {
-        let (kind, field, to) = target;
-        let authority = authority.to_string();
+        if let Some(c) = claim
+            && c.host != authority
+        {
+            return Err(Error::local(
+                "unauthorized",
+                "claim and destination have different authorities",
+            ));
+        }
+        let payload = match payload {
+            Payload::Body(body) if body.len() <= MAX_INLINE_BODY_BYTES => {
+                ("body", Value::str(body))
+            }
+            Payload::Body(body) => {
+                let bytes = body.as_bytes().to_vec();
+                let files = self.local_files.clone();
+                (
+                    "blob",
+                    tokio::task::spawn_blocking(move || files.ingest(&bytes[..]))
+                        .await
+                        .map_err(io::Error::other)??,
+                )
+            }
+            Payload::File(path) => self.file_payload(path).await?,
+            Payload::Blob(root) => ("blob", self.blob(root).await?.value),
+        };
         let mail = match mail {
             Some(m) => m.to_string(),
             None => random_mail_id()?,
         };
         let pending = self.db.commit_pending(&authority, |hlc| {
-            let unsigned = obj(vec![
+            let mut fields = vec![
                 payload,
                 ("from", Value::str(self.id())),
                 ("headers", headers_to_value(headers)),
@@ -343,8 +383,11 @@ impl Client {
                 ("kind", Value::str(kind)),
                 ("mail", Value::str(mail.clone())),
                 (field, Value::str(to)),
-            ]);
-            let record = sign_mail(&self.identity, &unsigned)?;
+            ];
+            if let Some(c) = claim {
+                fields.push(("claim", c.to_value()))
+            }
+            let record = sign_mail(&self.identity, &obj(fields))?;
             let (_, envelope_sha256) = mail_signing_input(&record)?;
             let Value::Obj(mut frame) = record else {
                 return Err(io::Error::other("signed Mail is not an object"));
@@ -369,6 +412,16 @@ impl Client {
         headers: &[(String, String)],
         path: &Path,
     ) -> Result<Value> {
+        self.send(
+            Destination::Direct(to),
+            Payload::File(path),
+            mail,
+            headers,
+            None,
+        )
+        .await
+    }
+    async fn file_payload(&self, path: &Path) -> Result<(&'static str, Value)> {
         let files = self.local_files.clone();
         let path = path.to_owned();
         let payload = tokio::task::spawn_blocking(move || -> io::Result<_> {
@@ -387,8 +440,7 @@ impl Client {
         })
         .await
         .map_err(io::Error::other)??;
-        self.submit(&self.prepare_payload(to, mail, headers, payload).await?)
-            .await
+        Ok(payload)
     }
 
     /// Resolve a locally retained descriptor, taking a verified disk copy on first use.
@@ -422,11 +474,12 @@ impl Client {
         headers: &[(String, String)],
         root: &str,
     ) -> Result<Value> {
-        let d = self.blob(root).await?;
-        self.submit(
-            &self
-                .prepare_payload(to, mail, headers, ("blob", d.value))
-                .await?,
+        self.send(
+            Destination::Direct(to),
+            Payload::Blob(root),
+            mail,
+            headers,
+            None,
         )
         .await
     }
@@ -457,14 +510,14 @@ impl Client {
         headers: &[(String, String)],
         body: &str,
     ) -> Result<Value> {
-        let mail = self.prepare_body(to, mail, headers, body).await?;
-        let pending = self
-            .db
-            .pending_sends()?
-            .into_iter()
-            .find(|p| p.mail == mail)
-            .ok_or_else(|| Error::local("not_found", "prepared Mail vanished"))?;
-        self.submit(&pending).await
+        self.send(
+            Destination::Direct(to),
+            Payload::Body(body),
+            mail,
+            headers,
+            None,
+        )
+        .await
     }
 
     /// Resend every stored submission that lacks a custody proof, identical to
@@ -520,30 +573,33 @@ impl Client {
         Ok(())
     }
 
-    /// Verify an `op_result` reply's proof against the expected host/actor/id.
-    fn verify_op_result_reply(
+    pub async fn offer(&self, host: &str, id: Option<&str>, ttl_ms: Option<i64>) -> Result<Value> {
+        let fields = ttl_ms
+            .map(|n| vec![("ttl_ms".into(), Value::Int(n))])
+            .unwrap_or_default();
+        self.submit_op(host, "offer", id, fields).await
+    }
+    pub async fn claim(
         &self,
-        reply: &Value,
         host: &str,
-        from: &str,
-        id: &str,
-    ) -> Result<()> {
-        let proof = reply
-            .get("proof")
-            .ok_or_else(|| Error::local("invalid_frame", "op_result lacks proof"))?;
-        let body = proof
-            .get("request")
-            .and_then(|r| r.get("body"))
-            .ok_or_else(|| Error::local("invalid_frame", "proof lacks request body"))?;
-        let (_, request_sha256) = op_signing_input(body)?;
-        let mut chains = Vec::new();
-        if let Some(arr) = reply.get("chains").and_then(Value::as_arr) {
-            for c in arr {
-                chains.push(KeyChain::from_value(c)?);
-            }
-        }
-        verify_op_proof(proof, &chains, host, from, id, &request_sha256)?;
-        Ok(())
+        issuer: &str,
+        offer: &str,
+        id: Option<&str>,
+    ) -> Result<Value> {
+        self.submit_op(
+            host,
+            "claim",
+            id,
+            vec![
+                ("issuer".into(), Value::str(issuer)),
+                ("offer".into(), Value::str(offer)),
+            ],
+        )
+        .await
+    }
+    pub async fn close(&self, host: &str, offer: &str, id: Option<&str>) -> Result<Value> {
+        self.submit_op(host, "close", id, vec![("offer".into(), Value::str(offer))])
+            .await
     }
 
     /// Sign and commit an outbound `op`, then submit it; returns the verified
@@ -600,7 +656,13 @@ impl Client {
         let reply = self.request(pending.op_frame.clone()).await?;
         match reply.get("type").and_then(Value::as_str) {
             Some("op_result") => {
-                self.verify_op_result_reply(&reply, &pending.host, &pending.from, &pending.id)?;
+                verify_op_result(
+                    &reply,
+                    &pending.host,
+                    &pending.from,
+                    &pending.id,
+                    pending.op_frame.get("body"),
+                )?;
                 let stored = reply.without_keys(&["req"])?;
                 self.db.record_op_proof(pending, &stored)?;
                 Ok(stored)
@@ -658,19 +720,14 @@ impl Client {
         headers: &[(String, String)],
         body: &str,
     ) -> Result<Value> {
-        let payload = if body.len() <= MAX_INLINE_BODY_BYTES {
-            ("body", Value::str(body))
-        } else {
-            let bytes = body.as_bytes().to_vec();
-            let files = self.local_files.clone();
-            (
-                "blob",
-                tokio::task::spawn_blocking(move || files.ingest(&bytes[..]))
-                    .await
-                    .map_err(io::Error::other)??,
-            )
-        };
-        self.post_payload(group, mail, headers, payload).await
+        self.send(
+            Destination::Group(group),
+            Payload::Body(body),
+            mail,
+            headers,
+            None,
+        )
+        .await
     }
 
     /// Post a file to a concrete group (snapshot first; short UTF-8 inline).
@@ -681,27 +738,14 @@ impl Client {
         headers: &[(String, String)],
         path: &Path,
     ) -> Result<Value> {
-        let files = self.local_files.clone();
-        let path = path.to_owned();
-        let payload = tokio::task::spawn_blocking(move || -> io::Result<_> {
-            Ok(("blob", files.ingest(File::open(path)?)?))
-        })
+        self.send(
+            Destination::Group(group),
+            Payload::File(path),
+            mail,
+            headers,
+            None,
+        )
         .await
-        .map_err(io::Error::other)??;
-        self.post_payload(group, mail, headers, payload).await
-    }
-
-    async fn post_payload(
-        &self,
-        group: &str,
-        mail: Option<&str>,
-        headers: &[(String, String)],
-        payload: (&str, Value),
-    ) -> Result<Value> {
-        let owner = validate_group_name(group)?.to_string();
-        let pending =
-            self.prepare_signed(("group", "group", group), &owner, mail, headers, payload)?;
-        self.submit(&pending).await
     }
 
     /// Register a durable `<peer>.*` subscription pattern at the home peer.
@@ -841,7 +885,7 @@ impl Client {
         if reply.get("type").and_then(Value::as_str) != Some("op_result") {
             return Err(Error::local("invalid_frame", "expected op_result"));
         }
-        self.verify_op_result_reply(&reply, host, from, id)?;
+        verify_op_result(&reply, host, from, id, None)?;
         Ok(reply.without_keys(&["req"])?)
     }
 

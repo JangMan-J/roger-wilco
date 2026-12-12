@@ -41,6 +41,7 @@ const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 pub struct Config {
     pub data_dir: PathBuf,
     pub bind: SocketAddr,
+    pub default_offer_ttl_ms: i64,
 }
 
 struct Slot {
@@ -62,6 +63,7 @@ pub struct Node {
     tls_key: Arc<KeyPair>,
     owner_id: String,
     db: PeerDb,
+    pub(crate) default_offer_ttl_ms: i64,
     pub(crate) blobs: crate::blob_store::BlobStore,
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
@@ -165,6 +167,7 @@ impl Node {
             tls_key,
             owner_id,
             db,
+            default_offer_ttl_ms: cfg.default_offer_ttl_ms,
             blobs: crate::blob_store::BlobStore::new(roger_wire::blob::BlobFiles(
                 cfg.data_dir.canonicalize()?.join("blobs"),
             )),

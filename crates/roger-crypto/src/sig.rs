@@ -568,7 +568,144 @@ pub fn verify_op_proof(
     )?;
     let outcome_preimage = outcome_signing_input(decision)?;
     host_chain.verify_sig_at(host_key_seq, &outcome_preimage, &host_sig)?;
+    if !host_chain.is_daemon()
+        || str_field(body, "host")? != host
+        || str_field(body, "from")? != actor
+        || str_field(body, "id")? != id
+    {
+        return Err(invalid_sig(
+            "decision and signed request identities disagree",
+        ));
+    }
+    let at = proof_ms(decision, "at_ms")?;
+    let status = str_field(decision, "status")?;
+    match (str_field(body, "op")?.as_str(), status.as_str()) {
+        ("group_create", "created")
+            if str_field(decision, "group")? == format!("{host}.{}", str_field(body, "name")?) => {}
+        ("offer", "opened") => {
+            let ttl = proof_ms(decision, "ttl_ms")?;
+            if ttl == 0
+                || at.checked_add(ttl).is_none()
+                || body.get("ttl_ms").is_some_and(|v| v.as_i64() != Some(ttl))
+            {
+                return Err(invalid_sig("invalid opening duration"));
+            }
+        }
+        ("claim", "claimed") | ("close", "closed") => {
+            let issuer = if status == "claimed" {
+                str_field(body, "issuer")?
+            } else {
+                actor
+            };
+            if issuer != str_field(decision, "issuer")?
+                || str_field(body, "offer")? != str_field(decision, "offer")?
+            {
+                return Err(invalid_sig("decision names another offer"));
+            }
+        }
+        _ => return Err(invalid_sig("decision status does not match operation")),
+    }
     Ok(decision.clone())
+}
+
+fn proof_ms(v: &Value, key: &str) -> io::Result<i64> {
+    v.get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid_sig(format!("missing decision {key}")))
+}
+fn proof_str<'a>(v: &'a Value, key: &str) -> io::Result<&'a str> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid_sig(format!("missing decision {key}")))
+}
+
+/// Verify both signed records on a terminal result. A competing request may
+/// receive the winner's proof, but only for the precise offer it addressed.
+pub fn verify_op_result(
+    reply: &Value,
+    host: &str,
+    from: &str,
+    id: &str,
+    pending: Option<&Value>,
+) -> io::Result<()> {
+    let chains = reply
+        .get("chains")
+        .and_then(Value::as_arr)
+        .ok_or_else(|| invalid_sig("missing chains"))?
+        .iter()
+        .map(KeyChain::from_value)
+        .collect::<io::Result<Vec<_>>>()?;
+    let check = |proof: &Value| -> io::Result<Value> {
+        let d = proof
+            .get("body")
+            .ok_or_else(|| invalid_sig("missing decision"))?;
+        verify_op_proof(
+            proof,
+            &chains,
+            host,
+            proof_str(d, "actor")?,
+            proof_str(d, "id")?,
+            proof_str(d, "request_sha256")?,
+        )
+    };
+    let decision = check(
+        reply
+            .get("proof")
+            .ok_or_else(|| invalid_sig("missing proof"))?,
+    )?;
+    let exact = proof_str(&decision, "actor")? == from && proof_str(&decision, "id")? == id;
+    let status = proof_str(&decision, "status")?;
+    let terminal = matches!(status, "claimed" | "closed");
+    if terminal {
+        let opening = check(
+            reply
+                .get("opening")
+                .ok_or_else(|| invalid_sig("missing opening"))?,
+        )?;
+        let issuer = proof_str(&decision, "issuer")?;
+        let offer = proof_str(&decision, "offer")?;
+        let at = proof_ms(&decision, "at_ms")?;
+        if proof_str(&opening, "status")? != "opened"
+            || proof_str(&opening, "actor")? != issuer
+            || proof_str(&opening, "id")? != offer
+            || proof_ms(&opening, "at_ms")? > at
+        {
+            return Err(invalid_sig("terminal result does not match opening"));
+        }
+        if status == "claimed" {
+            let ttl = proof_ms(&opening, "ttl_ms")?;
+            if proof_ms(&decision, "ttl_ms")? != ttl
+                || at.checked_add(ttl) != Some(proof_ms(&decision, "expires_ms")?)
+            {
+                return Err(invalid_sig("invalid claim window"));
+            }
+        }
+        if !exact {
+            let matches = match pending {
+                None => issuer == from && offer == id,
+                Some(body) => {
+                    let target = match proof_str(body, "op")? {
+                        "close" => from,
+                        "claim" => proof_str(body, "issuer")?,
+                        _ => return Err(invalid_sig("unexpected terminal proof")),
+                    };
+                    target == issuer && proof_str(body, "offer")? == offer
+                }
+            };
+            if !matches {
+                return Err(invalid_sig("unexpected offer proof"));
+            }
+        }
+    } else if !exact {
+        return Err(invalid_sig("unexpected operation proof"));
+    }
+    if exact
+        && let Some(body) = pending
+        && op_signing_input(body)?.1 != proof_str(&decision, "request_sha256")?
+    {
+        return Err(invalid_sig("different request body"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

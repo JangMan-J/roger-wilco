@@ -10,10 +10,10 @@ use roger_wire::canon::{Value, canon_bytes, parse_json_value};
 use std::io;
 use std::path::Path;
 
-const META: TableDefinition<&str, &[u8]> = TableDefinition::new("META");
+pub(crate) const META: TableDefinition<&str, &[u8]> = TableDefinition::new("META");
 const ADMITTED_PEERS: TableDefinition<&str, &[u8]> = TableDefinition::new("ADMITTED_PEERS");
 const ENROLLED_CLIENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("ENROLLED_CLIENTS");
-const PINS: TableDefinition<&str, &[u8]> = TableDefinition::new("PINS");
+pub(crate) const PINS: TableDefinition<&str, &[u8]> = TableDefinition::new("PINS");
 /// Signed `rpp-join/1` records committed before dialing (`protocol.md` §1), keyed by
 /// `hex(H(signing input))`.
 const JOIN_RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("JOIN_RECORDS");
@@ -42,9 +42,9 @@ const ORIGIN_OUTBOX_OPS: TableDefinition<(&str, u64), &[u8]> =
 const ORIGIN_PROOFS: TableDefinition<(&str, &str, &str), &[u8]> =
     TableDefinition::new("ORIGIN_PROOFS");
 /// `(from, id)` -> `C({request_sha256,op_result,status})` (op idempotency).
-const OPS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OPS");
-/// `(issuer, offer)` -> `C({state,ttl_ms,open_at_ms})` (offer state; S7 refines).
-const OFFERS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OFFERS");
+pub(crate) const OPS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OPS");
+/// `(issuer, offer)` -> `C({opening,[proof]})`. Absence of a terminal proof means open.
+pub(crate) const OFFERS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OFFERS");
 /// `(group, through_article)` -> `C({from_article,hlc,owner_sig,owner_signer_key_seq})`.
 const GAPS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("GAPS");
 const PROGRESS: TableDefinition<&str, u64> = TableDefinition::new("REPLICA_PROGRESS");
@@ -84,7 +84,10 @@ fn bytes_i64(b: &[u8]) -> io::Result<i64> {
 }
 
 /// Merge `seen` into the stored pin for its `id32`, rejecting forks and live rollbacks.
-fn merge_pin(table: &mut redb::Table<&str, &[u8]>, seen: &KeyChain) -> io::Result<KeyChain> {
+pub(crate) fn merge_pin(
+    table: &mut redb::Table<&str, &[u8]>,
+    seen: &KeyChain,
+) -> io::Result<KeyChain> {
     let merged = match table.get(seen.id32()).map_err(db_err)? {
         Some(stored) => {
             let pinned = KeyChain::from_canon_bytes(stored.value())?;
@@ -560,6 +563,13 @@ impl PeerDb {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "recipient is not enrolled at this peer",
+                ));
+            }
+            if !crate::offers::check_claim(&txn, envelope)? {
+                txn.commit().map_err(db_err)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "no live claim for sender",
                 ));
             }
             merge_pin(&mut txn.open_table(PINS).map_err(db_err)?, author)?;
@@ -1038,15 +1048,6 @@ impl PeerDb {
             .transpose()
     }
 
-    pub fn put_op(&self, from: &str, id: &str, record: &Value) -> io::Result<()> {
-        let txn = self.db.begin_write().map_err(db_err)?;
-        txn.open_table(OPS)
-            .map_err(db_err)?
-            .insert((from, id), canon_bytes(record)?.as_slice())
-            .map_err(db_err)?;
-        txn.commit().map_err(db_err)
-    }
-
     pub fn offer(&self, issuer: &str, offer: &str) -> io::Result<Option<Value>> {
         let txn = self.db.begin_read().map_err(db_err)?;
         let table = txn.open_table(OFFERS).map_err(db_err)?;
@@ -1055,15 +1056,6 @@ impl PeerDb {
             .map_err(db_err)?
             .map(|v| decode(v.value()))
             .transpose()
-    }
-
-    pub fn put_offer(&self, issuer: &str, offer: &str, record: &Value) -> io::Result<()> {
-        let txn = self.db.begin_write().map_err(db_err)?;
-        txn.open_table(OFFERS)
-            .map_err(db_err)?
-            .insert((issuer, offer), canon_bytes(record)?.as_slice())
-            .map_err(db_err)?;
-        txn.commit().map_err(db_err)
     }
 }
 
@@ -1216,6 +1208,13 @@ impl PeerDb {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "group is retired",
+                ));
+            }
+            if !crate::offers::check_claim(&txn, envelope)? {
+                txn.commit().map_err(db_err)?;
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "no live claim for sender",
                 ));
             }
             let article = u64::try_from(int_field(&record, "high_water")? + 1).map_err(db_err)?;

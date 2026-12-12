@@ -14,7 +14,7 @@ use roger_crypto::ed25519_strict::b64_decode_fixed;
 use roger_crypto::keychain::KeyChain;
 use roger_crypto::sig::{
     attach_authority_sig, mail_signing_input, op_signing_input, verify_authority_sig, verify_mail,
-    verify_op_proof,
+    verify_op_result,
 };
 use roger_wire::blob::{Descriptor, digest};
 use roger_wire::canon::Value;
@@ -151,16 +151,29 @@ pub(crate) async fn queue_op(
     let (preimage, request_sha256) =
         op_signing_input(body).map_err(|e| invalid_frame(e.to_string()))?;
     if let Some(proof) = node.db().origin_proof("op", &from, &id)?
+        && proof.get("target_peer").and_then(Value::as_str) == Some(host.as_str())
         && let Some(proof_frame) = proof.get("proof_frame")
     {
+        verify_op_result(proof_frame, &host, &from, &id, Some(body)).map_err(|_| {
+            Reject::new(
+                Code::Conflict,
+                "operation body conflicts with recorded proof",
+            )
+        })?;
         return Ok(with_req(proof_frame.clone(), req));
     }
-    if node
+    if let Some(held) = node
         .db()
         .outbox_ops()?
         .iter()
-        .any(|o| o.from == from && o.id == id && o.host == host)
+        .find(|o| o.from == from && o.id == id && o.host == host)
     {
+        if held.request_sha256 != request_sha256 {
+            return Err(Reject::new(
+                Code::Conflict,
+                "operation body conflicts with pending request",
+            ));
+        }
         let signed = queued_op_receipt(node, &host, &from, &id, &request_sha256)?;
         return Ok(with_req(signed, req));
     }
@@ -393,20 +406,12 @@ async fn dispatch_op(node: &Arc<Node>, item: crate::peer_db::OutboxOp) -> Result
     if frame_type(&reply) != "op_result" {
         return Err(invalid_frame("expected op_result"));
     }
-    let proof = req_field(&reply, "proof")?;
-    let mut chains = Vec::new();
-    if let Some(arr) = reply.get("chains").and_then(Value::as_arr) {
-        for c in arr {
-            chains.push(KeyChain::from_value(c).map_err(|e| invalid_frame(e.to_string()))?);
-        }
-    }
-    verify_op_proof(
-        proof,
-        &chains,
+    verify_op_result(
+        &reply,
         &item.host,
         &item.from,
         &item.id,
-        &item.request_sha256,
+        item.op_frame.get("body"),
     )
     .map_err(|e| unauthorized(format!("op_result: {e}")))?;
     let stored = reply.without_keys(&["req", "via"])?;
