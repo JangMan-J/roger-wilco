@@ -3,7 +3,12 @@ name: Publish to crates.io
 on:
   push:
     tags: ['v[0-9]*']
-  workflow_dispatch: # Check and dry-run only, even when dispatched on a tag.
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish an existing version tag instead of a dry run
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,8 +21,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Match the tag to the workspace version
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || inputs.publish
+        shell: bash
         run: |
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            echo "::error::Publishing requires a version tag. Use Bump and publish on main."
+            exit 1
+          fi
           cargo metadata --locked --no-deps --format-version 1 |
             jq -e --arg tag "$GITHUB_REF_NAME" 'all(.packages[]; "v" + .version == $tag)' || {
               echo "::error::Tag $GITHUB_REF_NAME does not match the workspace version"
@@ -26,11 +36,11 @@ jobs:
       - run: cargo fetch --locked
       - run: scripts/check
       - name: Dry-run the workspace release
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && !inputs.publish
         run: cargo publish --workspace --locked --dry-run
 
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.publish)
     needs: check
     runs-on: ubuntu-latest
     environment: crates-io

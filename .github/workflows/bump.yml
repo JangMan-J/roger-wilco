@@ -1,0 +1,66 @@
+name: Bump and publish
+run-name: ${{ inputs.preview && 'Preview' || 'Release' }} ${{ inputs.bump }} on ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        required: true
+        options: [patch, minor, major]
+      preview:
+        description: Preview without pushing or publishing
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency: bump-version
+
+jobs:
+  bump:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo set-version
+        run: cargo install cargo-edit --version '=0.13.14' --locked --no-default-features --features set-version --bin cargo-set-version --debug
+      - name: Bump the workspace, internal dependencies, lockfile and README
+        env:
+          BUMP: ${{ inputs.bump }}
+        shell: bash
+        run: |
+          cargo set-version --workspace --bump "$BUMP"
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '[.packages[].version] | unique | select(length == 1) | .[0]')
+
+          link="[Roger-Wilco v$version](https://crates.io/crates/roger-wilco/$version)"
+          sed -i "s|^\\[Roger-Wilco v[^)]*)|$link|" README.md
+          grep -Fq "$link" README.md
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Cargo.toml crates/*/Cargo.toml Cargo.lock README.md
+          git diff --cached --check
+          git diff --cached
+          git commit -m "Release v$version"
+          git tag "v$version"
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          echo "## Roger-Wilco v$version" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify release packages
+        run: cargo publish --workspace --locked --dry-run
+      - name: Push the release and start trusted publishing
+        if: ${{ !inputs.preview }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh auth setup-git
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
+          # Pushes made with GITHUB_TOKEN do not trigger the tag-push workflow.
+          gh workflow run publish.yml --ref "$TAG" -f publish=true | tee -a "$GITHUB_STEP_SUMMARY"
