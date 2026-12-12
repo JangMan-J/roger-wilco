@@ -3,14 +3,18 @@ use crate::link::{
     Code, Reject, invalid_frame, obj, req_field, req_str, req_u64, unauthorized, unavailable,
 };
 use crate::peer::Node;
-use crate::peer_db::{META, OFFERS, OPS, PINS, db_err, decode, merge_pin};
-use redb::{ReadableTable, WriteTransaction};
+use crate::peer_db::{META, OFFER_BLOB_EXPIRY, OFFERS, OPS, PINS, db_err, decode, merge_pin};
+use redb::{ReadableDatabase, ReadableTable, WriteTransaction};
 use roger_crypto::ed25519_strict::{b64_decode_fixed, b64_encode};
 use roger_crypto::keychain::KeyChain;
-use roger_crypto::sig::{MailClaimRef, op_signing_input, outcome_signing_input};
+use roger_crypto::sig::{
+    MailClaimRef, op_signing_input, outcome_signing_input, validate_offer_body,
+};
+use roger_wire::blob::Descriptor;
 use roger_wire::canon::{Value, canon_bytes};
 use roger_wire::wire::{check_id32, check_token_id, is_valid_local_group_name, now_unix_ms};
 use std::io;
+use std::sync::Arc;
 
 const CLOCK: &str = "host_clock_hwm_ms";
 fn observe(txn: &WriteTransaction) -> io::Result<i64> {
@@ -96,12 +100,138 @@ fn stored(node: &Node, record: &Value, req: i64) -> Result<Value, Reject> {
     )
 }
 
+/// Release blob references for claimed offers whose validity window `[at_ms, expires_ms)`
+/// has elapsed on the host's clock, without background timers or failing reads on clock rollback.
+pub(crate) fn reap_expired(node: &Node) -> io::Result<()> {
+    let now = now_unix_ms().ok();
+    let has_expired = {
+        let txn = node.db().db.begin_read().map_err(db_err)?;
+        let meta = txn.open_table(META).map_err(db_err)?;
+        let hwm = match meta.get(CLOCK).map_err(db_err)? {
+            Some(row) => Some(i64::from_be_bytes(row.value().try_into().map_err(db_err)?)),
+            None => None,
+        };
+        let Some(cutoff) = (match (now, hwm) {
+            (Some(n), Some(h)) if n >= h => Some(n),
+            (_, Some(h)) => Some(h),
+            (Some(n), None) => Some(n),
+            (None, None) => None,
+        }) else {
+            return Ok(());
+        };
+        let expiry = txn.open_table(OFFER_BLOB_EXPIRY).map_err(db_err)?;
+        let mut iter = expiry.iter().map_err(db_err)?;
+        match iter.next() {
+            Some(Ok((k, _))) => k.value().0 <= cutoff,
+            Some(Err(e)) => return Err(db_err(e)),
+            None => false,
+        }
+    };
+    if !has_expired {
+        return Ok(());
+    }
+
+    let txn = node.db().db.begin_write().map_err(db_err)?;
+    let mut released_any = false;
+    {
+        let mut meta = txn.open_table(META).map_err(db_err)?;
+        let hwm = match meta.get(CLOCK).map_err(db_err)? {
+            Some(row) => Some(i64::from_be_bytes(row.value().try_into().map_err(db_err)?)),
+            None => None,
+        };
+        let now = now_unix_ms().ok();
+        let cutoff = match (now, hwm) {
+            (Some(n), Some(h)) if n >= h => {
+                meta.insert(CLOCK, n.to_be_bytes().as_slice())
+                    .map_err(db_err)?;
+                n
+            }
+            (Some(n), None) => {
+                meta.insert(CLOCK, n.to_be_bytes().as_slice())
+                    .map_err(db_err)?;
+                n
+            }
+            (_, Some(h)) => h,
+            (None, None) => return Ok(()),
+        };
+        drop(meta);
+
+        let mut expired: Vec<(i64, String, String)> = Vec::new();
+        {
+            let expiry = txn.open_table(OFFER_BLOB_EXPIRY).map_err(db_err)?;
+            for row in expiry.iter().map_err(db_err)? {
+                let (k, _) = row.map_err(db_err)?;
+                let (exp, issuer, offer) = k.value();
+                if exp > cutoff {
+                    break;
+                }
+                expired.push((exp, issuer.to_string(), offer.to_string()));
+            }
+        }
+        if !expired.is_empty() {
+            let mut expiry = txn.open_table(OFFER_BLOB_EXPIRY).map_err(db_err)?;
+            for (exp, issuer, offer) in &expired {
+                expiry
+                    .remove((*exp, issuer.as_str(), offer.as_str()))
+                    .map_err(db_err)?;
+            }
+            drop(expiry);
+
+            let mut to_release = Vec::new();
+            {
+                let mut offers = txn.open_table(OFFERS).map_err(db_err)?;
+                for (_, issuer, offer) in &expired {
+                    let Some(state) = offers
+                        .get((issuer.as_str(), offer.as_str()))
+                        .map_err(db_err)?
+                        .map(|row| decode(row.value()))
+                        .transpose()?
+                    else {
+                        continue;
+                    };
+                    if state.get("blob_held").and_then(Value::as_bool) != Some(true) {
+                        continue;
+                    }
+                    if let Some(blob) = state
+                        .get("opening")
+                        .and_then(|o| o.get("request"))
+                        .and_then(|r| r.get("body"))
+                        .and_then(|b| b.get("blob"))
+                    {
+                        to_release.push(blob.clone());
+                    }
+                    if let Value::Obj(mut pairs) = state {
+                        pairs.retain(|(k, _)| k != "blob_held");
+                        pairs.push(("blob_held".into(), Value::Bool(false)));
+                        offers
+                            .insert(
+                                (issuer.as_str(), offer.as_str()),
+                                canon_bytes(&Value::Obj(pairs))?.as_slice(),
+                            )
+                            .map_err(db_err)?;
+                    }
+                }
+            }
+            for blob in to_release {
+                crate::blob_store::release(&txn, &blob)?;
+                released_any = true;
+            }
+        }
+    }
+    txn.commit().map_err(db_err)?;
+    if released_any {
+        node.blobs.collect(node.db())?;
+    }
+    Ok(())
+}
+
 /// The offer ID addresses its current terminal outcome. The accepted claim/close
 /// ID addresses that same proof. A competing request created no OPS row.
 pub(crate) fn status(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
     if req_str(frame, "host")? != node.id32() {
         return Err(unavailable("wrong decision host"));
     }
+    let _ = reap_expired(node);
     let from = req_str(frame, "from")?;
     let id = req_str(frame, "id")?;
     if let Some(offer) = node.db().offer(from, id)?
@@ -161,7 +291,12 @@ impl Request<'_> {
     }
 }
 
-pub(crate) async fn handle(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
+pub(crate) async fn handle(
+    node: &Arc<Node>,
+    frame: &Value,
+    req: i64,
+    link: Option<&crate::peer::bulk::Link>,
+) -> Result<Value, Reject> {
     let body = req_field(frame, "body")?;
     let op = req_str(body, "op")?;
     let from = req_str(body, "from")?;
@@ -234,6 +369,36 @@ pub(crate) async fn handle(node: &Node, frame: &Value, req: i64) -> Result<Value
     };
     check_id32(issuer, "issuer")?;
     check_token_id(offer, "offer")?;
+
+    let lease = if op == "offer" {
+        validate_offer_body(body).map_err(|e| invalid_frame(e.to_string()))?;
+        let ttl = if body.get("ttl_ms").is_some() {
+            req_u64(body, "ttl_ms")? as i64
+        } else {
+            node.default_offer_ttl_ms
+        };
+        if ttl <= 0 || now_unix_ms()?.checked_add(ttl).is_none() {
+            return Err(invalid_frame("invalid or overflowing ttl_ms"));
+        }
+        if let Some(blob) = body.get("blob") {
+            let d = Descriptor::parse(blob).map_err(|e| invalid_frame(e.to_string()))?;
+            Some(if let Some(link) = link {
+                link.receive(node, req, d).await?
+            } else {
+                let node2 = node.clone();
+                let client_id = from.to_owned();
+                tokio::task::spawn_blocking(move || node2.blobs.import(&client_id, d))
+                    .await
+                    .map_err(|e| unavailable(e.to_string()))??
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut released_blob = false;
     let txn = node.db().db.begin_write().map_err(db_err)?;
     let (proof, opening) = {
         let mut ops = txn.open_table(OPS).map_err(db_err)?;
@@ -256,7 +421,14 @@ pub(crate) async fn handle(node: &Node, frame: &Value, req: i64) -> Result<Value
             return result(node, terminal, held.get("opening"), req);
         }
         let now = observe(&txn)?;
-        let (proof, opening) = if op == "offer" {
+        let held_blob = existing
+            .as_ref()
+            .and_then(|e| e.get("blob_held"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let mut claim_expires: Option<i64> = None;
+        let mut close_release_blob: Option<Value> = None;
+        let (proof, opening, next_blob_held) = if op == "offer" {
             let ttl = if body.get("ttl_ms").is_some() {
                 req_u64(body, "ttl_ms")? as i64
             } else {
@@ -265,9 +437,13 @@ pub(crate) async fn handle(node: &Node, frame: &Value, req: i64) -> Result<Value
             if ttl <= 0 || now.checked_add(ttl).is_none() {
                 return Err(invalid_frame("invalid or overflowing ttl_ms"));
             }
+            if let Some(lease) = &lease {
+                lease.retain(&txn)?;
+            }
             (
                 request.proof("opened", now, vec![("ttl_ms", Value::Int(ttl))])?,
                 None,
+                lease.is_some(),
             )
         } else {
             let opening = req_field(existing.as_ref().unwrap(), "opening")?;
@@ -276,7 +452,7 @@ pub(crate) async fn handle(node: &Node, frame: &Value, req: i64) -> Result<Value
                 return Err(unavailable("host clock before opening"));
             }
             let mut fields = vec![("issuer", Value::str(issuer)), ("offer", Value::str(offer))];
-            let status = if op == "claim" {
+            let (status, next_held) = if op == "claim" {
                 let ttl = req_u64(d, "ttl_ms")? as i64;
                 let expires = now
                     .checked_add(ttl)
@@ -285,11 +461,25 @@ pub(crate) async fn handle(node: &Node, frame: &Value, req: i64) -> Result<Value
                     ("ttl_ms", Value::Int(ttl)),
                     ("expires_ms", Value::Int(expires)),
                 ]);
-                "claimed"
+                if held_blob {
+                    claim_expires = Some(expires);
+                }
+                ("claimed", held_blob)
             } else {
-                "closed"
+                if held_blob {
+                    close_release_blob = opening
+                        .get("request")
+                        .and_then(|r| r.get("body"))
+                        .and_then(|b| b.get("blob"))
+                        .cloned();
+                }
+                ("closed", false)
             };
-            (request.proof(status, now, fields)?, Some(opening.clone()))
+            (
+                request.proof(status, now, fields)?,
+                Some(opening.clone()),
+                next_held,
+            )
         };
         let mut record = vec![
             ("request_sha256", Value::str(&request.hash)),
@@ -300,13 +490,33 @@ pub(crate) async fn handle(node: &Node, frame: &Value, req: i64) -> Result<Value
             record.push(("opening", open.clone()));
             state.push(("proof", proof.clone()));
         }
+        if next_blob_held || held_blob {
+            state.push(("blob_held", Value::Bool(next_blob_held)));
+        }
         ops.insert((from, id), canon_bytes(&obj(record))?.as_slice())
             .map_err(db_err)?;
         offers
             .insert((issuer, offer), canon_bytes(&obj(state))?.as_slice())
             .map_err(db_err)?;
+        drop(ops);
+        drop(offers);
+        if let Some(expires) = claim_expires {
+            txn.open_table(OFFER_BLOB_EXPIRY)
+                .map_err(db_err)?
+                .insert((expires, issuer, offer), ())
+                .map_err(db_err)?;
+        }
+        if let Some(blob) = close_release_blob {
+            crate::blob_store::release(&txn, &blob)?;
+            released_blob = true;
+        }
         (proof, opening)
     };
     txn.commit().map_err(db_err)?;
+    drop(lease);
+    if released_blob {
+        node.blobs.collect(node.db())?;
+    }
+    let _ = reap_expired(node);
     result(node, &proof, opening.as_ref(), req)
 }

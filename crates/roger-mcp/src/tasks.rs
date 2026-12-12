@@ -6,9 +6,9 @@
 //! `tasks/get` answering `resultType:"complete"` with the task state and, once
 //! finished, the tool's `CallToolResult` or a JSON-RPC error object.
 
-use crate::tools::send_summary;
+use crate::tools::{offer_open_summary, send_summary};
 use crate::{INVALID_PARAMS, McpEngine, to_json};
-use roger::{Client, Destination, MailClaimRef, Payload, Value as RValue};
+use roger::{Client, Destination, MailClaimRef, OfferOptions, Payload, Value as RValue};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -40,6 +40,12 @@ pub(crate) fn new_mail_id() -> String {
     let mut raw = [0u8; 12];
     let _ = roger::fill_os_random(&mut raw);
     format!("m-{}", roger::hex_encode(&raw))
+}
+
+pub(crate) fn new_op_id() -> String {
+    let mut raw = [0u8; 12];
+    let _ = roger::fill_os_random(&mut raw);
+    format!("o-{}", roger::hex_encode(&raw))
 }
 
 fn transfer_record(state: &TaskState, extra: Option<&Value>) -> RValue {
@@ -234,6 +240,41 @@ pub(crate) fn spawn_send(
         Ok(send_summary(c.id(), &proof))
     };
     engine.tasks.start(&client, "send", &task_id, fut, engine);
+    task_id
+}
+
+/// Start a background file-bearing `offer` opening; returns the task ID.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_offer(
+    engine: &Arc<McpEngine>,
+    client: Arc<Client>,
+    host: String,
+    op_id: String,
+    ttl_ms: Option<i64>,
+    path: PathBuf,
+    group: Option<String>,
+    publish: Option<bool>,
+    publish_mail: Option<String>,
+) -> String {
+    let task_id = new_task_id();
+    let c = client.clone();
+    let fut = async move {
+        let outcome = c
+            .open_offer(
+                &host,
+                OfferOptions {
+                    id: Some(&op_id),
+                    ttl_ms,
+                    payload: Some(Payload::File(&path)),
+                    group: group.as_deref(),
+                    publish,
+                    publish_mail: publish_mail.as_deref(),
+                },
+            )
+            .await?;
+        Ok(offer_open_summary(c.id(), &outcome, group.is_some()))
+    };
+    engine.tasks.start(&client, "offer", &task_id, fut, engine);
     task_id
 }
 

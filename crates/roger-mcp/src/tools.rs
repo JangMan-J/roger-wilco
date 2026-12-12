@@ -3,8 +3,8 @@
 
 use crate::{McpEngine, from_json, to_json};
 use roger::{
-    Client, Destination, MailClaimRef, OwnerAuthority, Payload, Value as RValue,
-    compact_mail_record,
+    Client, Destination, MailClaimRef, OfferOptions, OfferOutcome, OwnerAuthority, Payload,
+    Value as RValue, compact_mail_record,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -134,12 +134,13 @@ pub(crate) fn list() -> Vec<Value> {
                 "through_article": n("Gap acknowledged through."),
                 "keep_last": n("Retention count."),
                 "ttl_ms": n("Retention age."),
+                "max_bytes": n("Retention byte budget."),
             }),
             &["id", "action"],
         ),
         tool(
             "offer",
-            "Open, claim or close an offer at a decision host, or read its status.",
+            "Open, claim or close an offer at a decision host, or read its status. Opening can attach one body or blob and optionally publish a listing to a destination group.",
             json!({
                 "id": id_prop(),
                 "action": {"type": "string", "enum": ["open", "claim", "close", "status"]},
@@ -149,6 +150,12 @@ pub(crate) fn list() -> Vec<Value> {
                 "offer": s("Offer ID."),
                 "from": s("Status: operation author (default: issuer or id)."),
                 "ttl_ms": n("Claim validity duration."),
+                "body": s("Open: optional text body (<= 16,384 bytes inline, else blob)."),
+                "file": s("Open: optional local file path (large files run as a task when declared)."),
+                "root_sha256": s("Open: optional existing blob root."),
+                "group": s("Open: optional destination group <peer>.<name>; naming a group publishes a listing there by default."),
+                "publish": {"type": "boolean", "description": "Open: publish listing article to group (default: true when group is named)."},
+                "mail": s("Open: optional Mail ID for the listing article (reused on retry)."),
             }),
             &["id", "action", "host"],
         ),
@@ -255,7 +262,7 @@ pub(crate) async fn call(engine: &Arc<McpEngine>, params: &Value) -> Value {
         "receipt" => receipt(engine, &args).await,
         "blob" => blob(engine, &args, caps).await,
         "group" => group(engine, &args).await,
-        "offer" => offer(engine, &args).await,
+        "offer" => offer(engine, &args, caps).await,
         other => Err(bad(format!("unknown tool {other}"))),
     };
     match outcome {
@@ -617,7 +624,12 @@ async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
         } else {
             let ttl = arg_u64(args, "ttl_ms")?.map(|n| n as i64);
             owner
-                .retain_group(group, arg_u64(args, "keep_last")?, ttl)
+                .retain_group(
+                    group,
+                    arg_u64(args, "keep_last")?,
+                    ttl,
+                    arg_u64(args, "max_bytes")?,
+                )
                 .await?
         };
         return Ok(to_json(&v));
@@ -670,22 +682,100 @@ async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     Ok(with_id(&id, v))
 }
 
-async fn offer(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+pub(crate) fn offer_open_summary(id: &str, outcome: &OfferOutcome, has_group: bool) -> Value {
+    if has_group {
+        with_id(id, to_json(&outcome.to_value()))
+    } else {
+        with_id(id, to_json(&outcome.opening))
+    }
+}
+
+async fn offer(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolResult {
     let (id, client) = client_for(engine, args).await?;
     let host = need(args, "host")?;
     let op_id = arg_str(args, "op_id");
-    let v = match need(args, "action")? {
+    match need(args, "action")? {
         "open" => {
-            client
-                .offer(host, op_id, arg_u64(args, "ttl_ms")?.map(|n| n as i64))
-                .await?
+            let body = args.get("body").and_then(Value::as_str);
+            if args
+                .get("body")
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+            {
+                return Err(bad("body must be a string"));
+            }
+            let file = arg_str(args, "file");
+            let root = arg_str(args, "root_sha256");
+            let count = usize::from(body.is_some())
+                + usize::from(file.is_some())
+                + usize::from(root.is_some());
+            if count > 1 {
+                return Err(bad("give at most one of body, file or root_sha256"));
+            }
+            let ttl_ms = arg_u64(args, "ttl_ms")?.map(|n| n as i64);
+            let group = arg_str(args, "group").map(str::to_string);
+            let publish = match args.get("publish") {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err(bad("publish must be a boolean")),
+            };
+            let publish_mail = arg_str(args, "mail").map(str::to_string);
+            if let Some(file_str) = file {
+                let path = PathBuf::from(file_str);
+                let size = std::fs::metadata(&path)?.len();
+                if size > roger::MAX_INLINE_BODY_BYTES as u64 && caps.tasks {
+                    let op_id = op_id
+                        .map(str::to_string)
+                        .unwrap_or_else(crate::tasks::new_op_id);
+                    let task = crate::tasks::spawn_offer(
+                        engine,
+                        client,
+                        host.to_string(),
+                        op_id.clone(),
+                        ttl_ms,
+                        path,
+                        group,
+                        publish,
+                        publish_mail,
+                    );
+                    return Ok(engine.tasks.create_result(
+                        &task,
+                        json!({"id": id, "op_id": op_id, "taskId": task, "status": "working"}),
+                    ));
+                }
+            }
+            let file_path = file.map(PathBuf::from);
+            let payload = match (body, &file_path, root) {
+                (Some(b), None, None) => Some(Payload::Body(b)),
+                (None, Some(p), None) => Some(Payload::File(p)),
+                (None, None, Some(r)) => Some(Payload::Blob(r)),
+                (None, None, None) => None,
+                _ => unreachable!(),
+            };
+            let outcome = client
+                .open_offer(
+                    host,
+                    OfferOptions {
+                        id: op_id,
+                        ttl_ms,
+                        payload,
+                        group: group.as_deref(),
+                        publish,
+                        publish_mail: publish_mail.as_deref(),
+                    },
+                )
+                .await?;
+            Ok(offer_open_summary(&id, &outcome, group.is_some()))
         }
         "claim" => {
-            client
+            let v = client
                 .claim(host, need(args, "issuer")?, need(args, "offer")?, op_id)
-                .await?
+                .await?;
+            Ok(with_id(&id, to_json(&v)))
         }
-        "close" => client.close(host, need(args, "offer")?, op_id).await?,
+        "close" => {
+            let v = client.close(host, need(args, "offer")?, op_id).await?;
+            Ok(with_id(&id, to_json(&v)))
+        }
         "status" => {
             let from = arg_str(args, "from")
                 .or_else(|| arg_str(args, "issuer"))
@@ -693,9 +783,9 @@ async fn offer(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
             let op = op_id
                 .or_else(|| arg_str(args, "offer"))
                 .ok_or_else(|| bad("status needs op_id or offer"))?;
-            client.op_status(host, from, op).await?
+            let v = client.op_status(host, from, op).await?;
+            Ok(with_id(&id, to_json(&v)))
         }
-        other => return Err(bad(format!("unknown offer action {other}"))),
-    };
-    Ok(with_id(&id, to_json(&v)))
+        other => Err(bad(format!("unknown offer action {other}"))),
+    }
 }

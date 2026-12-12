@@ -5,6 +5,7 @@
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use roger_wire::canon::{Value, canon_bytes, parse_json_value};
 use roger_wire::hlc::next_hlc;
+use roger_wire::sha256::sha256_hex;
 use roger_wire::wire::now_unix_ms;
 use std::io;
 use std::path::Path;
@@ -61,6 +62,36 @@ pub(crate) struct PendingSend {
     pub mail: String,
     pub envelope_sha256: String,
     pub send_frame: Value,
+}
+
+/// Outcome of committing an outbound send into `clients/<id>.redb`.
+pub(crate) enum CommitSend {
+    Pending(PendingSend),
+    Proven(Value),
+}
+
+/// Logical submission fingerprint independent of `hlc` and `auth`, so retrying
+/// the same Mail ID with identical logical content reuses the committed intent
+/// while reusing that ID for different content is refused as `conflict`.
+fn send_content_sha256(send_frame: &Value) -> io::Result<String> {
+    let mut pairs = Vec::new();
+    for key in [
+        "authority",
+        "blob",
+        "body",
+        "claim",
+        "from",
+        "group",
+        "headers",
+        "kind",
+        "mail",
+        "to",
+    ] {
+        if let Some(v) = send_frame.get(key) {
+            pairs.push((key.to_string(), v.clone()));
+        }
+    }
+    Ok(sha256_hex(&canon_bytes(&Value::Obj(pairs))?))
 }
 
 /// A committed outbound `op` awaiting a decision proof.
@@ -157,35 +188,77 @@ impl ClientDb {
 
     /// Sign and commit one outbound submission before it is first sent (store
     /// before act). `build` receives the send HLC and returns
-    /// `(from, mail, envelope_sha256, send_frame)`. A Mail ID already pending
-    /// or proven is refused so one identity names one content.
+    /// `(from, mail, envelope_sha256, send_frame)`. Retrying an existing Mail ID
+    /// with identical logical content reuses the committed intent or returns its
+    /// proven receipt; reusing that ID for different content is refused.
     pub fn commit_pending(
         &self,
         target: &str,
         build: impl FnOnce(i64) -> io::Result<(String, String, String, Value)>,
-    ) -> io::Result<PendingSend> {
+    ) -> io::Result<CommitSend> {
         let txn = self.db.begin_write().map_err(db_err)?;
-        let pending = {
+        let committed = {
             let mut meta = txn.open_table(CLIENT_META).map_err(db_err)?;
             let hlc = next_hlc(meta_i64(&meta, META_HLC_LAST)?, now_unix_ms()?, None)?;
             let order = u64::try_from(meta_i64(&meta, META_NEXT_OUT_ORDER)?).map_err(db_err)?;
             let (from, mail, envelope_sha256, send_frame) = build(hlc)?;
+            let content_sha256 = send_content_sha256(&send_frame)?;
             let mut index = txn.open_table(SEND_OUTBOX_INDEX).map_err(db_err)?;
-            let proofs = txn.open_table(SENT_PROOFS).map_err(db_err)?;
-            if index
-                .get((from.as_str(), mail.as_str()))
-                .map_err(db_err)?
-                .is_some()
-                || proofs
-                    .get((from.as_str(), mail.as_str()))
+            let mut pending_tbl = txn.open_table(PENDING_SENDS).map_err(db_err)?;
+            if let Some(existing_loc) = index.get((from.as_str(), mail.as_str())).map_err(db_err)? {
+                let (prev_target, prev_order) = existing_loc.value();
+                let prev_target = prev_target.to_string();
+                if let Some(row) = pending_tbl
+                    .get((prev_target.as_str(), prev_order))
                     .map_err(db_err)?
-                    .is_some()
-            {
+                {
+                    let rec = decode(row.value())?;
+                    let prev_frame = rec
+                        .get("send_frame")
+                        .cloned()
+                        .ok_or_else(|| db_err("pending send lacks send_frame"))?;
+                    let prev_content = match rec.get("content_sha256").and_then(Value::as_str) {
+                        Some(s) => s.to_string(),
+                        None => send_content_sha256(&prev_frame)?,
+                    };
+                    if prev_target == target && prev_content == content_sha256 {
+                        let text = |k: &str| {
+                            rec.get(k)
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .ok_or_else(|| db_err(format!("pending send lacks {k}")))
+                        };
+                        return Ok(CommitSend::Pending(PendingSend {
+                            target: prev_target,
+                            order: prev_order,
+                            from: text("from")?,
+                            mail: text("mail")?,
+                            envelope_sha256: text("envelope_sha256")?,
+                            send_frame: prev_frame,
+                        }));
+                    }
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("Mail ID {mail:?} is already used by this sender"),
                 ));
             }
+            let proofs = txn.open_table(SENT_PROOFS).map_err(db_err)?;
+            if let Some(row) = proofs.get((from.as_str(), mail.as_str())).map_err(db_err)? {
+                let rec = decode(row.value())?;
+                if rec.get("target_peer").and_then(Value::as_str) == Some(target)
+                    && rec.get("content_sha256").and_then(Value::as_str)
+                        == Some(content_sha256.as_str())
+                    && let Some(proof) = rec.get("accepted_or_receipt").cloned()
+                {
+                    return Ok(CommitSend::Proven(proof));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Mail ID {mail:?} is already used by this sender"),
+                ));
+            }
+            drop(proofs);
             let record = Value::Obj(vec![
                 (
                     "blob_source".to_string(),
@@ -195,6 +268,7 @@ impl ClientDb {
                         .cloned()
                         .unwrap_or(Value::Null),
                 ),
+                ("content_sha256".to_string(), Value::str(content_sha256)),
                 (
                     "envelope_sha256".to_string(),
                     Value::str(envelope_sha256.clone()),
@@ -203,8 +277,7 @@ impl ClientDb {
                 ("mail".to_string(), Value::str(mail.clone())),
                 ("send_frame".to_string(), send_frame.clone()),
             ]);
-            txn.open_table(PENDING_SENDS)
-                .map_err(db_err)?
+            pending_tbl
                 .insert((target, order), canon_bytes(&record)?.as_slice())
                 .map_err(db_err)?;
             index
@@ -217,17 +290,17 @@ impl ClientDb {
                 (order as i64 + 1).to_be_bytes().as_slice(),
             )
             .map_err(db_err)?;
-            PendingSend {
+            CommitSend::Pending(PendingSend {
                 target: target.to_string(),
                 order,
                 from,
                 mail,
                 envelope_sha256,
                 send_frame,
-            }
+            })
         };
         txn.commit().map_err(db_err)?;
-        Ok(pending)
+        Ok(committed)
     }
 
     pub fn pending_sends(&self) -> io::Result<Vec<PendingSend>> {
@@ -262,10 +335,12 @@ impl ClientDb {
 
     /// Clear a pending submission only together with its verified proof.
     pub fn record_proof(&self, pending: &PendingSend, proof: &Value) -> io::Result<()> {
+        let content_sha256 = send_content_sha256(&pending.send_frame)?;
         let txn = self.db.begin_write().map_err(db_err)?;
         {
             let record = Value::Obj(vec![
                 ("accepted_or_receipt".to_string(), proof.clone()),
+                ("content_sha256".to_string(), Value::str(content_sha256)),
                 (
                     "envelope_sha256".to_string(),
                     Value::str(pending.envelope_sha256.clone()),
@@ -317,6 +392,38 @@ impl ClientDb {
                     format!("op ID {id:?} is already proven by this actor"),
                 ));
             }
+            drop(proofs);
+            let mut pending_tbl = txn.open_table(PENDING_OPS).map_err(db_err)?;
+            for entry in pending_tbl
+                .range((host, 0)..=(host, u64::MAX))
+                .map_err(db_err)?
+            {
+                let (key, value) = entry.map_err(db_err)?;
+                let rec = decode(value.value())?;
+                if rec.get("from").and_then(Value::as_str) == Some(from.as_str())
+                    && rec.get("id").and_then(Value::as_str) == Some(id.as_str())
+                {
+                    if rec.get("request_sha256").and_then(Value::as_str)
+                        == Some(request_sha256.as_str())
+                    {
+                        return Ok(PendingOp {
+                            host: host.to_string(),
+                            order: key.value().1,
+                            from,
+                            id,
+                            request_sha256,
+                            op_frame: rec
+                                .get("op_frame")
+                                .cloned()
+                                .ok_or_else(|| db_err("pending op lacks op_frame"))?,
+                        });
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("op ID {id:?} is already pending with different content"),
+                    ));
+                }
+            }
             let record = Value::Obj(vec![
                 ("from".to_string(), Value::str(from.clone())),
                 ("id".to_string(), Value::str(id.clone())),
@@ -326,8 +433,7 @@ impl ClientDb {
                 ),
                 ("op_frame".to_string(), op_frame.clone()),
             ]);
-            txn.open_table(PENDING_OPS)
-                .map_err(db_err)?
+            pending_tbl
                 .insert((host, order), canon_bytes(&record)?.as_slice())
                 .map_err(db_err)?;
             meta.insert(

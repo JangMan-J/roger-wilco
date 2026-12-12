@@ -209,6 +209,7 @@ impl Node {
         {
             eprintln!("wilco: discovery: {e}; use the rpp:// URI");
         }
+        let _ = crate::offers::reap_expired(&node);
         tokio::spawn(node.clone().accept_loop());
         tokio::spawn(node.clone().dispatcher_loop());
         tokio::spawn(node.clone().reconnect_admitted());

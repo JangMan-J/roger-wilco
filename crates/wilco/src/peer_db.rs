@@ -43,8 +43,11 @@ const ORIGIN_PROOFS: TableDefinition<(&str, &str, &str), &[u8]> =
     TableDefinition::new("ORIGIN_PROOFS");
 /// `(from, id)` -> `C({request_sha256,op_result,status})` (op idempotency).
 pub(crate) const OPS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OPS");
-/// `(issuer, offer)` -> `C({opening,[proof]})`. Absence of a terminal proof means open.
+/// `(issuer, offer)` -> `C({opening,[proof],[blob_held]})`. Absence of a terminal proof means open.
 pub(crate) const OFFERS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OFFERS");
+/// `(expires_ms, issuer, offer)` -> `()` for claimed offers still holding a blob reference.
+pub(crate) const OFFER_BLOB_EXPIRY: TableDefinition<(i64, &str, &str), ()> =
+    TableDefinition::new("OFFER_BLOB_EXPIRY");
 /// `(group, through_article)` -> `C({from_article,hlc,owner_sig,owner_signer_key_seq})`.
 const GAPS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("GAPS");
 /// Monotonic gap sequence -> `C({from_article,group,hlc,owner_sig,owner_signer_key_seq,through_article})`.
@@ -130,6 +133,7 @@ impl PeerDb {
         for def in [OPS, OFFERS] {
             txn.open_table(def).map_err(db_err)?;
         }
+        txn.open_table(OFFER_BLOB_EXPIRY).map_err(db_err)?;
         txn.open_table(ARTICLES).map_err(db_err)?;
         txn.open_table(GAPS).map_err(db_err)?;
         txn.open_table(GAP_LOG).map_err(db_err)?;
@@ -858,10 +862,14 @@ impl PeerDb {
         id: &str,
         request_sha256: &str,
         op_frame: &Value,
+        lease: Option<&crate::blob_store::TransferLease>,
     ) -> io::Result<u64> {
         let order = self.allocate_spool_order()?;
         let txn = self.db.begin_write().map_err(db_err)?;
         {
+            if let Some(lease) = lease {
+                lease.retain(&txn)?;
+            }
             let record = Value::obj(vec![
                 ("from".into(), Value::str(from)),
                 ("id".into(), Value::str(id)),
@@ -967,13 +975,22 @@ impl PeerDb {
         from: &str,
         id: &str,
         proof: &Value,
+        blob: Option<&Value>,
     ) -> io::Result<()> {
         let txn = self.db.begin_write().map_err(db_err)?;
         {
-            txn.open_table(ORIGIN_OUTBOX_OPS)
+            if txn
+                .open_table(ORIGIN_OUTBOX_OPS)
                 .map_err(db_err)?
                 .remove((host, order))
-                .map_err(db_err)?;
+                .map_err(db_err)?
+                .is_none()
+            {
+                return Ok(());
+            }
+            if let Some(blob) = blob {
+                crate::blob_store::release(&txn, blob)?;
+            }
             let record = Value::obj(vec![
                 ("proof_frame".into(), proof.clone()),
                 ("target_peer".into(), Value::str(host)),
@@ -1078,6 +1095,7 @@ impl PeerDb {
                     ("high_water".into(), Value::Int(0)),
                     ("head_seq".into(), Value::Int(0)),
                     ("keep_last".into(), Value::Int(1)),
+                    ("max_bytes".into(), Value::Null),
                     ("ttl_ms".into(), Value::Null),
                     ("retired".into(), Value::Bool(false)),
                     ("pruned_through".into(), Value::Int(0)),
@@ -1133,6 +1151,22 @@ pub struct Placement {
     pub owner_signer_key_seq: u64,
 }
 
+/// Charged history bytes for one article: canonical Mail record size plus
+/// any blob's `total_bytes`, regardless of chunk sharing.
+pub(crate) fn article_charged_bytes(envelope: &Value) -> io::Result<u64> {
+    let record_bytes = canon_bytes(envelope)?.len() as u64;
+    let blob_bytes = match envelope.get("blob") {
+        Some(blob) => blob
+            .get("total_bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| db_err("blob descriptor lacks total_bytes"))?,
+        None => 0,
+    };
+    record_bytes
+        .checked_add(blob_bytes)
+        .ok_or_else(|| db_err("article byte charge overflow"))
+}
+
 fn new_group_record(creator: Option<(&str, &str)>, high_water: u64) -> Value {
     let (creator, create_id) = match creator {
         Some((c, id)) => (Value::str(c), Value::str(id)),
@@ -1145,6 +1179,7 @@ fn new_group_record(creator: Option<(&str, &str)>, high_water: u64) -> Value {
         ("head_seq".into(), Value::Int(1)),
         ("high_water".into(), Value::Int(high_water as i64)),
         ("keep_last".into(), Value::Null),
+        ("max_bytes".into(), Value::Null),
         ("pruned_through".into(), Value::Int(0)),
         ("retired".into(), Value::Bool(false)),
         ("ttl_ms".into(), Value::Null),
@@ -1220,10 +1255,11 @@ impl PeerDb {
         Ok(Ok(proof))
     }
 
-    /// Commit an owner-side group post: assign the next article, store the
-    /// envelope, placement and signed `accepted`, and enqueue matching home
-    /// subscribers, all in one transaction. `sign` receives the article number
-    /// and returns `(hlc, accepted, owner_sig, owner_signer_key_seq)`.
+    /// Commit an owner-side group post: check `max_bytes` before pruning anything,
+    /// assign the next article, store the envelope, placement and signed `accepted`,
+    /// enqueue matching home subscribers, and atomically prune the shortest oldest-first
+    /// prefix satisfying all configured limits (releasing pruned history references and
+    /// recording the owner-signed `rpp-gap/1`) in one write transaction.
     pub fn accept_group(
         &self,
         envelope: &Value,
@@ -1231,12 +1267,14 @@ impl PeerDb {
         author: &KeyChain,
         lease: Option<&crate::blob_store::TransferLease>,
         sign: impl FnOnce(u64) -> io::Result<(i64, Value, String, u64)>,
-    ) -> io::Result<(Committed, Option<u64>)> {
+        sign_gap: impl FnOnce(u64, u64, i64) -> io::Result<Value>,
+    ) -> io::Result<(Committed, Option<u64>, Option<Value>)> {
         let from = str_field(envelope, "from")?;
         let mail = str_field(envelope, "mail")?;
         let group = str_field(envelope, "group")?;
+        let charged = article_charged_bytes(envelope)?;
         let txn = self.db.begin_write().map_err(db_err)?;
-        let (accepted, article) = {
+        let (accepted, article, gap) = {
             match committed_in(
                 &txn.open_table(ENVELOPES).map_err(db_err)?,
                 from,
@@ -1244,7 +1282,7 @@ impl PeerDb {
                 envelope_sha256,
             )? {
                 Committed::Unseen => {}
-                other => return Ok((other, None)),
+                other => return Ok((other, None, None)),
             }
             let record = match txn
                 .open_table(GROUPS)
@@ -1266,6 +1304,14 @@ impl PeerDb {
                     "group is retired",
                 ));
             }
+            if let Some(max_bytes) = record.get("max_bytes").and_then(Value::as_u64)
+                && charged > max_bytes
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("article size {charged} exceeds group max_bytes {max_bytes}"),
+                ));
+            }
             if !crate::offers::check_claim(&txn, envelope)? {
                 txn.commit().map_err(db_err)?;
                 return Err(io::Error::new(
@@ -1276,11 +1322,11 @@ impl PeerDb {
             let article = u64::try_from(int_field(&record, "high_water")? + 1).map_err(db_err)?;
             merge_pin(&mut txn.open_table(PINS).map_err(db_err)?, author)?;
             let (hlc, accepted, owner_sig, key_seq) = sign(article)?;
+            let committed_ms = roger_wire::wire::now_unix_ms()
+                .unwrap_or_else(|_| roger_wire::hlc::hlc_wall_ms(hlc));
             let placement = Value::obj(vec![
-                (
-                    "committed_ms".into(),
-                    Value::Int(roger_wire::wire::now_unix_ms()?),
-                ),
+                ("charged_bytes".into(), Value::Int(charged as i64)),
+                ("committed_ms".into(), Value::Int(committed_ms)),
                 ("envelope_sha256".into(), Value::str(envelope_sha256)),
                 ("from".into(), Value::str(from)),
                 ("mail".into(), Value::str(mail)),
@@ -1290,14 +1336,6 @@ impl PeerDb {
             txn.open_table(ARTICLES)
                 .map_err(db_err)?
                 .insert((group, article), canon_bytes(&placement)?.as_slice())
-                .map_err(db_err)?;
-            let record = bump_head(
-                &set_field(&record, "high_water", Value::Int(article as i64))?,
-                hlc,
-            )?;
-            txn.open_table(GROUPS)
-                .map_err(db_err)?
-                .insert(group, canon_bytes(&record)?.as_slice())
                 .map_err(db_err)?;
             let stored = Value::obj(vec![
                 ("accepted_hlc".into(), Value::Int(hlc)),
@@ -1314,14 +1352,24 @@ impl PeerDb {
                 .insert((from, mail), canon_bytes(&stored)?.as_slice())
                 .map_err(db_err)?;
             self.place_locally(&txn, group, article, from, mail, lease)?;
+            let record = set_field(&record, "high_water", Value::Int(article as i64))?;
+            let (record, gap) =
+                Self::apply_retention_in_txn(&txn, group, record, |from_a, to_a| {
+                    sign_gap(from_a, to_a, hlc)
+                })?;
+            let record = bump_head(&record, hlc)?;
+            txn.open_table(GROUPS)
+                .map_err(db_err)?
+                .insert(group, canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
             txn.open_table(META)
                 .map_err(db_err)?
                 .insert(META_HLC_LAST, i64_bytes(hlc).as_slice())
                 .map_err(db_err)?;
-            (accepted, article)
+            (accepted, article, gap)
         };
         txn.commit().map_err(db_err)?;
-        Ok((Committed::Same(accepted), Some(article)))
+        Ok((Committed::Same(accepted), Some(article), gap))
     }
 
     /// One blob reference for the retained article plus one per newly enqueued
@@ -1539,17 +1587,26 @@ impl PeerDb {
         Ok(out)
     }
 
-    /// Update owner retention or retirement and advance the head revision.
-    pub fn update_group(
+    /// Update owner retention or retirement, atomically pruning the shortest
+    /// oldest-first prefix that satisfies all configured limits, releasing
+    /// pruned history references, recording any owner-signed `rpp-gap/1`, and
+    /// advancing the head revision in one write transaction.
+    pub fn update_retention(
         &self,
         group: &str,
         hlc: i64,
+        prune: bool,
         edit: impl FnOnce(&Value) -> io::Result<Value>,
-    ) -> io::Result<Value> {
+        sign_gap: impl FnOnce(u64, u64) -> io::Result<Value>,
+    ) -> io::Result<(Value, Option<Value>)> {
         let txn = self.db.begin_write().map_err(db_err)?;
-        let record = {
-            let mut groups = txn.open_table(GROUPS).map_err(db_err)?;
-            let current = match groups.get(group).map_err(db_err)? {
+        let (record, gap) = {
+            let current = match txn
+                .open_table(GROUPS)
+                .map_err(db_err)?
+                .get(group)
+                .map_err(db_err)?
+            {
                 Some(v) => decode(v.value())?,
                 None => {
                     return Err(io::Error::new(
@@ -1558,68 +1615,120 @@ impl PeerDb {
                     ));
                 }
             };
-            let record = bump_head(&edit(&current)?, hlc)?;
-            groups
+            let edited = edit(&current)?;
+            let (record, gap) = if prune {
+                Self::apply_retention_in_txn(&txn, group, edited, sign_gap)?
+            } else {
+                (edited, None)
+            };
+            let record = bump_head(&record, hlc)?;
+            txn.open_table(GROUPS)
+                .map_err(db_err)?
                 .insert(group, canon_bytes(&record)?.as_slice())
                 .map_err(db_err)?;
-            record
+            txn.open_table(META)
+                .map_err(db_err)?
+                .insert(META_HLC_LAST, i64_bytes(hlc).as_slice())
+                .map_err(db_err)?;
+            (record, gap)
         };
         txn.commit().map_err(db_err)?;
-        Ok(record)
+        Ok((record, gap))
     }
 
-    /// Articles of `group` due for pruning under `keep_last` / `ttl_ms` at `now_ms`:
-    /// the highest article number to prune, if any beyond `pruned_through`.
-    pub fn prune_target(&self, group: &str, now_ms: i64) -> io::Result<Option<u64>> {
-        let Some(rec) = self.group(group)? else {
-            return Ok(None);
-        };
-        let high = int_field(&rec, "high_water")?;
-        let pruned = int_field(&rec, "pruned_through")?;
-        let mut through = pruned;
-        if let Some(keep) = rec.get("keep_last").and_then(Value::as_i64) {
-            through = through.max(high - keep);
+    /// Prune the shortest oldest-first prefix of `group`'s retained articles
+    /// satisfying `keep_last`, `ttl_ms`, and `max_bytes` inside `txn`, releasing
+    /// pruned article blob references and recording the owner-signed `rpp-gap/1`.
+    /// Only reads the wall clock when `ttl_ms` is configured.
+    fn apply_retention_in_txn(
+        txn: &WriteTransaction,
+        group: &str,
+        mut record: Value,
+        sign_gap: impl FnOnce(u64, u64) -> io::Result<Value>,
+    ) -> io::Result<(Value, Option<Value>)> {
+        if roger_wire::wire::is_peer_board_group(group) {
+            return Ok((record, None));
         }
-        if let Some(ttl) = rec.get("ttl_ms").and_then(Value::as_i64)
-            && !roger_wire::wire::is_peer_board_group(group)
-        {
-            for p in self.articles_page(group, pruned as u64, usize::MAX)? {
-                let txn = self.db.begin_read().map_err(db_err)?;
-                let t = txn.open_table(ARTICLES).map_err(db_err)?;
-                let committed = match t.get((group, p.article)).map_err(db_err)? {
-                    Some(v) => decode(v.value())?
-                        .get("committed_ms")
-                        .and_then(Value::as_i64),
-                    None => None,
-                };
-                if committed.is_some_and(|c| c.saturating_add(ttl) <= now_ms) {
-                    through = through.max(p.article as i64);
+        let high = int_field(&record, "high_water")? as u64;
+        let pruned = int_field(&record, "pruned_through")? as u64;
+        let keep_last = record.get("keep_last").and_then(Value::as_u64);
+        let ttl_ms = record.get("ttl_ms").and_then(Value::as_i64);
+        let max_bytes = record.get("max_bytes").and_then(Value::as_u64);
+
+        let mut through = pruned;
+        if let Some(keep) = keep_last {
+            through = through.max(high.saturating_sub(keep));
+        }
+        if ttl_ms.is_some() || max_bytes.is_some() {
+            let now_ms = match ttl_ms {
+                Some(_) => Some(roger_wire::wire::now_unix_ms()?),
+                None => None,
+            };
+            let articles = txn.open_table(ARTICLES).map_err(db_err)?;
+            let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
+            let mut entries: Vec<(u64, Option<i64>, u64)> = Vec::new();
+            for row in articles
+                .range((group, through.saturating_add(1))..=(group, high))
+                .map_err(db_err)?
+            {
+                let (key, value) = row.map_err(db_err)?;
+                let art_no = key.value().1;
+                let rec = decode(value.value())?;
+                let committed = rec.get("committed_ms").and_then(Value::as_i64);
+                let charged = if let Some(b) = rec.get("charged_bytes").and_then(Value::as_u64) {
+                    b
+                } else if max_bytes.is_some() {
+                    let from = str_field(&rec, "from")?;
+                    let mail = str_field(&rec, "mail")?;
+                    let env_stored = envelopes
+                        .get((from, mail))
+                        .map_err(db_err)?
+                        .ok_or_else(|| db_err("article lacks its envelope"))?;
+                    let env = decode(env_stored.value())?
+                        .get("envelope")
+                        .cloned()
+                        .ok_or_else(|| db_err("stored envelope missing"))?;
+                    article_charged_bytes(&env)?
                 } else {
-                    break;
+                    0
+                };
+                entries.push((art_no, committed, charged));
+            }
+            if let (Some(ttl), Some(now)) = (ttl_ms, now_ms) {
+                for &(art_no, committed, _) in &entries {
+                    if committed.is_some_and(|c| c.saturating_add(ttl) <= now) {
+                        through = through.max(art_no);
+                    }
+                }
+            }
+            if let Some(budget) = max_bytes {
+                let budget = u128::from(budget);
+                let mut total: u128 = entries
+                    .iter()
+                    .filter(|&&(art_no, _, _)| art_no > through)
+                    .map(|&(_, _, b)| u128::from(b))
+                    .sum();
+                for &(art_no, _, b) in &entries {
+                    if art_no <= through {
+                        continue;
+                    }
+                    if total <= budget {
+                        break;
+                    }
+                    through = art_no;
+                    total = total.saturating_sub(u128::from(b));
                 }
             }
         }
-        Ok((through > pruned).then_some(through as u64))
-    }
+        if through <= pruned {
+            return Ok((record, None));
+        }
 
-    /// Prune `pruned_through+1..=through`, releasing blob references, and record
-    /// the owner-signed gap in the same commit.
-    pub fn prune(&self, group: &str, through: u64, gap: &Value, hlc: i64) -> io::Result<u64> {
-        let txn = self.db.begin_write().map_err(db_err)?;
-        let from_article = {
-            let mut groups = txn.open_table(GROUPS).map_err(db_err)?;
-            let rec = decode(
-                groups
-                    .get(group)
-                    .map_err(db_err)?
-                    .ok_or_else(|| db_err("pruning an unknown group"))?
-                    .value(),
-            )?;
-            let from_article =
-                u64::try_from(int_field(&rec, "pruned_through")? + 1).map_err(db_err)?;
+        let from_article = pruned + 1;
+        let mut released = Vec::new();
+        {
             let mut articles = txn.open_table(ARTICLES).map_err(db_err)?;
             let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
-            let mut released = Vec::new();
             for row in articles
                 .extract_if((group, from_article)..=(group, through), |_, _| true)
                 .map_err(db_err)?
@@ -1635,23 +1744,19 @@ impl PeerDb {
                     released.push(blob.clone());
                 }
             }
-            drop(articles);
-            drop(envelopes);
-            for blob in released {
-                crate::blob_store::release(&txn, &blob)?;
-            }
-            let rec = bump_head(
-                &set_field(&rec, "pruned_through", Value::Int(through as i64))?,
-                hlc,
-            )?;
-            groups
-                .insert(group, canon_bytes(&rec)?.as_slice())
-                .map_err(db_err)?;
-            Self::insert_gap_in(&txn, group, through, gap)?;
-            from_article
-        };
-        txn.commit().map_err(db_err)?;
-        Ok(from_article)
+        }
+        for blob in released {
+            crate::blob_store::release(txn, &blob)?;
+        }
+        let gap = sign_gap(from_article, through)?;
+        Self::insert_gap_in(txn, group, through, &gap)?;
+        record = set_field(&record, "pruned_through", Value::Int(through as i64))?;
+        let full_gap = set_field(
+            &set_field(&gap, "through_article", Value::Int(through as i64))?,
+            "group",
+            Value::str(group),
+        )?;
+        Ok((record, Some(full_gap)))
     }
 
     /// Record a verified owner-signed gap notice for a replica.

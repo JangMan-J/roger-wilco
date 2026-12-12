@@ -3,9 +3,9 @@
 
 use roger::{
     Client, Destination, Error, FollowEvent, FollowFilter, FollowOptions, MAX_BLOB_SLICE_BYTES,
-    MailClaimRef, OwnerAuthority, Payload, Value, b64_encode, canon_string, compact_mail_record,
-    daemon_peers, daemon_status, has_owner_key, list_identities, resolve_data_dir,
-    resolve_socket_path,
+    MailClaimRef, OfferOptions, OwnerAuthority, Payload, Value, b64_encode, canon_string,
+    compact_mail_record, daemon_peers, daemon_status, has_owner_key, list_identities,
+    resolve_data_dir, resolve_socket_path,
 };
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -34,9 +34,9 @@ commands:
   group unsubscribe --id <client-id32> --pattern <peer.pattern>
   group subscriptions --id <client-id32>
   group ack-gap --id <client-id32> --group <peer.local> --through <article>
-  group retain --group <peer.local> [--keep-last <n|none>] [--ttl-ms <ms|none>]
+  group retain --group <peer.local> [--keep-last <n|none>] [--ttl-ms <ms|none>] [--max-bytes <n|none>]
   group retire --group <peer.local>
-  offer --id <client-id32> --host <peer-id32> [--op-id <id>] [--ttl-ms <ms>]
+  offer --id <client-id32> --host <peer-id32> [--op-id <id>] [--ttl-ms <ms>] [--body <text> | --file <path> | --blob <root>] [--group <peer.local>] [--no-publish] [--mail <mail-id>]
   claim --id <client-id32> --host <peer-id32> --issuer <id32> --offer <offer-id> [--op-id <id>]
   close --id <client-id32> --host <peer-id32> --offer <offer-id> [--op-id <id>]
   op-status --id <client-id32> --host <peer-id32> --from <id32> --op-id <id>";
@@ -1059,6 +1059,7 @@ async fn cmd_group(
             let mut group: Option<String> = None;
             let mut keep_last: Option<u64> = None;
             let mut ttl_ms: Option<i64> = None;
+            let mut max_bytes: Option<u64> = None;
             while let Some(arg) = it.next() {
                 match arg.as_str() {
                     "--group" => group = Some(take_val(&mut it, "--group")?),
@@ -1078,6 +1079,14 @@ async fn cmd_group(
                             Some(parse_i64(&raw, "--ttl-ms")?)
                         };
                     }
+                    "--max-bytes" => {
+                        let raw = take_val(&mut it, "--max-bytes")?;
+                        max_bytes = if raw == "none" {
+                            None
+                        } else {
+                            Some(parse_u64(&raw, "--max-bytes")?)
+                        };
+                    }
                     other => {
                         return Err(CliError::Usage(format!(
                             "unexpected group retain flag {other:?}"
@@ -1087,7 +1096,9 @@ async fn cmd_group(
             }
             let owner = OwnerAuthority::open(&g.data_dir, &g.socket).await?;
             let gr = req_opt(group, "--group")?;
-            let res = owner.retain_group(&gr, keep_last, ttl_ms).await?;
+            let res = owner
+                .retain_group(&gr, keep_last, ttl_ms, max_bytes)
+                .await?;
             emit(g, &res, || format!("retained group={gr}"))
         }
         "retire" => {
@@ -1132,20 +1143,78 @@ async fn cmd_offer(
     let mut host: Option<String> = None;
     let mut op_id: Option<String> = None;
     let mut ttl_ms: Option<i64> = None;
+    let mut body: Option<String> = None;
+    let mut file: Option<PathBuf> = None;
+    let mut blob: Option<String> = None;
+    let mut group: Option<String> = None;
+    let mut no_publish = false;
+    let mut mail: Option<String> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--id" => id = Some(take_val(&mut it, "--id")?),
             "--host" => host = Some(take_val(&mut it, "--host")?),
             "--op-id" => op_id = Some(take_val(&mut it, "--op-id")?),
             "--ttl-ms" => ttl_ms = Some(parse_i64(&take_val(&mut it, "--ttl-ms")?, "--ttl-ms")?),
+            "--body" => body = Some(take_val(&mut it, "--body")?),
+            "--file" => file = Some(PathBuf::from(take_val(&mut it, "--file")?)),
+            "--blob" => blob = Some(take_val(&mut it, "--blob")?),
+            "--group" => group = Some(take_val(&mut it, "--group")?),
+            "--no-publish" => no_publish = true,
+            "--mail" => mail = Some(take_val(&mut it, "--mail")?),
             other => return Err(CliError::Usage(format!("unexpected offer flag {other:?}"))),
         }
     }
+    let payload_count =
+        usize::from(body.is_some()) + usize::from(file.is_some()) + usize::from(blob.is_some());
+    if payload_count > 1 {
+        return Err(CliError::Usage(
+            "specify at most one of --body, --file, or --blob".into(),
+        ));
+    }
+    let payload = if let Some(b) = body.as_deref() {
+        Some(Payload::Body(b))
+    } else if let Some(p) = file.as_deref() {
+        Some(Payload::File(p))
+    } else {
+        blob.as_deref().map(Payload::Blob)
+    };
     let client = Client::open(&g.data_dir, &g.socket, &req_opt(id, "--id")?).await?;
-    let res = client
-        .offer(&req_opt(host, "--host")?, op_id.as_deref(), ttl_ms)
+    let outcome = client
+        .open_offer(
+            &req_opt(host, "--host")?,
+            OfferOptions {
+                id: op_id.as_deref(),
+                ttl_ms,
+                payload,
+                group: group.as_deref(),
+                publish: group.as_ref().map(|_| !no_publish),
+                publish_mail: mail.as_deref(),
+            },
+        )
         .await?;
-    emit_op_result(g, &res)
+    if group.is_none() {
+        return emit_op_result(g, &outcome.opening);
+    }
+    let val = outcome.to_value();
+    emit(g, &val, || {
+        let open_line = format_op_result_line(&outcome.opening);
+        match &outcome.publication {
+            None => open_line,
+            Some(pub_res) => match &pub_res.result {
+                Ok(proof) => {
+                    let st = proof.get("type").and_then(Value::as_str).unwrap_or("?");
+                    format!(
+                        "{open_line}\npublished group={} mail={} status={st}",
+                        pub_res.group, pub_res.mail
+                    )
+                }
+                Err((code, reason)) => format!(
+                    "{open_line}\npublication error group={} mail={}: {code}: {reason}",
+                    pub_res.group, pub_res.mail
+                ),
+            },
+        }
+    })
 }
 
 async fn cmd_claim(
@@ -1239,21 +1308,23 @@ async fn cmd_op_status(
     emit_op_result(g, &res)
 }
 
+fn format_op_result_line(res: &Value) -> String {
+    if res.get("type").and_then(Value::as_str) == Some("queued") {
+        let op_id = res.get("id").and_then(Value::as_str).unwrap_or("?");
+        return format!("queued id={op_id}");
+    }
+    let body = res.get("proof").and_then(|p| p.get("body"));
+    let status = body
+        .and_then(|b| b.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let op_id = body
+        .and_then(|b| b.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    format!("{status} id={op_id}")
+}
+
 fn emit_op_result(g: &Global, res: &Value) -> std::result::Result<(), CliError> {
-    emit(g, res, || {
-        if res.get("type").and_then(Value::as_str) == Some("queued") {
-            let op_id = res.get("id").and_then(Value::as_str).unwrap_or("?");
-            return format!("queued id={op_id}");
-        }
-        let body = res.get("proof").and_then(|p| p.get("body"));
-        let status = body
-            .and_then(|b| b.get("status"))
-            .and_then(Value::as_str)
-            .unwrap_or("?");
-        let op_id = body
-            .and_then(|b| b.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("?");
-        format!("{status} id={op_id}")
-    })
+    emit(g, res, || format_op_result_line(res))
 }

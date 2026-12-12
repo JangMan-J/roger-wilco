@@ -224,19 +224,58 @@ impl Node {
         }
     }
 
-    /// Forward an inbound `op`/`op_status` whose host is remote and relay the reply.
+    /// Forward an inbound `op`/`op_status` whose host is remote and relay the reply
+    /// (piping any `blob_need` bulk transfer on `op`, such as a blob-bearing offer).
     pub(crate) async fn relay_op(
         self: &Arc<Self>,
         upstream: &Link,
         frame: &Value,
         req_up: i64,
     ) -> Result<Option<Value>, Reject> {
-        let host = if frame_type(frame) == "op" {
-            req_str(req_field(frame, "body")?, "host")?
-        } else {
-            req_str(frame, "host")?
-        };
-        self.relay_query(upstream, frame, req_up, host).await
+        if frame_type(frame) != "op" {
+            let host = req_str(frame, "host")?;
+            return self.relay_query(upstream, frame, req_up, host).await;
+        }
+        let host = req_str(req_field(frame, "body")?, "host")?;
+        let next = self
+            .route_next_hop(host)?
+            .ok_or_else(|| unavailable("no route to the decision host"))?;
+        let downstream = self
+            .link_to(&next)
+            .ok_or_else(|| unavailable("no live link to the next hop"))?;
+        let forwarded = append_via(self, frame)?;
+        let mut rx = downstream.open_request(&forwarded).await?;
+        let mut pipe_id: Option<Digest> = None;
+        loop {
+            let reply = downstream.reply(&mut rx).await?;
+            let ty = frame_type(&reply);
+            let mut out = reply.without_keys(&["req", "via"])?;
+            if let Value::Obj(ref mut pairs) = out {
+                pairs.push(("req".into(), Value::Int(req_up)));
+            }
+            match ty {
+                "blob_need" => {
+                    let id =
+                        digest(&reply, "transfer_id").map_err(|e| invalid_frame(e.to_string()))?;
+                    self.relay_register(id, downstream.clone())?;
+                    pipe_id = Some(id);
+                    upstream.write(&out).await?;
+                }
+                "op_result" | "queued" | "error" => {
+                    if let Some(id) = pipe_id {
+                        self.relay_remove(&id);
+                    }
+                    upstream.write(&out).await?;
+                    return Ok(None);
+                }
+                _ => {
+                    if let Some(id) = pipe_id {
+                        self.relay_remove(&id);
+                    }
+                    return Err(invalid_frame(format!("unexpected relay op reply {ty:?}")));
+                }
+            }
+        }
     }
 
     /// Forward an inbound `receipt` whose authority is remote and relay the reply.

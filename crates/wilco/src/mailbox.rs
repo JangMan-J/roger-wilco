@@ -115,11 +115,22 @@ pub(crate) async fn send(
             }
         }
         Some(group) => {
-            if node.db().group(group)?.is_none() {
+            let Some(rec) = node.db().group(group)? else {
                 return Err(Reject::new(
                     crate::link::Code::NotFound,
                     "group is not reserved",
                 ));
+            };
+            if rec.get("retired").and_then(Value::as_bool) == Some(true) {
+                return Err(unauthorized("group is retired"));
+            }
+            if let Some(max_bytes) = rec.get("max_bytes").and_then(Value::as_u64) {
+                let charged = crate::peer_db::article_charged_bytes(&record)?;
+                if charged > max_bytes {
+                    return Err(invalid_frame(format!(
+                        "article size {charged} exceeds group max_bytes {max_bytes}"
+                    )));
+                }
             }
         }
     }
@@ -138,7 +149,7 @@ pub(crate) async fn send(
         None
     };
     if group.is_some() {
-        let accepted = node
+        let res = node
             .accept_group_post(
                 &record,
                 &envelope_sha256,
@@ -147,8 +158,12 @@ pub(crate) async fn send(
                 lease.as_ref(),
                 link.is_some(),
             )
-            .await?;
-        return Ok(with_req(&accepted, req));
+            .await;
+        drop(lease);
+        if res.is_err() && record.get("claim").is_some() {
+            let _ = crate::offers::reap_expired(node);
+        }
+        return Ok(with_req(&res?, req));
     }
     let outcome =
         node.db()
@@ -166,7 +181,17 @@ pub(crate) async fn send(
                     hlc,
                     attach_authority_sig(&ident, &accepted, link.is_some())?,
                 ))
-            })?;
+            });
+    drop(lease);
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            if record.get("claim").is_some() {
+                let _ = crate::offers::reap_expired(node);
+            }
+            return Err(e.into());
+        }
+    };
     match outcome {
         Committed::Same(accepted) => {
             node.commit_notify.notify_waiters();

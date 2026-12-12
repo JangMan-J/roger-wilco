@@ -16,9 +16,7 @@ use roger_crypto::sig::{
 };
 use roger_wire::blob::Descriptor;
 use roger_wire::canon::Value;
-use roger_wire::wire::{
-    is_peer_board_group, now_unix_ms, validate_group_name, validate_group_pattern,
-};
+use roger_wire::wire::{is_peer_board_group, validate_group_name, validate_group_pattern};
 use std::sync::Arc;
 
 const ARTICLES_MAX_LIMIT: u64 = 500;
@@ -69,8 +67,10 @@ fn verify_placement(
 }
 
 impl Node {
-    /// Owner-side custody of a verified group post: assign and sign the next
-    /// article with the accepted reply, then replicate to downstream interest.
+    /// Owner-side custody of a verified group post: check `max_bytes`, assign and
+    /// sign the next article with the accepted reply, atomically prune any
+    /// over-budget prefix (recording an owner-signed `rpp-gap/1` and releasing
+    /// pruned history references), then replicate and push any gap downstream.
     pub(crate) async fn accept_group_post(
         self: &Arc<Self>,
         record: &Value,
@@ -83,35 +83,56 @@ impl Node {
         let group = req_str(record, "group")?.to_string();
         let from = req_str(record, "from")?;
         let mail = req_str(record, "mail")?;
-        let (outcome, article) =
-            self.db()
-                .accept_group(record, envelope_sha256, author, lease, |article| {
-                    let ident = self.identity();
-                    let hlc = self.tick_hlc_with(Some(remote_hlc))?;
-                    let art = article_signing_input(&group, article, envelope_sha256)?;
-                    let owner_sig = b64_encode(&ident.sign(&art));
-                    let key_seq = ident.active_key_seq();
-                    let accepted = obj(vec![
-                        ("article", Value::Int(article as i64)),
-                        ("envelope_sha256", Value::str(envelope_sha256)),
-                        ("from", Value::str(from)),
-                        ("group", Value::str(group.clone())),
-                        ("hlc", Value::Int(hlc)),
-                        ("mail", Value::str(mail)),
-                        ("type", Value::str("accepted")),
-                    ]);
-                    let accepted = attach_authority_sig(&ident, &accepted, include_chain)?;
-                    Ok((hlc, accepted, owner_sig, key_seq))
-                })?;
+        let (outcome, article, gap) = self.db().accept_group(
+            record,
+            envelope_sha256,
+            author,
+            lease,
+            |article| {
+                let ident = self.identity();
+                let hlc = self.tick_hlc_with(Some(remote_hlc))?;
+                let art = article_signing_input(&group, article, envelope_sha256)?;
+                let owner_sig = b64_encode(&ident.sign(&art));
+                let key_seq = ident.active_key_seq();
+                let accepted = obj(vec![
+                    ("article", Value::Int(article as i64)),
+                    ("envelope_sha256", Value::str(envelope_sha256)),
+                    ("from", Value::str(from)),
+                    ("group", Value::str(group.clone())),
+                    ("hlc", Value::Int(hlc)),
+                    ("mail", Value::str(mail)),
+                    ("type", Value::str("accepted")),
+                ]);
+                let accepted = attach_authority_sig(&ident, &accepted, include_chain)?;
+                Ok((hlc, accepted, owner_sig, key_seq))
+            },
+            |from_article, through, hlc| {
+                let ident = self.identity();
+                let input = gap_signing_input(&group, from_article, through, hlc)?;
+                Ok(obj(vec![
+                    ("from_article", Value::Int(from_article as i64)),
+                    ("hlc", Value::Int(hlc)),
+                    ("owner_sig", Value::str(b64_encode(&ident.sign(&input)))),
+                    (
+                        "owner_signer_key_seq",
+                        Value::Int(ident.active_key_seq() as i64),
+                    ),
+                ]))
+            },
+        )?;
         match outcome {
             Committed::Same(accepted) => {
                 if let Some(article) = article {
+                    let notice = gap.map(|g| self.gap_push_frame(g));
+                    if notice.is_some() {
+                        self.blobs.collect(self.db())?;
+                    }
                     self.commit_notify.notify_waiters();
                     let node = self.clone();
                     tokio::spawn(async move {
                         node.replicate(&group, article, None).await;
-                        if let Err(e) = node.apply_retention(&group).await {
-                            eprintln!("wilco: retention for {group}: {e:?}");
+                        if let Some(notice) = notice {
+                            node.push_gap(&group, &notice, None).await;
                         }
                     });
                 }
@@ -122,6 +143,17 @@ impl Node {
             )),
             Committed::Unseen => Err(unavailable("custody was not committed")),
         }
+    }
+
+    fn gap_push_frame(&self, full_gap: Value) -> Value {
+        let mut pairs = match full_gap {
+            Value::Obj(p) => p,
+            _ => Vec::new(),
+        };
+        pairs.retain(|(k, _)| k != "type" && k != "group_owner_chain");
+        pairs.push(("group_owner_chain".into(), self.chain().to_value()));
+        pairs.push(("type".into(), Value::str("gap")));
+        Value::Obj(pairs)
     }
 
     /// The `replicate` frame for a retained placement.
@@ -773,48 +805,9 @@ impl Node {
         }
     }
 
-    /// Owner retention: prune past `keep_last` / `ttl_ms`, sign the pruned range
-    /// as `rpp-gap/1`, and push the notice to downstream interest.
-    pub(crate) async fn apply_retention(self: &Arc<Self>, group: &str) -> Result<(), Reject> {
-        if group_owner(group)? != self.id32() || is_peer_board_group(group) {
-            return Ok(());
-        }
-        let Some(through) = self.db().prune_target(group, now_unix_ms()?)? else {
-            return Ok(());
-        };
-        let pruned = self
-            .db()
-            .group(group)?
-            .and_then(|r| r.get("pruned_through").and_then(Value::as_u64))
-            .unwrap_or(0);
-        let hlc = self.tick_hlc()?;
-        let input = gap_signing_input(group, pruned + 1, through, hlc)?;
-        let owner_sig = b64_encode(&self.identity().sign(&input));
-        let key_seq = self.identity().active_key_seq() as i64;
-        let gap = obj(vec![
-            ("from_article", Value::Int((pruned + 1) as i64)),
-            ("hlc", Value::Int(hlc)),
-            ("owner_sig", Value::str(owner_sig.clone())),
-            ("owner_signer_key_seq", Value::Int(key_seq)),
-        ]);
-        self.db().prune(group, through, &gap, hlc)?;
-        self.commit_notify.notify_waiters();
-        self.blobs.collect(self.db())?;
-        let notice = obj(vec![
-            ("from_article", Value::Int((pruned + 1) as i64)),
-            ("group", Value::str(group)),
-            ("group_owner_chain", self.chain().to_value()),
-            ("hlc", Value::Int(hlc)),
-            ("owner_sig", Value::str(owner_sig)),
-            ("owner_signer_key_seq", Value::Int(key_seq)),
-            ("through_article", Value::Int(through as i64)),
-            ("type", Value::str("gap")),
-        ]);
-        self.push_gap(group, &notice, None).await;
-        Ok(())
-    }
-
-    /// Owner session `retain(group, keep_last, ttl_ms)` or `retire(group)`.
+    /// Owner session `retain(group, keep_last, ttl_ms, max_bytes)` or `retire(group)`.
+    /// Updates retention settings and atomically prunes any over-budget prefix in
+    /// one transaction, releasing pruned history references and pushing the signed gap.
     pub(crate) async fn owner_retention(
         self: &Arc<Self>,
         frame: &Value,
@@ -835,14 +828,18 @@ impl Node {
             }
         };
         let board = is_peer_board_group(group);
-        let (keep_last, ttl_ms) = if retire {
-            (None, None)
+        let (keep_last, ttl_ms, max_bytes) = if retire {
+            (None, None, None)
         } else {
             let keep = positive("keep_last")?;
+            let max_b = positive("max_bytes")?;
             if board && keep.is_null() {
                 return Err(invalid_frame(
                     "the .peer board keeps at least its latest snapshot",
                 ));
+            }
+            if board && !max_b.is_null() {
+                return Err(invalid_frame("the .peer board does not support max_bytes"));
             }
             (
                 Some(keep),
@@ -851,41 +848,71 @@ impl Node {
                 } else {
                     positive("ttl_ms")?
                 }),
+                Some(max_b),
             )
         };
         if retire && board {
             return Err(unauthorized("the .peer board cannot be retired"));
         }
+        let put_field = |pairs: &mut Vec<(String, Value)>, key: &str, val: Value| match pairs
+            .iter_mut()
+            .find(|(k, _)| k == key)
+        {
+            Some((_, slot)) => *slot = val,
+            None => pairs.push((key.to_string(), val)),
+        };
         let hlc = self.tick_hlc()?;
-        let record = self.db().update_group(group, hlc, |current| {
-            let Value::Obj(mut pairs) = current.clone() else {
-                return Err(std::io::Error::other("group record is not an object"));
-            };
-            for (k, v) in &mut pairs {
-                match k.as_str() {
-                    "retired" if retire => *v = Value::Bool(true),
-                    "keep_last" => {
-                        if let Some(keep) = &keep_last {
-                            *v = keep.clone();
-                        }
-                    }
-                    "ttl_ms" => {
-                        if let Some(ttl) = &ttl_ms {
-                            *v = ttl.clone();
-                        }
-                    }
-                    _ => {}
+        let (record, gap) = self.db().update_retention(
+            group,
+            hlc,
+            !retire && !board,
+            |current| {
+                let Value::Obj(mut pairs) = current.clone() else {
+                    return Err(std::io::Error::other("group record is not an object"));
+                };
+                if retire {
+                    put_field(&mut pairs, "retired", Value::Bool(true));
                 }
-            }
-            Ok(Value::Obj(pairs))
-        })?;
-        self.apply_retention(group).await?;
-        let record = self.db().group(group)?.unwrap_or(record);
+                if let Some(keep) = &keep_last {
+                    put_field(&mut pairs, "keep_last", keep.clone());
+                }
+                if let Some(ttl) = &ttl_ms {
+                    put_field(&mut pairs, "ttl_ms", ttl.clone());
+                }
+                if let Some(max_b) = &max_bytes {
+                    put_field(&mut pairs, "max_bytes", max_b.clone());
+                }
+                Ok(Value::Obj(pairs))
+            },
+            |from_article, through| {
+                let ident = self.identity();
+                let input = gap_signing_input(group, from_article, through, hlc)?;
+                Ok(obj(vec![
+                    ("from_article", Value::Int(from_article as i64)),
+                    ("hlc", Value::Int(hlc)),
+                    ("owner_sig", Value::str(b64_encode(&ident.sign(&input)))),
+                    (
+                        "owner_signer_key_seq",
+                        Value::Int(ident.active_key_seq() as i64),
+                    ),
+                ]))
+            },
+        )?;
+        if let Some(full_gap) = gap {
+            self.blobs.collect(self.db())?;
+            self.commit_notify.notify_waiters();
+            let notice = self.gap_push_frame(full_gap);
+            self.push_gap(group, &notice, None).await;
+        }
         Ok(obj(vec![
             ("group", Value::str(group)),
             (
                 "keep_last",
                 record.get("keep_last").cloned().unwrap_or(Value::Null),
+            ),
+            (
+                "max_bytes",
+                record.get("max_bytes").cloned().unwrap_or(Value::Null),
             ),
             (
                 "pruned_through",

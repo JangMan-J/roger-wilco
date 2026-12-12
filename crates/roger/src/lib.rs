@@ -9,7 +9,7 @@
 mod client_db;
 mod ipc_client;
 
-use client_db::{ClientDb, PendingOp, PendingSend};
+use client_db::{ClientDb, CommitSend, PendingOp, PendingSend};
 use ipc_client::{Greeted, Ipc, RawStream, frame_to_result, obj};
 pub use roger_crypto::ed25519_strict::{b64_decode, b64_encode, fill_os_random};
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
@@ -29,8 +29,8 @@ use roger_wire::hlc::next_hlc;
 pub use roger_wire::sha256::{hex_decode_fixed, hex_encode, sha256, sha256_hex};
 pub use roger_wire::wire::{
     MAX_INLINE_BODY_BYTES, check_id32, check_token_id, group_matches_pattern, is_id32,
-    is_valid_local_group_name, is_valid_token_id, now_unix_ms, peer_board_group,
-    validate_group_name, validate_group_pattern,
+    is_peer_board_group, is_valid_local_group_name, is_valid_token_id, now_unix_ms,
+    peer_board_group, validate_group_name, validate_group_pattern,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -426,6 +426,7 @@ impl OwnerAuthority {
         group: &str,
         keep_last: Option<u64>,
         ttl_ms: Option<i64>,
+        max_bytes: Option<u64>,
     ) -> Result<Value> {
         let reply = self
             .ipc
@@ -434,6 +435,10 @@ impl OwnerAuthority {
                 (
                     "keep_last",
                     keep_last.map_or(Value::Null, |n| Value::Int(n as i64)),
+                ),
+                (
+                    "max_bytes",
+                    max_bytes.map_or(Value::Null, |n| Value::Int(n as i64)),
                 ),
                 ("ttl_ms", ttl_ms.map_or(Value::Null, Value::Int)),
                 ("type", Value::str("retain")),
@@ -477,6 +482,179 @@ impl OwnerAuthority {
             .await?;
         Ok(reply.without_keys(&["req"])?)
     }
+}
+
+/// Options for opening an offer (`offers-and-retention.md` §§1–2).
+#[derive(Default)]
+pub struct OfferOptions<'a> {
+    pub id: Option<&'a str>,
+    pub ttl_ms: Option<i64>,
+    pub payload: Option<Payload<'a>>,
+    pub group: Option<&'a str>,
+    /// Whether to post an ordinary signed listing article to `group` after opening.
+    /// Defaults to `true` when `group` is `Some`; ignored when `None`.
+    pub publish: Option<bool>,
+    /// Optional explicit Mail ID for the listing article (reused on retry without
+    /// issuing another grant). Defaults to `"offer-<opening_sha256[..24]>"`.
+    pub publish_mail: Option<&'a str>,
+}
+
+/// Result of publishing an offer listing article to its destination group.
+#[derive(Debug, Clone)]
+pub struct OfferPublication {
+    pub group: String,
+    pub mail: String,
+    /// `Ok(accepted_or_queued_proof)` when posting succeeded or queued, or
+    /// `Err((code, reason))` if posting failed after opening.
+    pub result: std::result::Result<Value, (String, String)>,
+}
+
+impl OfferPublication {
+    pub fn to_value(&self) -> Value {
+        match &self.result {
+            Ok(proof) => obj(vec![
+                ("group", Value::str(&self.group)),
+                ("mail", Value::str(&self.mail)),
+                ("proof", proof.clone()),
+                (
+                    "status",
+                    Value::str(
+                        proof
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("accepted"),
+                    ),
+                ),
+            ]),
+            Err((code, reason)) => obj(vec![
+                (
+                    "error",
+                    obj(vec![
+                        ("code", Value::str(code)),
+                        ("reason", Value::str(reason)),
+                    ]),
+                ),
+                ("group", Value::str(&self.group)),
+                ("mail", Value::str(&self.mail)),
+                ("status", Value::str("error")),
+            ]),
+        }
+    }
+}
+
+/// Separate report of offer opening and optional group publication.
+#[derive(Debug, Clone)]
+pub struct OfferOutcome {
+    pub opening: Value,
+    pub publication: Option<OfferPublication>,
+}
+
+impl OfferOutcome {
+    pub fn to_value(&self) -> Value {
+        obj(vec![
+            ("opening", self.opening.clone()),
+            (
+                "publication",
+                self.publication
+                    .as_ref()
+                    .map_or(Value::Null, OfferPublication::to_value),
+            ),
+        ])
+    }
+}
+
+/// Offer listing advertised in an ordinary signed group article (`offers-and-retention.md` §2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferListing {
+    pub host: String,
+    pub issuer: String,
+    pub offer: String,
+    pub opening_sha256: String,
+}
+
+impl OfferListing {
+    pub fn to_canonical_body(&self) -> io::Result<String> {
+        canon_string(&obj(vec![
+            ("host", Value::str(&self.host)),
+            ("issuer", Value::str(&self.issuer)),
+            ("offer", Value::str(&self.offer)),
+            ("opening_sha256", Value::str(&self.opening_sha256)),
+        ]))
+    }
+
+    pub fn default_mail_id(&self) -> String {
+        format!("offer-{}", &self.opening_sha256[..24])
+    }
+}
+
+/// Parse an offer listing from an ordinary group article's inline JSON body.
+pub fn parse_offer_listing(body: &str) -> Result<OfferListing> {
+    let v = parse_json_value(body).map_err(|e| Error::local("invalid_frame", e.to_string()))?;
+    let host = reply_str(&v, "host")?.to_string();
+    let issuer = reply_str(&v, "issuer")?.to_string();
+    let offer = reply_str(&v, "offer")?.to_string();
+    let opening_sha256 = reply_str(&v, "opening_sha256")?.to_string();
+    check_id32(&host, "listing.host")?;
+    check_id32(&issuer, "listing.issuer")?;
+    check_token_id(&offer, "listing.offer")?;
+    let _ = hex_decode_fixed::<32>(&opening_sha256)?;
+    Ok(OfferListing {
+        host,
+        issuer,
+        offer,
+        opening_sha256,
+    })
+}
+
+/// Verify that a listing article's author, destination group and opening digest
+/// match the signed opening proof inside a verified `op_status` result
+/// (`offers-and-retention.md` §2). Returns the verified opening proof.
+pub fn verify_offer_listing(
+    article_from: &str,
+    article_group: &str,
+    listing: &OfferListing,
+    op_result: &Value,
+) -> Result<Value> {
+    if article_from != listing.issuer {
+        return Err(Error::local(
+            "unauthorized",
+            "listing author does not match offer issuer",
+        ));
+    }
+    let open_proof = op_result
+        .get("opening")
+        .or_else(|| op_result.get("proof"))
+        .ok_or_else(|| Error::local("invalid_frame", "op_result lacks opening proof"))?;
+    let decision = open_proof
+        .get("body")
+        .ok_or_else(|| Error::local("invalid_frame", "opening lacks body"))?;
+    let req_body = open_proof
+        .get("request")
+        .and_then(|r| r.get("body"))
+        .ok_or_else(|| Error::local("invalid_frame", "opening lacks request.body"))?;
+    if reply_str(decision, "status")? != "opened"
+        || reply_str(decision, "host")? != listing.host
+        || reply_str(decision, "actor")? != listing.issuer
+        || reply_str(decision, "id")? != listing.offer
+    {
+        return Err(Error::local(
+            "unauthorized",
+            "signed opening identity does not match listing",
+        ));
+    }
+    if reply_str(decision, "request_sha256")? != listing.opening_sha256 {
+        return Err(Error::local(
+            "unauthorized",
+            "signed opening digest does not match listing",
+        ));
+    }
+    if req_body.get("group").and_then(Value::as_str) != Some(article_group) {
+        return Err(Error::local(
+            "unauthorized",
+            "signed opening destination group does not match article group",
+        ));
+    }
+    Ok(open_proof.clone())
 }
 
 /// A verified mailbox delivery.
@@ -1200,7 +1378,7 @@ impl Client {
         headers: &[(String, String)],
         body: &str,
     ) -> Result<String> {
-        Ok(self
+        match self
             .prepare_signed(
                 Destination::Direct(to),
                 Payload::Body(body),
@@ -1209,7 +1387,10 @@ impl Client {
                 None,
             )
             .await?
-            .mail)
+        {
+            CommitSend::Pending(p) => Ok(p.mail),
+            CommitSend::Proven(p) => Ok(reply_str(&p, "mail")?.to_string()),
+        }
     }
 
     pub async fn send(
@@ -1220,10 +1401,33 @@ impl Client {
         headers: &[(String, String)],
         claim: Option<&MailClaimRef>,
     ) -> Result<Value> {
-        let pending = self
+        match self
             .prepare_signed(dest, payload, mail, headers, claim)
-            .await?;
-        self.submit(&pending).await
+            .await?
+        {
+            CommitSend::Pending(pending) => self.submit(&pending).await,
+            CommitSend::Proven(proof) => Ok(proof),
+        }
+    }
+
+    async fn prepare_payload(&self, payload: Payload<'_>) -> Result<(&'static str, Value)> {
+        Ok(match payload {
+            Payload::Body(body) if body.len() <= MAX_INLINE_BODY_BYTES => {
+                ("body", Value::str(body))
+            }
+            Payload::Body(body) => {
+                let bytes = body.as_bytes().to_vec();
+                let files = self.local_files.clone();
+                (
+                    "blob",
+                    tokio::task::spawn_blocking(move || files.ingest(&bytes[..]))
+                        .await
+                        .map_err(io::Error::other)??,
+                )
+            }
+            Payload::File(path) => self.file_payload(path).await?,
+            Payload::Blob(root) => ("blob", self.blob(root).await?.value),
+        })
     }
 
     async fn prepare_signed(
@@ -1233,7 +1437,7 @@ impl Client {
         mail: Option<&str>,
         headers: &[(String, String)],
         claim: Option<&MailClaimRef>,
-    ) -> Result<PendingSend> {
+    ) -> Result<CommitSend> {
         let (kind, field, to, authority) = match dest {
             Destination::Direct(to) => ("direct", "to", to, self.resolve(to).await?),
             Destination::Group(group) => (
@@ -1251,28 +1455,12 @@ impl Client {
                 "claim and destination have different authorities",
             ));
         }
-        let payload = match payload {
-            Payload::Body(body) if body.len() <= MAX_INLINE_BODY_BYTES => {
-                ("body", Value::str(body))
-            }
-            Payload::Body(body) => {
-                let bytes = body.as_bytes().to_vec();
-                let files = self.local_files.clone();
-                (
-                    "blob",
-                    tokio::task::spawn_blocking(move || files.ingest(&bytes[..]))
-                        .await
-                        .map_err(io::Error::other)??,
-                )
-            }
-            Payload::File(path) => self.file_payload(path).await?,
-            Payload::Blob(root) => ("blob", self.blob(root).await?.value),
-        };
+        let payload = self.prepare_payload(payload).await?;
         let mail = match mail {
             Some(m) => m.to_string(),
             None => random_mail_id()?,
         };
-        let pending = self.db.commit_pending(&authority, |hlc| {
+        let committed = self.db.commit_pending(&authority, |hlc| {
             let mut fields = vec![
                 payload,
                 ("from", Value::str(self.id())),
@@ -1299,7 +1487,7 @@ impl Client {
                 Value::Obj(frame),
             ))
         })?;
-        Ok(pending)
+        Ok(committed)
     }
 
     /// Snapshot a file before committing a Mail intent. Short UTF-8 files use inline bodies.
@@ -1501,10 +1689,207 @@ impl Client {
     }
 
     pub async fn offer(&self, host: &str, id: Option<&str>, ttl_ms: Option<i64>) -> Result<Value> {
-        let fields = ttl_ms
-            .map(|n| vec![("ttl_ms".into(), Value::Int(n))])
-            .unwrap_or_default();
-        self.submit_op(host, "offer", id, fields).await
+        Ok(self
+            .open_offer(
+                host,
+                OfferOptions {
+                    id,
+                    ttl_ms,
+                    ..OfferOptions::default()
+                },
+            )
+            .await?
+            .opening)
+    }
+
+    /// Open an offer with optional payload (`body`, `file` or `blob`) and
+    /// optional destination `group` (`offers-and-retention.md` §§1–2).
+    /// Naming a `group` publishes an ordinary signed listing article there by
+    /// default; opening and publication are reported separately.
+    pub async fn open_offer(&self, host: &str, opts: OfferOptions<'_>) -> Result<OfferOutcome> {
+        check_id32(host, "offer host")?;
+        if let Some(group) = opts.group {
+            validate_group_name(group)?;
+            if is_peer_board_group(group) {
+                return Err(Error::local(
+                    "invalid_frame",
+                    "offer destination group cannot be a .peer board",
+                ));
+            }
+        } else {
+            if opts.publish == Some(true) {
+                return Err(Error::local(
+                    "invalid_frame",
+                    "publish requires a destination group",
+                ));
+            }
+            if opts.publish_mail.is_some() {
+                return Err(Error::local(
+                    "invalid_frame",
+                    "publish_mail requires a destination group",
+                ));
+            }
+        }
+        if let Some(m) = opts.publish_mail {
+            check_token_id(m, "mail")?;
+        }
+        let mut fields = Vec::new();
+        if let Some(n) = opts.ttl_ms {
+            fields.push(("ttl_ms".to_string(), Value::Int(n)));
+        }
+        if let Some(group) = opts.group {
+            fields.push(("group".to_string(), Value::str(group)));
+        }
+        if let Some(payload) = opts.payload {
+            let (k, v) = self.prepare_payload(payload).await?;
+            fields.push((k.to_string(), v));
+        }
+        let opening = self.submit_op(host, "offer", opts.id, fields).await?;
+        let should_publish = opts.group.is_some() && opts.publish.unwrap_or(true);
+        let publication = if let (true, Some(group)) = (should_publish, opts.group) {
+            Some(
+                self.publish_offer_internal(&opening, group, opts.publish_mail)
+                    .await,
+            )
+        } else {
+            None
+        };
+        Ok(OfferOutcome {
+            opening,
+            publication,
+        })
+    }
+
+    /// Post (or retry posting) an offer's listing article to its destination
+    /// group using the same Mail ID without issuing another grant.
+    pub async fn publish_offer(
+        &self,
+        opening: &Value,
+        group: Option<&str>,
+        mail: Option<&str>,
+    ) -> Result<OfferPublication> {
+        if let Some(m) = mail {
+            check_token_id(m, "mail")?;
+        }
+        let signed_group = opening
+            .get("opening")
+            .or_else(|| opening.get("proof"))
+            .and_then(|p| p.get("request"))
+            .and_then(|r| r.get("body"))
+            .and_then(|b| b.get("group"))
+            .and_then(Value::as_str);
+        let dest = match (group, signed_group) {
+            (Some(g), Some(sg)) if g != sg => {
+                return Err(Error::local(
+                    "invalid_frame",
+                    "group differs from signed opening destination group",
+                ));
+            }
+            (Some(g), _) | (None, Some(g)) => g,
+            (None, None) => {
+                return Err(Error::local(
+                    "invalid_frame",
+                    "no destination group on offer opening",
+                ));
+            }
+        };
+        validate_group_name(dest)?;
+        if is_peer_board_group(dest) {
+            return Err(Error::local(
+                "invalid_frame",
+                "offer destination group cannot be a .peer board",
+            ));
+        }
+        Ok(self.publish_offer_internal(opening, dest, mail).await)
+    }
+
+    async fn publish_offer_internal(
+        &self,
+        opening: &Value,
+        group: &str,
+        explicit_mail: Option<&str>,
+    ) -> OfferPublication {
+        if opening.get("type").and_then(Value::as_str) == Some("queued") {
+            let req_sha = opening
+                .get("request_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mail = explicit_mail.map(str::to_string).unwrap_or_else(|| {
+                if req_sha.len() >= 24 {
+                    format!("offer-{}", &req_sha[..24])
+                } else {
+                    format!(
+                        "offer-{}",
+                        opening.get("id").and_then(Value::as_str).unwrap_or("0")
+                    )
+                }
+            });
+            return OfferPublication {
+                group: group.to_string(),
+                mail,
+                result: Err((
+                    "unavailable".to_string(),
+                    "opening is queued at home peer; publish once opened".to_string(),
+                )),
+            };
+        }
+        let extract = || -> Result<(OfferListing, String)> {
+            let open_proof = opening
+                .get("opening")
+                .or_else(|| opening.get("proof"))
+                .ok_or_else(|| Error::local("invalid_frame", "opening lacks proof"))?;
+            let decision = open_proof
+                .get("body")
+                .ok_or_else(|| Error::local("invalid_frame", "opening lacks decision body"))?;
+            let listing = OfferListing {
+                host: reply_str(decision, "host")?.to_string(),
+                issuer: reply_str(decision, "actor")?.to_string(),
+                offer: reply_str(decision, "id")?.to_string(),
+                opening_sha256: reply_str(decision, "request_sha256")?.to_string(),
+            };
+            let mail = explicit_mail
+                .map(str::to_string)
+                .unwrap_or_else(|| listing.default_mail_id());
+            Ok((listing, mail))
+        };
+        let (listing, mail) = match extract() {
+            Ok(v) => v,
+            Err(e) => {
+                return OfferPublication {
+                    group: group.to_string(),
+                    mail: explicit_mail.unwrap_or("").to_string(),
+                    result: Err((
+                        e.code().unwrap_or("invalid_frame").to_string(),
+                        e.to_string(),
+                    )),
+                };
+            }
+        };
+        let body = match listing.to_canonical_body() {
+            Ok(b) => b,
+            Err(e) => {
+                return OfferPublication {
+                    group: group.to_string(),
+                    mail,
+                    result: Err(("invalid_frame".to_string(), e.to_string())),
+                };
+            }
+        };
+        let result = self
+            .send(
+                Destination::Group(group),
+                Payload::Body(&body),
+                Some(&mail),
+                &[],
+                None,
+            )
+            .await
+            .map_err(|e| (e.code().unwrap_or("unavailable").to_string(), e.to_string()));
+        OfferPublication {
+            group: group.to_string(),
+            mail,
+            result,
+        }
     }
 
     pub async fn claim(
@@ -1758,7 +2143,14 @@ impl Client {
             check_id32(p, "peer")?;
         }
         let combined = match (peer, seg_prefix) {
-            (Some(p), Some(s)) => Some(format!("{p}.{}", s.trim_start_matches('.'))),
+            (Some(p), Some(s)) => {
+                let prefix_dot = format!("{p}.");
+                let rest = s
+                    .strip_prefix(&prefix_dot)
+                    .unwrap_or(s)
+                    .trim_start_matches('.');
+                Some(format!("{p}.{rest}"))
+            }
             (Some(p), None) => Some(format!("{p}.")),
             (None, Some(s)) => {
                 if s.split_once('.').is_some_and(|(h, _)| is_id32(h)) {

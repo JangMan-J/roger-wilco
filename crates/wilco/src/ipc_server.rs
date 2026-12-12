@@ -426,7 +426,7 @@ async fn dispatch(
                 if host != node.id32() {
                     crate::spool::queue_op(node, chain, frame, req).await
                 } else {
-                    crate::offers::handle(node, frame, req).await
+                    crate::offers::handle(node, frame, req, None).await
                 }
             }
             Session::Owner(_) => Err(unauthorized("the owner session holds no mailbox")),
@@ -441,6 +441,7 @@ async fn dispatch(
         }
         "blob_fetch" => {
             let root = roger_wire::blob::digest(frame, "root_sha256")?;
+            let _ = crate::offers::reap_expired(node);
             let remote_authority = match frame.get("authority") {
                 None | Some(Value::Null) => None,
                 Some(v) => {

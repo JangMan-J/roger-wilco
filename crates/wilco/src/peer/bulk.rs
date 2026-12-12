@@ -328,7 +328,7 @@ impl Link {
                 {
                     return node.relay_op(self, frame, req).await;
                 }
-                crate::offers::handle(node, frame, req).await?
+                crate::offers::handle(node, frame, req, Some(self)).await?
             }
             "op_status" => {
                 if req_str(frame, "host")? != node.id32() {
@@ -558,6 +558,7 @@ impl Link {
             return node.relay_blob_fetch(self, frame, req).await;
         }
         let root = digest(frame, "root_sha256")?;
+        let _ = crate::offers::reap_expired(node);
         let holder = node.clone();
         let lease = disk(move || holder.blobs.open(holder.db(), root)).await?;
         let d = &lease.descriptor;

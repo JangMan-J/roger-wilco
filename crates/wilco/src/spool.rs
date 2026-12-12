@@ -14,8 +14,8 @@ use crate::peer_db::{OutboxOp, OutboxSend};
 use roger_crypto::ed25519_strict::b64_decode_fixed;
 use roger_crypto::keychain::KeyChain;
 use roger_crypto::sig::{
-    attach_authority_sig, mail_signing_input, op_signing_input, verify_authority_sig, verify_mail,
-    verify_op_result,
+    attach_authority_sig, mail_signing_input, op_signing_input, validate_offer_body,
+    verify_authority_sig, verify_mail, verify_op_result,
 };
 use roger_wire::blob::{Descriptor, digest};
 use roger_wire::canon::Value;
@@ -212,10 +212,38 @@ pub(crate) async fn queue_op(
     caller
         .verify_sig_at(key_seq, &preimage, &sig)
         .map_err(|e| unauthorized(format!("op signature: {e}")))?;
+    let lease = if body.get("op").and_then(Value::as_str) == Some("offer") {
+        validate_offer_body(body).map_err(|e| invalid_frame(e.to_string()))?;
+        if let Some(ttl_val) = body.get("ttl_ms")
+            && ttl_val.as_i64().is_none_or(|n| n <= 0)
+        {
+            return Err(invalid_frame("ttl_ms must be positive"));
+        }
+        if let Some(blob) = body.get("blob") {
+            let d = Descriptor::parse(blob).map_err(|e| invalid_frame(e.to_string()))?;
+            let node2 = node.clone();
+            let client_id = from.clone();
+            Some(
+                tokio::task::spawn_blocking(move || node2.blobs.import(&client_id, d))
+                    .await
+                    .map_err(|e| unavailable(e.to_string()))??,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let op_frame = frame.without_keys(&["req"])?;
-    let order = node
-        .db()
-        .spool_op(&host, &from, &id, &request_sha256, &op_frame)?;
+    let order = node.db().spool_op(
+        &host,
+        &from,
+        &id,
+        &request_sha256,
+        &op_frame,
+        lease.as_ref(),
+    )?;
+    drop(lease);
     let item = OutboxOp {
         host: host.clone(),
         order,
@@ -444,20 +472,62 @@ async fn dispatch_op(node: &Arc<Node>, item: &OutboxOp) -> Result<Value, Reject>
         .link_to(&next)
         .ok_or_else(|| unavailable("no live link to next hop"))?;
     let frame = append_via(node, &item.op_frame)?;
-    let reply = link.request(&frame).await?;
-    if frame_type(&reply) != "op_result" {
-        return Err(invalid_frame("expected op_result"));
+    let descriptor = match item.op_frame.get("body").and_then(|b| b.get("blob")) {
+        Some(blob) => Some(Descriptor::parse(blob).map_err(|e| invalid_frame(e.to_string()))?),
+        None => None,
+    };
+    let lease = match &descriptor {
+        Some(d) => {
+            let node2 = node.clone();
+            let root = d.root;
+            Some(
+                tokio::task::spawn_blocking(move || node2.blobs.open(node2.db(), root))
+                    .await
+                    .map_err(|e| unavailable(e.to_string()))??,
+            )
+        }
+        None => None,
+    };
+    let mut rx = link.open_request(&frame).await?;
+    loop {
+        let reply = link.reply(&mut rx).await?;
+        match frame_type(&reply) {
+            "blob_need" => {
+                let lease = lease
+                    .as_ref()
+                    .ok_or_else(|| invalid_frame("blob_need for a blob-free op"))?;
+                fulfill_blob_need(node, &link, &reply, lease).await?;
+            }
+            "op_result" => {
+                verify_op_result(
+                    &reply,
+                    &item.host,
+                    &item.from,
+                    &item.id,
+                    item.op_frame.get("body"),
+                )
+                .map_err(|e| unauthorized(format!("op_result: {e}")))?;
+                let stored = reply.without_keys(&["req", "via"])?;
+                node.db().settle_outbox_op(
+                    &item.host,
+                    item.order,
+                    &item.from,
+                    &item.id,
+                    &stored,
+                    descriptor.as_ref().map(|d| &d.value),
+                )?;
+                drop(lease);
+                if descriptor.is_some() {
+                    node.blobs.collect(node.db())?;
+                }
+                return Ok(stored);
+            }
+            "error" => return Err(crate::peer::bulk::reject_from_frame(&reply)),
+            other => {
+                return Err(invalid_frame(format!(
+                    "unexpected dispatch op reply {other:?}"
+                )));
+            }
+        }
     }
-    verify_op_result(
-        &reply,
-        &item.host,
-        &item.from,
-        &item.id,
-        item.op_frame.get("body"),
-    )
-    .map_err(|e| unauthorized(format!("op_result: {e}")))?;
-    let stored = reply.without_keys(&["req", "via"])?;
-    node.db()
-        .settle_outbox_op(&item.host, item.order, &item.from, &item.id, &stored)?;
-    Ok(stored)
 }

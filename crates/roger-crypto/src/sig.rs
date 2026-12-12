@@ -403,6 +403,38 @@ pub fn gap_signing_input(
     Ok(s.into_bytes())
 }
 
+/// Validate optional payload (`body` or `blob`) and destination `group` fields
+/// on an `offer` operation body (`protocol.md` §5).
+pub fn validate_offer_body(body: &Value) -> io::Result<()> {
+    match (body.get("body"), body.get("blob")) {
+        (Some(_), Some(_)) => {
+            return Err(invalid_sig("offer carries at most one of body or blob"));
+        }
+        (Some(text), None) => {
+            let text = text
+                .as_str()
+                .ok_or_else(|| invalid_sig("offer.body must be a string"))?;
+            if text.len() > roger_wire::wire::MAX_INLINE_BODY_BYTES {
+                return Err(invalid_sig("offer.body exceeds 16,384 bytes"));
+            }
+        }
+        (None, Some(blob)) => {
+            roger_wire::blob::Descriptor::parse(blob)?;
+        }
+        (None, None) => {}
+    }
+    if let Some(group) = body.get("group") {
+        let group = group
+            .as_str()
+            .ok_or_else(|| invalid_sig("offer.group must be a string"))?;
+        validate_group_name(group)?;
+        if roger_wire::wire::is_peer_board_group(group) {
+            return Err(invalid_sig("offer.group cannot be a .peer board"));
+        }
+    }
+    Ok(())
+}
+
 /// `"rpp-op/1\n" || C(body)` and `request_sha256 = hex(H(C(body)))` (`protocol.md` §5).
 pub fn op_signing_input(body: &Value) -> io::Result<(Vec<u8>, String)> {
     if !matches!(body, Value::Obj(_)) {
@@ -583,6 +615,7 @@ pub fn verify_op_proof(
         ("group_create", "created")
             if str_field(decision, "group")? == format!("{host}.{}", str_field(body, "name")?) => {}
         ("offer", "opened") => {
+            validate_offer_body(body)?;
             let ttl = proof_ms(decision, "ttl_ms")?;
             if ttl == 0
                 || at.checked_add(ttl).is_none()
@@ -802,5 +835,79 @@ mod tests {
         pairs.push(("req".into(), Value::Int(99)));
         let relayed = Value::Obj(pairs);
         verify_authority_sig(&relayed, peer.id32(), None).unwrap();
+    }
+
+    #[test]
+    fn validate_offer_body_enforces_payload_and_group_rules() {
+        let host = "11".repeat(32);
+        let base = |extra: Vec<(&str, Value)>| {
+            let mut pairs = vec![
+                ("op".to_string(), Value::str("offer")),
+                ("host".to_string(), Value::str(&host)),
+                ("from".to_string(), Value::str("22".repeat(32))),
+                ("id".to_string(), Value::str("o-1")),
+                ("key_seq".to_string(), Value::Int(0)),
+            ];
+            for (k, v) in extra {
+                pairs.push((k.to_string(), v));
+            }
+            Value::Obj(pairs)
+        };
+        let chunk = b"hello offer";
+        let chunk_hash = sha256(chunk);
+        let root = roger_wire::cdc::blob_root_sha256(
+            chunk.len() as u64,
+            &[(chunk.len() as u32, chunk_hash)],
+        );
+        let valid_blob = Value::obj(vec![
+            ("total_bytes".into(), Value::Int(chunk.len() as i64)),
+            ("root_sha256".into(), Value::str(hex_encode(&root))),
+            (
+                "chunks".into(),
+                Value::Arr(vec![Value::obj(vec![
+                    ("len".into(), Value::Int(chunk.len() as i64)),
+                    ("sha256".into(), Value::str(hex_encode(&chunk_hash))),
+                ])]),
+            ),
+        ]);
+
+        // Payload-free, inline body (at limit), blob descriptor, and concrete group are valid.
+        validate_offer_body(&base(vec![])).unwrap();
+        validate_offer_body(&base(vec![("body", Value::str("a".repeat(16_384)))])).unwrap();
+        validate_offer_body(&base(vec![("blob", valid_blob.clone())])).unwrap();
+        validate_offer_body(&base(vec![
+            ("body", Value::str("details")),
+            (
+                "group",
+                Value::str(format!("{host}.openweights.compute.gguf")),
+            ),
+        ]))
+        .unwrap();
+
+        // Both body and blob, oversized body, invalid blob, wildcard group, and .peer are invalid.
+        assert!(
+            validate_offer_body(&base(vec![
+                ("body", Value::str("hi")),
+                ("blob", valid_blob),
+            ]))
+            .is_err()
+        );
+        assert!(
+            validate_offer_body(&base(vec![("body", Value::str("a".repeat(16_385)))])).is_err()
+        );
+        assert!(validate_offer_body(&base(vec![("blob", Value::obj(vec![]))])).is_err());
+        assert!(
+            validate_offer_body(&base(vec![("group", Value::str(format!("{host}.ops.*")))]))
+                .is_err()
+        );
+        assert!(
+            validate_offer_body(&base(vec![("group", Value::str(format!("{host}.peer")))]))
+                .is_err()
+        );
+
+        // Changing body or group changes request_sha256.
+        let (_, h1) = op_signing_input(&base(vec![("body", Value::str("v1"))])).unwrap();
+        let (_, h2) = op_signing_input(&base(vec![("body", Value::str("v2"))])).unwrap();
+        assert_ne!(h1, h2);
     }
 }

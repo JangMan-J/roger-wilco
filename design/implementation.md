@@ -59,17 +59,18 @@ Keys use fixed-width big-endian integers (`u64`, `i64`, `[u8; 32]`) and UTF-8 st
 | `MAILBOX_QUEUE` | `(&str, u64)` (`client_id32, seq`) | `C({from,mail,[group,article],settled_hlc})` | Ordered home-client delivery queue (`settled_hlc: null` while unsettled) |
 | `MAILBOX_DEDUP` | `(&str, &str, &str)` (`client_id32, from, mail`) | `u64` (`seq`) | Guarantees at-most-once enqueue per recipient across overlapping wildcard patterns |
 | `SETTLEMENTS` | `(&str, &str, &str)` (`from, mail, recipient_id32`) | `i64` (`settled_hlc`) | Ordered by `recipient_id32` for bounded `<= 1,000` `after_recipient` `receipt` pagination |
-| `GROUPS` | `&str` (`qualified_group`) | `C({create_id,creator,head_hlc,head_seq,high_water,keep_last,latest_head,pruned_through,retired,ttl_ms})` | Concrete `<P>.*` reservations and replicated remote group watermarks (`<P>.peer` provisioned at startup with `keep_last: 1, ttl_ms: null, retired: false`) |
-| `ARTICLES` | `(&str, u64)` (`group, article`) | `C({committed_ms,envelope_sha256,from,mail,owner_sig,owner_signer_key_seq})` | Authoritative `<P>.*` placements and verified remote group replicas |
+| `GROUPS` | `&str` (`qualified_group`) | `C({create_id,creator,head_hlc,head_seq,high_water,keep_last,latest_head,max_bytes,pruned_through,retired,ttl_ms})` | Concrete `<P>.*` reservations and replicated remote group watermarks (`<P>.peer` provisioned at startup with `keep_last: 1, max_bytes: null, ttl_ms: null, retired: false`) |
+| `ARTICLES` | `(&str, u64)` (`group, article`) | `C({charged_bytes,committed_ms,envelope_sha256,from,mail,owner_sig,owner_signer_key_seq})` | Authoritative `<P>.*` placements and verified remote group replicas |
 | `GAPS` | `(&str, u64)` (`group, through_article`) | `C({from_article,hlc,owner_sig,owner_signer_key_seq})` | Owner-signed `rpp-gap/1` pruned ranges (`1 <= from_article <= through_article`) |
 | `SUBS_LOCAL` | `(&str, &str)` (`client_id32, pattern`) | `i64` (`hlc`) | Durable home-client `<peer>.*` subscription patterns |
 | `SUBS_DOWNSTREAM` | `(&str, &str)` (`peer_id32, pattern`) | `i64` (`hlc`) | Durable downstream `peer_subscribe` interest per admitted neighbor and exact `pattern` |
 | `REPLICA_PROGRESS` | `&str` (`group`) | `C({last_contiguous_article,missed_ranges})` | Local replica catch-up cursor and recorded owner-signed gap ranges |
 | `PEER_BOARDS` | `&str` (`peer_id32`) | `C({article,board,envelope,owner_sig,owner_signer_key_seq})` | Latest-wins `<X>.peer` snapshots (`article > prev.article`) for presence, one-hash home proof, and routing |
 | `OPS` | `(&str, &str)` (`actor_id32, op_id`) | `C({op_result,request_sha256,status})` | Lifetime `(host==self, from, id)` idempotency and signed `rpp-outcome/1` proof |
-| `OFFERS` | `(&str, &str)` (`issuer_id32, offer_id`) | `C({claimed_at_ms,claimant,expires_ms,open_at_ms,opening_proof,state,terminal_proof,ttl_ms})` | Single-decision state machine (`open` -> `claimed` or `closed`) |
+| `OFFERS` | `(&str, &str)` (`issuer_id32, offer_id`) | `C({[blob_held,]opening,[proof]})` | Single-decision state machine (`open` -> `claimed` or `closed`) and offer blob custody flag |
+| `OFFER_BLOB_EXPIRY` | `(i64, &str, &str)` (`expires_ms, issuer_id32, offer_id`) | `()` | Claimed offers holding a blob reference until `expires_ms`, reaped on demand without timers |
 | `ORIGIN_OUTBOX_SENDS` | `(&str, u64)` (`target_peer, order`) | `C({envelope_sha256,from,mail,needs_resign,send_frame})` | Home-daemon pre-signed outbound Mail spool (pins blob refs so short-lived callers can exit after `queued`) |
-| `ORIGIN_OUTBOX_OPS` | `(&str, u64)` (`host_peer, order`) | `C({from,id,needs_resign,op_frame,request_sha256})` | Home-daemon pre-signed outbound `op` spool for offline decision/group hosts |
+| `ORIGIN_OUTBOX_OPS` | `(&str, u64)` (`host_peer, order`) | `C({from,id,needs_resign,op_frame,request_sha256})` | Home-daemon pre-signed outbound `op` spool for offline decision/group hosts (pins offer blob refs) |
 | `ORIGIN_PROOFS` | `(&str, &str, &str)` (`kind, from, id_or_mail`) | `C({proof_frame,target_peer})` | Verified remote `accepted` and `op_result` proofs recorded by the home daemon after asynchronous dispatch |
 | `BLOB_MANIFESTS` | `[u8; 32]` (`root_sha256`) | `C({chunk_count,inline,ref_count,total_bytes})` | Verified blob root metadata and reference count across retained envelopes/queues/articles/origin-outbox |
 | `BLOB_CHUNK_REFS` | `[u8; 32]` (`chunk_sha256`) | `(u32, u64)` (`len, ref_count`) | Per-chunk durable reference count (`0` eligible for serialized unlink when unleased) |
@@ -183,10 +184,10 @@ roger group subscribe --id <client-id32> --pattern <peer.pattern>
 roger group unsubscribe --id <client-id32> --pattern <peer.pattern>
 roger group subscriptions --id <client-id32>
 roger group ack-gap --id <client-id32> --group <peer.local> --through <article>
-roger group retain --group <peer.local> [--keep-last <n|none>] [--ttl-ms <ms|none>]   # owner.key required
-roger group retire --group <peer.local>                                                # owner.key required
+roger group retain --group <peer.local> [--keep-last <n|none>] [--ttl-ms <ms|none>] [--max-bytes <n|none>]   # owner.key required
+roger group retire --group <peer.local>                                                                      # owner.key required
 
-roger offer --id <client-id32> --host <peer-id32> [--op-id <id>] [--ttl-ms <ms>]
+roger offer --id <client-id32> --host <peer-id32> [--op-id <id>] [--ttl-ms <ms>] [--body <text> | --file <path> | --blob <root_sha256>] [--group <peer.local>] [--no-publish] [--mail <mail-id>]
 roger claim --id <client-id32> --host <peer-id32> --issuer <id32> --offer <offer-id> [--op-id <id>]
 roger close --id <client-id32> --host <peer-id32> --offer <offer-id> [--op-id <id>]
 roger op-status --id <client-id32> --host <peer-id32> --from <id32> --op-id <id>
@@ -213,8 +214,8 @@ roger mcp [--http <127.0.0.1:port>] [--endpoint </mcp>] [--token-file <path>] [-
 | `ack` | `id`, `seq` or `through_seq` | Verifies the record and any required blob bytes for the covered deliveries are durable locally (either in `<id>.redb` / `blobs/` or previously written via `blob`), sends `ack` / `ack_through`, and returns `{id, settled_through}`. |
 | `receipt` | `id`, `from`, `mail`, optional `authority`, `after_recipient` | Queries signed `receipt` at `authority` (`{id, from, mail, envelope_sha256, accepted_hlc, settlements[], has_more, authority_sig}`). |
 | `blob` | `id`, `root_sha256`, (`path` \| `offset` + `length <= 65536`), optional `authority` | With `path`, runs a `SEP-2663` Task streaming verified chunks directly to `path` (`sync_data` + atomic rename) up to 4 TiB (`{id, root_sha256, taskId}` or completed `{path, total_bytes}`). With `offset` + `length`, returns bounded slice `{id, offset, length, data_base64}` (`<= 65,536` B). |
-| `group` | `id`, `action: "create" \| "list" \| "articles" \| "subscribe" \| "unsubscribe" \| "subscriptions" \| "ack_gap" \| "retain" \| "retire"`, `group` / `name` / `pattern`, optional `op_id`, `after`, `limit`, `through_article`, `keep_last`, `ttl_ms` | Executes the corresponding §4 group operation (`retain` / `retire` require mounted `owner.key`); `articles` returns verified author + `rpp-art/1` proofs and compact blob descriptors. |
-| `offer` | `id`, `action: "open" \| "claim" \| "close" \| "status"`, `host`, optional `op_id`, `issuer`, `offer`, `ttl_ms` | Executes `op` (`offer`, `claim`, `close`) or non-mutating `op_status`, returning verified `rpp-outcome/1` `proof` (plus `opening` on `claimed`/`closed`). |
+| `group` | `id`, `action: "create" \| "list" \| "articles" \| "subscribe" \| "unsubscribe" \| "subscriptions" \| "ack_gap" \| "retain" \| "retire"`, `group` / `name` / `pattern`, optional `op_id`, `after`, `limit`, `through_article`, `keep_last`, `ttl_ms`, `max_bytes` | Executes the corresponding §4 group operation (`retain` / `retire` require mounted `owner.key`); `articles` returns verified author + `rpp-art/1` proofs and compact blob descriptors. |
+| `offer` | `id`, `action: "open" \| "claim" \| "close" \| "status"`, `host`, optional `op_id`, `issuer`, `offer`, `ttl_ms`, `body`, `file`, `root_sha256`, `group`, `publish`, `mail` | Executes `op` (`offer`, `claim`, `close`) or non-mutating `op_status`, returning verified `rpp-outcome/1` `proof` (plus `opening` on `claimed`/`closed`). On `open`, attaches optional inline body or blob (spawning a `SEP-2663` Task for large files when declared) and publishes a listing article to `group` by default, reporting `opening` and `publication` separately. |
 
 - **`SEP-3415` push events (`events/list`, `events/stream`, `events/poll`):**
   - `events/subscribe` and `events/unsubscribe` return JSON-RPC error `-32026` (`webhooks unsupported`).
