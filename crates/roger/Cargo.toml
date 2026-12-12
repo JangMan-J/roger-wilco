@@ -1,0 +1,11 @@
+[package]
+name = "roger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+redb = "5.0"
+roger-crypto = { path = "../roger-crypto" }
+roger-wire.workspace = true
+tokio = { version = "1", features = ["net", "io-util", "sync", "rt", "time"] }

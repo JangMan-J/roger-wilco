@@ -1,0 +1,263 @@
+//! Direct Mail custody at the accepting peer, mailbox reads, settlement and
+//! signed receipts (`protocol.md` §3, `implementation.md` §2.3).
+
+use crate::link::{Reject, invalid_frame, obj, req_str, req_u64, unauthorized, unavailable};
+use crate::peer::Node;
+use crate::peer_db::{Committed, RECEIPT_PAGE};
+use roger_crypto::keychain::KeyChain;
+use roger_crypto::sig::{attach_authority_sig, mail_signing_input, verify_mail};
+use roger_wire::canon::{Value, canon_bytes};
+use roger_wire::hlc::hlc_wall_ms;
+use roger_wire::wire::{MAX_CLOCK_SKEW_MS, MAX_CONTROL_FRAME_BYTES, now_unix_ms};
+
+/// Non-settling `pull` pages stop adding items past this many bytes after the first.
+const PULL_PAGE_BYTES: usize = 200 * 1024;
+const PULL_MAX_LIMIT: u64 = 200;
+
+fn with_req(frame: &Value, req: i64) -> Value {
+    let Value::Obj(mut pairs) = frame.clone() else {
+        return frame.clone();
+    };
+    pairs.retain(|(k, _)| k != "req");
+    pairs.push(("req".to_string(), Value::Int(req)));
+    Value::Obj(pairs)
+}
+
+/// The Mail record carried by a `send` frame: routing fields removed and any
+/// verifier `auth.chain` stripped, so it holds exactly the signed content.
+fn mail_record(frame: &Value) -> Result<Value, Reject> {
+    let Value::Obj(mut pairs) = frame.without_keys(&["type", "req", "authority", "via"])? else {
+        return Err(invalid_frame("send must be an object"));
+    };
+    for (key, value) in &mut pairs {
+        if key == "auth" {
+            *value = value.without_keys(&["chain"])?;
+        }
+    }
+    Ok(Value::Obj(pairs))
+}
+
+/// Accept a direct `send` from the authenticated home client `caller`.
+pub fn send(node: &Node, caller: &KeyChain, frame: &Value, req: i64) -> Result<Value, Reject> {
+    let authority = req_str(frame, "authority")?;
+    if authority != node.id32() {
+        return Err(unavailable(
+            "no route to the accepting authority from this peer",
+        ));
+    }
+    let record = mail_record(frame)?;
+    if record.get("kind").and_then(Value::as_str) != Some("direct") {
+        return Err(invalid_frame("only direct Mail is accepted here"));
+    }
+    if record.get("blob").is_some() {
+        return Err(unavailable(
+            "blob payloads are not accepted by this peer yet",
+        ));
+    }
+    let from = req_str(&record, "from")?;
+    let mail = req_str(&record, "mail")?;
+    if from != caller.id32() {
+        return Err(unauthorized("from is not the authenticated client"));
+    }
+    let (_, envelope_sha256) = mail_signing_input(&record)?;
+
+    // A committed identity answers before any current-key or clock check.
+    match node.db().committed_mail(from, mail, &envelope_sha256)? {
+        Committed::Same(accepted) => return Ok(with_req(&accepted, req)),
+        Committed::Different => {
+            return Err(Reject::new(
+                crate::link::Code::Conflict,
+                "different signed content already holds this (from, mail)",
+            ));
+        }
+        Committed::Unseen => {}
+    }
+
+    let (_, key_seq) =
+        verify_mail(&record, caller).map_err(|e| unauthorized(format!("author signature: {e}")))?;
+    if key_seq != caller.active_key_seq() {
+        return Err(unauthorized(
+            "unseen Mail must be signed under the current key",
+        ));
+    }
+    let remote_hlc = record
+        .get("hlc")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid_frame("mail.hlc"))?;
+    if hlc_wall_ms(remote_hlc) - now_unix_ms()? > MAX_CLOCK_SKEW_MS {
+        return Err(invalid_frame("mail.hlc is more than 300,000 ms ahead"));
+    }
+
+    let outcome = node.db().accept_direct(&record, &envelope_sha256, || {
+        let hlc = node.tick_hlc_with(Some(remote_hlc))?;
+        let accepted = obj(vec![
+            ("envelope_sha256", Value::str(envelope_sha256.clone())),
+            ("from", Value::str(from)),
+            ("hlc", Value::Int(hlc)),
+            ("mail", Value::str(mail)),
+            ("type", Value::str("accepted")),
+        ]);
+        Ok((
+            hlc,
+            attach_authority_sig(node.identity(), &accepted, false)?,
+        ))
+    })?;
+    match outcome {
+        Committed::Same(accepted) => Ok(with_req(&accepted, req)),
+        Committed::Different => Err(Reject::new(
+            crate::link::Code::Conflict,
+            "different signed content already holds this (from, mail)",
+        )),
+        Committed::Unseen => Err(unavailable("custody was not committed")),
+    }
+}
+
+/// Report the accepting authority for a direct-Mail address known to this peer.
+pub fn resolve(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
+    let address = req_str(frame, "address")?;
+    if !node.db().is_enrolled(address)? {
+        return Err(Reject::new(
+            crate::link::Code::NotFound,
+            "address has no known home peer",
+        ));
+    }
+    Ok(obj(vec![
+        ("address", Value::str(address)),
+        ("authority", Value::str(node.id32())),
+        ("req", Value::Int(req)),
+        ("type", Value::str("resolved")),
+    ]))
+}
+
+fn own_mailbox<'a>(caller: Option<&KeyChain>, frame: &'a Value) -> Result<&'a str, Reject> {
+    let address = req_str(frame, "address")?;
+    match caller {
+        Some(chain) if chain.id32() == address => Ok(address),
+        _ => Err(unauthorized(
+            "only the mailbox's client reads or settles it",
+        )),
+    }
+}
+
+/// `pull(address, after, limit)` → `pull_result(messages, next_after, high_water, has_more)`.
+pub fn pull(
+    node: &Node,
+    caller: Option<&KeyChain>,
+    frame: &Value,
+    req: i64,
+) -> Result<Value, Reject> {
+    let address = own_mailbox(caller, frame)?;
+    let after = req_u64(frame, "after")?;
+    let limit = req_u64(frame, "limit")?;
+    if !(1..=PULL_MAX_LIMIT).contains(&limit) {
+        return Err(invalid_frame("limit must be 1..=200"));
+    }
+    let (items, high_water) = node.db().mailbox_page(address, after, limit as usize)?;
+    let mut messages = Vec::new();
+    let mut bytes = 0usize;
+    let mut next_after = after;
+    for item in items {
+        let chain = node
+            .db()
+            .pin(&item.from)?
+            .ok_or_else(|| unavailable("author chain missing"))?;
+        let message = obj(vec![
+            ("accepted_hlc", Value::Int(item.accepted_hlc)),
+            ("chain", chain.to_value()),
+            ("mail", item.envelope),
+            ("seq", Value::Int(item.seq as i64)),
+            ("settled", Value::Bool(item.settled)),
+        ]);
+        let size = canon_bytes(&message)?.len();
+        if !messages.is_empty()
+            && (bytes + size > PULL_PAGE_BYTES || bytes + size + 512 > MAX_CONTROL_FRAME_BYTES)
+        {
+            break;
+        }
+        bytes += size;
+        next_after = item.seq;
+        messages.push(message);
+    }
+    Ok(obj(vec![
+        ("has_more", Value::Bool(next_after < high_water)),
+        ("high_water", Value::Int(high_water as i64)),
+        ("messages", Value::Arr(messages)),
+        ("next_after", Value::Int(next_after as i64)),
+        ("req", Value::Int(req)),
+        ("type", Value::str("pull_result")),
+    ]))
+}
+
+/// `ack(address, seq)` or `ack_through(address, through_seq)` → `acked`.
+pub fn ack(
+    node: &Node,
+    caller: Option<&KeyChain>,
+    frame: &Value,
+    req: i64,
+    through: bool,
+) -> Result<Value, Reject> {
+    let address = own_mailbox(caller, frame)?;
+    let (key, first, last) = if through {
+        let last = req_u64(frame, "through_seq")?;
+        ("through_seq", 1, last)
+    } else {
+        let seq = req_u64(frame, "seq")?;
+        ("seq", seq, seq)
+    };
+    if last == 0 {
+        return Err(invalid_frame("mailbox sequences start at 1"));
+    }
+    let hlc = node.tick_hlc_with(None)?;
+    node.db().settle(address, first, last, hlc)?;
+    Ok(obj(vec![
+        ("address", Value::str(address)),
+        (key, Value::Int(last as i64)),
+        ("req", Value::Int(req)),
+        ("type", Value::str("acked")),
+    ]))
+}
+
+/// Signed `receipt` for a Mail identity accepted by this peer.
+pub fn receipt(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
+    let from = req_str(frame, "from")?;
+    let mail = req_str(frame, "mail")?;
+    if req_str(frame, "authority")? != node.id32() {
+        return Err(unavailable(
+            "no route to the accepting authority from this peer",
+        ));
+    }
+    let after = match frame.get("after_recipient") {
+        None => None,
+        Some(v) => Some(v.as_str().ok_or_else(|| invalid_frame("after_recipient"))?),
+    };
+    let Some(page) = node.db().receipt(from, mail, after)? else {
+        return Err(Reject::new(
+            crate::link::Code::NotFound,
+            "no Mail committed under this identity",
+        ));
+    };
+    debug_assert!(page.settlements.len() <= RECEIPT_PAGE);
+    let settlements = page
+        .settlements
+        .into_iter()
+        .map(|(recipient, hlc)| {
+            obj(vec![
+                ("recipient", Value::str(recipient)),
+                ("settled_hlc", Value::Int(hlc)),
+            ])
+        })
+        .collect();
+    let unsigned = obj(vec![
+        ("accepted_hlc", Value::Int(page.accepted_hlc)),
+        ("envelope_sha256", Value::str(page.envelope_sha256)),
+        ("from", Value::str(from)),
+        ("has_more", Value::Bool(page.has_more)),
+        ("mail", Value::str(mail)),
+        ("settlements", Value::Arr(settlements)),
+        ("type", Value::str("receipt")),
+    ]);
+    Ok(with_req(
+        &attach_authority_sig(node.identity(), &unsigned, false)?,
+        req,
+    ))
+}

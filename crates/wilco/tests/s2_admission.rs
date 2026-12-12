@@ -6,71 +6,12 @@ use roger_crypto::ed25519_strict::{KeyPair, b64_encode};
 use roger_crypto::keychain::SecretIdentity;
 use roger_crypto::sig::{join_signing_input, leave_signing_input, local_auth_signing_input};
 use roger_wire::canon::Value;
-use std::io::{BufRead as _, BufReader};
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+mod common;
+
+use common::Daemon;
 use std::sync::Arc;
 use tokio::net::UnixStream;
 use wilco::link::{FrameReader, obj, write_frame};
-
-struct Daemon {
-    child: Child,
-    root: PathBuf,
-    addr: SocketAddr,
-    id: String,
-}
-
-impl Daemon {
-    fn spawn(root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_wilco"))
-            .arg("--data-dir")
-            .arg(root.join("data"))
-            .arg("--socket")
-            .arg(root.join("run/peer.sock"))
-            .arg("--bind")
-            .arg("127.0.0.1:0")
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn wilco");
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .expect("wilco ready line");
-        let (addr, id) = line.trim().split_once(' ').expect("<addr> <id32>");
-        Self {
-            child,
-            root: root.to_path_buf(),
-            addr: addr.parse().unwrap(),
-            id: id.to_string(),
-        }
-    }
-
-    fn socket(&self) -> PathBuf {
-        self.root.join("run/peer.sock")
-    }
-
-    fn owner(&self) -> SecretIdentity {
-        SecretIdentity::load(&self.root.join("data/owner.key")).unwrap()
-    }
-
-    fn peer_identity(&self) -> SecretIdentity {
-        SecretIdentity::load(&self.root.join("data/peer.key")).unwrap()
-    }
-
-    fn kill(mut self) -> PathBuf {
-        self.child.kill().unwrap();
-        self.child.wait().unwrap();
-        self.root.clone()
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
 
 struct Ipc {
     reader: FrameReader<tokio::net::unix::OwnedReadHalf>,

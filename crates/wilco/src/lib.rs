@@ -3,6 +3,7 @@
 
 pub mod ipc_server;
 pub mod link;
+pub mod mailbox;
 pub mod peer;
 pub mod peer_db;
 pub mod sys;

@@ -190,8 +190,13 @@ impl Node {
     }
 
     pub fn tick_hlc(&self) -> io::Result<i64> {
+        self.tick_hlc_with(None)
+    }
+
+    /// Advance the local HLC past `remote` when receiving (`protocol.md` §3).
+    pub fn tick_hlc_with(&self, remote: Option<i64>) -> io::Result<i64> {
         let mut last = self.hlc.lock().map_err(|_| io::Error::other("hlc lock"))?;
-        let next = next_hlc(*last, now_unix_ms()?, None)?;
+        let next = next_hlc(*last, now_unix_ms()?, remote)?;
         *last = next;
         Ok(next)
     }

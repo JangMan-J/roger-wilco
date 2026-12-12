@@ -35,6 +35,13 @@ impl Session {
             Session::Client(c) | Session::Owner(c) => c,
         }
     }
+
+    fn client(&self) -> Option<&KeyChain> {
+        match self {
+            Session::Client(c) => Some(c),
+            Session::Owner(_) => None,
+        }
+    }
 }
 
 /// Bind `peer.sock` inside a `0700` directory and restrict the socket to `0600`.
@@ -100,7 +107,17 @@ async fn serve(node: Arc<Node>, stream: UnixStream) {
             None => Err(invalid_frame("requests carry an integer req")),
             Some(req) => dispatch(&node, &session, &frame, req).await,
         };
-        let out = reply.unwrap_or_else(|rej| rej.frame(req));
+        let out = reply.unwrap_or_else(|rej| {
+            let err = rej.frame(req);
+            // An error rejecting a send names its Mail ID (`protocol.md` §1).
+            match (frame_type(&frame), frame.get("mail"), err) {
+                ("send", Some(mail), Value::Obj(mut pairs)) => {
+                    pairs.push(("mail".to_string(), mail.clone()));
+                    Value::Obj(pairs)
+                }
+                (_, _, err) => err,
+            }
+        });
         if write_frame(&mut write, &out).await.is_err() {
             return;
         }
@@ -246,6 +263,15 @@ async fn dispatch(
                 ("type", Value::str("left")),
             ]))
         }
+        "send" => match session {
+            Session::Client(chain) => crate::mailbox::send(node, chain, frame, req),
+            Session::Owner(_) => Err(unauthorized("the owner session holds no mailbox")),
+        },
+        "resolve" => crate::mailbox::resolve(node, frame, req),
+        "pull" => crate::mailbox::pull(node, session.client(), frame, req),
+        "ack" => crate::mailbox::ack(node, session.client(), frame, req, false),
+        "ack_through" => crate::mailbox::ack(node, session.client(), frame, req, true),
+        "receipt" => crate::mailbox::receipt(node, frame, req),
         other => Err(invalid_frame(format!("unsupported request type {other:?}"))),
     }
 }

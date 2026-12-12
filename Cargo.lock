@@ -487,6 +487,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "roger"
+version = "0.1.0"
+dependencies = [
+ "redb",
+ "roger-crypto",
+ "roger-wire",
+ "tokio",
+]
+
+[[package]]
 name = "roger-crypto"
 version = "0.1.0"
 dependencies = [
@@ -854,6 +864,7 @@ version = "0.1.0"
 dependencies = [
  "quinn",
  "redb",
+ "roger",
  "roger-crypto",
  "roger-wire",
  "rustls",

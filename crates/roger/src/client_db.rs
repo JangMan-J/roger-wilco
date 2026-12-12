@@ -1,0 +1,280 @@
+//! `clients/<id32>.redb`: pending outbound Mail, custody proofs, and locally
+//! stored deliveries with their acknowledgment state (`implementation.md` §2.2).
+
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use roger_wire::canon::{Value, canon_bytes, parse_json_value};
+use roger_wire::hlc::next_hlc;
+use roger_wire::wire::now_unix_ms;
+use std::io;
+use std::path::Path;
+
+const CLIENT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("CLIENT_META");
+/// `(target_peer, order)` -> `C({blob_source,envelope_sha256,from,mail,send_frame})`.
+const PENDING_SENDS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("PENDING_SENDS");
+/// `(from, mail)` -> `(target_peer, order)`.
+const SEND_OUTBOX_INDEX: TableDefinition<(&str, &str), (&str, u64)> =
+    TableDefinition::new("SEND_OUTBOX_INDEX");
+/// `(from, mail)` -> `C({accepted_or_receipt,envelope_sha256,target_peer})`.
+const SENT_PROOFS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("SENT_PROOFS");
+/// `seq` -> `C({ack_confirmed,delivery_frame,envelope_sha256})`.
+const INBOX_LOCAL: TableDefinition<u64, &[u8]> = TableDefinition::new("INBOX_LOCAL");
+/// `(from, mail)` -> `seq`.
+const INBOX_DEDUP: TableDefinition<(&str, &str), u64> = TableDefinition::new("INBOX_DEDUP");
+
+const META_HLC_LAST: &str = "hlc_last";
+const META_NEXT_OUT_ORDER: &str = "next_out_order";
+
+fn db_err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("client store: {e}"))
+}
+
+fn decode(bytes: &[u8]) -> io::Result<Value> {
+    parse_json_value(std::str::from_utf8(bytes).map_err(db_err)?)
+}
+
+fn meta_i64(table: &impl ReadableTable<&'static str, &'static [u8]>, key: &str) -> io::Result<i64> {
+    match table.get(key).map_err(db_err)? {
+        Some(v) => Ok(i64::from_be_bytes(v.value().try_into().map_err(db_err)?)),
+        None => Ok(0),
+    }
+}
+
+/// A committed outbound submission awaiting a custody proof.
+pub(crate) struct PendingSend {
+    pub target: String,
+    pub order: u64,
+    pub from: String,
+    pub mail: String,
+    pub envelope_sha256: String,
+    pub send_frame: Value,
+}
+
+pub(crate) struct ClientDb {
+    db: Database,
+}
+
+impl ClientDb {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let db = Database::create(path).map_err(db_err)?;
+        let txn = db.begin_write().map_err(db_err)?;
+        txn.open_table(CLIENT_META).map_err(db_err)?;
+        txn.open_table(PENDING_SENDS).map_err(db_err)?;
+        txn.open_table(SEND_OUTBOX_INDEX).map_err(db_err)?;
+        txn.open_table(SENT_PROOFS).map_err(db_err)?;
+        txn.open_table(INBOX_LOCAL).map_err(db_err)?;
+        txn.open_table(INBOX_DEDUP).map_err(db_err)?;
+        txn.commit().map_err(db_err)?;
+        Ok(Self { db })
+    }
+
+    /// Sign and commit one outbound submission before it is first sent (store
+    /// before act). `build` receives the send HLC and returns
+    /// `(from, mail, envelope_sha256, send_frame)`. A Mail ID already pending
+    /// or proven is refused so one identity names one content.
+    pub fn commit_pending(
+        &self,
+        target: &str,
+        build: impl FnOnce(i64) -> io::Result<(String, String, String, Value)>,
+    ) -> io::Result<PendingSend> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let pending = {
+            let mut meta = txn.open_table(CLIENT_META).map_err(db_err)?;
+            let hlc = next_hlc(meta_i64(&meta, META_HLC_LAST)?, now_unix_ms()?, None)?;
+            let order = u64::try_from(meta_i64(&meta, META_NEXT_OUT_ORDER)?).map_err(db_err)?;
+            let (from, mail, envelope_sha256, send_frame) = build(hlc)?;
+            let mut index = txn.open_table(SEND_OUTBOX_INDEX).map_err(db_err)?;
+            let proofs = txn.open_table(SENT_PROOFS).map_err(db_err)?;
+            if index
+                .get((from.as_str(), mail.as_str()))
+                .map_err(db_err)?
+                .is_some()
+                || proofs
+                    .get((from.as_str(), mail.as_str()))
+                    .map_err(db_err)?
+                    .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Mail ID {mail:?} is already used by this sender"),
+                ));
+            }
+            let record = Value::Obj(vec![
+                ("blob_source".to_string(), Value::Null),
+                (
+                    "envelope_sha256".to_string(),
+                    Value::str(envelope_sha256.clone()),
+                ),
+                ("from".to_string(), Value::str(from.clone())),
+                ("mail".to_string(), Value::str(mail.clone())),
+                ("send_frame".to_string(), send_frame.clone()),
+            ]);
+            txn.open_table(PENDING_SENDS)
+                .map_err(db_err)?
+                .insert((target, order), canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+            index
+                .insert((from.as_str(), mail.as_str()), (target, order))
+                .map_err(db_err)?;
+            meta.insert(META_HLC_LAST, hlc.to_be_bytes().as_slice())
+                .map_err(db_err)?;
+            meta.insert(
+                META_NEXT_OUT_ORDER,
+                (order as i64 + 1).to_be_bytes().as_slice(),
+            )
+            .map_err(db_err)?;
+            PendingSend {
+                target: target.to_string(),
+                order,
+                from,
+                mail,
+                envelope_sha256,
+                send_frame,
+            }
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(pending)
+    }
+
+    pub fn pending_sends(&self) -> io::Result<Vec<PendingSend>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(PENDING_SENDS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            let (target, order) = key.value();
+            let record = decode(value.value())?;
+            let text = |k: &str| {
+                record
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| db_err(format!("pending send lacks {k}")))
+            };
+            out.push(PendingSend {
+                target: target.to_string(),
+                order,
+                from: text("from")?,
+                mail: text("mail")?,
+                envelope_sha256: text("envelope_sha256")?,
+                send_frame: record
+                    .get("send_frame")
+                    .cloned()
+                    .ok_or_else(|| db_err("pending send lacks send_frame"))?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Clear a pending submission only together with its verified proof.
+    pub fn record_proof(&self, pending: &PendingSend, proof: &Value) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let record = Value::Obj(vec![
+                ("accepted_or_receipt".to_string(), proof.clone()),
+                (
+                    "envelope_sha256".to_string(),
+                    Value::str(pending.envelope_sha256.clone()),
+                ),
+                (
+                    "target_peer".to_string(),
+                    Value::str(pending.target.clone()),
+                ),
+            ]);
+            let id = (pending.from.as_str(), pending.mail.as_str());
+            txn.open_table(SENT_PROOFS)
+                .map_err(db_err)?
+                .insert(id, canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+            txn.open_table(SEND_OUTBOX_INDEX)
+                .map_err(db_err)?
+                .remove(id)
+                .map_err(db_err)?;
+            txn.open_table(PENDING_SENDS)
+                .map_err(db_err)?
+                .remove((pending.target.as_str(), pending.order))
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)
+    }
+
+    /// Store a verified delivery before acknowledging it. Returns `false` when
+    /// this Mail is already stored (at any sequence).
+    pub fn store_delivery(
+        &self,
+        seq: u64,
+        from: &str,
+        mail: &str,
+        envelope_sha256: &str,
+        delivery: &Value,
+    ) -> io::Result<bool> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let fresh = {
+            let mut dedup = txn.open_table(INBOX_DEDUP).map_err(db_err)?;
+            let mut inbox = txn.open_table(INBOX_LOCAL).map_err(db_err)?;
+            if dedup.get((from, mail)).map_err(db_err)?.is_some()
+                || inbox.get(seq).map_err(db_err)?.is_some()
+            {
+                false
+            } else {
+                let record = Value::Obj(vec![
+                    ("ack_confirmed".to_string(), Value::Bool(false)),
+                    ("delivery_frame".to_string(), delivery.clone()),
+                    ("envelope_sha256".to_string(), Value::str(envelope_sha256)),
+                ]);
+                inbox
+                    .insert(seq, canon_bytes(&record)?.as_slice())
+                    .map_err(db_err)?;
+                dedup.insert((from, mail), seq).map_err(db_err)?;
+                true
+            }
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(fresh)
+    }
+
+    /// Locally stored deliveries in sequence order: `(seq, ack_confirmed, delivery)`.
+    pub fn inbox(&self) -> io::Result<Vec<(u64, bool, Value)>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(INBOX_LOCAL).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            let record = decode(value.value())?;
+            out.push((
+                key.value(),
+                record.get("ack_confirmed").and_then(Value::as_bool) == Some(true),
+                record
+                    .get("delivery_frame")
+                    .cloned()
+                    .ok_or_else(|| db_err("stored delivery lacks its frame"))?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub fn confirm_acks(&self, first: u64, through: u64) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut table = txn.open_table(INBOX_LOCAL).map_err(db_err)?;
+            let mut updates = Vec::new();
+            for entry in table.range(first..=through).map_err(db_err)? {
+                let (key, value) = entry.map_err(db_err)?;
+                let Value::Obj(mut pairs) = decode(value.value())? else {
+                    return Err(db_err("stored delivery is not an object"));
+                };
+                for (k, v) in &mut pairs {
+                    if k == "ack_confirmed" {
+                        *v = Value::Bool(true);
+                    }
+                }
+                updates.push((key.value(), Value::Obj(pairs)));
+            }
+            for (seq, record) in updates {
+                table
+                    .insert(seq, canon_bytes(&record)?.as_slice())
+                    .map_err(db_err)?;
+            }
+        }
+        txn.commit().map_err(db_err)
+    }
+}

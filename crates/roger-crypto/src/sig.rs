@@ -229,6 +229,116 @@ pub fn envelope_signing_input(env: &EnvelopeFields<'_>) -> io::Result<(Vec<u8>, 
     Ok((preimage, digest_hex))
 }
 
+/// The signed Mail fields of a record
+/// `{from,kind,to|group,mail,[claim],hlc,headers,body|blob,auth}` (`protocol.md` §3).
+/// Returns `"rpp-env/1\n" || C(E)` and `envelope_sha256`, checking that
+/// `auth.payload_sha256` matches the carried payload.
+pub fn mail_signing_input(record: &Value) -> io::Result<(Vec<u8>, String)> {
+    let field = |k: &str| record.get(k);
+    let str_field = |k: &str| {
+        field(k)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_sig(format!("mail.{k} must be a string")))
+    };
+    let kind = str_field("kind")?;
+    let target = match kind {
+        "direct" => str_field("to")?,
+        "group" => str_field("group")?,
+        other => return Err(invalid_sig(format!("invalid mail.kind {other:?}"))),
+    };
+    let hlc = field("hlc")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid_sig("mail.hlc must be a nonnegative integer"))?;
+    let headers = roger_wire::canon::parse_headers_value(field("headers"))?;
+    let headers_sha256 = hex_encode(&roger_wire::canon::headers_sha256(&headers)?);
+    let (payload_kind, payload_sha256) = match (field("body"), field("blob")) {
+        (Some(body), None) => {
+            let body = body
+                .as_str()
+                .ok_or_else(|| invalid_sig("mail.body must be a string"))?;
+            if body.len() > roger_wire::wire::MAX_INLINE_BODY_BYTES {
+                return Err(invalid_sig("mail.body exceeds 16,384 bytes"));
+            }
+            ("body", payload_sha256_body(body))
+        }
+        (None, Some(blob)) => ("blob", payload_sha256_blob(blob)?),
+        _ => return Err(invalid_sig("mail carries exactly one of body or blob")),
+    };
+    let claim = field("claim").map(MailClaimRef::from_value).transpose()?;
+    let auth = field("auth").ok_or_else(|| invalid_sig("mail.auth missing"))?;
+    if auth.get("scheme").and_then(Value::as_str) != Some("rpp-env/1") {
+        return Err(invalid_sig("mail.auth.scheme must be rpp-env/1"));
+    }
+    if auth.get("payload_sha256").and_then(Value::as_str) != Some(payload_sha256.as_str()) {
+        return Err(invalid_sig(
+            "mail.auth.payload_sha256 does not match the payload",
+        ));
+    }
+    envelope_signing_input(&EnvelopeFields {
+        from: str_field("from")?,
+        kind,
+        target,
+        mail: str_field("mail")?,
+        claim: claim.as_ref(),
+        hlc,
+        headers_sha256: &headers_sha256,
+        payload_kind,
+        payload_sha256: &payload_sha256,
+    })
+}
+
+/// Build a Mail record signed by `author` under its active key.
+pub fn sign_mail(author: &SecretIdentity, unsigned: &Value) -> io::Result<Value> {
+    let Value::Obj(mut pairs) = unsigned.without_keys(&["auth"])? else {
+        return Err(invalid_sig("mail record must be a JSON object"));
+    };
+    let payload_sha256 = match (unsigned.get("body"), unsigned.get("blob")) {
+        (Some(Value::Str(body)), None) => payload_sha256_body(body),
+        (None, Some(blob)) => payload_sha256_blob(blob)?,
+        _ => return Err(invalid_sig("mail carries exactly one of body or blob")),
+    };
+    let mut auth = vec![
+        ("payload_sha256".to_string(), Value::str(payload_sha256)),
+        ("scheme".to_string(), Value::str("rpp-env/1")),
+        (
+            "signer_key_seq".to_string(),
+            Value::Int(author.active_key_seq() as i64),
+        ),
+    ];
+    pairs.push(("auth".to_string(), Value::Obj(auth.clone())));
+    let (preimage, _) = mail_signing_input(&Value::Obj(pairs.clone()))?;
+    auth.push((
+        "sig".to_string(),
+        Value::str(b64_encode(&author.sign(&preimage))),
+    ));
+    pairs.pop();
+    pairs.push(("auth".to_string(), Value::Obj(auth)));
+    Ok(Value::Obj(pairs))
+}
+
+/// Verify the author signature of a Mail record against `author` (whose `id32`
+/// must equal `from`) at `auth.signer_key_seq`; returns `(envelope_sha256, key_seq)`.
+pub fn verify_mail(record: &Value, author: &KeyChain) -> io::Result<(String, u64)> {
+    if record.get("from").and_then(Value::as_str) != Some(author.id32()) {
+        return Err(invalid_sig("mail.from does not match the author chain"));
+    }
+    let (preimage, envelope_sha256) = mail_signing_input(record)?;
+    let auth = record
+        .get("auth")
+        .ok_or_else(|| invalid_sig("mail.auth missing"))?;
+    let key_seq = auth
+        .get("signer_key_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_sig("mail.auth.signer_key_seq missing"))?;
+    let sig = b64_decode_fixed::<64>(
+        auth.get("sig")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_sig("mail.auth.sig missing"))?,
+    )?;
+    author.verify_sig_at(key_seq, &preimage, &sig)?;
+    Ok((envelope_sha256, key_seq))
+}
+
 /// `"rpp-art/1\n" || C({article, envelope_sha256, group})` (`protocol.md` §4).
 pub fn article_signing_input(
     group: &str,
