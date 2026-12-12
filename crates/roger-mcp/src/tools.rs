@@ -1,0 +1,682 @@
+//! Static `tools/list` (identical whether or not `owner.key` is mounted) and
+//! `tools/call` dispatch onto `roger` primitives (`implementation.md` §4.2).
+
+use crate::{McpEngine, from_json, to_json};
+use roger::{
+    Client, Destination, MailClaimRef, OwnerAuthority, Payload, Value as RValue,
+    compact_mail_record,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+const ID_PATTERN: &str = "^[0-9a-f]{64}$";
+
+fn id_prop() -> Value {
+    json!({"type": "string", "pattern": ID_PATTERN, "description": "Local client identity (id32)."})
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object", "properties": properties, "required": required},
+    })
+}
+
+/// The static tool catalog.
+pub(crate) fn list() -> Vec<Value> {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    let n = |d: &str| json!({"type": "integer", "minimum": 0, "description": d});
+    vec![
+        tool(
+            "identity",
+            "List local identities, create one enrolled at the home peer, or rotate a key.",
+            json!({
+                "action": {"type": "string", "enum": ["list", "create", "rotate"]},
+                "id": id_prop(),
+                "nick": s("Optional nickname for a new identity."),
+            }),
+            &["action"],
+        ),
+        tool(
+            "pass",
+            "Open a one-shot pass on the home peer (requires the mounted owner key).",
+            json!({"ttl_ms": n("Pass lifetime in milliseconds.")}),
+            &[],
+        ),
+        tool(
+            "join",
+            "Redeem a pass to pair the home peer with another peer. Asks for the pass when omitted.",
+            json!({"id": id_prop(), "pass": s("<slot>-<phrase> or rpp://host[:port]/<slot>-<phrase>.")}),
+            &[],
+        ),
+        tool(
+            "leave",
+            "Remove one or all peer admissions (requires the mounted owner key).",
+            json!({"peer": s("Peer id32; omit to remove all.")}),
+            &[],
+        ),
+        tool(
+            "peers",
+            "Show the home peer, its admitted peers and reachable boards.",
+            json!({"id": id_prop()}),
+            &[],
+        ),
+        tool(
+            "send",
+            "Sign, store and send direct Mail (`to`) or a group post (`group`). Text up to 16,384 bytes goes inline; larger files run as a task.",
+            json!({
+                "id": id_prop(),
+                "to": s("Recipient address (id32)."),
+                "group": s("Concrete group <peer>.<name>."),
+                "body": s("Text body."),
+                "file": s("Local file path."),
+                "root_sha256": s("Existing blob root."),
+                "mail": s("Mail ID (1-128 ASCII, no '/')."),
+                "headers": {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}},
+                "claim": {"type": "object", "properties": {"host": {"type": "string"}, "issuer": {"type": "string"}, "offer": {"type": "string"}}},
+            }),
+            &["id"],
+        ),
+        tool(
+            "inbox",
+            "Read a non-settling mailbox page; verified items are stored locally so they can be acknowledged.",
+            json!({"id": id_prop(), "after": n("Read after this sequence."), "limit": n("1-200 items.")}),
+            &["id"],
+        ),
+        tool(
+            "ack",
+            "Settle stored deliveries at the home peer (`seq`, or the contiguous prefix through `through_seq`).",
+            json!({"id": id_prop(), "seq": n("One sequence."), "through_seq": n("Contiguous prefix end.")}),
+            &["id"],
+        ),
+        tool(
+            "receipt",
+            "Read the signed receipt for a Mail identity at its accepting authority.",
+            json!({
+                "id": id_prop(),
+                "from": s("Author id32."),
+                "mail": s("Mail ID."),
+                "authority": s("Accepting peer id32 (default: home peer)."),
+                "after_recipient": s("Settlement page cursor."),
+            }),
+            &["id", "from", "mail"],
+        ),
+        tool(
+            "blob",
+            "Export a verified blob to `path` (runs as a task) or read a bounded slice.",
+            json!({
+                "id": id_prop(),
+                "root_sha256": s("Blob root."),
+                "path": s("Destination file path."),
+                "offset": n("Slice offset."),
+                "length": {"type": "integer", "minimum": 1, "maximum": 65536},
+                "authority": s("Peer holding the blob."),
+            }),
+            &["id", "root_sha256"],
+        ),
+        tool(
+            "group",
+            "Create, list, read, subscribe to, acknowledge gaps in, retain or retire groups.",
+            json!({
+                "id": id_prop(),
+                "action": {"type": "string", "enum": ["create", "list", "articles", "subscribe", "unsubscribe", "subscriptions", "ack_gap", "retain", "retire"]},
+                "group": s("Concrete group."),
+                "name": s("Local name for create."),
+                "pattern": s("Subscription pattern <peer>.<seg|*>..."),
+                "op_id": s("Operation ID for create."),
+                "peer": s("List groups at this peer."),
+                "prefix": s("List filter."),
+                "include_retired": {"type": "boolean"},
+                "after": n("Articles after."),
+                "limit": n("1-500 articles."),
+                "through_article": n("Gap acknowledged through."),
+                "keep_last": n("Retention count."),
+                "ttl_ms": n("Retention age."),
+            }),
+            &["id", "action"],
+        ),
+        tool(
+            "offer",
+            "Open, claim or close an offer at a decision host, or read its status.",
+            json!({
+                "id": id_prop(),
+                "action": {"type": "string", "enum": ["open", "claim", "close", "status"]},
+                "host": s("Decision host peer id32."),
+                "op_id": s("Operation ID."),
+                "issuer": s("Offer issuer id32."),
+                "offer": s("Offer ID."),
+                "from": s("Status: operation author (default: issuer or id)."),
+                "ttl_ms": n("Claim validity duration."),
+            }),
+            &["id", "action", "host"],
+        ),
+    ]
+}
+
+/// A tool failure reported in-band (`isError: true`).
+pub(crate) struct ToolError {
+    code: String,
+    reason: String,
+}
+
+impl From<roger::Error> for ToolError {
+    fn from(e: roger::Error) -> Self {
+        Self {
+            code: e.code().unwrap_or("unavailable").to_string(),
+            reason: e.to_string(),
+        }
+    }
+}
+
+impl From<std::io::Error> for ToolError {
+    fn from(e: std::io::Error) -> Self {
+        roger::Error::from(e).into()
+    }
+}
+
+fn bad(reason: impl Into<String>) -> ToolError {
+    ToolError {
+        code: "invalid_frame".into(),
+        reason: reason.into(),
+    }
+}
+
+type ToolResult = Result<Value, ToolError>;
+
+pub(crate) fn text_result(structured: Value) -> Value {
+    json!({
+        "content": [{"type": "text", "text": structured.to_string()}],
+        "structuredContent": structured,
+        "isError": false,
+    })
+}
+
+fn error_result(id: Option<&str>, e: ToolError) -> Value {
+    let mut structured = json!({"error": {"code": e.code, "reason": e.reason}});
+    if let Some(id) = id {
+        structured["id"] = json!(id);
+    }
+    json!({
+        "content": [{"type": "text", "text": format!("{}: {}", e.code, e.reason)}],
+        "structuredContent": structured,
+        "isError": true,
+    })
+}
+
+pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn arg_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| bad(format!("{key} must be a nonnegative integer"))),
+    }
+}
+
+fn need<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+    arg_str(args, key).ok_or_else(|| bad(format!("{key} is required")))
+}
+
+fn with_id(id: &str, mut v: Value) -> Value {
+    if let Value::Object(map) = &mut v {
+        map.insert("id".into(), json!(id));
+        v
+    } else {
+        json!({"id": id, "result": v})
+    }
+}
+
+/// `tools/call`: run the named tool and return an MCP tool result.
+pub(crate) async fn call(engine: &Arc<McpEngine>, params: &Value) -> Value {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let id = arg_str(&args, "id").map(str::to_string);
+    let outcome = match name {
+        "identity" => identity(engine, &args).await,
+        "pass" => pass(engine, &args).await,
+        "join" => return join(engine, params, &args).await,
+        "leave" => leave(engine, &args).await,
+        "peers" => peers(engine, &args).await,
+        "send" => send(engine, &args).await,
+        "inbox" => inbox(engine, &args).await,
+        "ack" => ack(engine, &args).await,
+        "receipt" => receipt(engine, &args).await,
+        "blob" => blob(engine, &args).await,
+        "group" => group(engine, &args).await,
+        "offer" => offer(engine, &args).await,
+        other => Err(bad(format!("unknown tool {other}"))),
+    };
+    match outcome {
+        Ok(structured) => text_result(structured),
+        Err(e) => error_result(id.as_deref(), e),
+    }
+}
+
+async fn client_for(
+    engine: &Arc<McpEngine>,
+    args: &Value,
+) -> Result<(String, Arc<Client>), ToolError> {
+    let id = need(args, "id")?.to_string();
+    let client = engine.client(&id).await?;
+    Ok((id, client))
+}
+
+async fn owner(engine: &Arc<McpEngine>) -> Result<OwnerAuthority, ToolError> {
+    if !engine.owner_key_present() {
+        return Err(ToolError {
+            code: "unauthorized".into(),
+            reason: "this action requires the mounted owner key".into(),
+        });
+    }
+    Ok(OwnerAuthority::open(&engine.data_dir, &engine.socket).await?)
+}
+
+async fn identity(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    match need(args, "action")? {
+        "list" => {
+            let ids = roger::list_identities(&engine.data_dir, Some(&engine.socket)).await?;
+            let ids: Vec<Value> = ids
+                .into_iter()
+                .map(|i| {
+                    json!({"id": i.id, "key_seq": i.key_seq, "home_peer": i.home_peer, "nick": i.nick})
+                })
+                .collect();
+            Ok(json!({"identities": ids, "owner_key": engine.owner_key_present()}))
+        }
+        "create" => {
+            let client =
+                Client::create_with_nick(&engine.data_dir, &engine.socket, arg_str(args, "nick"))
+                    .await?;
+            let client = engine.adopt(client).await;
+            Ok(
+                json!({"id": client.id(), "home_peer": client.home_peer(), "key_seq": client.key_seq()}),
+            )
+        }
+        "rotate" => {
+            let id = need(args, "id")?;
+            let mut client = engine.take(id).await?;
+            let key_seq = client.rotate().await?;
+            engine.adopt(client).await;
+            Ok(json!({"id": id, "key_seq": key_seq}))
+        }
+        other => Err(bad(format!("unknown identity action {other}"))),
+    }
+}
+
+async fn pass(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let owner = owner(engine).await?;
+    let ttl = arg_u64(args, "ttl_ms")?.map(|n| n as i64);
+    Ok(to_json(&owner.open_pass(ttl).await?))
+}
+
+/// `join`: when `pass` is omitted, return an MRTR input request (`SEP-2322`)
+/// asking for it; the retry carries `inputResponses.pass` and the echoed
+/// `requestState`. Signs with the owner key when mounted, else the client `id`.
+async fn join(engine: &Arc<McpEngine>, params: &Value, args: &Value) -> Value {
+    let id = arg_str(args, "id").map(str::to_string);
+    let supplied = arg_str(args, "pass").map(str::to_string).or_else(|| {
+        let response = params.get("inputResponses")?.get("pass")?;
+        if response
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("accept")
+            != "accept"
+        {
+            return None;
+        }
+        response
+            .get("content")
+            .and_then(|c| c.get("pass"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    });
+    let declined = params
+        .get("inputResponses")
+        .and_then(|r| r.get("pass"))
+        .and_then(|r| r.get("action"))
+        .and_then(Value::as_str)
+        .is_some_and(|a| a != "accept");
+    let Some(pass) = supplied else {
+        if declined {
+            return error_result(
+                id.as_deref(),
+                bad("join needs a pass; the request was declined"),
+            );
+        }
+        return json!({
+            "inputRequests": {
+                "pass": {
+                    "method": "elicitation/create",
+                    "params": {
+                        "mode": "form",
+                        "message": "Enter the pass (<slot>-<phrase> or rpp://host[:port]/<slot>-<phrase>) opened by the other peer's owner.",
+                        "requestedSchema": {
+                            "type": "object",
+                            "properties": {"pass": {"type": "string", "title": "Pass"}},
+                            "required": ["pass"],
+                        },
+                    },
+                },
+            },
+            "requestState": roger::b64_encode(args.to_string().as_bytes()),
+        });
+    };
+    let outcome: ToolResult = async {
+        let joined = if engine.owner_key_present() {
+            owner(engine).await?.join(&pass).await?
+        } else {
+            let (_, client) = client_for(engine, args).await?;
+            client.join(&pass).await?
+        };
+        Ok(to_json(&joined))
+    }
+    .await;
+    match outcome {
+        Ok(v) => text_result(match &id {
+            Some(id) => with_id(id, v),
+            None => v,
+        }),
+        Err(e) => error_result(id.as_deref(), e),
+    }
+}
+
+async fn leave(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let owner = owner(engine).await?;
+    Ok(to_json(&owner.leave(arg_str(args, "peer")).await?))
+}
+
+async fn peers(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let v = match arg_str(args, "id") {
+        Some(_) => {
+            let (id, client) = client_for(engine, args).await?;
+            with_id(&id, to_json(&client.peers().await?))
+        }
+        None => to_json(&roger::daemon_peers(&engine.data_dir, &engine.socket).await?),
+    };
+    Ok(v)
+}
+
+fn parse_headers(args: &Value) -> Result<Vec<(String, String)>, ToolError> {
+    match args.get("headers") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => {
+            let rv = from_json(v).map_err(bad)?;
+            roger::parse_headers_value(Some(&rv)).map_err(|e| bad(e.to_string()))
+        }
+    }
+}
+
+fn parse_claim(args: &Value) -> Result<Option<MailClaimRef>, ToolError> {
+    match args.get("claim") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let rv = from_json(v).map_err(bad)?;
+            MailClaimRef::from_value(&rv)
+                .map(Some)
+                .map_err(|e| bad(e.to_string()))
+        }
+    }
+}
+
+async fn send(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let (id, client) = client_for(engine, args).await?;
+    let headers = parse_headers(args)?;
+    let claim = parse_claim(args)?;
+    let mail = arg_str(args, "mail").map(str::to_string);
+    let to = arg_str(args, "to").map(str::to_string);
+    let group = arg_str(args, "group").map(str::to_string);
+    if to.is_some() == group.is_some() {
+        return Err(bad("give exactly one of to or group"));
+    }
+    if let Some(file) = arg_str(args, "file") {
+        let path = PathBuf::from(file);
+        let size = std::fs::metadata(&path)?.len();
+        if size > roger::MAX_INLINE_BODY_BYTES as u64 {
+            let mail = mail.unwrap_or_else(crate::tasks::new_mail_id);
+            let task = crate::tasks::spawn_send(
+                engine,
+                client,
+                to,
+                group,
+                path,
+                mail.clone(),
+                headers,
+                claim,
+            );
+            return Ok(json!({"id": id, "mail": mail, "taskId": task, "status": "working"}));
+        }
+    }
+    let dest = match (&to, &group) {
+        (Some(t), _) => Destination::Direct(t),
+        (_, Some(g)) => Destination::Group(g),
+        _ => unreachable!(),
+    };
+    let file_path = arg_str(args, "file").map(PathBuf::from);
+    let payload = match (
+        arg_str(args, "body"),
+        &file_path,
+        arg_str(args, "root_sha256"),
+    ) {
+        (Some(b), None, None) => Payload::Body(b),
+        (None, Some(p), None) => Payload::File(p),
+        (None, None, Some(r)) => Payload::Blob(r),
+        _ => return Err(bad("give exactly one of body, file or root_sha256")),
+    };
+    let proof = client
+        .send(dest, payload, mail.as_deref(), &headers, claim.as_ref())
+        .await?;
+    Ok(send_summary(&id, &proof))
+}
+
+pub(crate) fn send_summary(id: &str, proof: &RValue) -> Value {
+    let field = |k: &str| proof.get(k).map(to_json).unwrap_or(Value::Null);
+    json!({
+        "id": id,
+        "mail": field("mail"),
+        "envelope_sha256": field("envelope_sha256"),
+        "status": field("type"),
+        "proof": to_json(proof),
+    })
+}
+
+/// A delivery as MCP data: compact blob descriptor, placement and settlement.
+pub(crate) fn delivery_json(d: &roger::Delivery) -> Value {
+    let mut v = json!({
+        "seq": d.seq,
+        "from": d.from,
+        "mail": d.mail,
+        "envelope_sha256": d.envelope_sha256,
+        "settled": d.settled,
+        "record": to_json(&compact_mail_record(&d.record)),
+    });
+    if let Some((group, article)) = &d.placement {
+        v["group"] = json!(group);
+        v["article"] = json!(article);
+    }
+    v
+}
+
+async fn inbox(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let (id, client) = client_for(engine, args).await?;
+    let after = arg_u64(args, "after")?.unwrap_or(0);
+    let limit = arg_u64(args, "limit")?.unwrap_or(50).clamp(1, 200);
+    let page = client.pull(after, limit).await?;
+    let mut messages = Vec::new();
+    for d in &page.messages {
+        client.store(d)?;
+        messages.push(delivery_json(d));
+    }
+    Ok(json!({
+        "id": id,
+        "messages": messages,
+        "next_after": page.next_after,
+        "high_water": page.high_water,
+        "has_more": page.has_more,
+    }))
+}
+
+async fn ack(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let (id, client) = client_for(engine, args).await?;
+    let settled_through = match (arg_u64(args, "seq")?, arg_u64(args, "through_seq")?) {
+        (Some(seq), None) => {
+            client.settle_ack(seq).await?;
+            seq
+        }
+        (None, Some(through)) => {
+            client.settle_ack_through(through).await?;
+            through
+        }
+        _ => return Err(bad("give exactly one of seq or through_seq")),
+    };
+    Ok(json!({"id": id, "settled_through": settled_through}))
+}
+
+async fn receipt(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let (id, client) = client_for(engine, args).await?;
+    let authority = arg_str(args, "authority")
+        .map(str::to_string)
+        .unwrap_or_else(|| client.home_peer().to_string());
+    let r = client
+        .receipt(
+            need(args, "from")?,
+            need(args, "mail")?,
+            &authority,
+            arg_str(args, "after_recipient"),
+        )
+        .await?;
+    Ok(with_id(&id, to_json(&r)))
+}
+
+async fn blob(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let (id, client) = client_for(engine, args).await?;
+    let root = need(args, "root_sha256")?.to_string();
+    let authority = arg_str(args, "authority").map(str::to_string);
+    if let Some(path) = arg_str(args, "path") {
+        let task = crate::tasks::spawn_export(
+            engine,
+            client,
+            root.clone(),
+            authority,
+            PathBuf::from(path),
+        );
+        return Ok(json!({"id": id, "root_sha256": root, "taskId": task, "status": "working"}));
+    }
+    let offset = arg_u64(args, "offset")?.ok_or_else(|| bad("give path, or offset and length"))?;
+    let length = arg_u64(args, "length")?.ok_or_else(|| bad("give path, or offset and length"))?;
+    if !(1..=roger::MAX_BLOB_SLICE_BYTES as u64).contains(&length) {
+        return Err(bad("length must be 1..=65536"));
+    }
+    let bytes = client
+        .read_blob_at(&root, authority.as_deref(), offset, length as usize)
+        .await?;
+    Ok(json!({
+        "id": id,
+        "offset": offset,
+        "length": bytes.len(),
+        "data_base64": roger::b64_encode(&bytes),
+    }))
+}
+
+async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let action = need(args, "action")?;
+    if matches!(action, "retain" | "retire") {
+        let owner = owner(engine).await?;
+        let group = need(args, "group")?;
+        let v = if action == "retire" {
+            owner.retire_group(group).await?
+        } else {
+            let ttl = arg_u64(args, "ttl_ms")?.map(|n| n as i64);
+            owner
+                .retain_group(group, arg_u64(args, "keep_last")?, ttl)
+                .await?
+        };
+        return Ok(to_json(&v));
+    }
+    let (id, client) = client_for(engine, args).await?;
+    let v = match action {
+        "create" => to_json(
+            &client
+                .create_group(need(args, "name")?, arg_str(args, "op_id"))
+                .await?,
+        ),
+        "list" => {
+            let include = args.get("include_retired").and_then(Value::as_bool) == Some(true);
+            let listed = client
+                .groups_for_peer(arg_str(args, "peer"), arg_str(args, "prefix"), include)
+                .await?;
+            to_json(&listed)
+        }
+        "articles" => {
+            let group = need(args, "group")?;
+            let after = arg_u64(args, "after")?.unwrap_or(0);
+            let limit = arg_u64(args, "limit")?.unwrap_or(100).clamp(1, 500);
+            let arts: Vec<Value> = client
+                .articles(group, after, limit)
+                .await?
+                .iter()
+                .map(|a| {
+                    json!({
+                        "group": a.group,
+                        "article": a.article,
+                        "from": a.from,
+                        "mail": a.mail,
+                        "envelope_sha256": a.envelope_sha256,
+                        "record": to_json(&compact_mail_record(&a.record)),
+                    })
+                })
+                .collect();
+            json!({"articles": arts})
+        }
+        "subscribe" => to_json(&client.subscribe(need(args, "pattern")?).await?),
+        "unsubscribe" => to_json(&client.unsubscribe(need(args, "pattern")?).await?),
+        "subscriptions" => json!({"patterns": client.subscriptions().await?}),
+        "ack_gap" => {
+            let through = arg_u64(args, "through_article")?
+                .ok_or_else(|| bad("through_article is required"))?;
+            to_json(&client.ack_gap(need(args, "group")?, through).await?)
+        }
+        other => return Err(bad(format!("unknown group action {other}"))),
+    };
+    Ok(with_id(&id, v))
+}
+
+async fn offer(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let (id, client) = client_for(engine, args).await?;
+    let host = need(args, "host")?;
+    let op_id = arg_str(args, "op_id");
+    let v = match need(args, "action")? {
+        "open" => {
+            client
+                .offer(host, op_id, arg_u64(args, "ttl_ms")?.map(|n| n as i64))
+                .await?
+        }
+        "claim" => {
+            client
+                .claim(host, need(args, "issuer")?, need(args, "offer")?, op_id)
+                .await?
+        }
+        "close" => client.close(host, need(args, "offer")?, op_id).await?,
+        "status" => {
+            let from = arg_str(args, "from")
+                .or_else(|| arg_str(args, "issuer"))
+                .unwrap_or(&id);
+            let op = op_id
+                .or_else(|| arg_str(args, "offer"))
+                .ok_or_else(|| bad("status needs op_id or offer"))?;
+            client.op_status(host, from, op).await?
+        }
+        other => return Err(bad(format!("unknown offer action {other}"))),
+    };
+    Ok(with_id(&id, to_json(&v)))
+}

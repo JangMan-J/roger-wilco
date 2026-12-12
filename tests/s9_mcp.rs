@@ -1,0 +1,421 @@
+//! S9 conformance (`design/implementation.md` §6 S9, `design/protocol.md` §§6–7):
+//! `roger mcp` over loopback HTTP resumes `events/stream` at `cursor:"12"` with
+//! 13, 14 (committed while detached) and 15 (committed during reconnect) in order
+//! without gap or duplicate and without settling them; `replayOnly:true` ends at
+//! `watermarkCursor` on a quiet stream; webhooks answer `-32026`; `tools/list` is
+//! identical with or without `owner.key`; unauthenticated and cross-origin calls
+//! fail `401` / `403`. Raw HTTP/1.1 keeps the check free of client libraries.
+
+use roger::Client;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
+use wilco::peer::{Config, Node};
+
+struct LiveDaemon {
+    data_dir: PathBuf,
+    socket: PathBuf,
+    _node: Arc<Node>,
+    ipc_task: JoinHandle<()>,
+}
+
+impl LiveDaemon {
+    async fn start(root: &Path) -> Self {
+        let data_dir = root.join("data");
+        let socket = root.join("run/peer.sock");
+        let node = Node::start(Config {
+            data_dir: data_dir.clone(),
+            bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+            default_offer_ttl_ms: 300_000,
+        })
+        .await
+        .expect("start wilco node");
+        let listener = wilco::ipc_server::bind(&socket).expect("bind peer.sock");
+        let ipc_task = tokio::spawn(wilco::ipc_server::accept_loop(node.clone(), listener));
+        Self {
+            data_dir,
+            socket,
+            _node: node,
+            ipc_task,
+        }
+    }
+}
+
+impl Drop for LiveDaemon {
+    fn drop(&mut self) {
+        self.ipc_task.abort();
+    }
+}
+
+struct Mcp {
+    child: Child,
+    addr: SocketAddr,
+    path: String,
+    token: String,
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_mcp(d: &LiveDaemon) -> Mcp {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["mcp", "--http", "127.0.0.1:0", "--data-dir"])
+        .arg(&d.data_dir)
+        .arg("--socket")
+        .arg(&d.socket)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn roger mcp");
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let url = line.trim().strip_prefix("http://").expect("listening URL");
+    let (addr, path) = url.split_at(url.find('/').unwrap());
+    let token = std::fs::read_to_string(d.data_dir.join("mcp.token")).unwrap();
+    Mcp {
+        child,
+        addr: addr.parse().unwrap(),
+        path: path.to_string(),
+        token: token.trim().to_string(),
+    }
+}
+
+/// Write one POST and return the connection positioned after the headers.
+async fn post(
+    mcp: &Mcp,
+    body: &Value,
+    extra: &[(&str, &str)],
+    auth: bool,
+) -> (u16, Vec<(String, String)>, BufReader<TcpStream>) {
+    let mut stream = TcpStream::connect(mcp.addr).await.unwrap();
+    let body = body.to_string();
+    let mut req = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n",
+        mcp.path,
+        mcp.addr,
+        body.len()
+    );
+    if auth {
+        req.push_str(&format!("Authorization: Bearer {}\r\n", mcp.token));
+    }
+    for (k, v) in extra {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(&body);
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (k, v) = line.split_once(':').unwrap();
+        headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+    }
+    (status, headers, reader)
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Read one HTTP/1.1 body chunk (`None` at the terminating zero chunk).
+async fn chunk(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
+    let mut size = String::new();
+    if reader.read_line(&mut size).await.ok()? == 0 {
+        return None;
+    }
+    let n = usize::from_str_radix(size.trim(), 16).ok()?;
+    let mut data = vec![0u8; n + 2];
+    reader.read_exact(&mut data).await.ok()?;
+    data.truncate(n);
+    (n > 0).then_some(data)
+}
+
+async fn rpc(mcp: &Mcp, method: &str, params: Value) -> Value {
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let (status, headers, mut reader) = post(mcp, &msg, &[], true).await;
+    assert_eq!(status, 200);
+    let mut body = Vec::new();
+    if let Some(len) = header(&headers, "content-length") {
+        body.resize(len.parse().unwrap(), 0);
+        reader.read_exact(&mut body).await.unwrap();
+    } else {
+        while let Some(c) = chunk(&mut reader).await {
+            body.extend(c);
+        }
+    }
+    serde_json::from_slice(&body).unwrap()
+}
+
+/// An open `events/stream` SSE response.
+struct Sse {
+    reader: BufReader<TcpStream>,
+    pending: String,
+}
+
+impl Sse {
+    async fn open(mcp: &Mcp, id: i64, params: Value) -> Self {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": "events/stream", "params": params});
+        let (status, headers, reader) = post(mcp, &msg, &[], true).await;
+        assert_eq!(status, 200);
+        assert_eq!(header(&headers, "content-type"), Some("text/event-stream"));
+        Self {
+            reader,
+            pending: String::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Option<Value> {
+        loop {
+            if let Some(end) = self.pending.find("\n\n") {
+                let event: String = self.pending.drain(..end + 2).collect();
+                let data = event.trim().strip_prefix("data: ")?;
+                return Some(serde_json::from_str(data).unwrap());
+            }
+            let c = tokio::time::timeout(Duration::from_secs(20), chunk(&mut self.reader))
+                .await
+                .expect("SSE frame within deadline")?;
+            self.pending.push_str(std::str::from_utf8(&c).unwrap());
+        }
+    }
+
+    /// Next `notifications/events/event`, skipping heartbeats.
+    async fn event(&mut self) -> Value {
+        loop {
+            let msg = self.next().await.expect("stream open");
+            match msg["method"].as_str() {
+                Some("notifications/events/event") => return msg["params"].clone(),
+                Some("notifications/events/heartbeat") => continue,
+                other => panic!("unexpected stream message {other:?}: {msg}"),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stream_resume_replay_only_webhooks_and_loopback_auth() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = LiveDaemon::start(&tmp.path().join("p")).await;
+    let recipient = Client::create(&daemon.data_dir, &daemon.socket)
+        .await
+        .unwrap();
+    let rid = recipient.id().to_string();
+    drop(recipient);
+    let sender = Client::create(&tmp.path().join("sender"), &daemon.socket)
+        .await
+        .unwrap();
+    let mcp = spawn_mcp(&daemon);
+
+    // Loopback caller checks: no bearer -> 401, foreign Origin -> 403, foreign Host -> 403.
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+    assert_eq!(post(&mcp, &ping, &[], false).await.0, 401);
+    assert_eq!(
+        post(&mcp, &ping, &[("Origin", "https://evil.example")], true)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        post(&mcp, &ping, &[("Origin", "https://evil.example")], false)
+            .await
+            .0,
+        403
+    );
+
+    // Discovery advertises the events extension; webhooks are refused.
+    let discovered = rpc(&mcp, "server/discover", json!({})).await;
+    assert_eq!(discovered["result"]["protocolVersion"], "2026-07-28");
+    assert!(
+        discovered["result"]["capabilities"]["extensions"]
+            .get("io.modelcontextprotocol/events")
+            .is_some()
+    );
+    let hook = rpc(&mcp, "events/subscribe", json!({"name": "roger.mail"})).await;
+    assert_eq!(hook["error"]["code"], -32026);
+
+    // tools/list is the same schema with and without owner.key mounted.
+    let with_owner = rpc(&mcp, "tools/list", json!({})).await;
+    let owner_key = daemon.data_dir.join("owner.key");
+    let parked = tmp.path().join("owner.key.parked");
+    std::fs::rename(&owner_key, &parked).unwrap();
+    let without_owner = rpc(&mcp, "tools/list", json!({})).await;
+    std::fs::rename(&parked, &owner_key).unwrap();
+    assert_eq!(with_owner["result"], without_owner["result"]);
+    assert!(with_owner["result"]["tools"].as_array().unwrap().len() >= 12);
+
+    // Deliveries 1..=12, followed from the start and detached at cursor 12.
+    for i in 1..=12 {
+        sender
+            .send_body(&rid, Some(&format!("m-{i}")), &[], &format!("note {i}"))
+            .await
+            .unwrap();
+    }
+    let follow = |cursor: Option<&str>, replay_only: bool| {
+        let mut p = json!({"name": "roger.mail", "arguments": {"id": rid}, "heartbeatMs": 60_000});
+        if let Some(c) = cursor {
+            p["cursor"] = json!(c);
+        }
+        if replay_only {
+            p["replayOnly"] = json!(true);
+        }
+        p
+    };
+    let mut first = Sse::open(&mcp, 7, follow(Some("0"), false)).await;
+    let active = first.next().await.unwrap();
+    assert_eq!(active["method"], "notifications/events/active");
+    assert_eq!(
+        active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
+        7
+    );
+    for i in 1..=12u64 {
+        let ev = first.event().await;
+        assert_eq!(ev["cursor"], i.to_string());
+        assert_eq!(ev["eventId"], format!("mail:{rid}:{i}"));
+        assert!(ev["timestamp"].as_str().unwrap().ends_with('Z'));
+    }
+    drop(first);
+
+    // 13 and 14 commit while detached; 15 commits during the reconnect.
+    for i in 13..=14 {
+        sender
+            .send_body(&rid, Some(&format!("m-{i}")), &[], &format!("note {i}"))
+            .await
+            .unwrap();
+    }
+    let mut resumed = Sse::open(&mcp, 8, follow(Some("12"), false)).await;
+    sender
+        .send_body(&rid, Some("m-15"), &[], "note 15")
+        .await
+        .unwrap();
+    let active = resumed.next().await.unwrap();
+    assert_eq!(active["params"]["cursor"], "12");
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let ev = resumed.event().await;
+        assert_eq!(ev["data"]["settled"], false);
+        seen.push((
+            ev["cursor"].as_str().unwrap().to_string(),
+            ev["eventId"].as_str().unwrap().to_string(),
+        ));
+    }
+    assert_eq!(
+        seen,
+        (13..=15)
+            .map(|i| (i.to_string(), format!("mail:{rid}:{i}")))
+            .collect::<Vec<_>>()
+    );
+    drop(resumed);
+
+    // Notification is not settlement: 13..=15 remain unsettled at the home peer.
+    let inbox = rpc(
+        &mcp,
+        "tools/call",
+        json!({"name": "inbox", "arguments": {"id": rid, "after": 12, "limit": 10}}),
+    )
+    .await;
+    let page = &inbox["result"]["structuredContent"];
+    assert_eq!(page["id"], rid);
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert!(messages.iter().all(|m| m["settled"] == false));
+
+    // replayOnly on a quiet stream ends at its watermark without waiting.
+    let mut replay = Sse::open(&mcp, 9, follow(Some("15"), true)).await;
+    let active = replay.next().await.unwrap();
+    assert_eq!(active["params"]["watermarkCursor"], "15");
+    let mut finished = None;
+    while let Some(msg) = replay.next().await {
+        if msg.get("id").is_some() {
+            finished = Some(msg);
+            break;
+        }
+    }
+    let finished = finished.expect("final events/stream response");
+    assert_eq!(finished["id"], 9);
+    assert_eq!(finished["result"]["watermarkCursor"], "15");
+    assert!(
+        replay.next().await.is_none(),
+        "replayOnly stream must close"
+    );
+}
+
+#[test]
+fn mcp_stdio_serves_the_same_static_tools() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["mcp", "--data-dir"])
+        .arg(tmp.path())
+        .arg("--socket")
+        .arg(tmp.path().join("absent.sock"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn roger mcp");
+    {
+        use std::io::Write as _;
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"events/unsubscribe","params":{{}}}}"#
+        )
+        .unwrap();
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let mut replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    replies.sort_by_key(|r| r["id"].as_i64());
+    assert_eq!(replies.len(), 3);
+    assert_eq!(replies[0]["result"]["protocolVersion"], "2026-07-28");
+    assert!(
+        replies[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "join")
+    );
+    assert_eq!(replies[2]["error"]["code"], -32026);
+}

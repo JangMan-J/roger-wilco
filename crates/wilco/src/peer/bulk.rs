@@ -210,13 +210,27 @@ impl Link {
     /// transfer, then hold it briefly pending its `blob_need`/`blob_ready`.
     async fn deliver_incoming_uni(&self, node: &Arc<Node>, id: Digest, stream: RecvStream) {
         if let Some(stream) = node.relay_pipe(&self.peer, id, stream).await {
-            let mut waiting = self.waiting.lock().unwrap();
-            if let Some(wait) = waiting.remove(&id) {
-                let _ = wait.send(stream);
-            } else {
+            {
+                let mut waiting = self.waiting.lock().unwrap();
+                if let Some(wait) = waiting.remove(&id) {
+                    let _ = wait.send(stream);
+                    return;
+                }
                 self.early.lock().unwrap().insert(id, stream);
             }
+            // A relay route registered between the check above and the hold
+            // would otherwise never see this stream: re-check and pipe it.
+            if node.relay_has_route(&id)
+                && let Some(stream) = self.take_early(&id)
+            {
+                node.relay_pipe(&self.peer, id, stream).await;
+            }
         }
+    }
+
+    /// Remove a held early bulk stream for `id`, if one arrived.
+    pub(crate) fn take_early(&self, id: &Digest) -> Option<RecvStream> {
+        self.early.lock().unwrap().remove(id)
     }
 
     pub(crate) async fn write(&self, v: &Value) -> Result<(), Reject> {

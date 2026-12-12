@@ -117,6 +117,13 @@ impl Node {
         Ok(())
     }
 
+    pub(crate) fn relay_has_route(&self, id: &Digest) -> bool {
+        self.relay
+            .pipes
+            .lock()
+            .is_ok_and(|pipes| pipes.contains_key(id))
+    }
+
     fn relay_remove(&self, id: &Digest) {
         if let Ok(mut pipes) = self.relay.pipes.lock() {
             pipes.remove(id);
@@ -263,10 +270,18 @@ impl Node {
         if frame_type(&reply) != "blob_ready" {
             return Err(invalid_frame("expected blob_ready"));
         }
-        if let Some(tid) = reply.get("transfer_id").filter(|v| !v.is_null()) {
+        if reply.get("transfer_id").is_some_and(|v| !v.is_null()) {
             let id = digest(&reply, "transfer_id").map_err(|e| invalid_frame(e.to_string()))?;
-            let _ = tid;
             self.relay_register(id, upstream.clone())?;
+            // The authority opens its bulk stream right after `blob_ready`, so it
+            // can arrive (and be held as early) before this route existed.
+            if let Some(stream) = downstream.take_early(&id) {
+                let node = self.clone();
+                let peer = downstream.peer.clone();
+                tokio::spawn(async move {
+                    node.relay_pipe(&peer, id, stream).await;
+                });
+            }
         }
         let mut out = reply.without_keys(&["req", "via"])?;
         if let Value::Obj(ref mut pairs) = out {
