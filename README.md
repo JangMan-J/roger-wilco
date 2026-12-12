@@ -8,7 +8,7 @@ Roger-Wilco is a **peer-to-peer coordination layer written in Rust**. Programs r
 cargo install roger-wilco
 ```
 
-`wilco` runs the local peer. `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
+[Roger-Wilco v0.1.0](https://crates.io/crates/roger-wilco/0.1.0) ships both binaries: `wilco` runs the local peer and `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
 
 ## Delivery outlives the sender
 
@@ -29,17 +29,23 @@ In the [transfer test](tests/s4_blobs.rs), we edit a chunk and cut the connectio
 > **Roger** — “I got the message.” A whole pool of workers can say that.<br>
 > **Wilco** — “I’ll do it.” Only one can claim the offer.
 
-Post a render job on Friday. Workers can inspect the scene file before committing. If the first claim comes in on Monday, that’s when the clock starts.
+“Fix the parser without changing its public API.” Bundle that brief, a failing test, and a snapshot of your worktree into a single blob. Attach it to a signed offer.
 
-A render job, an hour of GPU time, or a code review can all use the same mechanism. Each offer names one peer to decide the race. That peer commits the first valid claim before replying. No network-wide vote is needed.
+Choose a group when you open the offer and Roger posts a compact listing to the group’s board. People [several hops away](tests/s11_offers_and_retention.rs) can browse it without subscribing. Workers can watch for new listings without downloading the files.
 
-Even after [lost replies and a restart](tests/s7_claims.rs), competing workers get the same signed decision. When the submission window expires, the offer stays claimed. Your application decides whether to reissue the work.
+The peer hosting the offer [keeps the blob](tests/offers_and_retention.rs) while the offer is open and through the winner’s submission window. A worker can inspect the snapshot before claiming the job, make the fix in a local copy, and send back a patch **without access to your machine**.
+
+The same board can list a translation job with a subtitle track or a GPU benchmark with a model checkpoint.
+
+Each offer’s host records the first valid claim before replying. That’s when the clock starts. Even after [lost replies and a restart](tests/s7_claims.rs), competing workers get the same signed decision. Expiry doesn’t reopen the offer.
 
 ## Replication follows subscriptions
 
 A group is an ordered log with two signatures per entry: the author signs the post and the group owner signs its position. Wildcard subscriptions drive replication. Even intermediate peers along a subscription path keep verifiable copies that [remain readable while the owner is offline](tests/s6_groups.rs).
 
-Give a checkpoint group a byte budget and older snapshots roll off as new ones arrive. The owner signs the range it removed, so a returning reader can tell which entries it missed. Pruning history [leaves unacknowledged mailbox deliveries intact](tests/offers_and_retention.rs).
+Give a checkpoint group a byte budget and older snapshots roll off as new ones arrive. The owner signs the range it removed, so a returning reader can tell which entries it missed.
+
+Mailbox delivery and group history have [independent lifetimes](tests/offers_and_retention.rs). Acknowledging a snapshot leaves the retained copy available to the next worker. Pruning it from the group leaves pending deliveries intact.
 
 ## Pull the plug
 
