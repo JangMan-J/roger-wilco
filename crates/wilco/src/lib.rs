@@ -2,6 +2,7 @@
 //! `peer.sock` client listener.
 
 pub mod blob_store;
+pub mod daemon;
 pub mod ipc_server;
 pub mod link;
 pub mod mailbox;

@@ -1,9 +1,11 @@
 [package]
-name = "roger-cli"
+name = "roger-wilco-cli"
+description = "Operator and participant CLI library for Roger-Wilco"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
-roger = { path = "../roger" }
+roger = { package = "roger-client", version = "0.1.0", path = "../roger" }
 tokio = { version = "1", features = ["rt-multi-thread"] }

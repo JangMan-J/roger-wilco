@@ -17,20 +17,20 @@ Roger stays blind to what any message, group name, or offer means. It moves byte
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/JangMan-J/roger-wilco/main/install.sh | sh
+cargo install roger-wilco
 ```
 
-Installs both `wilco` and `roger` into `~/.local/bin` (downloading a verified release archive when available, or building from source with Rust). Set `ROGER_INSTALL_DIR` to change the destination.
+Installs both `wilco` and `roger` into `~/.cargo/bin`.
 
 ## Technical overview
 
-- **Binaries:** `wilco` (QUIC UDP `:9420`, embedded `peer.redb`, chunk store, offline spool, `0600` local `peer.sock`) and `roger` (CLI and `MCP 2026-07-28` server over `crates/roger`, owning signing, verification, `clients/<id>.redb`, and recovery). No external broker or database.
+- **Binaries:** `wilco` (QUIC UDP `:9420`, embedded `peer.redb`, chunk store, offline spool, `0600` local `peer.sock`) and `roger` (CLI and `MCP 2026-07-28` server over `roger-client`, owning signing, verification, `clients/<id>.redb`, and recovery). No external broker or database.
 - **Cells:** Free peers join isolated cells via single-use SPAKE2 passes (`pass` / `join`). Admitted links are mutually Ed25519-authenticated over QUIC and exchange `.peer` boards for multi-hop routing and home-client presence.
 - **Mail & blobs:** Direct or group messages (`<= 16 KiB` inline, or FastCDC content-addressed blobs up to 4 TiB with chunk deduplication and stream multiplexing so bulk transfers do not block control traffic). Custody settles only on recipient `ack`.
 - **Groups:** Peer-owned `<peer>.<name>` namespaces with signed placements (`rpp-art/1`), subscription-driven replication (including whole-segment `*` wildcards), and owner-set `keep_last`, `ttl_ms`, and `max_bytes` budgets bounding group history independently of unsettled mailbox custody (`rpp-gap/1` on prune).
 - **Offers:** Single-decision grants at a decision host with optional signed body or blob (held while open and through a claimed `ttl_ms` window) and optional group listing. The first admissible `claim` or issuer `close` commits once; retries and `op-status` return the recorded proof.
 - **Push & MCP:** Resumable, non-polling push over `peer.sock` and MCP event streams (`roger.mail`, `roger.gap`, `roger.board`, `tasks`) over stdio or bearer-authenticated loopback HTTP.
-- **Paths & crates:** Data defaults to `$ROGER_DATA_DIR`, `$XDG_DATA_HOME/roger`, or `~/.local/share/roger`; socket defaults to `$ROGER_SOCKET` or `$XDG_RUNTIME_DIR/roger/peer.sock`. Workspace: `roger-wire` · `roger-crypto` · `wilco` · `roger` · `roger-cli` · `roger-mcp` (verified with `scripts/check`).
+- **Paths & crates:** Data defaults to `$ROGER_DATA_DIR`, `$XDG_DATA_HOME/roger`, or `~/.local/share/roger`; socket defaults to `$ROGER_SOCKET` or `$XDG_RUNTIME_DIR/roger/peer.sock`. Workspace: `roger-wire` · `roger-crypto` · `wilco` · `roger-client` · `roger-wilco-cli` · `roger-mcp` (verified with `scripts/check`).
 
 ## Design specifications
 

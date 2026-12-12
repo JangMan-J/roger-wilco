@@ -1,12 +1,14 @@
 [package]
-name = "roger"
+name = "roger-client"
+description = "Pure Rust client library for Roger-Wilco: signing, verification, local redb custody, and push streams over peer.sock"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 redb = "5.0"
-roger-crypto = { path = "../roger-crypto" }
+roger-crypto = { version = "0.1.0", path = "../roger-crypto" }
 roger-wire.workspace = true
 tokio = { version = "1", features = ["net", "io-util", "sync", "rt", "time"] }
 

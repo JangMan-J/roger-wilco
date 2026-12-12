@@ -3,10 +3,10 @@
 //! Runs the peer daemon. Prints `<udp-addr> <peer-id32>` on stdout once the QUIC
 //! socket and `peer.sock` are bound.
 
+use crate::peer::{Config, Node};
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use wilco::peer::{Config, Node};
 
 struct Args {
     data_dir: Option<PathBuf>,
@@ -57,8 +57,8 @@ fn parse_args() -> Args {
 }
 
 async fn run(args: Args) -> io::Result<()> {
-    let data_dir = wilco::sys::resolve_data_dir(args.data_dir)?;
-    let socket = wilco::sys::resolve_socket_path(args.socket, &data_dir);
+    let data_dir = crate::sys::resolve_data_dir(args.data_dir)?;
+    let socket = crate::sys::resolve_socket_path(args.socket, &data_dir);
     let node = Node::start(Config {
         data_dir,
         bind: args.bind,
@@ -66,8 +66,8 @@ async fn run(args: Args) -> io::Result<()> {
         default_offer_ttl_ms: args.default_offer_ttl_ms,
     })
     .await?;
-    let listener = wilco::ipc_server::bind(&socket)?;
-    tokio::spawn(wilco::ipc_server::accept_loop(node.clone(), listener));
+    let listener = crate::ipc_server::bind(&socket)?;
+    tokio::spawn(crate::ipc_server::accept_loop(node.clone(), listener));
 
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{} {}", node.local_addr(), node.id32())?;
@@ -89,7 +89,7 @@ async fn run(args: Args) -> io::Result<()> {
 }
 
 #[tokio::main]
-async fn main() {
+pub async fn main() {
     if let Err(e) = run(parse_args()).await {
         eprintln!("wilco: {e}");
         std::process::exit(1);

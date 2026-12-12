@@ -1,8 +1,10 @@
 [package]
 name = "wilco"
+description = "Peer daemon library for Roger-Wilco: QUIC peer links, embedded redb store, blob store, routing, and local peer.sock IPC"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 bytes = "1.10"
@@ -11,7 +13,7 @@ socket2 = "0.6"
 serde_json = "1"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 redb = "5.0"
-roger-crypto = { path = "../roger-crypto" }
+roger-crypto = { version = "0.1.0", path = "../roger-crypto" }
 roger-wire.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
@@ -20,5 +22,4 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 windows-sys = { version = "0.61", features = ["Win32_Security_Authorization"] }
 
 [dev-dependencies]
-roger = { path = "../roger" }
 tempfile.workspace = true

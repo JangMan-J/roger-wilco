@@ -647,7 +647,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "roger"
+name = "roger-client"
 version = "0.1.0"
 dependencies = [
  "redb",
@@ -655,14 +655,6 @@ dependencies = [
  "roger-wire",
  "tokio",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "roger-cli"
-version = "0.1.0"
-dependencies = [
- "roger",
- "tokio",
 ]
 
 [[package]]
@@ -688,7 +680,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "roger",
+ "roger-client",
  "serde_json",
  "tokio",
 ]
@@ -697,13 +689,25 @@ dependencies = [
 name = "roger-wilco"
 version = "0.1.0"
 dependencies = [
- "roger",
- "roger-cli",
+ "quinn",
+ "redb",
+ "roger-client",
+ "roger-crypto",
  "roger-mcp",
+ "roger-wilco-cli",
+ "roger-wire",
  "serde_json",
  "tempfile",
  "tokio",
  "wilco",
+]
+
+[[package]]
+name = "roger-wilco-cli"
+version = "0.1.0"
+dependencies = [
+ "roger-client",
+ "tokio",
 ]
 
 [[package]]
@@ -1132,7 +1136,6 @@ dependencies = [
  "bytes",
  "quinn",
  "redb",
- "roger",
  "roger-crypto",
  "roger-wire",
  "rustls",

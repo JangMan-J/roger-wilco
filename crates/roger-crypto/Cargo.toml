@@ -1,8 +1,10 @@
 [package]
 name = "roger-crypto"
+description = "Strict Ed25519 verification, forward-committed key chains, SPAKE2 pairing, and signing inputs for Roger-Wilco"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 base64.workspace = true

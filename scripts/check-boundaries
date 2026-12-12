@@ -75,27 +75,27 @@ if cargo_toml.is_file():
         meta = json.loads(res.stdout)
         forbidden = {
             "roger-wire": {
-                "roger-crypto", "wilco", "roger", "roger-cli", "roger-mcp",
+                "roger-crypto", "wilco", "roger-client", "roger-wilco-cli", "roger-mcp",
                 "tokio", "quinn", "rustls", "hyper", "http", "redb",
             },
             "roger-crypto": {
-                "wilco", "roger", "roger-cli", "roger-mcp",
+                "wilco", "roger-client", "roger-wilco-cli", "roger-mcp",
                 "tokio", "quinn", "rustls", "hyper", "http", "redb",
             },
             "wilco": {
-                "roger", "roger-cli", "roger-mcp",
+                "roger-client", "roger-wilco-cli", "roger-mcp",
                 "hyper", "hyper-util", "http", "http-body", "http-body-util",
             },
-            "roger": {
-                "wilco", "roger-cli", "roger-mcp",
+            "roger-client": {
+                "wilco", "roger-wilco-cli", "roger-mcp",
                 "quinn", "rustls", "hyper", "hyper-util", "http", "http-body", "http-body-util",
             },
-            "roger-cli": {
+            "roger-wilco-cli": {
                 "wilco", "roger-mcp",
                 "quinn", "rustls", "hyper", "hyper-util", "http", "http-body", "http-body-util",
             },
             "roger-mcp": {
-                "wilco", "roger-cli",
+                "wilco", "roger-wilco-cli",
                 "quinn", "rustls",
             },
         }

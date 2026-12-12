@@ -57,7 +57,7 @@ build_and_install() {
   repo_dir="$1"
   command -v cargo >/dev/null 2>&1 || die "no prebuilt release for this platform and cargo is not installed (install Rust from https://rustup.rs)"
   printf 'Building wilco and roger from source...\n' >&2
-  (cd "$repo_dir" && cargo build --release --locked -p wilco -p roger-wilco --bin wilco --bin roger)
+  (cd "$repo_dir" && cargo build --release --locked --bin wilco --bin roger)
   install_from_dir "$repo_dir/target/release"
 }
 

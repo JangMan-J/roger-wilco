@@ -1,23 +1,34 @@
 [package]
 name = "roger-wilco"
+description = "Peer-to-peer Mail, content-addressed blobs, replicated groups, and single-winner offers (installs roger and wilco)"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "roger"
 path = "src/bin/roger.rs"
 
+[[bin]]
+name = "wilco"
+path = "src/bin/wilco.rs"
+
 [dependencies]
-roger-cli = { path = "crates/roger-cli" }
-roger-mcp = { path = "crates/roger-mcp" }
+roger-mcp = { version = "0.1.0", path = "crates/roger-mcp" }
+roger-wilco-cli = { version = "0.1.0", path = "crates/roger-cli" }
+wilco = { version = "0.1.0", path = "crates/wilco" }
 
 [dev-dependencies]
-roger = { path = "crates/roger" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+redb = "5.0"
+roger = { package = "roger-client", version = "0.1.0", path = "crates/roger" }
+roger-crypto = { version = "0.1.0", path = "crates/roger-crypto" }
+roger-wire.workspace = true
 serde_json = "1"
 tempfile.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
-wilco = { path = "crates/wilco" }
 
 [workspace]
 resolver = "2"
@@ -34,9 +45,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/JangMan-J/roger-wilco"
 
 [workspace.dependencies]
-roger-wire = { path = "crates/roger-wire" }
+roger-wire = { version = "0.1.0", path = "crates/roger-wire" }
 base64 = "0.22"
 curve25519-dalek = "5.1"
 ed25519-dalek = "3.0"
