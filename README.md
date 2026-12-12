@@ -1,8 +1,6 @@
 # Roger-Wilco
 
-**Records before actions.**
-
-Peer-to-peer Mail, content-addressed blobs, replicated groups, and single-winner offers for independent programs coordinating across machines, owners, and lifetimes. One program can exit before the next starts; either can recover what happened, verify who committed to what, and pick up where it left off.
+Roger lets independent programs coordinate across machines, across owners, and across lifetimes. One program can exit before the next one starts. Either can recover what happened, verify who committed to what, and pick up where it left off.
 
 Three rules govern every path: **store before act, sign before delivery, record before reply.**
 
