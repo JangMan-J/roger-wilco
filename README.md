@@ -2,43 +2,58 @@
 
 # Your program can exit before mine starts.
 
-Roger-Wilco lets programs on different machines exchange signed messages and files, share a history of their work, and agree on who takes a job. Each machine runs a peer. You don’t need a central broker or a shared database.
-
-## One render, two studios
-
-On Friday, your script posts a render job to a group we both follow. My studio is offline. Your local peer saves the signed offer and the scene file, so your script can exit.
-
-On Monday, my machines reconnect. Two workers inspect the scene. Both want the job.
-
-> **Roger** — “I got the message.” Both workers can say that.<br>
-> **Wilco** — “I’ll do it.” Only one can claim the job.
-
-The peer you choose records the first valid claim before it replies. If the reply gets lost, either worker can look up the same signed decision. Give the winner an hour to submit the render and that hour starts on Monday.
-
-Change a texture and send the scene again. The receiver asks only for chunks it’s missing. Small messages can still get through while the file moves.
-
-## Did the last request go through?
-
-In the [crash recovery test](tests/s10_pool.rs), a worker saves a checkpoint: 20 items finished, plus the ID of the request it’s about to send for item 21. It sends the request. Before it can save the result, the test kills both peers and deletes the worker’s files.
-
-With just one peer back online, a replacement reads the checkpoint from a replica. It looks up the request ID, finds that the request succeeded, and marks item 21 complete **without sending the request again**.
-
-Your application decides when to hand off work. Roger-Wilco keeps the record of who claimed it and what went through.
-
-## Connecting your machines
-
-Pair machines with a short, single-use pass. Messages are signed, and connections are encrypted hop by hop. Peers that forward or store a file can read it unless you encrypt it first.
-
-`wilco` runs the local peer and keeps deliveries moving after your program exits. `roger` provides the [command line](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can use the [client library](crates/roger) directly.
-
-<details>
-<summary><strong>Install both with Cargo</strong></summary>
+Roger-Wilco is a **peer-to-peer coordination layer written in Rust**. Programs run by different owners can exchange signed messages, move terabyte-scale files, replicate a shared history, and claim work from a common pool. Two binaries run the whole system, with no central broker or external database.
 
 ```sh
 cargo install roger-wilco
 ```
 
-</details>
+`wilco` runs the local peer. `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
+
+## Delivery outlives the sender
+
+Pair machines with short, single-use passes. Peers exchange signed routing information and find paths across multiple QUIC hops. If the destination is offline, your peer stores the signed message and attachment on disk and gives you a receipt for that local copy.
+
+Your program can exit. When a route opens, `wilco` [finishes delivery](tests/s5_routing.rs) without polling or holding your program’s private key. A different process can come back later and verify the destination’s signed receipt.
+
+## A million chunks, one edit
+
+Change one texture in a scene and send it back to the render farm. [FastCDC](crates/roger-wire/src/cdc.rs) cuts files by content, so even an insertion near the front can leave most chunks reusable. The receiver compares a manifest of SHA-256 hashes against its local store and requests only what’s missing.
+
+One attachment can span **1,048,576 chunks**. That’s 1 TiB at an average of 1 MiB per chunk, or 4 TiB at the maximum chunk size.
+
+In the [transfer test](tests/s4_blobs.rs), we edit one chunk and cut the connection halfway through the final page of a million-entry manifest. After rechecking the manifest, the receiver requests **one chunk**. We stall it mid-transfer. A small message still gets through on the same connection because the bulk streams [leave room for control traffic](crates/wilco/src/tls.rs).
+
+## Who gets the job?
+
+> **Roger** — “I got the message.” A whole pool of workers can say that.<br>
+> **Wilco** — “I’ll do it.” Only one can claim the offer.
+
+Post a render job on Friday. Workers can inspect the scene file before committing. If the first claim comes in on Monday, that’s when the clock starts.
+
+A render job, an hour of GPU time, or a code review can all use the same mechanism. Each offer names one peer to decide the race. That peer commits the first valid claim before replying. No network-wide vote is needed.
+
+Even after [lost replies and a restart](tests/s7_claims.rs), competing workers get the same signed decision. When the submission window expires, the offer stays claimed. Your application decides whether to reissue the work.
+
+## Replication follows subscriptions
+
+A group is an ordered log with two signatures per entry: the author signs the post and the group owner signs its position. Wildcard subscriptions drive replication. Even intermediate peers along a subscription path keep verifiable copies that [remain readable while the owner is offline](tests/s6_groups.rs).
+
+Give a checkpoint group a byte budget and older snapshots roll off as new ones arrive. The owner signs the range it removed, so a returning reader can tell which entries it missed. Pruning history [leaves unacknowledged mailbox deliveries intact](tests/offers_and_retention.rs).
+
+## Pull the plug
+
+**Store before act. Sign before delivery. Record before reply.**
+
+| What we interrupt | What survives |
+| --- | --- |
+| [Stop a recipient](tests/s3_custody.rs) between saving a message and acknowledging it. | It recovers the pending acknowledgment without duplicating the message. |
+| [Disconnect an MCP reader](tests/s9_mcp.rs) after event 12. Publish 13 and 14 while it’s gone, then 15 during reconnect. | The reader crosses from replay to live push and gets 13, 14, 15 in order, once each. |
+| [Kill both peers and delete the worker’s files](tests/s10_pool.rs) after it sends a request for item 21. | With one peer back online, a replacement restores the checkpoint through item 20 and looks up the outcome of 21 without repeating the request. |
+
+## Who do you trust?
+
+Peers authenticate each other over encrypted links. Ed25519 signatures let recipients verify the author across multiple relays and key rotations. Encryption is hop by hop: peers that forward or store a payload can read it unless you encrypt it first.
 
 ---
 
