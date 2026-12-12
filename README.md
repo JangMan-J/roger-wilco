@@ -18,11 +18,11 @@ Your program can exit. When a route opens, `wilco` [finishes delivery](tests/s5_
 
 ## A million chunks, one edit
 
-Change one texture in a scene and send it back to the render farm. [FastCDC](crates/roger-wire/src/cdc.rs) cuts files by content, so even an insertion near the front can leave most chunks reusable. The receiver compares a manifest of SHA-256 hashes against its local store and requests only what’s missing.
+Change a texture in a scene and send it back to the render farm. [FastCDC](crates/roger-wire/src/cdc.rs) finds chunk boundaries by content rather than file offset, so even an insertion near the start can leave most chunks reusable.
 
-One attachment can span **1,048,576 chunks**. That’s 1 TiB at an average of 1 MiB per chunk, or 4 TiB at the maximum chunk size.
+A single attachment can reach 1 TiB at the target chunk size, or 4 TiB with the largest chunks. The receiver compares a manifest of SHA-256 hashes against its local store and asks only for what’s missing.
 
-In the [transfer test](tests/s4_blobs.rs), we edit one chunk and cut the connection halfway through the final page of a million-entry manifest. After rechecking the manifest, the receiver requests **one chunk**. We stall it mid-transfer. A small message still gets through on the same connection because the bulk streams [leave room for control traffic](crates/wilco/src/tls.rs).
+In the [transfer test](tests/s4_blobs.rs), we edit a chunk and cut the connection on the last page of the manifest. On retry, the receiver rechecks the manifest and requests **only the changed chunk**. We stall that transfer midstream. A small message still gets through on the same QUIC connection because the bulk streams [leave room for control traffic](crates/wilco/src/tls.rs).
 
 ## Who gets the job?
 
