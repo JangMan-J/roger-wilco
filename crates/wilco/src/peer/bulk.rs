@@ -309,7 +309,7 @@ impl Link {
                         .pin(req_str(frame, "from")?)?
                         .ok_or_else(|| unauthorized("missing author chain"))?,
                 };
-                node.verify_author_home(&author, &self.peer)?;
+                node.verify_author_home(&author, &self.peer).await?;
                 mailbox::send(node, &author, frame, req, Some(self)).await?
             }
             "receipt" => {

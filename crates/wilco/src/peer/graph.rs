@@ -20,6 +20,10 @@ use roger_wire::wire::{is_peer_board_group, peer_board_group, validate_group_nam
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
+
+// Keep the roster wait inside the peer request deadline.
+const ROSTER_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The connected `peers[]` neighbors reported by a stored board record.
 fn board_peers_connected(record: &Value) -> Vec<String> {
@@ -273,7 +277,7 @@ impl Node {
     /// Verify a Mail author's home (`implementation.md` §3.2): locally enrolled,
     /// homed at the authenticated submitting peer, or proven by its home's board
     /// roster (the relayed case, where the submitter is a transit peer).
-    pub(crate) fn verify_author_home(
+    pub(crate) async fn verify_author_home(
         &self,
         author: &KeyChain,
         submitter: &str,
@@ -291,14 +295,23 @@ impl Node {
         if home == submitter {
             return Ok(());
         }
-        if self
-            .reachable_boards()?
-            .iter()
-            .any(|(id, r)| id == home && board_roster_has(r, author.id32(), home))
-        {
-            return Ok(());
-        }
-        Err(unauthorized("author home is not verified by a roster"))
+        // On reconnect a relayed send can outrun the board proving its author's
+        // home. Subscribe before reading so a concurrent roster commit is seen.
+        let verified =
+            async {
+                loop {
+                    let changed = self.commit_notify.notified();
+                    if self.reachable_boards()?.iter().any(|(id, board)| {
+                        id == home && board_roster_has(board, author.id32(), home)
+                    }) {
+                        return Ok(());
+                    }
+                    changed.await;
+                }
+            };
+        tokio::time::timeout(ROSTER_DEADLINE, verified)
+            .await
+            .map_err(|_| unauthorized("author home is not verified by a roster"))?
     }
 
     /// Disconnected but admitted peers can still be spool destinations. Walk

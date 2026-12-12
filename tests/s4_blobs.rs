@@ -177,6 +177,59 @@ fn entry(i: usize) -> ManifestEntry {
     (1, sha256(&[i as u8]))
 }
 
+#[tokio::test]
+async fn relayed_send_waits_for_the_signed_roster_without_blocking_other_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = Daemon::spawn(&tmp.path().join("home"));
+    let author = SecretIdentity::create_client(&home.id).unwrap();
+    let mut sender = common::Ipc::connect(&home, &author).await;
+
+    let owner = SecretIdentity::create_owner().unwrap();
+    let relay = SecretIdentity::create_daemon(&owner).unwrap();
+    let dir = Daemon::spawn(&tmp.path().join("destination")).kill();
+    PeerDb::open(&dir.join("data/peer.redb"))
+        .unwrap()
+        .commit_admission(relay.chain(), owner.chain(), "127.0.0.1:9420", 1)
+        .unwrap();
+    let dest = Daemon::spawn(&dir);
+    let recipient = Client::create(&tmp.path().join("recipient"), &dest.socket())
+        .await
+        .unwrap();
+    let pass = common::Ipc::connect(&dest, &dest.owner())
+        .await
+        .open()
+        .await;
+    let mut link = Link::dial(&dest, &relay, &owner).await;
+    let send = |who, req| {
+        signed(
+            who,
+            recipient.id(),
+            &dest.id,
+            req,
+            ("body", Value::str("hello")),
+        )
+    };
+
+    // The relay knows the author, but the destination has not seen its home board yet.
+    write_frame(&mut link.send, &send(&author, 1))
+        .await
+        .unwrap();
+    let direct = SecretIdentity::create_client(relay.id32()).unwrap();
+    link.request(&send(&direct, 2), "accepted").await;
+    assert_eq!(recipient.pull(0, 2).await.unwrap().high_water, 1);
+
+    // Pairing supplies the signed roster. The original send completes without a retry.
+    assert_eq!(
+        frame_type(&sender.join(&author, &home.id, &pass, 1).await),
+        "joined"
+    );
+    let accepted = link.reply("accepted").await;
+    assert_eq!(accepted.get("req"), Some(&Value::Int(1)));
+    let page = recipient.pull(0, 3).await.unwrap();
+    assert_eq!(page.messages.len(), 2);
+    assert_eq!(page.messages[1].from, author.id32());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn interrupted_page_nine_retries_only_edit_and_does_not_block_control() {
     const EDIT: usize = 700000;
