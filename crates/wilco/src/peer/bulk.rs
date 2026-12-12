@@ -84,9 +84,8 @@ fn classify(frame: &Value) -> Incoming {
     match frame_type(frame) {
         "accepted" | "queued" | "blob_need" | "blob_ready" | "op_result" | "error" | "resolved"
         | "pull_result" | "acked" | "peer_ack" | "subscribed" | "unsubscribed"
-        | "subscriptions" | "groups" | "articles" | "acked_gap" | "listening" | "unlistened" => {
-            Incoming::Reply
-        }
+        | "subscriptions" | "group_list" | "article_page" | "acked_gap" | "listening"
+        | "unlistened" => Incoming::Reply,
         "receipt" if frame.get("authority_sig").is_some() => Incoming::Reply,
         _ => Incoming::Request,
     }
@@ -318,6 +317,12 @@ impl Link {
                 }
                 crate::offers::status(node, frame, req)?
             }
+            "replicate" => node.handle_replicate(self, frame, req).await?,
+            "peer_subscribe" => node.peer_subscription(self, frame, req, true).await?,
+            "peer_unsubscribe" => node.peer_subscription(self, frame, req, false).await?,
+            "gap" => node.ingest_gap(Some(&self.peer), frame, req).await?,
+            "articles" => node.articles(frame, req).await?,
+            "groups" => node.groups_list(frame, req)?,
             _ => return Err(invalid_frame("unknown peer request")),
         };
         Ok(Some(reply))

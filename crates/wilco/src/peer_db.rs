@@ -1,7 +1,10 @@
 //! `peer.redb` admission, enrollment and pin tables (`implementation.md` §2.1).
 //! Structured values are stored as canonical `C(x)` bytes.
 
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
 use roger_crypto::keychain::KeyChain;
 use roger_wire::canon::{Value, canon_bytes, parse_json_value};
 use std::io;
@@ -42,6 +45,12 @@ const ORIGIN_PROOFS: TableDefinition<(&str, &str, &str), &[u8]> =
 const OPS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OPS");
 /// `(issuer, offer)` -> `C({state,ttl_ms,open_at_ms})` (offer state; S7 refines).
 const OFFERS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OFFERS");
+/// `(group, through_article)` -> `C({from_article,hlc,owner_sig,owner_signer_key_seq})`.
+const GAPS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("GAPS");
+/// `(client, pattern)` -> `hlc`: durable home-client subscriptions.
+const SUBS_LOCAL: TableDefinition<(&str, &str), i64> = TableDefinition::new("SUBS_LOCAL");
+/// `(peer, pattern)` -> `hlc`: durable downstream `peer_subscribe` interest.
+const SUBS_DOWNSTREAM: TableDefinition<(&str, &str), i64> = TableDefinition::new("SUBS_DOWNSTREAM");
 /// `target_peer` -> next spool order.
 const META_NEXT_SPOOL_ORDER: &str = "next_spool_order";
 
@@ -110,6 +119,9 @@ impl PeerDb {
             txn.open_table(def).map_err(db_err)?;
         }
         txn.open_table(ARTICLES).map_err(db_err)?;
+        txn.open_table(GAPS).map_err(db_err)?;
+        txn.open_table(SUBS_LOCAL).map_err(db_err)?;
+        txn.open_table(SUBS_DOWNSTREAM).map_err(db_err)?;
         txn.open_table(ORIGIN_OUTBOX_SENDS).map_err(db_err)?;
         txn.open_table(ORIGIN_OUTBOX_OPS).map_err(db_err)?;
         txn.open_table(ORIGIN_PROOFS).map_err(db_err)?;
@@ -368,8 +380,9 @@ impl PeerDb {
 pub struct MailboxItem {
     pub seq: u64,
     pub from: String,
-    pub envelope: Value,
-    pub accepted_hlc: i64,
+    /// The `ENVELOPES` record: `envelope`, `envelope_sha256`, and for direct
+    /// Mail `accepted_hlc`, for group Mail `group,article,owner_sig,owner_signer_key_seq`.
+    pub stored: Value,
     pub settled: bool,
 }
 
@@ -428,11 +441,74 @@ fn committed_in(
     if str_field(&stored, "envelope_sha256")? != envelope_sha256 {
         return Ok(Committed::Different);
     }
-    stored
+    // A replica holds the envelope without this peer's custody proof.
+    Ok(stored
         .get("accepted_reply")
         .cloned()
-        .map(Committed::Same)
-        .ok_or_else(|| db_err("stored envelope lacks accepted_reply"))
+        .map_or(Committed::Different, Committed::Same))
+}
+
+/// Append `(from, mail)` to `to`'s mailbox inside `txn` unless that Mail is
+/// already queued for `to` (overlapping patterns enqueue once). Returns the new
+/// sequence, or `None` when already queued.
+fn enqueue_in(
+    txn: &WriteTransaction,
+    to: &str,
+    from: &str,
+    mail: &str,
+    placement: Option<(&str, u64)>,
+) -> io::Result<Option<u64>> {
+    let mut dedup = txn.open_table(MAILBOX_DEDUP).map_err(db_err)?;
+    if dedup.get((to, from, mail)).map_err(db_err)?.is_some() {
+        return Ok(None);
+    }
+    let mut clients = txn.open_table(ENROLLED_CLIENTS).map_err(db_err)?;
+    let client = match clients.get(to).map_err(db_err)? {
+        Some(v) => decode(v.value())?,
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "recipient is not enrolled at this peer",
+            ));
+        }
+    };
+    let seq = int_field(&client, "next_seq")?;
+    let client = set_field(&client, "next_seq", Value::Int(seq + 1))?;
+    clients
+        .insert(to, canon_bytes(&client)?.as_slice())
+        .map_err(db_err)?;
+    let seq = u64::try_from(seq).map_err(db_err)?;
+    let mut entry = vec![
+        ("from".to_string(), Value::str(from)),
+        ("mail".to_string(), Value::str(mail)),
+        ("settled_hlc".to_string(), Value::Null),
+    ];
+    if let Some((group, article)) = placement {
+        entry.push(("group".to_string(), Value::str(group)));
+        entry.push(("article".to_string(), Value::Int(article as i64)));
+    }
+    txn.open_table(MAILBOX_QUEUE)
+        .map_err(db_err)?
+        .insert((to, seq), canon_bytes(&Value::Obj(entry))?.as_slice())
+        .map_err(db_err)?;
+    dedup.insert((to, from, mail), seq).map_err(db_err)?;
+    Ok(Some(seq))
+}
+
+/// Home clients whose durable patterns match `group`.
+fn subscribers_in(txn: &WriteTransaction, group: &str) -> io::Result<Vec<String>> {
+    let table = txn.open_table(SUBS_LOCAL).map_err(db_err)?;
+    let mut out: Vec<String> = Vec::new();
+    for row in table.iter().map_err(db_err)? {
+        let (key, _) = row.map_err(db_err)?;
+        let (client, pattern) = key.value();
+        if roger_wire::wire::group_matches_pattern(group, pattern)
+            && !out.iter().any(|c| c == client)
+        {
+            out.push(client.to_string());
+        }
+    }
+    Ok(out)
 }
 
 impl PeerDb {
@@ -464,53 +540,39 @@ impl PeerDb {
         let to = str_field(envelope, "to")?;
         let txn = self.db.begin_write().map_err(db_err)?;
         let accepted = {
-            let mut envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
+            let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
             match committed_in(&envelopes, from, mail, envelope_sha256)? {
                 Committed::Unseen => {}
                 other => return Ok(other),
             }
-            let mut clients = txn.open_table(ENROLLED_CLIENTS).map_err(db_err)?;
-            let client = match clients.get(to).map_err(db_err)? {
-                Some(v) => decode(v.value())?,
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "recipient is not enrolled at this peer",
-                    ));
-                }
-            };
+            drop(envelopes);
+            if txn
+                .open_table(ENROLLED_CLIENTS)
+                .map_err(db_err)?
+                .get(to)
+                .map_err(db_err)?
+                .is_none()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "recipient is not enrolled at this peer",
+                ));
+            }
             merge_pin(&mut txn.open_table(PINS).map_err(db_err)?, author)?;
             if let Some(lease) = lease {
                 lease.retain(&txn)?;
             }
-            let seq = int_field(&client, "next_seq")?;
             let (hlc, accepted) = sign_accepted()?;
-            let client = set_field(&client, "next_seq", Value::Int(seq + 1))?;
-            clients
-                .insert(to, canon_bytes(&client)?.as_slice())
-                .map_err(db_err)?;
-            let seq = u64::try_from(seq).map_err(db_err)?;
+            enqueue_in(&txn, to, from, mail, None)?;
             let stored = Value::obj(vec![
                 ("accepted_hlc".to_string(), Value::Int(hlc)),
                 ("accepted_reply".to_string(), accepted.clone()),
                 ("envelope".to_string(), envelope.clone()),
                 ("envelope_sha256".to_string(), Value::str(envelope_sha256)),
             ]);
-            envelopes
+            txn.open_table(ENVELOPES)
+                .map_err(db_err)?
                 .insert((from, mail), canon_bytes(&stored)?.as_slice())
-                .map_err(db_err)?;
-            let entry = Value::obj(vec![
-                ("from".to_string(), Value::str(from)),
-                ("mail".to_string(), Value::str(mail)),
-                ("settled_hlc".to_string(), Value::Null),
-            ]);
-            txn.open_table(MAILBOX_QUEUE)
-                .map_err(db_err)?
-                .insert((to, seq), canon_bytes(&entry)?.as_slice())
-                .map_err(db_err)?;
-            txn.open_table(MAILBOX_DEDUP)
-                .map_err(db_err)?
-                .insert((to, from, mail), seq)
                 .map_err(db_err)?;
             txn.open_table(META)
                 .map_err(db_err)?
@@ -560,11 +622,7 @@ impl PeerDb {
             items.push(MailboxItem {
                 seq,
                 from: from.to_string(),
-                envelope: stored
-                    .get("envelope")
-                    .cloned()
-                    .ok_or_else(|| db_err("stored envelope missing"))?,
-                accepted_hlc: int_field(&stored, "accepted_hlc")?,
+                stored,
                 settled: !queued.get("settled_hlc").is_none_or(Value::is_null),
             });
         }
@@ -982,5 +1040,623 @@ impl PeerDb {
             .insert((issuer, offer), canon_bytes(record)?.as_slice())
             .map_err(db_err)?;
         txn.commit().map_err(db_err)
+    }
+}
+
+/// Result of committing an owner-signed placement received from upstream.
+pub enum Replica {
+    /// Newly committed; local subscribers enqueued.
+    New,
+    /// The identical placement was already held.
+    Duplicate,
+    /// A different placement (or Mail content) already holds this position.
+    Conflict,
+}
+
+/// A retained placement read by `articles`.
+pub struct Placement {
+    pub article: u64,
+    pub envelope: Value,
+    pub owner_sig: String,
+    pub owner_signer_key_seq: u64,
+}
+
+fn new_group_record(creator: Option<(&str, &str)>, high_water: u64) -> Value {
+    let (creator, create_id) = match creator {
+        Some((c, id)) => (Value::str(c), Value::str(id)),
+        None => (Value::Null, Value::Null),
+    };
+    Value::obj(vec![
+        ("create_id".into(), create_id),
+        ("creator".into(), creator),
+        ("head_hlc".into(), Value::Int(0)),
+        ("head_seq".into(), Value::Int(1)),
+        ("high_water".into(), Value::Int(high_water as i64)),
+        ("keep_last".into(), Value::Null),
+        ("pruned_through".into(), Value::Int(0)),
+        ("retired".into(), Value::Bool(false)),
+        ("ttl_ms".into(), Value::Null),
+    ])
+}
+
+fn bump_head(record: &Value, hlc: i64) -> io::Result<Value> {
+    let seq = record.get("head_seq").and_then(Value::as_i64).unwrap_or(0);
+    set_field(
+        &set_field(record, "head_seq", Value::Int(seq + 1))?,
+        "head_hlc",
+        Value::Int(hlc),
+    )
+}
+
+impl PeerDb {
+    pub fn group(&self, group: &str) -> io::Result<Option<Value>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(GROUPS).map_err(db_err)?;
+        table
+            .get(group)
+            .map_err(db_err)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    /// Reserve `group` for `(from, id)` together with the signed `created`
+    /// decision. An identical retry returns the stored proof; a different body
+    /// at the same identity, or any other creation of the name, is `Conflict`.
+    pub fn create_group(
+        &self,
+        group: &str,
+        from: &str,
+        id: &str,
+        request_sha256: &str,
+        make_proof: impl FnOnce() -> io::Result<Value>,
+    ) -> io::Result<Result<Value, ()>> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let proof = {
+            let mut ops = txn.open_table(OPS).map_err(db_err)?;
+            if let Some(stored) = ops.get((from, id)).map_err(db_err)? {
+                let stored = decode(stored.value())?;
+                if str_field(&stored, "request_sha256")? != request_sha256 {
+                    return Ok(Err(()));
+                }
+                return stored
+                    .get("op_result")
+                    .cloned()
+                    .map(Ok)
+                    .ok_or_else(|| db_err("stored op lacks its proof"));
+            }
+            let mut groups = txn.open_table(GROUPS).map_err(db_err)?;
+            if groups.get(group).map_err(db_err)?.is_some() {
+                return Ok(Err(()));
+            }
+            let proof = make_proof()?;
+            let record = Value::obj(vec![
+                ("op_result".into(), proof.clone()),
+                ("request_sha256".into(), Value::str(request_sha256)),
+                ("status".into(), Value::str("created")),
+            ]);
+            ops.insert((from, id), canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+            groups
+                .insert(
+                    group,
+                    canon_bytes(&new_group_record(Some((from, id)), 0))?.as_slice(),
+                )
+                .map_err(db_err)?;
+            proof
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(Ok(proof))
+    }
+
+    /// Commit an owner-side group post: assign the next article, store the
+    /// envelope, placement and signed `accepted`, and enqueue matching home
+    /// subscribers, all in one transaction. `sign` receives the article number
+    /// and returns `(hlc, accepted, owner_sig, owner_signer_key_seq)`.
+    pub fn accept_group(
+        &self,
+        envelope: &Value,
+        envelope_sha256: &str,
+        author: &KeyChain,
+        lease: Option<&crate::blob_store::TransferLease>,
+        sign: impl FnOnce(u64) -> io::Result<(i64, Value, String, u64)>,
+    ) -> io::Result<(Committed, Option<u64>)> {
+        let from = str_field(envelope, "from")?;
+        let mail = str_field(envelope, "mail")?;
+        let group = str_field(envelope, "group")?;
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let (accepted, article) = {
+            match committed_in(
+                &txn.open_table(ENVELOPES).map_err(db_err)?,
+                from,
+                mail,
+                envelope_sha256,
+            )? {
+                Committed::Unseen => {}
+                other => return Ok((other, None)),
+            }
+            let record = match txn
+                .open_table(GROUPS)
+                .map_err(db_err)?
+                .get(group)
+                .map_err(db_err)?
+            {
+                Some(v) => decode(v.value())?,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "group is not reserved",
+                    ));
+                }
+            };
+            if record.get("retired").and_then(Value::as_bool) == Some(true) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "group is retired",
+                ));
+            }
+            let article = u64::try_from(int_field(&record, "high_water")? + 1).map_err(db_err)?;
+            merge_pin(&mut txn.open_table(PINS).map_err(db_err)?, author)?;
+            let (hlc, accepted, owner_sig, key_seq) = sign(article)?;
+            let placement = Value::obj(vec![
+                (
+                    "committed_ms".into(),
+                    Value::Int(roger_wire::wire::now_unix_ms()?),
+                ),
+                ("envelope_sha256".into(), Value::str(envelope_sha256)),
+                ("from".into(), Value::str(from)),
+                ("mail".into(), Value::str(mail)),
+                ("owner_sig".into(), Value::str(owner_sig.clone())),
+                ("owner_signer_key_seq".into(), Value::Int(key_seq as i64)),
+            ]);
+            txn.open_table(ARTICLES)
+                .map_err(db_err)?
+                .insert((group, article), canon_bytes(&placement)?.as_slice())
+                .map_err(db_err)?;
+            let record = bump_head(
+                &set_field(&record, "high_water", Value::Int(article as i64))?,
+                hlc,
+            )?;
+            txn.open_table(GROUPS)
+                .map_err(db_err)?
+                .insert(group, canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+            let stored = Value::obj(vec![
+                ("accepted_hlc".into(), Value::Int(hlc)),
+                ("accepted_reply".into(), accepted.clone()),
+                ("article".into(), Value::Int(article as i64)),
+                ("envelope".into(), envelope.clone()),
+                ("envelope_sha256".into(), Value::str(envelope_sha256)),
+                ("group".into(), Value::str(group)),
+                ("owner_sig".into(), Value::str(owner_sig)),
+                ("owner_signer_key_seq".into(), Value::Int(key_seq as i64)),
+            ]);
+            txn.open_table(ENVELOPES)
+                .map_err(db_err)?
+                .insert((from, mail), canon_bytes(&stored)?.as_slice())
+                .map_err(db_err)?;
+            self.place_locally(&txn, group, article, from, mail, lease)?;
+            txn.open_table(META)
+                .map_err(db_err)?
+                .insert(META_HLC_LAST, i64_bytes(hlc).as_slice())
+                .map_err(db_err)?;
+            (accepted, article)
+        };
+        txn.commit().map_err(db_err)?;
+        Ok((Committed::Same(accepted), Some(article)))
+    }
+
+    /// One blob reference for the retained article plus one per newly enqueued
+    /// home subscriber (each settled or pruned independently).
+    fn place_locally(
+        &self,
+        txn: &WriteTransaction,
+        group: &str,
+        article: u64,
+        from: &str,
+        mail: &str,
+        lease: Option<&crate::blob_store::TransferLease>,
+    ) -> io::Result<()> {
+        if let Some(lease) = lease {
+            lease.retain(txn)?;
+        }
+        for client in subscribers_in(txn, group)? {
+            if enqueue_in(txn, &client, from, mail, Some((group, article)))?.is_some()
+                && let Some(lease) = lease
+            {
+                lease.retain(txn)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit a verified replica placement `(group, article)` and enqueue
+    /// matching home subscribers. Identical placements are reused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_replica(
+        &self,
+        envelope: &Value,
+        envelope_sha256: &str,
+        article: u64,
+        owner_sig: &str,
+        owner_signer_key_seq: u64,
+        author: &KeyChain,
+        owner_chain: &KeyChain,
+        lease: Option<&crate::blob_store::TransferLease>,
+    ) -> io::Result<Replica> {
+        let from = str_field(envelope, "from")?;
+        let mail = str_field(envelope, "mail")?;
+        let group = str_field(envelope, "group")?;
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            if let Some(held) = txn
+                .open_table(ARTICLES)
+                .map_err(db_err)?
+                .get((group, article))
+                .map_err(db_err)?
+            {
+                let held = decode(held.value())?;
+                return Ok(
+                    if held.get("envelope_sha256").and_then(Value::as_str) == Some(envelope_sha256)
+                    {
+                        Replica::Duplicate
+                    } else {
+                        Replica::Conflict
+                    },
+                );
+            }
+            if let Some(held) = txn
+                .open_table(ENVELOPES)
+                .map_err(db_err)?
+                .get((from, mail))
+                .map_err(db_err)?
+                && decode(held.value())?
+                    .get("envelope_sha256")
+                    .and_then(Value::as_str)
+                    != Some(envelope_sha256)
+            {
+                return Ok(Replica::Conflict);
+            }
+            {
+                let mut pins = txn.open_table(PINS).map_err(db_err)?;
+                merge_pin(&mut pins, author)?;
+                merge_pin(&mut pins, owner_chain)?;
+            }
+            let record = match txn
+                .open_table(GROUPS)
+                .map_err(db_err)?
+                .get(group)
+                .map_err(db_err)?
+            {
+                Some(v) => {
+                    let r = decode(v.value())?;
+                    let hw = int_field(&r, "high_water")?.max(article as i64);
+                    set_field(&r, "high_water", Value::Int(hw))?
+                }
+                None => new_group_record(None, article),
+            };
+            txn.open_table(GROUPS)
+                .map_err(db_err)?
+                .insert(group, canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+            let placement = Value::obj(vec![
+                (
+                    "committed_ms".into(),
+                    Value::Int(roger_wire::wire::now_unix_ms()?),
+                ),
+                ("envelope_sha256".into(), Value::str(envelope_sha256)),
+                ("from".into(), Value::str(from)),
+                ("mail".into(), Value::str(mail)),
+                ("owner_sig".into(), Value::str(owner_sig)),
+                (
+                    "owner_signer_key_seq".into(),
+                    Value::Int(owner_signer_key_seq as i64),
+                ),
+            ]);
+            txn.open_table(ARTICLES)
+                .map_err(db_err)?
+                .insert((group, article), canon_bytes(&placement)?.as_slice())
+                .map_err(db_err)?;
+            let stored = Value::obj(vec![
+                ("article".into(), Value::Int(article as i64)),
+                ("envelope".into(), envelope.clone()),
+                ("envelope_sha256".into(), Value::str(envelope_sha256)),
+                ("group".into(), Value::str(group)),
+                ("owner_sig".into(), Value::str(owner_sig)),
+                (
+                    "owner_signer_key_seq".into(),
+                    Value::Int(owner_signer_key_seq as i64),
+                ),
+            ]);
+            txn.open_table(ENVELOPES)
+                .map_err(db_err)?
+                .insert((from, mail), canon_bytes(&stored)?.as_slice())
+                .map_err(db_err)?;
+            self.place_locally(&txn, group, article, from, mail, lease)?;
+        }
+        txn.commit().map_err(db_err)?;
+        Ok(Replica::New)
+    }
+
+    /// Retained placements of `group` after `after` (at most `limit`).
+    pub fn articles_page(
+        &self,
+        group: &str,
+        after: u64,
+        limit: usize,
+    ) -> io::Result<Vec<Placement>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let articles = txn.open_table(ARTICLES).map_err(db_err)?;
+        let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in articles
+            .range((group, after.saturating_add(1))..=(group, u64::MAX))
+            .map_err(db_err)?
+            .take(limit)
+        {
+            let (key, value) = row.map_err(db_err)?;
+            let rec = decode(value.value())?;
+            // `.peer` board articles keep their envelope inline.
+            let envelope = match rec.get("envelope") {
+                Some(e) => e.clone(),
+                None => {
+                    let stored = envelopes
+                        .get((str_field(&rec, "from")?, str_field(&rec, "mail")?))
+                        .map_err(db_err)?
+                        .ok_or_else(|| db_err("article lacks its envelope"))?;
+                    decode(stored.value())?
+                        .get("envelope")
+                        .cloned()
+                        .ok_or_else(|| db_err("stored envelope missing"))?
+                }
+            };
+            out.push(Placement {
+                article: key.value().1,
+                envelope,
+                owner_sig: str_field(&rec, "owner_sig")?.to_string(),
+                owner_signer_key_seq: u64::try_from(int_field(&rec, "owner_signer_key_seq")?)
+                    .map_err(db_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reservations and replicas held here, filtered by prefix.
+    pub fn groups(
+        &self,
+        prefix: Option<&str>,
+        include_retired: bool,
+    ) -> io::Result<Vec<(String, Value)>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(GROUPS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in table.iter().map_err(db_err)? {
+            let (key, value) = row.map_err(db_err)?;
+            let name = key.value();
+            if prefix.is_some_and(|p| !name.starts_with(p)) {
+                continue;
+            }
+            let rec = decode(value.value())?;
+            if !include_retired && rec.get("retired").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            out.push((name.to_string(), rec));
+        }
+        Ok(out)
+    }
+
+    /// Update owner retention or retirement and advance the head revision.
+    pub fn update_group(
+        &self,
+        group: &str,
+        hlc: i64,
+        edit: impl FnOnce(&Value) -> io::Result<Value>,
+    ) -> io::Result<Value> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let record = {
+            let mut groups = txn.open_table(GROUPS).map_err(db_err)?;
+            let current = match groups.get(group).map_err(db_err)? {
+                Some(v) => decode(v.value())?,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "group is not reserved",
+                    ));
+                }
+            };
+            let record = bump_head(&edit(&current)?, hlc)?;
+            groups
+                .insert(group, canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+            record
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(record)
+    }
+
+    /// Articles of `group` due for pruning under `keep_last` / `ttl_ms` at `now_ms`:
+    /// the highest article number to prune, if any beyond `pruned_through`.
+    pub fn prune_target(&self, group: &str, now_ms: i64) -> io::Result<Option<u64>> {
+        let Some(rec) = self.group(group)? else {
+            return Ok(None);
+        };
+        let high = int_field(&rec, "high_water")?;
+        let pruned = int_field(&rec, "pruned_through")?;
+        let mut through = pruned;
+        if let Some(keep) = rec.get("keep_last").and_then(Value::as_i64) {
+            through = through.max(high - keep);
+        }
+        if let Some(ttl) = rec.get("ttl_ms").and_then(Value::as_i64)
+            && !roger_wire::wire::is_peer_board_group(group)
+        {
+            for p in self.articles_page(group, pruned as u64, usize::MAX)? {
+                let txn = self.db.begin_read().map_err(db_err)?;
+                let t = txn.open_table(ARTICLES).map_err(db_err)?;
+                let committed = match t.get((group, p.article)).map_err(db_err)? {
+                    Some(v) => decode(v.value())?
+                        .get("committed_ms")
+                        .and_then(Value::as_i64),
+                    None => None,
+                };
+                if committed.is_some_and(|c| c.saturating_add(ttl) <= now_ms) {
+                    through = through.max(p.article as i64);
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok((through > pruned).then_some(through as u64))
+    }
+
+    /// Prune `pruned_through+1..=through`, releasing blob references, and record
+    /// the owner-signed gap in the same commit.
+    pub fn prune(&self, group: &str, through: u64, gap: &Value, hlc: i64) -> io::Result<u64> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let from_article = {
+            let mut groups = txn.open_table(GROUPS).map_err(db_err)?;
+            let rec = decode(
+                groups
+                    .get(group)
+                    .map_err(db_err)?
+                    .ok_or_else(|| db_err("pruning an unknown group"))?
+                    .value(),
+            )?;
+            let from_article =
+                u64::try_from(int_field(&rec, "pruned_through")? + 1).map_err(db_err)?;
+            let mut articles = txn.open_table(ARTICLES).map_err(db_err)?;
+            let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
+            let mut released = Vec::new();
+            for row in articles
+                .extract_if((group, from_article)..=(group, through), |_, _| true)
+                .map_err(db_err)?
+            {
+                let (_, value) = row.map_err(db_err)?;
+                let rec = decode(value.value())?;
+                if let (Ok(from), Ok(mail)) = (str_field(&rec, "from"), str_field(&rec, "mail"))
+                    && let Some(stored) = envelopes.get((from, mail)).map_err(db_err)?
+                    && let Some(blob) = decode(stored.value())?
+                        .get("envelope")
+                        .and_then(|e| e.get("blob"))
+                {
+                    released.push(blob.clone());
+                }
+            }
+            drop(articles);
+            drop(envelopes);
+            for blob in released {
+                crate::blob_store::release(&txn, &blob)?;
+            }
+            let rec = bump_head(
+                &set_field(&rec, "pruned_through", Value::Int(through as i64))?,
+                hlc,
+            )?;
+            groups
+                .insert(group, canon_bytes(&rec)?.as_slice())
+                .map_err(db_err)?;
+            txn.open_table(GAPS)
+                .map_err(db_err)?
+                .insert((group, through), canon_bytes(gap)?.as_slice())
+                .map_err(db_err)?;
+            from_article
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(from_article)
+    }
+
+    /// Record a verified owner-signed gap notice for a replica.
+    pub fn put_gap(&self, group: &str, through: u64, gap: &Value) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(GAPS)
+            .map_err(db_err)?
+            .insert((group, through), canon_bytes(gap)?.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn subscribe_local(&self, client: &str, pattern: &str, hlc: i64) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(SUBS_LOCAL)
+            .map_err(db_err)?
+            .insert((client, pattern), hlc)
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn unsubscribe_local(&self, client: &str, pattern: &str) -> io::Result<bool> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let removed = txn
+            .open_table(SUBS_LOCAL)
+            .map_err(db_err)?
+            .remove((client, pattern))
+            .map_err(db_err)?
+            .is_some();
+        txn.commit().map_err(db_err)?;
+        Ok(removed)
+    }
+
+    pub fn subscriptions(&self, client: &str) -> io::Result<Vec<String>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(SUBS_LOCAL).map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in table.range((client, "")..).map_err(db_err)? {
+            let (key, _) = row.map_err(db_err)?;
+            let (c, pattern) = key.value();
+            if c != client {
+                break;
+            }
+            out.push(pattern.to_string());
+        }
+        Ok(out)
+    }
+
+    pub fn subscribe_downstream(&self, peer: &str, pattern: &str, hlc: i64) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(SUBS_DOWNSTREAM)
+            .map_err(db_err)?
+            .insert((peer, pattern), hlc)
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn unsubscribe_downstream(&self, peer: &str, pattern: &str) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(SUBS_DOWNSTREAM)
+            .map_err(db_err)?
+            .remove((peer, pattern))
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    /// Downstream peers whose exact patterns match `group`.
+    pub fn downstream_for(&self, group: &str) -> io::Result<Vec<String>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(SUBS_DOWNSTREAM).map_err(db_err)?;
+        let mut out: Vec<String> = Vec::new();
+        for row in table.iter().map_err(db_err)? {
+            let (key, _) = row.map_err(db_err)?;
+            let (peer, pattern) = key.value();
+            if roger_wire::wire::group_matches_pattern(group, pattern)
+                && !out.iter().any(|p| p == peer)
+            {
+                out.push(peer.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every distinct pattern with durable local or downstream interest.
+    pub fn active_patterns(&self) -> io::Result<Vec<String>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let mut out: Vec<String> = Vec::new();
+        for def in [SUBS_LOCAL, SUBS_DOWNSTREAM] {
+            let table = txn.open_table(def).map_err(db_err)?;
+            for row in table.iter().map_err(db_err)? {
+                let (key, _) = row.map_err(db_err)?;
+                let pattern = key.value().1;
+                if !out.iter().any(|p| p == pattern) {
+                    out.push(pattern.to_string());
+                }
+            }
+        }
+        Ok(out)
     }
 }

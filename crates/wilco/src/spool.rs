@@ -294,7 +294,7 @@ pub(crate) async fn remote_op_status(
 }
 
 /// Stream the locally retained blob to satisfy one `blob_need` from the acceptor.
-async fn fulfill_blob_need(
+pub(crate) async fn fulfill_blob_need(
     node: &Node,
     link: &Arc<crate::peer::bulk::Link>,
     reply: &Value,

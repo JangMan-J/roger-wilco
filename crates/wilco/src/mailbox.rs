@@ -50,9 +50,22 @@ pub(crate) async fn send(
         return crate::spool::queue_send(node, caller, frame, req).await;
     }
     let record = mail_record(frame)?;
-    if record.get("kind").and_then(Value::as_str) != Some("direct") {
-        return Err(invalid_frame("only direct Mail is accepted here"));
-    }
+    let group = match record.get("kind").and_then(Value::as_str) {
+        Some("direct") => None,
+        Some("group") => {
+            let group = req_str(&record, "group")?;
+            if crate::peer::groups::group_owner(group)? != authority {
+                return Err(invalid_frame("a group post's authority is the group owner"));
+            }
+            if roger_wire::wire::is_peer_board_group(group) {
+                return Err(unauthorized(
+                    "only the owning peer posts to its .peer board",
+                ));
+            }
+            Some(group.to_string())
+        }
+        _ => return Err(invalid_frame("mail.kind must be direct or group")),
+    };
     let from = req_str(&record, "from")?;
     let mail = req_str(&record, "mail")?;
     if from != caller.id32() {
@@ -87,11 +100,23 @@ pub(crate) async fn send(
         return Err(invalid_frame("mail.hlc is more than 300,000 ms ahead"));
     }
 
-    if !node.db().is_enrolled(req_str(&record, "to")?)? {
-        return Err(Reject::new(
-            crate::link::Code::NotFound,
-            "recipient is not enrolled",
-        ));
+    match &group {
+        None => {
+            if !node.db().is_enrolled(req_str(&record, "to")?)? {
+                return Err(Reject::new(
+                    crate::link::Code::NotFound,
+                    "recipient is not enrolled",
+                ));
+            }
+        }
+        Some(group) => {
+            if node.db().group(group)?.is_none() {
+                return Err(Reject::new(
+                    crate::link::Code::NotFound,
+                    "group is not reserved",
+                ));
+            }
+        }
     }
     let lease = if let Some(blob) = record.get("blob") {
         let d = roger_wire::blob::Descriptor::parse(blob)?;
@@ -107,6 +132,19 @@ pub(crate) async fn send(
     } else {
         None
     };
+    if group.is_some() {
+        let accepted = node
+            .accept_group_post(
+                &record,
+                &envelope_sha256,
+                caller,
+                remote_hlc,
+                lease.as_ref(),
+                link.is_some(),
+            )
+            .await?;
+        return Ok(with_req(&accepted, req));
+    }
     let outcome =
         node.db()
             .accept_direct(&record, &envelope_sha256, caller, lease.as_ref(), || {
@@ -182,13 +220,34 @@ pub fn pull(
             .db()
             .pin(&item.from)?
             .ok_or_else(|| unavailable("author chain missing"))?;
-        let message = obj(vec![
-            ("accepted_hlc", Value::Int(item.accepted_hlc)),
+        let field = |k: &str| item.stored.get(k).cloned();
+        let mut pairs = vec![
             ("chain", chain.to_value()),
-            ("mail", item.envelope),
+            (
+                "mail",
+                field("envelope").ok_or_else(|| unavailable("stored envelope missing"))?,
+            ),
             ("seq", Value::Int(item.seq as i64)),
             ("settled", Value::Bool(item.settled)),
-        ]);
+            ("to", Value::str(address)),
+        ];
+        if let Some(hlc) = field("accepted_hlc") {
+            pairs.push(("accepted_hlc", hlc));
+        }
+        // A group delivery carries its placement proof (`protocol.md` §4).
+        if let Some(group) = field("group") {
+            let owner = roger_wire::wire::validate_group_name(group.as_str().unwrap_or(""))?;
+            let owner_chain = node
+                .db()
+                .pin(owner)?
+                .ok_or_else(|| unavailable("group owner chain missing"))?;
+            pairs.push(("group", group));
+            for k in ["article", "owner_sig", "owner_signer_key_seq"] {
+                pairs.push((k, field(k).ok_or_else(|| unavailable("placement missing"))?));
+            }
+            pairs.push(("group_owner_chain", owner_chain.to_value()));
+        }
+        let message = obj(pairs);
         let size = canon_bytes(&message)?.len();
         if !messages.is_empty()
             && (bytes + size > PULL_PAGE_BYTES || bytes + size + 512 > MAX_CONTROL_FRAME_BYTES)

@@ -12,13 +12,13 @@ use ipc_client::{Greeted, Ipc, obj};
 use roger_crypto::ed25519_strict::{b64_encode, fill_os_random};
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
 use roger_crypto::sig::{
-    mail_signing_input, op_signing_input, sign_mail, verify_authority_sig, verify_mail,
-    verify_op_proof,
+    article_signing_input, mail_signing_input, op_signing_input, sign_mail, verify_authority_sig,
+    verify_mail, verify_op_proof,
 };
 use roger_wire::blob::{BlobFiles, Descriptor};
 use roger_wire::canon::{Value, headers_to_value};
 use roger_wire::sha256::{hex_decode_fixed, hex_encode};
-use roger_wire::wire::MAX_INLINE_BODY_BYTES;
+use roger_wire::wire::{MAX_INLINE_BODY_BYTES, validate_group_name};
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -81,8 +81,55 @@ pub struct Delivery {
     pub mail: String,
     pub envelope_sha256: String,
     pub settled: bool,
+    /// `(group, article)` for a verified group delivery.
+    pub placement: Option<(String, u64)>,
     /// The signed Mail record as delivered.
     pub record: Value,
+}
+
+/// A verified retained group article (author and owner placement signatures).
+#[derive(Debug, Clone)]
+pub struct Article {
+    pub group: String,
+    pub article: u64,
+    pub from: String,
+    pub mail: String,
+    pub envelope_sha256: String,
+    pub record: Value,
+}
+
+impl Article {
+    pub fn body(&self) -> Option<&str> {
+        self.record.get("body").and_then(Value::as_str)
+    }
+}
+
+/// Verify `"rpp-art/1\n" || C({group,article,envelope_sha256})` under the owner
+/// named by `group` (`protocol.md` §4).
+fn verify_placement(
+    group: &str,
+    article: u64,
+    envelope_sha256: &str,
+    item: &Value,
+    owner_chain: &KeyChain,
+) -> Result<()> {
+    let bad = |why: &str| Error::local("unauthorized", format!("placement: {why}"));
+    if owner_chain.id32() != validate_group_name(group)? {
+        return Err(bad("signer is not the group owner"));
+    }
+    let key_seq = item
+        .get("owner_signer_key_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad("no owner_signer_key_seq"))?;
+    let sig = roger_crypto::ed25519_strict::b64_decode_fixed::<64>(
+        item.get("owner_sig")
+            .and_then(Value::as_str)
+            .ok_or_else(|| bad("no owner_sig"))?,
+    )?;
+    let input = article_signing_input(group, article, envelope_sha256)?;
+    owner_chain
+        .verify_sig_at(key_seq, &input, &sig)
+        .map_err(|e| bad(&e.to_string()))
 }
 
 impl Delivery {
@@ -269,6 +316,20 @@ impl Client {
         payload: (&str, Value),
     ) -> Result<PendingSend> {
         let authority = self.resolve(to).await?;
+        self.prepare_signed(("direct", "to", to), &authority, mail, headers, payload)
+    }
+
+    /// Sign and commit a Mail for `(kind, target field, target)` accepted by `authority`.
+    fn prepare_signed(
+        &self,
+        target: (&str, &str, &str),
+        authority: &str,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        payload: (&str, Value),
+    ) -> Result<PendingSend> {
+        let (kind, field, to) = target;
+        let authority = authority.to_string();
         let mail = match mail {
             Some(m) => m.to_string(),
             None => random_mail_id()?,
@@ -279,9 +340,9 @@ impl Client {
                 ("from", Value::str(self.id())),
                 ("headers", headers_to_value(headers)),
                 ("hlc", Value::Int(hlc)),
-                ("kind", Value::str("direct")),
+                ("kind", Value::str(kind)),
                 ("mail", Value::str(mail.clone())),
-                ("to", Value::str(to)),
+                (field, Value::str(to)),
             ]);
             let record = sign_mail(&self.identity, &unsigned)?;
             let (_, envelope_sha256) = mail_signing_input(&record)?;
@@ -576,6 +637,166 @@ impl Client {
         Ok(out)
     }
 
+    /// Reserve `<home>.<name>` with a signed `group_create` at the home peer.
+    pub async fn create_group(&self, name: &str, op_id: Option<&str>) -> Result<Value> {
+        let home = self.home.id32().to_string();
+        self.submit_op(
+            &home,
+            "group_create",
+            op_id,
+            vec![("name".to_string(), Value::str(name))],
+        )
+        .await
+    }
+
+    /// Sign, store, then post to a concrete group at its owner. Bodies over
+    /// 16,384 bytes travel as a blob.
+    pub async fn post_body(
+        &self,
+        group: &str,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        body: &str,
+    ) -> Result<Value> {
+        let payload = if body.len() <= MAX_INLINE_BODY_BYTES {
+            ("body", Value::str(body))
+        } else {
+            let bytes = body.as_bytes().to_vec();
+            let files = self.local_files.clone();
+            (
+                "blob",
+                tokio::task::spawn_blocking(move || files.ingest(&bytes[..]))
+                    .await
+                    .map_err(io::Error::other)??,
+            )
+        };
+        self.post_payload(group, mail, headers, payload).await
+    }
+
+    /// Post a file to a concrete group (snapshot first; short UTF-8 inline).
+    pub async fn post_file(
+        &self,
+        group: &str,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        path: &Path,
+    ) -> Result<Value> {
+        let files = self.local_files.clone();
+        let path = path.to_owned();
+        let payload = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            Ok(("blob", files.ingest(File::open(path)?)?))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.post_payload(group, mail, headers, payload).await
+    }
+
+    async fn post_payload(
+        &self,
+        group: &str,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        payload: (&str, Value),
+    ) -> Result<Value> {
+        let owner = validate_group_name(group)?.to_string();
+        let pending =
+            self.prepare_signed(("group", "group", group), &owner, mail, headers, payload)?;
+        self.submit(&pending).await
+    }
+
+    /// Register a durable `<peer>.*` subscription pattern at the home peer.
+    pub async fn subscribe(&self, pattern: &str) -> Result<Value> {
+        self.request(obj(vec![
+            ("address", Value::str(self.id())),
+            ("pattern", Value::str(pattern)),
+            ("type", Value::str("subscribe")),
+        ]))
+        .await
+    }
+
+    pub async fn unsubscribe(&self, pattern: &str) -> Result<Value> {
+        self.request(obj(vec![
+            ("address", Value::str(self.id())),
+            ("pattern", Value::str(pattern)),
+            ("type", Value::str("unsubscribe")),
+        ]))
+        .await
+    }
+
+    pub async fn subscriptions(&self) -> Result<Vec<String>> {
+        let reply = self
+            .request(obj(vec![
+                ("address", Value::str(self.id())),
+                ("type", Value::str("subscriptions")),
+            ]))
+            .await?;
+        Ok(reply
+            .get("patterns")
+            .and_then(Value::as_arr)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect())
+    }
+
+    /// Groups (reservations and replicas) held at the home peer.
+    pub async fn groups(&self, prefix: Option<&str>, include_retired: bool) -> Result<Value> {
+        let mut pairs = vec![
+            ("include_retired", Value::Bool(include_retired)),
+            ("type", Value::str("groups")),
+        ];
+        if let Some(prefix) = prefix {
+            pairs.push(("prefix", Value::str(prefix)));
+        }
+        self.request(obj(pairs)).await
+    }
+
+    /// Read retained articles of `group` after `after` at the home peer (or its
+    /// owner) and verify both signatures on each.
+    pub async fn articles(&self, group: &str, after: u64, limit: u64) -> Result<Vec<Article>> {
+        let reply = self
+            .request(obj(vec![
+                ("after", Value::Int(after as i64)),
+                ("group", Value::str(group)),
+                ("limit", Value::Int(limit as i64)),
+                ("type", Value::str("articles")),
+            ]))
+            .await?;
+        let bad = |why: &str| Error::local("invalid_frame", format!("articles: {why}"));
+        let owner = KeyChain::from_value(
+            reply
+                .get("group_owner_chain")
+                .ok_or_else(|| bad("no group_owner_chain"))?,
+        )?;
+        let mut out = Vec::new();
+        for item in reply
+            .get("articles")
+            .and_then(Value::as_arr)
+            .ok_or_else(|| bad("no articles"))?
+        {
+            let record = item.get("mail").ok_or_else(|| bad("no mail"))?;
+            if record.get("group").and_then(Value::as_str) != Some(group) {
+                return Err(bad("article Mail targets a different group"));
+            }
+            let chain = KeyChain::from_value(item.get("chain").ok_or_else(|| bad("no chain"))?)?;
+            let (envelope_sha256, _) = verify_mail(record, &chain)?;
+            let article = item
+                .get("article")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| bad("no article"))?;
+            verify_placement(group, article, &envelope_sha256, item, &owner)?;
+            out.push(Article {
+                group: group.to_string(),
+                article,
+                from: chain.id32().to_string(),
+                mail: reply_str(record, "mail")?.to_string(),
+                envelope_sha256,
+                record: record.clone(),
+            });
+        }
+        Ok(out)
+    }
+
     /// Read and verify a decision proof by `(host, from, id)`.
     pub async fn op_status(&self, host: &str, from: &str, id: &str) -> Result<Value> {
         let reply = self
@@ -642,12 +863,30 @@ impl Client {
         let bad = |why: &str| Error::local("invalid_frame", format!("delivery: {why}"));
         let record = item.get("mail").ok_or_else(|| bad("no mail"))?;
         let chain = KeyChain::from_value(item.get("chain").ok_or_else(|| bad("no chain"))?)?;
-        if record.get("kind").and_then(Value::as_str) != Some("direct")
-            || record.get("to").and_then(Value::as_str) != Some(self.id())
-        {
-            return Err(bad("not direct Mail addressed to this client"));
+        if item.get("to").and_then(Value::as_str) != Some(self.id()) {
+            return Err(bad("not delivered to this client"));
         }
         let (envelope_sha256, _) = verify_mail(record, &chain)?;
+        let placement = match record.get("kind").and_then(Value::as_str) {
+            Some("direct") if record.get("to").and_then(Value::as_str) == Some(self.id()) => None,
+            Some("group") => {
+                let group = reply_str(record, "group")?;
+                if item.get("group").and_then(Value::as_str) != Some(group) {
+                    return Err(bad("placement names a different group"));
+                }
+                let article = item
+                    .get("article")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| bad("no article"))?;
+                let owner = KeyChain::from_value(
+                    item.get("group_owner_chain")
+                        .ok_or_else(|| bad("no group_owner_chain"))?,
+                )?;
+                verify_placement(group, article, &envelope_sha256, item, &owner)?;
+                Some((group.to_string(), article))
+            }
+            _ => return Err(bad("not Mail addressed to this client")),
+        };
         Ok(Delivery {
             seq: item
                 .get("seq")
@@ -657,6 +896,7 @@ impl Client {
             mail: reply_str(record, "mail")?.to_string(),
             envelope_sha256,
             settled: item.get("settled").and_then(Value::as_bool) == Some(true),
+            placement,
             record: record.clone(),
         })
     }

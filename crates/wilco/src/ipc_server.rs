@@ -367,6 +367,44 @@ async fn dispatch(
                 crate::mailbox::receipt(node, frame, req)
             }
         }
+        "subscribe" | "unsubscribe" | "subscriptions" => {
+            let client = session
+                .client()
+                .ok_or_else(|| unauthorized("the owner session holds no mailbox"))?;
+            if req_str(frame, "address")? != client.id32() {
+                return Err(unauthorized(
+                    "subscriptions belong to the authenticated client",
+                ));
+            }
+            match frame_type(frame) {
+                "subscribe" => node.subscribe_local(client.id32(), frame, req).await,
+                "unsubscribe" => node.unsubscribe_local(client.id32(), frame, req).await,
+                _ => Ok(obj(vec![
+                    (
+                        "patterns",
+                        Value::Arr(
+                            node.db()
+                                .subscriptions(client.id32())?
+                                .into_iter()
+                                .map(Value::Str)
+                                .collect(),
+                        ),
+                    ),
+                    ("req", Value::Int(req)),
+                    ("type", Value::str("subscriptions")),
+                ])),
+            }
+        }
+        "articles" => node.articles(frame, req).await,
+        "groups" => node.groups_list(frame, req),
+        "gap" => node.ingest_gap(None, frame, req).await,
+        "retain" | "retire" => {
+            if !matches!(session, Session::Owner(_)) {
+                return Err(unauthorized("only the owner changes retention"));
+            }
+            node.owner_retention(frame, req, frame_type(frame) == "retire")
+                .await
+        }
         other => Err(invalid_frame(format!("unsupported request type {other:?}"))),
     }
 }

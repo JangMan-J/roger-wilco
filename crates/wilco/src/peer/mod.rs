@@ -5,6 +5,7 @@
 
 pub(crate) mod bulk;
 pub(crate) mod graph;
+pub(crate) mod groups;
 pub(crate) mod relay;
 use crate::link::{
     Code, FrameReader, Reject, frame_type, invalid_frame, obj, req_field, req_str, req_u64,
@@ -78,6 +79,8 @@ pub struct Node {
     pub(crate) relay: relay::Relay,
     /// Origin submissions currently dispatching, to avoid duplicate sends.
     pub(crate) inflight: Mutex<HashSet<(String, String, String)>>,
+    /// Current upstream next hop per subscribed pattern (`peer_subscribe` binding).
+    pub(crate) upstream: Mutex<HashMap<String, String>>,
     _lock: std::fs::File,
 }
 
@@ -174,6 +177,7 @@ impl Node {
             dispatch_notify: Notify::new(),
             relay: relay::Relay::new(),
             inflight: Mutex::new(HashSet::new()),
+            upstream: Mutex::new(HashMap::new()),
             _lock: lock,
         });
         roger_wire::wire::atomic_write_file(
@@ -190,8 +194,13 @@ impl Node {
     /// Event-driven origin dispatch: rescan the spool on every signal, never poll.
     async fn dispatcher_loop(self: Arc<Self>) {
         loop {
+            // Register before scanning so a signal raised during the scan is kept.
+            let notified = self.dispatch_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             crate::spool::dispatch_pending(self.clone()).await;
-            self.dispatch_notify.notified().await;
+            self.rebind_all().await;
+            notified.await;
         }
     }
 

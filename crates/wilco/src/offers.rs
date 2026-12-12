@@ -82,6 +82,9 @@ pub(crate) async fn handle(node: &Arc<Node>, frame: &Value, req: i64) -> Result<
         return Ok(op_result_reply(&proof, Some(&actor), node.chain(), req));
     }
 
+    if op == "group_create" {
+        return group_create(node, body, sig_b64, &actor, &request_sha256, req);
+    }
     if op != "offer" {
         return Err(invalid_frame("only offer opening is decided in this slice"));
     }
@@ -165,4 +168,74 @@ pub(crate) fn status(node: &Node, frame: &Value, req: i64) -> Result<Value, Reje
         op_result_reply(&proof, actor.as_ref(), node.chain(), req),
         req,
     ))
+}
+
+/// Sign the decision body `D` as `"rpp-outcome/1\n" || C(D)` and assemble the
+/// three-field proof `{request:{body,sig},body:D,sig}` (`protocol.md` §5).
+pub(crate) fn sign_proof(
+    node: &Node,
+    body: &Value,
+    sig_b64: &str,
+    decision: Value,
+) -> std::io::Result<Value> {
+    let outcome = outcome_signing_input(&decision)?;
+    let host_sig = b64_encode(&node.identity().sign(&outcome));
+    Ok(obj(vec![
+        (
+            "request",
+            obj(vec![("body", body.clone()), ("sig", Value::str(sig_b64))]),
+        ),
+        ("body", decision),
+        ("sig", Value::str(host_sig)),
+    ]))
+}
+
+/// `group_create`: an enrolled home client reserves `<P>.<name>` once; the
+/// reservation, request and signed `created` decision commit together.
+fn group_create(
+    node: &Arc<Node>,
+    body: &Value,
+    sig_b64: &str,
+    actor: &KeyChain,
+    request_sha256: &str,
+    req: i64,
+) -> Result<Value, Reject> {
+    let from = req_str(body, "from")?;
+    let id = req_str(body, "id")?;
+    let name = req_str(body, "name")?;
+    if !roger_wire::wire::is_valid_local_group_name(name) {
+        return Err(invalid_frame("invalid local group name"));
+    }
+    if actor.home_peer() != Some(node.id32()) || !node.db().is_enrolled(from)? {
+        return Err(unauthorized("group_create requires a principal homed here"));
+    }
+    let group = format!("{}.{name}", node.id32());
+    if name == "peer" {
+        return Err(Reject::new(Code::Conflict, "the .peer board is reserved"));
+    }
+    let created = node
+        .db()
+        .create_group(&group, from, id, request_sha256, || {
+            let decision = obj(vec![
+                ("actor", Value::str(from)),
+                ("at_ms", Value::Int(now_unix_ms()?)),
+                ("group", Value::str(group.clone())),
+                ("host", Value::str(node.id32())),
+                ("id", Value::str(id)),
+                (
+                    "key_seq",
+                    Value::Int(node.identity().active_key_seq() as i64),
+                ),
+                ("request_sha256", Value::str(request_sha256)),
+                ("status", Value::str("created")),
+            ]);
+            sign_proof(node, body, sig_b64, decision)
+        })?;
+    match created {
+        Ok(proof) => Ok(op_result_reply(&proof, Some(actor), node.chain(), req)),
+        Err(()) => Err(Reject::new(
+            Code::Conflict,
+            "the name is reserved by another creation, or this identity holds a different body",
+        )),
+    }
 }
