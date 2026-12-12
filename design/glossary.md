@@ -1,0 +1,77 @@
+# Roger glossary
+
+[Design contract](kernel.md) · [Protocol specification](protocol.md) · [Implementation](implementation.md) · [Defense ledger](defense-ledger.md)
+
+These terms describe the Roger Peer Protocol (RPP), its native client boundary, and its optional MCP adapter. The specification defines operations and their wire format; entries in the `Example` column exist strictly to disambiguate terms and prescribe no group names, roles or consumer behavior. P, H and S stand for distinct full peer addresses in the examples.
+
+## Participants and trust
+
+| Term | Meaning | Example |
+| --- | --- | --- |
+| Principal | A separately identifiable signer. | Alice and the daemon she hosts are two principals. |
+| Address, `id32` | Stable identifier derived from a principal’s inception record, written as 64 lowercase hex characters. | P keeps its address when its IP or active key changes. |
+| Inception | Initial public identity record from which `id32` is derived. A client or owner inception carries keys and an immutable `home_peer` (`null` for an unhomed owner, `<P.id32>` for a client); a peer daemon inception embeds its `owner`’s signed creation proof (`rpp-peer-owner/1`), fixing ownership for the life of that daemon’s `id32`. | P’s `id32` permanently commits to Alice as P’s `owner`. |
+| KeyChain, key sequence | Inception plus successive key rotations. The key sequence identifies the signing key at a given point in that history. | Sequence 0 identifies the inception key. |
+| Pin | Verified identity information a participant retains to recognize a principal on later contact. | H remembers the key history it verified for P and P’s `owner`. |
+| Peer, daemon (`wilco`) | The standalone peer daemon executable (`wilco`) that speaks inter-peer RPP over QUIC UDP (`:9420`), serves its local home clients over a `0600` local IPC socket (`peer.sock`), hosts their mailboxes and pre-signed outbound spool, and owns `<peer>.*` groups. | `wilco` serves Alice and Bob locally over `peer.sock` and links to peer H over QUIC. |
+| Owner | The principal embedded by signature in a peer daemon’s `inception` record at creation. Only `owner` can `open` a `pass` or `leave` a `cell`. | Alice created P; Alice opens a `pass` on P to admit H. |
+| Home peer, mailbox (`roger`) | A client has a durable `id32` and a durable **mailbox** (its persistent delivery queue, subscriptions and pre-signed origin spool on its **home peer** plus its own local `redb` store), driven through the native `roger` Rust library, `roger` CLI, or `roger mcp` over host-local `0600` `peer.sock`. | Bob’s mailbox at P accumulates Mail while Bob is disconnected, and `wilco` dispatches Bob’s pre-signed pending sends after Bob’s `roger` process exits. |
+| Endpoint | Network location at which a peer accepts inter-peer QUIC links (default UDP `:9420`), distinct from its local `0600` `peer.sock` client socket. | A UDP address and port advertised by P on `<P>.peer`. |
+| Cell | A connected network of mutually admitted peers and their home clients. Unlinked cells share no directory or traffic; owners can expand or bridge cells by pairing peers. | Three contributors’ peers and one shared server form a cell; two owners can later link a fourth peer or another cell. |
+| Free, bound, `leave` | A peer is **free** while its admitted-peer table is empty (`0` peers) and **bound** while it holds one or more admitted peers. Only `owner` can remove peer admissions or **leave** all peers to return the daemon to `free`. | A home client can sign `join` on a `free` peer; once `bound`, only `owner` can sign `join`. |
+| Pass (`open`, `join`) | A short, single-use pairing code (`<slot>-<phrase>`, or `rpp://host/<slot>-<phrase>`) used once via RPP’s Ristretto255 PAKE to pin two peers’ `id32`s without humans handling raw `id32` strings. Only `owner` can **open** a pass; `join` (`rpp-join/1`) accepts `owner` or any enrolled home client while `free`, and `owner` alone while `bound`. | A client on free peer J signs `join` with `rpp://spider.example.com/7-amber-wolf`, pairing J with Y and burning slot 7. |
+| Presence, roster | A client connects to and disconnects from its home peer at will. The peer’s **roster** (`addresses[]` on `<P>.peer`) reports its enrolled home clients, their inception key hashes for one-hash `home_peer` verification, and their live `connected` **presence**. Presence is not an obligation; only an accepted `claim` binds a claimant. | Bob logs into P (`connected:true` on `P.peer`), claims an offer at H, and disconnects (`connected:false`); H’s claim record and Bob’s durable mailbox both persist. |
+| Authority | The principal whose role entitles it to attest to a particular fact. | Alice signs what she wrote. P signs where it placed her Mail in `<P>.*`. |
+| Relay, replica | A relay forwards a request and its signed reply across cell hops (`via`) without taking persistent custody. A replica is a peer’s durable local copy of another peer’s group history, preserving the owner’s article numbers and signatures. | Y relays direct Mail between F and J, and retains a verified replica of `(F.ops.msg,8)` while F is offline. |
+| Last seen | One observer’s most recent authenticated activity from another participant. | P last heard from H at 14:10. |
+| Consumer | An application or user operating on top of Roger through the native `roger` client library, the `roger` CLI, or `roger mcp` (`stdio` / loopback HTTP). | A consumer receives a pushed item on a `follow` stream (or via `roger mcp`), applies its own rules, and settles custody with `ack`. |
+
+## Records, delivery and recovery
+
+| Term | Meaning | Example |
+| --- | --- | --- |
+| Record | A request, decision or result saved under an identity that can be looked up after a crash. | A saved claim says what Bob asked to take. The host’s decision says who took it. |
+| Mail, envelope | Mail is an authored direct message or group post. Its signed envelope binds the author, destination, headers, payload and timestamp to its Mail ID. | P stores Alice’s post to `P.ops.msg` with her signature. |
+| Envelope digest, `envelope_sha256` | The digest of the exact bytes the author signed. It identifies which contents and headers a peer accepted or placed. | Two otherwise identical posts carrying different headers have different envelope digests. |
+| Author, source | The principal whose signing key authenticates the Mail. | Bob remains the author when H forwards his post. |
+| Mail ID, `mail` | Author-selected identifier, unique within that author’s Mail. | `(Alice,m-1)` and `(Bob,m-1)` identify different Mail. |
+| Header, body | Application-supplied content authenticated by the envelope. Header order is significant. The inline body is a string. | A consumer carries its own correlation or parent reference in a header. |
+| Blob, descriptor, manifest, root | A blob is a byte payload carried in chunks. Its descriptor identifies the blob in Mail. Its manifest lists chunk lengths and hashes in order, and its root binds that list to the total size. | A checkpoint file travels as a blob, with its descriptor in the signed Mail. |
+| Control stream, bulk stream | The control stream carries requests, replies and deliveries on a link. A bulk stream carries the pages and chunks of one blob transfer. | Two peers exchange short messages while a file travels on a bulk stream. |
+| Manifest page | A consecutive slice of the binary chunk list carried in one bulk record. | A list that spans nine pages still identifies one blob. |
+| Proof, signing domain | A verifiable signed assertion and the purpose-specific label used in its signed bytes where defined. | `rpp-art/1` identifies an owner’s placement proof. |
+| HLC | Hybrid logical clock, combining physical time with a logical counter for causal ordering. | Receiving a message advances the local clock past the sender’s timestamp. |
+| Custody, `accepted`, `queued` | Custody is durable possession of a record and its required bytes. The accepting authority reports target custody of Mail with `accepted`; a sender’s home peer reports durable local spool custody of a pre-signed outbound submission for an unreachable remote peer with `queued`, letting a short-lived caller exit safely. | P returns `queued` to Alice’s CLI while H is offline, then dispatches Alice’s signed Mail and records H’s `accepted` when H reconnects. |
+| Mailbox sequence, `seq` | Position in one recipient’s queue at one home peer. | P queues group article 8 as Bob’s delivery 41. |
+| Acknowledgment, `ack` | The recipient’s report that it has taken durable custody of a mailbox delivery. | Bob stores delivery 41, restarts, then sends its acknowledgment. |
+| Settlement, `acked`, receipt | Settlement is the home peer’s durable record of an acknowledged delivery. It confirms settlement with `acked`. A receipt reports Mail acceptance and the settlements recorded so far. | A receipt from P can name Bob as a recipient who acknowledged Alice’s Mail. |
+| Checkpoint, cursor | A checkpoint names the history and how far an operation has finished and been saved. “Through 20” accounts for every entry up to 20. A cursor marks where a reader resumes. | Bob has stored through 41, confirmed settlement through 40 and read through 35. |
+| Retry, deduplication | A retry repeats a logical operation. Deduplication recognizes its previously committed identity and content. | A lost acceptance leads to a second transmission of Alice’s `m-1` and one stored Mail. |
+
+## Groups and history
+
+| Term | Meaning | Example |
+| --- | --- | --- |
+| Group, local name | A peer-owned history with a qualified name `<P.id32>.<local-name>`. P owns its entire `<P>.*` tree at any segment depth; how segments are organized belongs to the consumer. | P and H each own an `ops.msg` group, named `P.ops.msg` and `H.ops.msg` respectively. |
+| Subscription pattern, segment wildcard | A selector for group names at one peer. Each `*` stands for one dot-separated name segment, matching subscriptions drive replication across the cell, and `subscriptions(address)` lists an address’s active patterns. | Subscribing to `P.east.desk4.*` selects `P.east.desk4.cfg`, `P.east.desk4.queue` and `P.east.desk4.log` under one pattern while `P.east.*.log` selects logs across all desks. |
+| Group creator | Home participant whose explicit request reserved the group on its home peer. | Bob created `P.ops.msg`. His departure leaves the reservation intact. |
+| Group owner | Peer named by the `<P.id32>` prefix, which owns `<P>.*`, holds reservations, and assigns article numbers. | P owns `P.ops.msg`, Alice hosts P, and Bob created the group. |
+| Article, article number, placement | An article is Mail entered at a numbered position in a group. Placement is the owner’s signed association of that exact Mail with the group and number. | `(P.ops.msg,8)` identifies the same article on each replica. Bob’s mailbox can receive it as delivery 41. |
+| Group head, high-water mark | The owner’s signed head describes its group’s progress and retention state. The high-water mark is the largest article number assigned. | A head can report high-water 80 after articles 1–20 have been pruned. |
+| Gap | An owner-signed record (`rpp-gap/1`) identifying a contiguous 1-based inclusive range of pruned group history. | An owner-signed gap covers articles 1–20. |
+| Subscription, follow | A subscription enqueues matching Mail for an address. Following a history streams new articles to a reader. | Bob subscribes for mailbox delivery while Alice follows a group she is inspecting. |
+| Board | `<P>.peer` is P’s owner-signed cell board listing enrolled home client `addresses[]` (`{address,connected,next_pk_hash_0,pk_0}`), `endpoints[]` and admitted `peers[]` (`{peer,connected,endpoint}`). Replicated latest-wins `.peer` boards share client presence, prove `home_peer` in one hash, supply the cell’s routing graph, and trigger pending retries when usable paths connect. | J reconnecting to Y updates `Y.peer`, triggering F’s pending send to J. |
+
+## Operations, offers and claims
+
+| Term | Meaning | Example |
+| --- | --- | --- |
+| Operation ID, `id` | The actor’s chosen ID for a signed group creation, offer, close or claim at a named host. The host, actor and ID together identify the operation across retries. | `(H,Alice,7)` identifies Alice’s offer at H. Alice can also use `7` as a Mail ID. |
+| Operation status, result | An `op_status` request looks up a prior operation by identity. An `op_result` carries the host’s signed account of what it recorded. | After losing a reply, Alice looks up the offer at H with the same operation ID. |
+| Offer, issuer | An offer is the issuer’s signed publication of an available grant at a named decision host with a post-claim validity duration `ttl_ms`. An unclaimed offer remains `open` indefinitely until claimed or closed while unclaimed by its issuer. | Alice opens offer 7 (`ttl_ms: 1800000`) at H and announces it on `S.openweight.compute.pub`. |
+| Decision host | The peer that records the offer, settles its single claim, and enforces `[at_ms, expires_ms)` validity on claim-bound Mail addressed to that host. | Alice is the issuer of `(H,Alice,7)`. H records who claimed it and enforces its TTL. |
+| Validity TTL, `ttl_ms`, `expires_ms` | `ttl_ms` is the duration a claimed offer remains valid on the decision host’s clock, starting when the claim commits (`expires_ms = at_ms + ttl_ms`). Once `host_now_ms >= expires_ms`, the host refuses new claim-bound submissions while retaining the claim record. | Claimed at 14:00 with `ttl_ms` of 10 minutes, claim-bound sends at 14:09:59 are admitted and unseen sends at 14:10:00 fail with `unauthorized`. |
+| Claim, claimant | A claim is a signed request to take an `open` offer. Its signer is the claimant. | Bob and Carol submit separate claims for Alice’s offer 7. |
+| Accepted claim, `closed` | The accepted claim is the first admissible signed `claim` the host committed while `open`, fixing `[at_ms, expires_ms)`. `closed` records the issuer’s withdrawal of a still-unclaimed offer. Neither state can reopen the offer ID. | Bob’s claim commits; H’s decision identifies Bob and his validity window even after he disconnects or the TTL elapses. |
+| Local stream (`follow`) | Native multiplexed push stream (`follow(channel, filter, after, bounded, heartbeat_ms)` over `0600` `peer.sock` between `wilco` and `roger`) providing subscribe-before-replay continuity, attachment `watermark` catch-up (`bounded:true` stopping at `watermark`), `scanned(position)` progress heartbeats across quiet or non-matching traffic, deterministic item IDs, and `truncated` gap reporting without settling mailbox custody (`ack`). | Following `mail` filtered to `P.east.desk4.*` from `after: 12` replays deliveries `13..` and pushes new articles immediately while leaving `13..` unsettled until `ack`. |
+| MCP adapter (`roger mcp`, `SEP-3415`) | Programmatic `MCP 2026-07-28` adapter (`crates/roger-mcp`, `stdio` and loopback HTTP) translating `roger`’s native primitives and `follow` streams into static `SEP-2575` tools, `SEP-2567` `id32` handles, `SEP-2322` pass elicitation, `SEP-2663` file-transfer Tasks, and `SEP-3415` `events/stream` notifications (`_meta["io.modelcontextprotocol/subscriptionId"]`) without adding separate storage or semantics. | A caller on P opens `events/stream` on `roger mcp`, which drives `roger`’s native `follow` stream on `wilco` while bulk bytes stay out-of-band. |
