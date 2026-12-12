@@ -1,0 +1,67 @@
+name: Publish to crates.io
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch: # Check and dry-run only, even when dispatched on a tag.
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Match the tag to the workspace version
+        if: github.event_name == 'push'
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e --arg tag "$GITHUB_REF_NAME" 'all(.packages[]; "v" + .version == $tag)' || {
+              echo "::error::Tag $GITHUB_REF_NAME does not match the workspace version"
+              exit 1
+            }
+      - run: cargo fetch --locked
+      - run: scripts/check
+      - name: Dry-run the workspace release
+        if: github.event_name == 'workflow_dispatch'
+        run: cargo publish --workspace --locked --dry-run
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-latest
+    environment: crates-io
+    concurrency: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish in dependency order, resuming partial releases
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          crates=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[].name')
+          pending=()
+          for crate in $crates; do
+            status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
+              -A "release ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY)" \
+              "https://crates.io/api/v1/crates/$crate/$version")
+            case "$status" in
+              200) echo "$crate $version is already published" ;;
+              404) pending+=(-p "$crate") ;;
+              *) echo "::error::crates.io returned HTTP $status for $crate $version"; exit 1 ;;
+            esac
+          done
+          if (( ${#pending[@]} )); then
+            cargo publish --locked "${pending[@]}"
+          fi
