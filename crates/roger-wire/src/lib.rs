@@ -1,3 +1,4 @@
+pub mod blob;
 pub mod canon;
 pub mod cdc;
 pub mod hlc;

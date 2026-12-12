@@ -99,7 +99,14 @@ impl ClientDb {
                 ));
             }
             let record = Value::Obj(vec![
-                ("blob_source".to_string(), Value::Null),
+                (
+                    "blob_source".to_string(),
+                    send_frame
+                        .get("blob")
+                        .and_then(|b| b.get("root_sha256"))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                ),
                 (
                     "envelope_sha256".to_string(),
                     Value::str(envelope_sha256.clone()),

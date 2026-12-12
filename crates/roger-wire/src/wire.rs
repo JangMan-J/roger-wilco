@@ -239,6 +239,15 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
 /// Write `bytes` atomically to `path` via `<dir>/.<filename>.tmp.<pid>.<seq>`,
 /// `File::sync_data()`, `rename`, and `sync_dir` (`implementation.md` §1, §5).
 pub fn atomic_write_file(path: &Path, bytes: &[u8], private_0600: bool) -> io::Result<()> {
+    atomic_write_with(path, private_0600, |file| file.write_all(bytes))
+}
+
+/// Stream or clone a file into an unpublished temporary inode before syncing it.
+pub fn atomic_write_with(
+    path: &Path,
+    private_0600: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -264,7 +273,7 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8], private_0600: bool) -> io::R
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
+    opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -273,7 +282,7 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8], private_0600: bool) -> io::R
 
     let mut file = opts.open(&tmp_path)?;
     let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_data()?;
         Ok(())
     })();

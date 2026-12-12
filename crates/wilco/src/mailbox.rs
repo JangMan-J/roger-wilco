@@ -38,7 +38,13 @@ fn mail_record(frame: &Value) -> Result<Value, Reject> {
 }
 
 /// Accept a direct `send` from the authenticated home client `caller`.
-pub fn send(node: &Node, caller: &KeyChain, frame: &Value, req: i64) -> Result<Value, Reject> {
+pub(crate) async fn send(
+    node: &std::sync::Arc<Node>,
+    caller: &KeyChain,
+    frame: &Value,
+    req: i64,
+    link: Option<&crate::peer::bulk::Link>,
+) -> Result<Value, Reject> {
     let authority = req_str(frame, "authority")?;
     if authority != node.id32() {
         return Err(unavailable(
@@ -48,11 +54,6 @@ pub fn send(node: &Node, caller: &KeyChain, frame: &Value, req: i64) -> Result<V
     let record = mail_record(frame)?;
     if record.get("kind").and_then(Value::as_str) != Some("direct") {
         return Err(invalid_frame("only direct Mail is accepted here"));
-    }
-    if record.get("blob").is_some() {
-        return Err(unavailable(
-            "blob payloads are not accepted by this peer yet",
-        ));
     }
     let from = req_str(&record, "from")?;
     let mail = req_str(&record, "mail")?;
@@ -88,20 +89,42 @@ pub fn send(node: &Node, caller: &KeyChain, frame: &Value, req: i64) -> Result<V
         return Err(invalid_frame("mail.hlc is more than 300,000 ms ahead"));
     }
 
-    let outcome = node.db().accept_direct(&record, &envelope_sha256, || {
-        let hlc = node.tick_hlc_with(Some(remote_hlc))?;
-        let accepted = obj(vec![
-            ("envelope_sha256", Value::str(envelope_sha256.clone())),
-            ("from", Value::str(from)),
-            ("hlc", Value::Int(hlc)),
-            ("mail", Value::str(mail)),
-            ("type", Value::str("accepted")),
-        ]);
-        Ok((
-            hlc,
-            attach_authority_sig(node.identity(), &accepted, false)?,
-        ))
-    })?;
+    if !node.db().is_enrolled(req_str(&record, "to")?)? {
+        return Err(Reject::new(
+            crate::link::Code::NotFound,
+            "recipient is not enrolled",
+        ));
+    }
+    let lease = if let Some(blob) = record.get("blob") {
+        let d = roger_wire::blob::Descriptor::parse(blob)?;
+        Some(if let Some(link) = link {
+            link.receive(node, req, d).await?
+        } else {
+            let node = node.clone();
+            let id = from.to_owned();
+            tokio::task::spawn_blocking(move || node.blobs.import(&id, d))
+                .await
+                .map_err(|e| unavailable(e.to_string()))??
+        })
+    } else {
+        None
+    };
+    let outcome =
+        node.db()
+            .accept_direct(&record, &envelope_sha256, caller, lease.as_ref(), || {
+                let hlc = node.tick_hlc_with(Some(remote_hlc))?;
+                let accepted = obj(vec![
+                    ("envelope_sha256", Value::str(envelope_sha256.clone())),
+                    ("from", Value::str(from)),
+                    ("hlc", Value::Int(hlc)),
+                    ("mail", Value::str(mail)),
+                    ("type", Value::str("accepted")),
+                ]);
+                Ok((
+                    hlc,
+                    attach_authority_sig(node.identity(), &accepted, link.is_some())?,
+                ))
+            })?;
     match outcome {
         Committed::Same(accepted) => Ok(with_req(&accepted, req)),
         Committed::Different => Err(Reject::new(
@@ -209,6 +232,7 @@ pub fn ack(
     }
     let hlc = node.tick_hlc_with(None)?;
     node.db().settle(address, first, last, hlc)?;
+    node.blobs.collect(node.db())?;
     Ok(obj(vec![
         ("address", Value::str(address)),
         (key, Value::Int(last as i64)),

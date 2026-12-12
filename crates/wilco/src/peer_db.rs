@@ -33,11 +33,11 @@ const META_HLC_LAST: &str = "hlc_last";
 const META_LAST_LEAVE_HLC: &str = "last_leave_hlc";
 const META_NEXT_SLOT: &str = "next_slot";
 
-fn db_err(e: impl std::fmt::Display) -> io::Error {
+pub(crate) fn db_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("peer.redb: {e}"))
 }
 
-fn decode(bytes: &[u8]) -> io::Result<Value> {
+pub(crate) fn decode(bytes: &[u8]) -> io::Result<Value> {
     let text = std::str::from_utf8(bytes).map_err(db_err)?;
     parse_json_value(text)
 }
@@ -67,7 +67,7 @@ fn merge_pin(table: &mut redb::Table<&str, &[u8]>, seen: &KeyChain) -> io::Resul
 }
 
 pub struct PeerDb {
-    db: Database,
+    pub(crate) db: Database,
 }
 
 impl PeerDb {
@@ -77,6 +77,7 @@ impl PeerDb {
         for def in [META, ADMITTED_PEERS, ENROLLED_CLIENTS, PINS, JOIN_RECORDS] {
             txn.open_table(def).map_err(db_err)?;
         }
+        crate::blob_store::init(&txn)?;
         txn.open_table(ENVELOPES).map_err(db_err)?;
         txn.open_table(MAILBOX_QUEUE).map_err(db_err)?;
         txn.open_table(MAILBOX_DEDUP).map_err(db_err)?;
@@ -399,6 +400,8 @@ impl PeerDb {
         &self,
         envelope: &Value,
         envelope_sha256: &str,
+        author: &KeyChain,
+        lease: Option<&crate::blob_store::TransferLease>,
         sign_accepted: impl FnOnce() -> io::Result<(i64, Value)>,
     ) -> io::Result<Committed> {
         let from = str_field(envelope, "from")?;
@@ -421,6 +424,10 @@ impl PeerDb {
                     ));
                 }
             };
+            merge_pin(&mut txn.open_table(PINS).map_err(db_err)?, author)?;
+            if let Some(lease) = lease {
+                lease.retain(&txn)?;
+            }
             let seq = int_field(&client, "next_seq")?;
             let (hlc, accepted) = sign_accepted()?;
             let client = set_field(&client, "next_seq", Value::Int(seq + 1))?;
@@ -534,9 +541,20 @@ impl PeerDb {
                 }
             }
             let mut settlements = txn.open_table(SETTLEMENTS).map_err(db_err)?;
+            let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
             for (seq, queued) in pending {
                 let from = str_field(&queued, "from")?;
                 let mail = str_field(&queued, "mail")?;
+                let saved = decode(
+                    envelopes
+                        .get((from, mail))
+                        .map_err(db_err)?
+                        .ok_or_else(|| db_err("missing envelope"))?
+                        .value(),
+                )?;
+                if let Some(blob) = saved.get("envelope").and_then(|m| m.get("blob")) {
+                    crate::blob_store::release(&txn, blob)?;
+                }
                 settlements
                     .insert((from, mail, client), hlc)
                     .map_err(db_err)?;

@@ -12,8 +12,10 @@ use ipc_client::{Greeted, Ipc, obj};
 use roger_crypto::ed25519_strict::fill_os_random;
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
 use roger_crypto::sig::{mail_signing_input, sign_mail, verify_authority_sig, verify_mail};
+use roger_wire::blob::{BlobFiles, Descriptor};
 use roger_wire::canon::{Value, headers_to_value};
-use roger_wire::sha256::hex_encode;
+use roger_wire::sha256::{hex_decode_fixed, hex_encode};
+use roger_wire::wire::MAX_INLINE_BODY_BYTES;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -100,6 +102,8 @@ pub struct Client {
     home: KeyChain,
     db: ClientDb,
     ipc: tokio::sync::Mutex<Ipc>,
+    peer_files: BlobFiles,
+    local_files: BlobFiles,
     _lock: File,
 }
 
@@ -182,9 +186,14 @@ impl Client {
         let mut ipc = greeted.authenticate(&identity).await?;
         // The daemon admits requests only after verifying the greeting; a
         // status round trip surfaces a refusal here rather than on first use.
-        ipc.request(obj(vec![("type", Value::str("status"))]))
+        let status = ipc
+            .request(obj(vec![("type", Value::str("status"))]))
             .await?;
+        let peer_files = BlobFiles(PathBuf::from(reply_str(&status, "blob_dir")?));
+        let local_files = BlobFiles(peer_files.0.join("local").join(identity.id32()));
         Ok(Self {
+            peer_files,
+            local_files,
             identity,
             home,
             db,
@@ -225,6 +234,28 @@ impl Client {
         headers: &[(String, String)],
         body: &str,
     ) -> Result<String> {
+        let payload = if body.len() <= MAX_INLINE_BODY_BYTES {
+            ("body", Value::str(body))
+        } else {
+            let bytes = body.as_bytes().to_vec();
+            let files = self.local_files.clone();
+            (
+                "blob",
+                tokio::task::spawn_blocking(move || files.ingest(&bytes[..]))
+                    .await
+                    .map_err(io::Error::other)??,
+            )
+        };
+        Ok(self.prepare_payload(to, mail, headers, payload).await?.mail)
+    }
+
+    async fn prepare_payload(
+        &self,
+        to: &str,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        payload: (&str, Value),
+    ) -> Result<PendingSend> {
         let authority = self.resolve(to).await?;
         let mail = match mail {
             Some(m) => m.to_string(),
@@ -232,7 +263,7 @@ impl Client {
         };
         let pending = self.db.commit_pending(&authority, |hlc| {
             let unsigned = obj(vec![
-                ("body", Value::str(body)),
+                payload,
                 ("from", Value::str(self.id())),
                 ("headers", headers_to_value(headers)),
                 ("hlc", Value::Int(hlc)),
@@ -254,7 +285,94 @@ impl Client {
                 Value::Obj(frame),
             ))
         })?;
-        Ok(pending.mail)
+        Ok(pending)
+    }
+
+    /// Snapshot a file before committing a Mail intent. Short UTF-8 files use inline bodies.
+    pub async fn send_file(
+        &self,
+        to: &str,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        path: &Path,
+    ) -> Result<Value> {
+        let files = self.local_files.clone();
+        let path = path.to_owned();
+        let payload = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            use std::io::Read;
+            let mut file = File::open(path)?;
+            let mut head = Vec::new();
+            file.by_ref()
+                .take(MAX_INLINE_BODY_BYTES as u64 + 1)
+                .read_to_end(&mut head)?;
+            if head.len() <= MAX_INLINE_BODY_BYTES
+                && let Ok(text) = std::str::from_utf8(&head)
+            {
+                return Ok(("body", Value::str(text)));
+            }
+            Ok(("blob", files.ingest(head.as_slice().chain(file))?))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        self.submit(&self.prepare_payload(to, mail, headers, payload).await?)
+            .await
+    }
+
+    /// Resolve a locally retained descriptor, taking a verified disk copy on first use.
+    pub async fn blob(&self, root: &str) -> Result<Descriptor> {
+        let hash = hex_decode_fixed(root)?;
+        if let Ok(d) = self.local_files.descriptor(&hash) {
+            return Ok(d);
+        }
+        let ready = self
+            .request(obj(vec![
+                ("type", Value::str("blob_fetch")),
+                ("root_sha256", Value::str(root)),
+            ]))
+            .await?;
+        let d = Descriptor::parse(
+            ready
+                .get("blob")
+                .ok_or_else(|| Error::local("invalid_frame", "missing descriptor"))?,
+        )?;
+        if d.root != hash {
+            return Err(Error::local("invalid_frame", "wrong blob root"));
+        }
+        // blob_ready is sent after the daemon has cloned the verified chunks
+        // into this client's directory under its transfer lease.
+        Ok(d)
+    }
+    pub async fn send_blob(
+        &self,
+        to: &str,
+        mail: Option<&str>,
+        headers: &[(String, String)],
+        root: &str,
+    ) -> Result<Value> {
+        let d = self.blob(root).await?;
+        self.submit(
+            &self
+                .prepare_payload(to, mail, headers, ("blob", d.value))
+                .await?,
+        )
+        .await
+    }
+    pub async fn export_blob(&self, root: &str, path: &Path) -> Result<()> {
+        let d = self.blob(root).await?;
+        let files = self.local_files.clone();
+        let path = path.to_owned();
+        Ok(tokio::task::spawn_blocking(move || files.export(&d, &path))
+            .await
+            .map_err(io::Error::other)??)
+    }
+    pub async fn read_blob(&self, root: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let d = self.blob(root).await?;
+        let files = self.local_files.clone();
+        Ok(
+            tokio::task::spawn_blocking(move || files.slice(&d, offset, len))
+                .await
+                .map_err(io::Error::other)??,
+        )
     }
 
     /// Sign, store, then send a direct body Mail; returns the verified
@@ -374,6 +492,15 @@ impl Client {
 
     /// Durably store a verified delivery (idempotent per Mail identity).
     pub fn store(&self, delivery: &Delivery) -> Result<bool> {
+        if let Some(value) = delivery.record.get("blob") {
+            let d = Descriptor::parse(value)?;
+            let source = if self.local_files.descriptor(&d.root).is_ok() {
+                &self.local_files
+            } else {
+                &self.peer_files
+            };
+            self.local_files.import(source, &d, &source.entries(&d)?)?;
+        }
         Ok(self.db.store_delivery(
             delivery.seq,
             &delivery.from,

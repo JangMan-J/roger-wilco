@@ -3,6 +3,7 @@
 //! mutations serialized under `admission_lock` (`protocol.md` §1,
 //! `implementation.md` §2.3).
 
+pub(crate) mod bulk;
 use crate::link::{
     Code, FrameReader, Reject, frame_type, invalid_frame, obj, req_field, req_str, req_u64,
     unauthorized, unavailable, write_frame,
@@ -57,6 +58,7 @@ pub struct Node {
     tls_key: Arc<KeyPair>,
     owner_id: String,
     db: PeerDb,
+    pub(crate) blobs: crate::blob_store::BlobStore,
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
     /// Serializes `join`, listener pass step 4 and `leave`.
@@ -148,6 +150,9 @@ impl Node {
             tls_key,
             owner_id,
             db,
+            blobs: crate::blob_store::BlobStore::new(roger_wire::blob::BlobFiles(
+                cfg.data_dir.canonicalize()?.join("blobs"),
+            )),
             endpoint,
             local_addr,
             admission_lock: tokio::sync::Mutex::new(()),
@@ -286,6 +291,7 @@ impl Node {
         let remote = conn.remote_address();
         let tls_pk = tls::remote_public_key(&conn)?;
         let (mut send, recv) = conn.accept_bi().await?;
+        send.set_priority(100).map_err(io::Error::other)?;
         let mut reader = FrameReader::new(recv);
         let greeted = tokio::time::timeout(
             HANDSHAKE_DEADLINE,
@@ -303,7 +309,7 @@ impl Node {
                 return Ok(());
             }
         };
-        let served = self.serve_link(&mut send, &mut reader).await;
+        let served = bulk::serve(self.clone(), peer.clone(), conn.clone(), send, reader).await;
         self.unregister_link(&peer, &conn);
         served
     }
@@ -447,28 +453,6 @@ impl Node {
             return Err(rej);
         }
         Ok(Some(peer.to_string()))
-    }
-
-    /// Authenticated link: no peer operations exist yet, so every request gets an
-    /// `invalid_frame` reply until the stream ends.
-    async fn serve_link(
-        &self,
-        send: &mut quinn::SendStream,
-        reader: &mut FrameReader<quinn::RecvStream>,
-    ) -> io::Result<()> {
-        loop {
-            match reader.next().await {
-                Ok(Some(frame)) => {
-                    let rej =
-                        invalid_frame(format!("unsupported request type {:?}", frame_type(&frame)));
-                    let req = crate::link::frame_req(&frame);
-                    if write_frame(send, &rej.frame(req)).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                Ok(None) | Err(_) => return Ok(()),
-            }
-        }
     }
 
     fn register_link(&self, peer: &str, conn: &quinn::Connection) {

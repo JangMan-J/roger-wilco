@@ -1,0 +1,425 @@
+//! Authenticated Stream 0 dispatch and correlated, ordered, unidirectional bulk streams.
+use super::Node;
+use crate::blob_store::TransferLease;
+use crate::link::{
+    FrameReader, Reject, frame_req, frame_type, invalid_frame, obj, req_str, unauthorized,
+    unavailable, write_frame,
+};
+use crate::mailbox;
+use bytes::Bytes;
+use quinn::{Connection, RecvStream, SendStream};
+use roger_crypto::{ed25519_strict::fill_os_random, keychain::KeyChain};
+use roger_wire::blob::{BlobFiles, Descriptor, Digest, digest};
+use roger_wire::canon::Value;
+use roger_wire::cdc::CDC_MAX;
+use roger_wire::manifest::MANIFEST_ENTRY_BYTES;
+use roger_wire::sha256::{hex_encode, sha256};
+use roger_wire::wire::{atomic_write_file, encode_bulk_record};
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::task::JoinSet;
+
+const MAX_RANGES: usize = 4096;
+const STREAM_DEADLINE: Duration = Duration::from_secs(30);
+type Ranges = Vec<(usize, usize)>;
+pub(crate) struct Link {
+    conn: Connection,
+    control: tokio::sync::Mutex<SendStream>,
+    waiting: Mutex<HashMap<Digest, oneshot::Sender<RecvStream>>>,
+    outgoing: Arc<Semaphore>,
+    incoming: Semaphore,
+    fetches: Semaphore,
+    peer: String,
+}
+fn transport(e: impl std::fmt::Display) -> Reject {
+    unavailable(e.to_string())
+}
+fn new_id() -> io::Result<Digest> {
+    let mut id = [0; 32];
+    fill_os_random(&mut id)?;
+    Ok(id)
+}
+async fn disk<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, Reject> {
+    Ok(tokio::task::spawn_blocking(f).await.map_err(transport)??)
+}
+
+pub(super) async fn serve(
+    node: Arc<Node>,
+    peer: String,
+    conn: Connection,
+    send: SendStream,
+    mut reader: FrameReader<RecvStream>,
+) -> io::Result<()> {
+    let link = Arc::new(Link {
+        conn,
+        control: tokio::sync::Mutex::new(send),
+        waiting: Mutex::default(),
+        outgoing: Arc::new(Semaphore::new(4)),
+        incoming: Semaphore::new(8),
+        fetches: Semaphore::new(8),
+        peer,
+    });
+    let mut tasks = JoinSet::new();
+    // Do not cancel FrameReader::next midway through a line when bulk data arrives.
+    let accept = async {
+        let mut headers = JoinSet::new();
+        while let Ok(mut stream) = link.conn.accept_uni().await {
+            while headers.try_join_next().is_some() {}
+            let link = link.clone();
+            headers.spawn(async move {
+                let mut id = [0; 32];
+                if let Ok(Ok(())) =
+                    tokio::time::timeout(STREAM_DEADLINE, stream.read_exact(&mut id)).await
+                    && let Some(wait) = link.waiting.lock().unwrap().remove(&id)
+                {
+                    let _ = wait.send(stream);
+                }
+            });
+        }
+    };
+    let requests = async {
+        while let Ok(Some(frame)) = reader.next().await {
+            while tasks.try_join_next().is_some() {}
+            let link = link.clone();
+            let node = node.clone();
+            tasks.spawn(async move {
+                let reply = match link.dispatch(&node, &frame).await {
+                    Ok(Some(reply)) => reply,
+                    Ok(None) => return,
+                    Err(e) => {
+                        let mut reply = e.frame(frame_req(&frame));
+                        if frame_type(&frame) == "send"
+                            && let Some(mail) = frame.get("mail")
+                            && let Value::Obj(ref mut fields) = reply
+                        {
+                            fields.push(("mail".into(), mail.clone()))
+                        }
+                        reply
+                    }
+                };
+                let _ = link.write(&reply).await;
+            });
+        }
+    };
+    tokio::select! {_=accept=>{},_=requests=>{}}
+    Ok(())
+}
+
+impl Link {
+    async fn write(&self, v: &Value) -> Result<(), Reject> {
+        write_frame(&mut *self.control.lock().await, v).await
+    }
+    async fn dispatch(&self, node: &Arc<Node>, frame: &Value) -> Result<Option<Value>, Reject> {
+        let req = frame_req(frame).ok_or_else(|| invalid_frame("missing req"))?;
+        let reply = match frame_type(frame) {
+            "send" => {
+                let author = match frame.get("auth").and_then(|a| a.get("chain")) {
+                    Some(chain) => KeyChain::from_value(chain)?,
+                    None => node
+                        .db()
+                        .pin(req_str(frame, "from")?)?
+                        .ok_or_else(|| unauthorized("missing author chain"))?,
+                };
+                if author.home_peer() != Some(&self.peer) {
+                    return Err(unauthorized("author not homed at submitting peer"));
+                }
+                mailbox::send(node, &author, frame, req, Some(self)).await?
+            }
+            "receipt" => mailbox::receipt(node, frame, req)?,
+            "blob_fetch" => {
+                self.fetch(node, frame, req).await?;
+                return Ok(None);
+            }
+            _ => return Err(invalid_frame("unknown peer request")),
+        };
+        Ok(Some(reply))
+    }
+    async fn need(
+        &self,
+        req: i64,
+        ranges: Option<&[(usize, usize)]>,
+    ) -> Result<RecvStream, Reject> {
+        let id = new_id()?;
+        let mut fields = vec![
+            ("type", Value::str("blob_need")),
+            ("req", Value::Int(req)),
+            ("transfer_id", Value::str(hex_encode(&id))),
+            ("want_manifest", Value::Bool(ranges.is_none())),
+        ];
+        if let Some(ranges) = ranges {
+            fields.push((
+                "missing_ranges",
+                Value::Arr(
+                    ranges
+                        .iter()
+                        .map(|&(a, b)| Value::Arr(vec![Value::Int(a as i64), Value::Int(b as i64)]))
+                        .collect(),
+                ),
+            ));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.waiting.lock().unwrap().insert(id, tx);
+        let result = async {
+            self.write(&obj(fields)).await?;
+            tokio::time::timeout(STREAM_DEADLINE, rx)
+                .await
+                .map_err(transport)?
+                .map_err(transport)
+        }
+        .await;
+        self.waiting.lock().unwrap().remove(&id);
+        result
+    }
+    pub async fn receive(
+        &self,
+        node: &Node,
+        req: i64,
+        d: Descriptor,
+    ) -> Result<TransferLease, Reject> {
+        let _permit = self.incoming.acquire().await.map_err(transport)?;
+        let mut lease = node.blobs.lease(d);
+        let files = &node.blobs.files;
+        let store = files.clone();
+        let (back, existing) = disk(move || {
+            let existing = store.entries(&lease.descriptor);
+            Ok((lease, existing))
+        })
+        .await?;
+        lease = back;
+        let entries = match existing {
+            Ok(entries) => entries,
+            Err(_) if lease.descriptor.indirect() => {
+                let mut pages = lease.descriptor.pages()?;
+                let mut stream = self.need(req, None).await?;
+                while !pages.is_complete() {
+                    pages.push_page(&record(&mut stream).await?)?;
+                }
+                end(&mut stream).await?;
+                let path = files.manifest(&lease.descriptor.root);
+                disk(move || {
+                    let (raw, entries) = pages.finish()?;
+                    atomic_write_file(&path, &raw, true)?;
+                    Ok(entries)
+                })
+                .await?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let store = files.clone();
+        let (lease, ranges) = disk(move || {
+            lease.pin(entries)?;
+            let ranges = missing(&store, &lease);
+            Ok((lease, ranges))
+        })
+        .await?;
+        for batch in ranges.chunks(MAX_RANGES) {
+            let mut stream = self.need(req, Some(batch)).await?;
+            for &(start, through) in batch {
+                for &entry in &lease.entries[start..=through] {
+                    let data = record(&mut stream).await?;
+                    let store = files.clone();
+                    disk(move || store.put(entry, &data)).await?;
+                }
+            }
+            end(&mut stream).await?;
+        }
+        files.sync(&lease.descriptor)?;
+        Ok(lease)
+    }
+    async fn fetch(&self, node: &Arc<Node>, frame: &Value, req: i64) -> Result<(), Reject> {
+        if frame.get("authority").is_some() && req_str(frame, "authority")? != node.id32() {
+            return Err(unavailable("unknown blob authority"));
+        }
+        let root = digest(frame, "root_sha256")?;
+        let _permit = self.fetches.acquire().await.map_err(transport)?;
+        let holder = node.clone();
+        let lease = disk(move || holder.blobs.open(holder.db(), root)).await?;
+        let d = &lease.descriptor;
+        let only = match frame.get("manifest_only") {
+            Some(v) => v.as_bool().ok_or_else(|| invalid_frame("manifest_only"))?,
+            None => false,
+        };
+        let ranges = match frame.get("ranges") {
+            Some(_) if only => return Err(invalid_frame("manifest_only with ranges")),
+            Some(v) => parse_ranges(v, d.count)?,
+            None if only => vec![],
+            None => vec![(0, d.count - 1)],
+        };
+        let manifest = d.indirect() && frame.get("ranges").is_none();
+        let id = new_id()?;
+        let empty = only && !manifest;
+        let reply = obj(vec![
+            ("type", Value::str("blob_ready")),
+            ("req", Value::Int(req)),
+            ("blob", d.value.clone()),
+            (
+                "transfer_id",
+                if empty {
+                    Value::Null
+                } else {
+                    Value::str(hex_encode(&id))
+                },
+            ),
+        ]);
+        self.write(&reply).await?;
+        if !empty {
+            self.stream(&node.blobs.files, &lease, id, manifest, &ranges)
+                .await?;
+        }
+        Ok(())
+    }
+    pub async fn stream(
+        &self,
+        files: &BlobFiles,
+        lease: &TransferLease,
+        id: Digest,
+        manifest: bool,
+        ranges: &Ranges,
+    ) -> Result<(), Reject> {
+        let mut out = self.conn.open_uni().await.map_err(transport)?;
+        out.set_priority(0).map_err(transport)?;
+        out.write_all(&id).await.map_err(transport)?;
+        if manifest {
+            let path = files.manifest(&lease.descriptor.root);
+            let mut file = disk(move || std::fs::File::open(path)).await?;
+            let size = lease.entries.len() * MANIFEST_ENTRY_BYTES;
+            for offset in (0..size).step_by(CDC_MAX) {
+                let len = CDC_MAX.min(size - offset);
+                let permit = self
+                    .outgoing
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(transport)?;
+                let (back, data) = disk(move || {
+                    let mut page = vec![0; len];
+                    std::io::Read::read_exact(&mut file, &mut page)?;
+                    Ok((file, encode_bulk_record(&page)?))
+                })
+                .await?;
+                file = back;
+                self.send_record(&mut out, data, permit).await?;
+            }
+        }
+        for &(a, b) in ranges {
+            for &entry in &lease.entries[a..=b] {
+                let permit = self
+                    .outgoing
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(transport)?;
+                let files = files.clone();
+                let data = disk(move || encode_bulk_record(&files.read(entry)?)).await?;
+                self.send_record(&mut out, data, permit).await?;
+            }
+        }
+        out.write_all(&[0; 4]).await.map_err(transport)?;
+        out.finish().map_err(transport)?;
+        Ok(())
+    }
+    async fn send_record(
+        &self,
+        out: &mut SendStream,
+        data: Vec<u8>,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<(), Reject> {
+        // Queue behind ready Stream 0 writers at each scheduling boundary. Never
+        // keep that lock while a bulk write waits for stream credit.
+        drop(self.control.lock().await);
+        out.write_chunk(Bytes::from_owner(InFlight {
+            data,
+            _permit: permit,
+        }))
+        .await
+        .map_err(transport)
+    }
+}
+
+// Quinn keeps slices for retransmission until acknowledged; attach the credit
+// to their backing allocation rather than returning it when write_chunk returns.
+struct InFlight {
+    data: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+impl AsRef<[u8]> for InFlight {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+fn missing(files: &BlobFiles, lease: &TransferLease) -> Ranges {
+    let mut absent: HashSet<_> = lease
+        .unique
+        .iter()
+        .filter_map(|(&hash, &len)| files.read((len, hash)).is_err().then_some(hash))
+        .collect();
+    let mut ranges: Ranges = Vec::new();
+    for (i, (_, hash)) in lease.entries.iter().enumerate() {
+        if !absent.remove(hash) {
+            continue;
+        }
+        if let Some((_, through)) = ranges.last_mut()
+            && *through + 1 == i
+        {
+            *through = i;
+        } else {
+            ranges.push((i, i));
+        }
+    }
+    ranges
+}
+pub(crate) fn parse_ranges(v: &Value, count: usize) -> Result<Ranges, Reject> {
+    let bad = || invalid_frame("invalid blob ranges");
+    let ranges = v.as_arr().ok_or_else(bad)?;
+    if !(1..=MAX_RANGES).contains(&ranges.len()) {
+        return Err(bad());
+    }
+    let mut last = 0;
+    let mut out = Vec::new();
+    for range in ranges {
+        let [a, b] = range.as_arr().ok_or_else(bad)? else {
+            return Err(bad());
+        };
+        let start = a.as_u64().ok_or_else(bad)?;
+        let through = b.as_u64().ok_or_else(bad)?;
+        if start < last || through < start || through >= count as u64 {
+            return Err(bad());
+        }
+        last = through + 1;
+        out.push((start as usize, through as usize));
+    }
+    Ok(out)
+}
+async fn record(stream: &mut RecvStream) -> Result<Vec<u8>, Reject> {
+    let n = stream.read_u32().await? as usize;
+    if !(1..=CDC_MAX).contains(&n) {
+        return Err(invalid_frame("invalid bulk length or early terminator"));
+    }
+    let mut hash = [0; 32];
+    stream.read_exact(&mut hash).await.map_err(transport)?;
+    let mut data = vec![0; n];
+    stream.read_exact(&mut data).await.map_err(transport)?;
+    disk(move || {
+        if sha256(&data) != hash {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bulk digest mismatch",
+            ));
+        }
+        Ok(data)
+    })
+    .await
+}
+async fn end(stream: &mut RecvStream) -> Result<(), Reject> {
+    if stream.read_u32().await? != 0 {
+        return Err(invalid_frame("expected end of bulk stream"));
+    }
+    Ok(())
+}

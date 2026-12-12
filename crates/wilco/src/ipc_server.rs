@@ -187,7 +187,7 @@ async fn authenticate(
 }
 
 async fn dispatch(
-    node: &Node,
+    node: &Arc<Node>,
     session: &Session,
     frame: &Value,
     req: i64,
@@ -202,6 +202,7 @@ async fn dispatch(
                 .collect();
             Ok(obj(vec![
                 ("admitted", Value::Arr(admitted)),
+                ("blob_dir", Value::str(node.blobs.files.0.to_string_lossy())),
                 ("id", Value::str(node.id32())),
                 ("owner", Value::str(node.owner_id32())),
                 ("req", Value::Int(req)),
@@ -264,9 +265,30 @@ async fn dispatch(
             ]))
         }
         "send" => match session {
-            Session::Client(chain) => crate::mailbox::send(node, chain, frame, req),
+            Session::Client(chain) => crate::mailbox::send(node, chain, frame, req, None).await,
             Session::Owner(_) => Err(unauthorized("the owner session holds no mailbox")),
         },
+        "blob_fetch" => {
+            if frame.get("authority").is_some() && req_str(frame, "authority")? != node.id32() {
+                return Err(unavailable("remote blob authority"));
+            }
+            let root = roger_wire::blob::digest(frame, "root_sha256")?;
+            let node = node.clone();
+            let local = node.blobs.local(session.chain().id32());
+            let blob = tokio::task::spawn_blocking(move || -> io::Result<_> {
+                let lease = node.blobs.open(node.db(), root)?;
+                local.import(&node.blobs.files, &lease.descriptor, &lease.entries)?;
+                Ok(lease.descriptor.value.clone())
+            })
+            .await
+            .map_err(|e| unavailable(e.to_string()))??;
+            Ok(obj(vec![
+                ("type", Value::str("blob_ready")),
+                ("blob", blob),
+                ("req", Value::Int(req)),
+                ("transfer_id", Value::Null),
+            ]))
+        }
         "resolve" => crate::mailbox::resolve(node, frame, req),
         "pull" => crate::mailbox::pull(node, session.client(), frame, req),
         "ack" => crate::mailbox::ack(node, session.client(), frame, req, false),
