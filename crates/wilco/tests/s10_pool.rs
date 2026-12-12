@@ -69,11 +69,13 @@ async fn checkpoint_handoff_after_request_before_result() {
             .await
             .unwrap();
     }
-    first
+    let direct = first
         .claim(&y.id, &grant.issuer, &grant.offer, Some("claim-1"))
         .await
         .unwrap();
+    assert_eq!(text(&direct, "type"), "op_result");
     let original = claimed(&first, &y.id, &grant.issuer, &grant.offer).await;
+    assert_eq!(original.get("proof"), direct.get("proof"));
     assert_eq!(text(decision(&original), "actor"), first.id());
     assert_eq!(text(decision(&original), "id"), "claim-1");
 
@@ -107,7 +109,7 @@ async fn checkpoint_handoff_after_request_before_result() {
         ("name", Value::str("result.21")),
     ]))
     .unwrap();
-    first
+    let proof = first
         .send(
             Destination::Group(&state),
             Payload::Body(&checkpoint),
@@ -117,6 +119,7 @@ async fn checkpoint_handoff_after_request_before_result() {
         )
         .await
         .unwrap();
+    assert_eq!(text(&proof, "type"), "accepted");
     // Observe both placements at J (including verified blob custody) before
     // triggering the request. The owner may send them in either order.
     let mut expected = vec![(history.clone(), 21), (state.clone(), 1)];
@@ -241,24 +244,11 @@ async fn checkpoint_handoff_after_request_before_result() {
     assert_eq!(grant.host, y.id);
     let observed = claimed(&second, &grant.host, &grant.issuer, &grant.offer).await;
     assert_eq!(observed.get("proof"), original.get("proof"));
-    let mut reply = second
+    let reply = second
         .claim(&grant.host, &grant.issuer, &grant.offer, Some("claim-2"))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while text(&reply, "type") == "queued" {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            reply = second
-                .submit_pending_ops()
-                .await
-                .unwrap()
-                .remove(0)
-                .1
-                .unwrap();
-        }
-    })
-    .await
-    .expect("competing claim proof");
+    assert_eq!(text(&reply, "type"), "op_result");
     assert_eq!(reply.get("opening"), original.get("opening"));
     assert_eq!(reply.get("proof"), original.get("proof"));
 }

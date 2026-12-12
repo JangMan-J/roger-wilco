@@ -88,7 +88,7 @@ pub struct Node {
     /// Pass-through relay pipes.
     pub(crate) relay: relay::Relay,
     /// Origin submissions currently dispatching, to avoid duplicate sends.
-    pub(crate) inflight: Mutex<HashSet<(String, String, String)>>,
+    pub(crate) inflight: Mutex<HashMap<u64, bool>>,
     /// Current upstream next hop per subscribed pattern (`peer_subscribe` binding).
     pub(crate) upstream: Mutex<HashMap<String, String>>,
     _lock: std::fs::File,
@@ -195,7 +195,7 @@ impl Node {
             dispatch_notify: Notify::new(),
             commit_notify: Notify::new(),
             relay: relay::Relay::new(),
-            inflight: Mutex::new(HashSet::new()),
+            inflight: Mutex::new(HashMap::new()),
             upstream: Mutex::new(HashMap::new()),
             _lock: lock,
         });

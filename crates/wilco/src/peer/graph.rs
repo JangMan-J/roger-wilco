@@ -219,9 +219,9 @@ impl Node {
             .verify_sig_at(key_seq, &art_input, &sig)
             .map_err(|e| unauthorized(format!("board placement: {e}")))?;
 
-        let prev_article = self
-            .db()
-            .board(&owner)?
+        let previous = self.db().board(&owner)?;
+        let prev_article = previous
+            .as_ref()
             .and_then(|r| r.get("article").and_then(Value::as_u64))
             .unwrap_or(0);
         if article <= prev_article {
@@ -260,7 +260,13 @@ impl Node {
                 let _ = other.push(frame).await;
             }
         }
-        self.dispatch_notify.notify_waiters();
+        // Roster-only changes do not open forwarding paths.
+        if previous
+            .as_ref()
+            .is_none_or(|old| board_peers_connected(old) != board_peers_connected(&record))
+        {
+            self.dispatch_notify.notify_waiters();
+        }
         Ok(())
     }
 

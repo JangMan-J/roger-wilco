@@ -10,6 +10,7 @@ use crate::link::{
 use crate::mailbox::mail_record;
 use crate::peer::Node;
 use crate::peer::relay::{append_via, with_author_chain};
+use crate::peer_db::{OutboxOp, OutboxSend};
 use roger_crypto::ed25519_strict::b64_decode_fixed;
 use roger_crypto::keychain::KeyChain;
 use roger_crypto::sig::{
@@ -70,8 +71,7 @@ fn queued_op_receipt(
     Ok(attach_authority_sig(&ident, &queued, false)?)
 }
 
-/// Spool a local client's pre-signed Mail to a remote authority and return a
-/// daemon-signed `queued` receipt. The client process may then exit.
+/// Spool before forwarding. Prefer the accepting authority's proof on a live link.
 pub(crate) async fn queue_send(
     node: &Arc<Node>,
     caller: &KeyChain,
@@ -91,15 +91,28 @@ pub(crate) async fn queue_send(
     if let Some(proof) = node.db().origin_proof("mail", &from, &mail)?
         && let Some(proof_frame) = proof.get("proof_frame")
     {
+        if req_str(&proof, "target_peer")? != authority
+            || req_str(proof_frame, "envelope_sha256")? != envelope_sha256
+        {
+            return Err(Reject::new(
+                Code::Conflict,
+                "different Mail already accepted",
+            ));
+        }
         return Ok(with_req(proof_frame.clone(), req));
     }
-    // Already spooled and awaiting dispatch: re-issue the queued receipt.
-    if node
+    if let Some(item) = node
         .db()
         .outbox_sends()?
-        .iter()
-        .any(|s| s.from == from && s.mail == mail && s.target == authority)
+        .into_iter()
+        .find(|s| s.from == from && s.mail == mail)
     {
+        if item.target != authority || item.envelope_sha256 != envelope_sha256 {
+            return Err(Reject::new(Code::Conflict, "different pending Mail"));
+        }
+        if let Some(proof) = inline(node, Submission::Mail(item)).await? {
+            return Ok(with_req(proof, req));
+        }
         let signed = queued_mail_receipt(node, &authority, &from, &mail, &envelope_sha256)?;
         return Ok(with_req(signed, req));
     }
@@ -123,7 +136,7 @@ pub(crate) async fn queue_send(
         None
     };
     let send_frame = frame.without_keys(&["req"])?;
-    node.db().spool_send(
+    let order = node.db().spool_send(
         &authority,
         &from,
         &mail,
@@ -131,8 +144,19 @@ pub(crate) async fn queue_send(
         &send_frame,
         lease.as_ref(),
     )?;
+    drop(lease);
+    let item = OutboxSend {
+        target: authority.clone(),
+        order,
+        from: from.clone(),
+        mail: mail.clone(),
+        envelope_sha256: envelope_sha256.clone(),
+        send_frame,
+    };
+    if let Some(proof) = inline(node, Submission::Mail(item)).await? {
+        return Ok(with_req(proof, req));
+    }
     let signed = queued_mail_receipt(node, &authority, &from, &mail, &envelope_sha256)?;
-    node.dispatch_notify.notify_waiters();
     Ok(with_req(signed, req))
 }
 
@@ -167,7 +191,7 @@ pub(crate) async fn queue_op(
     if let Some(held) = node
         .db()
         .outbox_ops()?
-        .iter()
+        .into_iter()
         .find(|o| o.from == from && o.id == id && o.host == host)
     {
         if held.request_sha256 != request_sha256 {
@@ -175,6 +199,9 @@ pub(crate) async fn queue_op(
                 Code::Conflict,
                 "operation body conflicts with pending request",
             ));
+        }
+        if let Some(proof) = inline(node, Submission::Op(held)).await? {
+            return Ok(with_req(proof, req));
         }
         let signed = queued_op_receipt(node, &host, &from, &id, &request_sha256)?;
         return Ok(with_req(signed, req));
@@ -186,87 +213,99 @@ pub(crate) async fn queue_op(
         .verify_sig_at(key_seq, &preimage, &sig)
         .map_err(|e| unauthorized(format!("op signature: {e}")))?;
     let op_frame = frame.without_keys(&["req"])?;
-    node.db()
+    let order = node
+        .db()
         .spool_op(&host, &from, &id, &request_sha256, &op_frame)?;
+    let item = OutboxOp {
+        host: host.clone(),
+        order,
+        from: from.clone(),
+        id: id.clone(),
+        request_sha256: request_sha256.clone(),
+        op_frame,
+    };
+    if let Some(proof) = inline(node, Submission::Op(item)).await? {
+        return Ok(with_req(proof, req));
+    }
     let signed = queued_op_receipt(node, &host, &from, &id, &request_sha256)?;
-    node.dispatch_notify.notify_waiters();
     Ok(with_req(signed, req))
 }
 
-/// Rescan after a dispatch only when it succeeded or failed transiently; a
-/// permanent rejection stays spooled without spinning until a new event arrives.
-fn should_retry(result: &Result<(), Reject>) -> bool {
-    match result {
-        Ok(()) => true,
-        Err(e) => e.code == Code::Unavailable,
+enum Submission {
+    Mail(OutboxSend),
+    Op(OutboxOp),
+}
+
+// Both outboxes allocate from the same durable order counter. A route event
+// arriving during a dispatch marks that row for one further attempt. A failed
+// attempt alone is not a reason to redispatch.
+impl Submission {
+    fn start(
+        self,
+        node: &Arc<Node>,
+        route_event: bool,
+    ) -> Option<tokio::task::JoinHandle<Result<Value, Reject>>> {
+        let order = match &self {
+            Self::Mail(m) => m.order,
+            Self::Op(o) => o.order,
+        };
+        {
+            let mut flights = node.inflight.lock().unwrap();
+            if let Some(dirty) = flights.get_mut(&order) {
+                *dirty |= route_event;
+                return None;
+            }
+            flights.insert(order, false);
+        }
+        let node = node.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                let result = match &self {
+                    Self::Mail(item) => dispatch_send(&node, item).await,
+                    Self::Op(item) => dispatch_op(&node, item).await,
+                };
+                let mut flights = node.inflight.lock().unwrap();
+                if flights.remove(&order) == Some(true)
+                    && result.as_ref().is_err_and(|e| e.code == Code::Unavailable)
+                {
+                    flights.insert(order, false);
+                    continue;
+                }
+                return result;
+            }
+        }))
     }
 }
 
-/// Scan the origin spool and dispatch every item whose target now has a usable
-/// route. Items without a route stay spooled; a later board/reconnect signal
-/// rescans. In-flight items are skipped so one submission dispatches once.
-pub(crate) async fn dispatch_pending(node: Arc<Node>) {
-    let sends = node.db().outbox_sends().unwrap_or_default();
-    for item in sends {
-        let key = ("mail".to_string(), item.from.clone(), item.mail.clone());
-        let inserted = node
-            .inflight
-            .lock()
-            .map(|mut s| s.insert(key.clone()))
-            .unwrap_or(false);
-        if !inserted {
-            continue;
-        }
-        if node.route_next_hop(&item.target).ok().flatten().is_none() {
-            if let Ok(mut s) = node.inflight.lock() {
-                s.remove(&key);
-            }
-            continue;
-        }
-        let node2 = node.clone();
-        tokio::spawn(async move {
-            let result = dispatch_send(&node2, item).await;
-            if let Err(e) = &result {
-                eprintln!("wilco: dispatch send: {e:?}");
-            }
-            if let Ok(mut s) = node2.inflight.lock() {
-                s.remove(&key);
-            }
-            if should_retry(&result) {
-                node2.dispatch_notify.notify_waiters();
-            }
-        });
+/// On a slow route the daemon retains both the in-progress transfer and the
+/// durable intent. Dropping the JoinHandle does not cancel the transfer.
+async fn inline(node: &Arc<Node>, item: Submission) -> Result<Option<Value>, Reject> {
+    let Some(task) = item.start(node, false) else {
+        return Ok(None);
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(2), task).await {
+        Err(_) => Ok(None),
+        Ok(Err(e)) => Err(unavailable(e.to_string())),
+        Ok(Ok(Err(e))) if e.code == Code::Unavailable => Ok(None),
+        Ok(Ok(result)) => result.map(Some),
     }
-    let ops = node.db().outbox_ops().unwrap_or_default();
-    for item in ops {
-        let key = ("op".to_string(), item.from.clone(), item.id.clone());
-        let inserted = node
-            .inflight
-            .lock()
-            .map(|mut s| s.insert(key.clone()))
-            .unwrap_or(false);
-        if !inserted {
-            continue;
-        }
-        if node.route_next_hop(&item.host).ok().flatten().is_none() {
-            if let Ok(mut s) = node.inflight.lock() {
-                s.remove(&key);
-            }
-            continue;
-        }
-        let node2 = node.clone();
-        tokio::spawn(async move {
-            let result = dispatch_op(&node2, item).await;
-            if let Err(e) = &result {
-                eprintln!("wilco: dispatch op: {e:?}");
-            }
-            if let Ok(mut s) = node2.inflight.lock() {
-                s.remove(&key);
-            }
-            if should_retry(&result) {
-                node2.dispatch_notify.notify_waiters();
-            }
-        });
+}
+
+pub(crate) async fn dispatch_pending(node: Arc<Node>) {
+    let sends = node
+        .db()
+        .outbox_sends()
+        .unwrap_or_default()
+        .into_iter()
+        .map(Submission::Mail);
+    let ops = node
+        .db()
+        .outbox_ops()
+        .unwrap_or_default()
+        .into_iter()
+        .map(Submission::Op);
+    for item in sends.chain(ops) {
+        item.start(&node, true);
     }
 }
 
@@ -329,7 +368,7 @@ pub(crate) async fn fulfill_blob_need(
         .await
 }
 
-async fn dispatch_send(node: &Arc<Node>, item: crate::peer_db::OutboxSend) -> Result<(), Reject> {
+async fn dispatch_send(node: &Arc<Node>, item: &OutboxSend) -> Result<Value, Reject> {
     let next = node
         .route_next_hop(&item.target)?
         .ok_or_else(|| unavailable("no route to target"))?;
@@ -383,8 +422,9 @@ async fn dispatch_send(node: &Arc<Node>, item: crate::peer_db::OutboxSend) -> Re
                     &proof,
                     descriptor.as_ref().map(|d| &d.value),
                 )?;
+                drop(lease);
                 node.blobs.collect(node.db())?;
-                return Ok(());
+                return Ok(proof);
             }
             "error" => return Err(crate::peer::bulk::reject_from_frame(&reply)),
             other => {
@@ -396,7 +436,7 @@ async fn dispatch_send(node: &Arc<Node>, item: crate::peer_db::OutboxSend) -> Re
     }
 }
 
-async fn dispatch_op(node: &Arc<Node>, item: crate::peer_db::OutboxOp) -> Result<(), Reject> {
+async fn dispatch_op(node: &Arc<Node>, item: &OutboxOp) -> Result<Value, Reject> {
     let next = node
         .route_next_hop(&item.host)?
         .ok_or_else(|| unavailable("no route to host"))?;
@@ -419,5 +459,5 @@ async fn dispatch_op(node: &Arc<Node>, item: crate::peer_db::OutboxOp) -> Result
     let stored = reply.without_keys(&["req", "via"])?;
     node.db()
         .settle_outbox_op(&item.host, item.order, &item.from, &item.id, &stored)?;
-    Ok(())
+    Ok(stored)
 }

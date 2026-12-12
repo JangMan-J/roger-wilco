@@ -936,10 +936,15 @@ impl PeerDb {
     ) -> io::Result<()> {
         let txn = self.db.begin_write().map_err(db_err)?;
         {
-            txn.open_table(ORIGIN_OUTBOX_SENDS)
+            if txn
+                .open_table(ORIGIN_OUTBOX_SENDS)
                 .map_err(db_err)?
                 .remove((target, order))
-                .map_err(db_err)?;
+                .map_err(db_err)?
+                .is_none()
+            {
+                return Ok(());
+            }
             if let Some(blob) = blob {
                 crate::blob_store::release(&txn, blob)?;
             }
