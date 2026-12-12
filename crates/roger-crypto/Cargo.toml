@@ -1,0 +1,17 @@
+[package]
+name = "roger-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+curve25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+roger-wire.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
