@@ -10,7 +10,7 @@ repository.workspace = true
 redb = "5.0"
 roger-crypto = { version = "0.1.0", path = "../roger-crypto" }
 roger-wire.workspace = true
-tokio = { version = "1", features = ["net", "io-util", "sync", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "net", "io-util", "sync", "rt", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Pipes"] }
