@@ -18,9 +18,9 @@ Your program can exit. When a route opens, `wilco` [finishes delivery](tests/s5_
 
 ## A million chunks, one edit
 
-Change a texture in a scene and send it back to the render farm. [FastCDC](crates/roger-wire/src/cdc.rs) finds chunk boundaries by content rather than file offset, so even an insertion near the start can leave most chunks reusable.
+Change a texture in a scene and send it back to the render farm. [FastCDC](crates/roger-wire/src/cdc.rs) finds chunk boundaries by content rather than file offset, so even an insertion near the start leaves it mostly reusable.
 
-A single attachment can reach 1 TiB at the target chunk size, or 4 TiB with the largest chunks. The receiver compares a manifest of SHA-256 hashes against its local store and asks only for what’s missing.
+Robust file transfer methods support moving multi-TiB files between peers. The receiver compares a manifest of SHA-256 hashes against its local store and asks only for what’s missing.
 
 In the [transfer test](tests/s4_blobs.rs), we edit a chunk and cut the connection on the last page of the manifest. On retry, the receiver rechecks the manifest and requests **only the changed chunk**. We stall that transfer midstream. A small message still gets through on the same QUIC connection because the bulk streams [leave room for control traffic](crates/wilco/src/tls.rs).
 
@@ -31,21 +31,17 @@ In the [transfer test](tests/s4_blobs.rs), we edit a chunk and cut the connectio
 
 “Fix the parser without changing its public API.” Bundle that brief, a failing test, and a snapshot of your worktree into a single blob. Attach it to a signed offer.
 
-Choose a group when you open the offer and Roger posts a compact listing to the group’s board. People [several hops away](tests/s11_offers_and_retention.rs) can browse it without subscribing. Workers can watch for new listings without downloading the files.
+Segmented groups arranged in the Usenet configuration allow you to open the offer while Roger posts a compact listing to the group’s board. People [several hops away](tests/s11_offers_and_retention.rs) can browse it without subscribing. Workers can watch for new listings without downloading the files.
 
-The peer hosting the offer [keeps the blob](tests/offers_and_retention.rs) while the offer is open and through the winner’s submission window. A worker can inspect the snapshot before claiming the job, make the fix in a local copy, and send back a patch **without access to your machine**.
+The peer hosting the offer keeps the blob while the offer is open and through the claimant’s submission window. A worker can inspect the snapshot before claiming the job, make the fix in a local copy, and send back a patch **without access to your machine**.
 
-The same board can list a translation job with a subtitle track or a GPU benchmark with a model checkpoint.
-
-Each offer’s host records the first valid claim before replying. That’s when the clock starts. Even after [lost replies and a restart](tests/s7_claims.rs), competing workers get the same signed decision. Expiry doesn’t reopen the offer.
+The same board can list a translation job with a subtitle track or a GPU benchmark with a model checkpoint. Each offer’s host records the first valid claim before replying. That’s when the clock starts. Even after [lost replies and a restart](tests/s7_claims.rs), competing workers get the same signed decision. Expiry doesn’t reopen the offer.
 
 ## Replication follows subscriptions
 
 A group is an ordered log with two signatures per entry: the author signs the post and the group owner signs its position. Wildcard subscriptions drive replication. Even intermediate peers along a subscription path keep verifiable copies that [remain readable while the owner is offline](tests/s6_groups.rs).
 
-Give a checkpoint group a byte budget and older snapshots roll off as new ones arrive. The owner signs the range it removed, so a returning reader can tell which entries it missed.
-
-Mailbox delivery and group history have [independent lifetimes](tests/offers_and_retention.rs). Acknowledging a snapshot leaves the retained copy available to the next worker. Pruning it from the group leaves pending deliveries intact.
+Give a checkpoint group a byte budget and older snapshots roll off as new ones arrive. The owner signs the range it removed, so a returning reader can tell which entries it missed. Mailbox delivery and group history have [independent lifetimes](tests/offers_and_retention.rs). Acknowledging a snapshot leaves the retained copy available to the next worker. Pruning it from the group leaves pending deliveries intact.
 
 ## Pull the plug
 
