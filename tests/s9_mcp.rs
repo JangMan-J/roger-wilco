@@ -420,3 +420,118 @@ fn mcp_stdio_serves_the_same_static_tools() {
     );
     assert_eq!(replies[2]["error"]["code"], -32026);
 }
+
+fn declared(extensions: Value, elicitation: bool) -> Value {
+    let mut caps = json!({"extensions": extensions});
+    if elicitation {
+        caps["elicitation"] = json!({"form": {}});
+    }
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": caps,
+        "io.modelcontextprotocol/clientInfo": {"name": "s9", "version": "0"},
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_results_carry_result_type_and_gate_tasks_and_elicitation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = LiveDaemon::start(&tmp.path().join("p")).await;
+    let r = Client::create(&daemon.data_dir, &daemon.socket)
+        .await
+        .unwrap();
+    let rid = r.id().to_string();
+    drop(r);
+    let mcp = spawn_mcp(&daemon);
+
+    let discovered = rpc(&mcp, "server/discover", json!({})).await;
+    assert_eq!(discovered["result"]["resultType"], "complete");
+    assert!(
+        discovered["result"]["capabilities"]["extensions"]
+            .get("io.modelcontextprotocol/tasks")
+            .is_some()
+    );
+    assert_eq!(
+        rpc(&mcp, "tools/list", json!({})).await["result"]["resultType"],
+        "complete"
+    );
+
+    let file = tmp.path().join("large.txt");
+    std::fs::write(&file, "x".repeat(40_000)).unwrap();
+    let send = |mail: &str, meta: Option<Value>| {
+        let mut p = json!({
+            "name": "send",
+            "arguments": {"id": rid, "to": rid, "file": file.to_string_lossy(), "mail": mail},
+        });
+        if let Some(m) = meta {
+            p["_meta"] = m;
+        }
+        p
+    };
+
+    // Without the tasks capability a large file is sent synchronously.
+    let plain = rpc(&mcp, "tools/call", send("big-1", None)).await;
+    assert_eq!(plain["result"]["resultType"], "complete", "{plain}");
+    assert_eq!(plain["result"]["isError"], false, "{plain}");
+    assert_eq!(plain["result"]["structuredContent"]["status"], "accepted");
+
+    // A caller that declared tasks gets a task handle with the design payload.
+    let tasks_meta = declared(json!({"io.modelcontextprotocol/tasks": {}}), false);
+    let created = rpc(&mcp, "tools/call", send("big-2", Some(tasks_meta))).await;
+    let created = &created["result"];
+    assert_eq!(created["resultType"], "task", "{created}");
+    assert_eq!(created["status"], "working");
+    assert_eq!(created["structuredContent"]["id"], rid);
+    assert_eq!(created["structuredContent"]["mail"], "big-2");
+    let task_id = created["taskId"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let got = rpc(&mcp, "tasks/get", json!({"taskId": task_id})).await;
+        assert_eq!(got["result"]["resultType"], "complete");
+        if got["result"]["status"] != "working" {
+            break got["result"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(done["result"]["structuredContent"]["status"], "accepted");
+    assert_eq!(done["result"]["structuredContent"]["mail"], "big-2");
+
+    // join without a pass: a tool error unless the caller declared elicitation.
+    let join = |meta: Option<Value>| {
+        let mut p = json!({"name": "join", "arguments": {"id": rid}});
+        if let Some(m) = meta {
+            p["_meta"] = m;
+        }
+        p
+    };
+    let refused = rpc(&mcp, "tools/call", join(None)).await;
+    assert_eq!(refused["result"]["resultType"], "complete");
+    assert_eq!(refused["result"]["isError"], true);
+    let asked = rpc(&mcp, "tools/call", join(Some(declared(json!({}), true)))).await;
+    assert_eq!(asked["result"]["resultType"], "input_required", "{asked}");
+    assert_eq!(
+        asked["result"]["inputRequests"]["pass"]["method"],
+        "elicitation/create"
+    );
+    assert!(asked["result"]["requestState"].is_string());
+
+    // Both sends were delivered.
+    let inbox = rpc(
+        &mcp,
+        "tools/call",
+        json!({"name": "inbox", "arguments": {"id": rid, "after": 0, "limit": 10}}),
+    )
+    .await;
+    let mails: Vec<&str> = inbox["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["mail"].as_str().unwrap())
+        .collect();
+    assert_eq!(mails, vec!["big-1", "big-2"]);
+}

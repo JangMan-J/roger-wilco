@@ -41,8 +41,44 @@ pub(crate) enum Reply {
     None,
 }
 
-pub(crate) fn rpc_result(id: &Value, result: Value) -> Value {
+/// A JSON-RPC success. Every result carries the SEP-2322 `resultType`
+/// discriminator; plain results are `"complete"`.
+pub(crate) fn rpc_result(id: &Value, mut result: Value) -> Value {
+    if let Value::Object(map) = &mut result {
+        map.entry("resultType").or_insert_with(|| json!("complete"));
+    }
     json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+pub const TASKS_EXTENSION: &str = "io.modelcontextprotocol/tasks";
+const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+
+/// What the caller declared on this request (`params._meta` clientCapabilities):
+/// whether it handles an `input_required` elicitation and a `task` result. A
+/// result of either kind goes only to a caller that declared it.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Caps {
+    pub elicitation: bool,
+    pub tasks: bool,
+}
+
+pub(crate) fn request_caps(params: &Value) -> Caps {
+    let caps = params
+        .get("_meta")
+        .and_then(|m| m.get(META_CLIENT_CAPABILITIES))
+        .unwrap_or(&Value::Null);
+    let tasks = caps
+        .get("extensions")
+        .and_then(|e| e.get(TASKS_EXTENSION))
+        .is_some_and(|s| {
+            s.is_object()
+                && s.get("revision")
+                    .is_none_or(|r| r.as_str() == Some(PROTOCOL_VERSION))
+        });
+    Caps {
+        elicitation: caps.get("elicitation").is_some_and(Value::is_object),
+        tasks,
+    }
 }
 
 pub(crate) fn rpc_error(id: &Value, code: i64, message: impl Into<String>) -> Value {
@@ -226,6 +262,7 @@ impl McpEngine {
             "tasks/get" => self.tasks.get(&params),
             "tasks/list" => Ok(self.tasks.list()),
             "tasks/cancel" => self.tasks.cancel(&params),
+            "tasks/update" => self.tasks.update(&params),
             other => Err((METHOD_NOT_FOUND, format!("unknown method {other}"))),
         };
         Reply::Now(match answer {
@@ -260,14 +297,20 @@ impl McpEngine {
 }
 
 fn discover(version: &str) -> Value {
+    let server_info = json!({"name": "roger", "version": env!("CARGO_PKG_VERSION")});
     json!({
+        "resultType": "complete",
         "protocolVersion": version,
         "supportedVersions": [PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION],
-        "serverInfo": {"name": "roger", "version": env!("CARGO_PKG_VERSION")},
+        // Top-level for readers that look there (cellar), and in `_meta` (SEP-2575).
+        "serverInfo": server_info,
+        "_meta": {"io.modelcontextprotocol/serverInfo": server_info},
         "capabilities": {
             "tools": {"listChanged": false},
-            "tasks": {},
-            "extensions": {EVENTS_EXTENSION: {"listChanged": true}},
+            "extensions": {
+                EVENTS_EXTENSION: {"listChanged": true},
+                TASKS_EXTENSION: {},
+            },
         },
         "instructions": "Roger Mail, groups, offers and blobs for local identities. \
             Every client-scoped tool takes the 64-hex `id` of a local identity \

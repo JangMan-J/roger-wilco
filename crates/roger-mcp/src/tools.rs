@@ -242,22 +242,25 @@ pub(crate) async fn call(engine: &Arc<McpEngine>, params: &Value) -> Value {
         .cloned()
         .unwrap_or_else(|| json!({}));
     let id = arg_str(&args, "id").map(str::to_string);
+    let caps = crate::request_caps(params);
     let outcome = match name {
         "identity" => identity(engine, &args).await,
         "pass" => pass(engine, &args).await,
-        "join" => return join(engine, params, &args).await,
+        "join" => return join(engine, params, &args, caps).await,
         "leave" => leave(engine, &args).await,
         "peers" => peers(engine, &args).await,
-        "send" => send(engine, &args).await,
+        "send" => send(engine, &args, caps).await,
         "inbox" => inbox(engine, &args).await,
         "ack" => ack(engine, &args).await,
         "receipt" => receipt(engine, &args).await,
-        "blob" => blob(engine, &args).await,
+        "blob" => blob(engine, &args, caps).await,
         "group" => group(engine, &args).await,
         "offer" => offer(engine, &args).await,
         other => Err(bad(format!("unknown tool {other}"))),
     };
     match outcome {
+        // A `CreateTaskResult` is the whole result, not tool content.
+        Ok(v) if v.get("resultType").and_then(Value::as_str) == Some("task") => v,
         Ok(structured) => text_result(structured),
         Err(e) => error_result(id.as_deref(), e),
     }
@@ -323,7 +326,7 @@ async fn pass(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
 /// `join`: when `pass` is omitted, return an MRTR input request (`SEP-2322`)
 /// asking for it; the retry carries `inputResponses.pass` and the echoed
 /// `requestState`. Signs with the owner key when mounted, else the client `id`.
-async fn join(engine: &Arc<McpEngine>, params: &Value, args: &Value) -> Value {
+async fn join(engine: &Arc<McpEngine>, params: &Value, args: &Value, caps: crate::Caps) -> Value {
     let id = arg_str(args, "id").map(str::to_string);
     let supplied = arg_str(args, "pass").map(str::to_string).or_else(|| {
         let response = params.get("inputResponses")?.get("pass")?;
@@ -354,7 +357,15 @@ async fn join(engine: &Arc<McpEngine>, params: &Value, args: &Value) -> Value {
                 bad("join needs a pass; the request was declined"),
             );
         }
+        // Only a caller that declared elicitation gets an input request.
+        if !caps.elicitation {
+            return error_result(
+                id.as_deref(),
+                bad("join needs a pass: give `pass`, or declare elicitation to be asked for it"),
+            );
+        }
         return json!({
+            "resultType": "input_required",
             "inputRequests": {
                 "pass": {
                     "method": "elicitation/create",
@@ -429,7 +440,7 @@ fn parse_claim(args: &Value) -> Result<Option<MailClaimRef>, ToolError> {
     }
 }
 
-async fn send(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+async fn send(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolResult {
     let (id, client) = client_for(engine, args).await?;
     let headers = parse_headers(args)?;
     let claim = parse_claim(args)?;
@@ -442,7 +453,9 @@ async fn send(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     if let Some(file) = arg_str(args, "file") {
         let path = PathBuf::from(file);
         let size = std::fs::metadata(&path)?.len();
-        if size > roger::MAX_INLINE_BODY_BYTES as u64 {
+        // A large file runs as a task only for a caller that declared tasks;
+        // anyone else waits for the synchronous result below.
+        if size > roger::MAX_INLINE_BODY_BYTES as u64 && caps.tasks {
             let mail = mail.unwrap_or_else(crate::tasks::new_mail_id);
             let task = crate::tasks::spawn_send(
                 engine,
@@ -454,7 +467,10 @@ async fn send(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
                 headers,
                 claim,
             );
-            return Ok(json!({"id": id, "mail": mail, "taskId": task, "status": "working"}));
+            return Ok(engine.tasks.create_result(
+                &task,
+                json!({"id": id, "mail": mail, "taskId": task, "status": "working"}),
+            ));
         }
     }
     let dest = match (&to, &group) {
@@ -558,19 +574,22 @@ async fn receipt(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     Ok(with_id(&id, to_json(&r)))
 }
 
-async fn blob(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+async fn blob(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolResult {
     let (id, client) = client_for(engine, args).await?;
     let root = need(args, "root_sha256")?.to_string();
     let authority = arg_str(args, "authority").map(str::to_string);
     if let Some(path) = arg_str(args, "path") {
-        let task = crate::tasks::spawn_export(
-            engine,
-            client,
-            root.clone(),
-            authority,
-            PathBuf::from(path),
-        );
-        return Ok(json!({"id": id, "root_sha256": root, "taskId": task, "status": "working"}));
+        let path = PathBuf::from(path);
+        if !caps.tasks {
+            return Ok(
+                crate::tasks::export_now(&client, &root, authority.as_deref(), &path).await?,
+            );
+        }
+        let task = crate::tasks::spawn_export(engine, client, root.clone(), authority, path);
+        return Ok(engine.tasks.create_result(
+            &task,
+            json!({"id": id, "root_sha256": root, "taskId": task, "status": "working"}),
+        ));
     }
     let offset = arg_u64(args, "offset")?.ok_or_else(|| bad("give path, or offset and length"))?;
     let length = arg_u64(args, "length")?.ok_or_else(|| bad("give path, or offset and length"))?;

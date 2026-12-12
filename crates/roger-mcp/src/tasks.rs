@@ -1,8 +1,10 @@
 //! `SEP-2663` Tasks for file-path `send` and `blob` export. Each task runs over
 //! the native client and records its state transitions in the client's
 //! `TRANSFERS`, so the `tasks` event channel (native `follow("transfers")`)
-//! reports them. The `tasks/get` envelope is an assumption: the design set names
-//! SEP-2663 without defining its JSON-RPC shapes.
+//! reports them. Shapes follow SEP-2663 as a reference: a `CreateTaskResult`
+//! (`resultType:"task"`) only for callers that declared the tasks extension, and
+//! `tasks/get` answering `resultType:"complete"` with the task state and, once
+//! finished, the tool's `CallToolResult` or a JSON-RPC error object.
 
 use crate::tools::send_summary;
 use crate::{INVALID_PARAMS, McpEngine, to_json};
@@ -17,6 +19,8 @@ struct TaskState {
     client: String,
     kind: &'static str,
     status: &'static str,
+    created_ms: i64,
+    updated_ms: i64,
     result: Option<Value>,
     error: Option<Value>,
 }
@@ -51,7 +55,7 @@ fn transfer_record(state: &TaskState, extra: Option<&Value>) -> RValue {
         pairs.push(("result".to_string(), v));
     }
     if let Some(err) = &state.error
-        && let Some(reason) = err.get("reason").and_then(Value::as_str)
+        && let Some(reason) = err.get("message").and_then(Value::as_str)
     {
         pairs.push(("error".to_string(), RValue::str(reason)));
     }
@@ -67,10 +71,13 @@ impl TaskTable {
         fut: impl std::future::Future<Output = Result<Value, roger::Error>> + Send + 'static,
         engine: &Arc<McpEngine>,
     ) {
+        let now = roger::now_unix_ms().unwrap_or(0);
         let state = TaskState {
             client: client.id().to_string(),
             kind,
             status: "working",
+            created_ms: now,
+            updated_ms: now,
             result: None,
             error: None,
         };
@@ -82,6 +89,7 @@ impl TaskTable {
         let handle = tokio::spawn(async move {
             let outcome = fut.await;
             let mut done = started;
+            done.updated_ms = roger::now_unix_ms().unwrap_or(done.created_ms);
             match outcome {
                 Ok(v) => {
                     done.status = "completed";
@@ -89,9 +97,11 @@ impl TaskTable {
                 }
                 Err(e) => {
                     done.status = "failed";
-                    done.error = Some(
-                        json!({"code": e.code().unwrap_or("unavailable"), "reason": e.to_string()}),
-                    );
+                    done.error = Some(json!({
+                        "code": crate::INTERNAL_ERROR,
+                        "message": e.to_string(),
+                        "data": {"code": e.code().unwrap_or("unavailable")},
+                    }));
                 }
             }
             let _ = client2.record_transfer(&id, &transfer_record(&done, done.result.as_ref()));
@@ -105,31 +115,11 @@ impl TaskTable {
         }
     }
 
-    pub(crate) fn get(&self, params: &Value) -> Result<Value, (i64, String)> {
-        let id = params
-            .get("taskId")
-            .and_then(Value::as_str)
-            .ok_or((INVALID_PARAMS, "taskId is required".to_string()))?;
-        let tasks = self
-            .tasks
-            .lock()
-            .map_err(|_| (crate::INTERNAL_ERROR, "task table".to_string()))?;
-        let (state, _) = tasks
-            .get(id)
-            .ok_or((INVALID_PARAMS, format!("unknown task {id}")))?;
-        Ok(task_json(id, state))
-    }
-
-    pub(crate) fn list(&self) -> Value {
-        let tasks = self.tasks.lock().map(|t| {
-            t.iter()
-                .map(|(id, (state, _))| task_json(id, state))
-                .collect::<Vec<_>>()
-        });
-        json!({"tasks": tasks.unwrap_or_default()})
-    }
-
-    pub(crate) fn cancel(&self, params: &Value) -> Result<Value, (i64, String)> {
+    fn with_task<T>(
+        &self,
+        params: &Value,
+        f: impl FnOnce(&str, &mut TaskState, &mut Option<tokio::task::AbortHandle>) -> T,
+    ) -> Result<T, (i64, String)> {
         let id = params
             .get("taskId")
             .and_then(Value::as_str)
@@ -141,23 +131,70 @@ impl TaskTable {
         let (state, handle) = tasks
             .get_mut(id)
             .ok_or((INVALID_PARAMS, format!("unknown task {id}")))?;
-        if state.status == "working" {
-            if let Some(h) = handle.take() {
-                h.abort();
+        Ok(f(id, state, handle))
+    }
+
+    /// `tasks/get`: the current task state and, when finished, its outcome.
+    pub(crate) fn get(&self, params: &Value) -> Result<Value, (i64, String)> {
+        self.with_task(params, |id, state, _| task_json(id, state))
+    }
+
+    pub(crate) fn list(&self) -> Value {
+        let tasks = self.tasks.lock().map(|t| {
+            t.iter()
+                .map(|(id, (state, _))| task_json(id, state))
+                .collect::<Vec<_>>()
+        });
+        json!({"tasks": tasks.unwrap_or_default()})
+    }
+
+    /// `tasks/cancel`: stop the attempt in flight. A send already committed to
+    /// the client store stays pending and is retried by the client later.
+    pub(crate) fn cancel(&self, params: &Value) -> Result<Value, (i64, String)> {
+        self.with_task(params, |_, state, handle| {
+            if state.status == "working" {
+                if let Some(h) = handle.take() {
+                    h.abort();
+                }
+                state.status = "cancelled";
+                state.updated_ms = roger::now_unix_ms().unwrap_or(state.updated_ms);
             }
-            // A send already committed locally stays pending and retries later;
-            // cancelling stops only this attempt.
-            state.status = "cancelled";
-        }
-        Ok(task_json(id, state))
+            json!({})
+        })
+    }
+
+    /// `tasks/update`: these tasks never ask for input, so there is nothing to
+    /// apply; acknowledge a known task.
+    pub(crate) fn update(&self, params: &Value) -> Result<Value, (i64, String)> {
+        self.with_task(params, |_, _, _| json!({}))
+    }
+
+    /// The `CreateTaskResult` for a started task, carrying the design's tool
+    /// payload (`implementation.md` §4.2) as `structuredContent`.
+    pub(crate) fn create_result(&self, task_id: &str, structured: Value) -> Value {
+        let mut v = self
+            .tasks
+            .lock()
+            .ok()
+            .and_then(|t| t.get(task_id).map(|(s, _)| task_json(task_id, s)))
+            .unwrap_or_else(|| json!({"taskId": task_id, "status": "working", "ttlMs": null}));
+        v["resultType"] = json!("task");
+        v["structuredContent"] = structured;
+        v
     }
 }
 
 fn task_json(id: &str, state: &TaskState) -> Value {
-    let mut v =
-        json!({"taskId": id, "status": state.status, "kind": state.kind, "id": state.client});
+    let mut v = json!({
+        "taskId": id,
+        "status": state.status,
+        "createdAt": crate::rfc3339(state.created_ms),
+        "lastUpdatedAt": crate::rfc3339(state.updated_ms),
+        "ttlMs": null,
+        "statusMessage": format!("{} for {}", state.kind, state.client),
+    });
     if let Some(r) = &state.result {
-        v["result"] = r.clone();
+        v["result"] = crate::tools::text_result(r.clone());
     }
     if let Some(e) = &state.error {
         v["error"] = e.clone();
@@ -223,4 +260,21 @@ pub(crate) fn spawn_export(
     };
     engine.tasks.start(&client, "blob", &task_id, fut, engine);
     task_id
+}
+
+/// Synchronous blob export for a caller that did not declare tasks.
+pub(crate) async fn export_now(
+    client: &Client,
+    root: &str,
+    authority: Option<&str>,
+    path: &std::path::Path,
+) -> Result<Value, roger::Error> {
+    let d = client.blob_at(root, authority).await?;
+    client.export_blob_at(root, authority, path).await?;
+    Ok(json!({
+        "id": client.id(),
+        "root_sha256": root,
+        "path": path.to_string_lossy(),
+        "total_bytes": d.total,
+    }))
 }
