@@ -291,12 +291,48 @@ impl Node {
         if home == submitter {
             return Ok(());
         }
-        if let Some(record) = self.db().board(home)?
-            && board_roster_has(&record, author.id32(), home)
+        if self
+            .reachable_boards()?
+            .iter()
+            .any(|(id, r)| id == home && board_roster_has(r, author.id32(), home))
         {
             return Ok(());
         }
         Err(unauthorized("author home is not verified by a roster"))
+    }
+
+    /// Disconnected but admitted peers can still be spool destinations. Walk
+    /// membership edges, not live edges, and start from the admission table
+    /// rather than a possibly older snapshot of this daemon's neighbors.
+    pub(crate) fn reachable_boards(&self) -> io::Result<Vec<(String, Value)>> {
+        let boards = self.db().boards()?;
+        let index: HashMap<_, _> = boards
+            .iter()
+            .map(|(id, record)| (id.as_str(), record))
+            .collect();
+        let mut seen = HashSet::from([self.id32().to_owned()]);
+        let mut pending = self.db().admitted_peers()?;
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            if let Some(neighbors) = index
+                .get(id.as_str())
+                .and_then(|r| r.get("board"))
+                .and_then(|b| b.get("peers"))
+                .and_then(Value::as_arr)
+            {
+                pending.extend(
+                    neighbors
+                        .iter()
+                        .filter_map(|p| p.get("peer")?.as_str().map(str::to_owned)),
+                );
+            }
+        }
+        Ok(boards
+            .into_iter()
+            .filter(|(owner, _)| seen.contains(owner))
+            .collect())
     }
 
     /// The accepting authority (home peer) for a direct-Mail address: self when
@@ -305,7 +341,7 @@ impl Node {
         if self.db().is_enrolled(address)? {
             return Ok(Some(self.id32().to_string()));
         }
-        for (owner, record) in self.db().boards()? {
+        for (owner, record) in self.reachable_boards()? {
             if board_roster_has(&record, address, &owner) {
                 return Ok(Some(owner));
             }

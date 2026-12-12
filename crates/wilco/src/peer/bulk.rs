@@ -101,7 +101,7 @@ pub(super) async fn serve(
     reader: FrameReader<RecvStream>,
 ) -> io::Result<()> {
     let link = Arc::new(Link::new(conn, send, peer));
-    node.register_link(&link);
+    node.register_link(&link).await?;
     let result = link.clone().run(node.clone(), reader).await;
     node.unregister_link(&link);
     result

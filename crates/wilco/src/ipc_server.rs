@@ -481,8 +481,7 @@ async fn dispatch(
         "resolve" => crate::mailbox::resolve(node, frame, req),
         "peers" => {
             let boards: Vec<Value> = node
-                .db()
-                .boards()?
+                .reachable_boards()?
                 .into_iter()
                 .map(|(owner, rec)| {
                     obj(vec![
@@ -792,7 +791,7 @@ async fn run_follow(
 
     // On current-state `board` with omitted `after`, emit current reachable snapshots.
     if channel == "board" && after_opt.is_none() {
-        for (owner, rec) in node.db().boards()? {
+        for (owner, rec) in node.reachable_boards()? {
             if board_peer_filter
                 .as_deref()
                 .is_some_and(|want| want != owner)
@@ -1071,9 +1070,12 @@ fn drain_channel(
         }
         "board" => {
             let target = cap.unwrap_or(node.db().board_watermark()?);
+            let reachable = node.reachable_boards()?;
             for (seq, owner, rec) in node.db().boards_since(*last_scanned, target)? {
                 *last_scanned = seq;
-                if board_peer_filter.is_some_and(|want| want != owner) {
+                if board_peer_filter.is_some_and(|want| want != owner)
+                    || !reachable.iter().any(|(id, _)| id == &owner)
+                {
                     continue;
                 }
                 emitted = true;

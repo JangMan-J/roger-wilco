@@ -447,8 +447,8 @@ impl Node {
 
     /// Handle the first frame on Stream 0: `pass` (pairing) or peer-role `wilco`.
     /// Returns the authenticated peer ID, or `None` if the stream ended first.
-    /// The link is registered under `admission_lock` together with the admission
-    /// check or commit, so a concurrent `leave` either refuses it or closes it.
+    /// Registration rechecks admission after the greeting write, under the
+    /// same lock that serializes removal and closure by `leave`.
     async fn greet_inbound(
         &self,
         conn: &quinn::Connection,
@@ -581,8 +581,20 @@ impl Node {
         Ok(Some(peer.to_string()))
     }
 
-    pub(crate) fn register_link(self: &Arc<Self>, link: &Arc<bulk::Link>) {
-        if let Ok(mut links) = self.links.lock() {
+    pub(crate) async fn register_link(self: &Arc<Self>, link: &Arc<bulk::Link>) -> io::Result<()> {
+        let _guard = self.admission_lock.lock().await;
+        if self.db.admission(&link.peer)?.is_none() {
+            link.close();
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "peer left during greeting",
+            ));
+        }
+        {
+            let mut links = self
+                .links
+                .lock()
+                .map_err(|_| io::Error::other("link table"))?;
             links
                 .entry(link.peer.clone())
                 .or_default()
@@ -592,7 +604,7 @@ impl Node {
         let new_link = link.clone();
         tokio::spawn(async move {
             let _ = node.publish_board().await;
-            if let Ok(boards) = node.db().boards() {
+            if let Ok(boards) = node.reachable_boards() {
                 for (owner, rec) in boards {
                     if owner == node.id32() || owner == new_link.peer {
                         continue;
@@ -625,6 +637,7 @@ impl Node {
             }
             node.dispatch_notify.notify_waiters();
         });
+        Ok(())
     }
 
     pub(crate) fn unregister_link(self: &Arc<Self>, link: &Arc<bulk::Link>) {
@@ -690,7 +703,7 @@ impl Node {
         self.db.update_pin(&chain)?;
         self.db.update_pin(&owner_chain)?;
         let link = Arc::new(bulk::Link::new(conn, send, peer_id.to_string()));
-        self.register_link(&link);
+        self.register_link(&link).await?;
         let node = self.clone();
         let run_link = link.clone();
         let reg_link = link.clone();
@@ -839,7 +852,7 @@ impl Node {
         }
         let peer_id = chain.id32().to_string();
         let link = Arc::new(bulk::Link::new(conn, send, peer_id.clone()));
-        self.register_link(&link);
+        self.register_link(&link).await?;
         let node = self.clone();
         let run_link = link.clone();
         tokio::spawn(async move {
@@ -962,6 +975,7 @@ impl Node {
         for link in closing {
             link.close();
         }
+        drop(_admission);
         let _ = self.publish_board().await;
         self.dispatch_notify.notify_waiters();
         Ok(removed)
