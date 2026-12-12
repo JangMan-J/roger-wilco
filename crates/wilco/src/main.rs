@@ -57,12 +57,12 @@ fn parse_args() -> Args {
 }
 
 async fn run(args: Args) -> io::Result<()> {
-    let _ = args.no_discovery;
     let data_dir = wilco::sys::resolve_data_dir(args.data_dir)?;
     let socket = wilco::sys::resolve_socket_path(args.socket, &data_dir);
     let node = Node::start(Config {
         data_dir,
         bind: args.bind,
+        discovery: !args.no_discovery,
         default_offer_ttl_ms: args.default_offer_ttl_ms,
     })
     .await?;

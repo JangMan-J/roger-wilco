@@ -33,6 +33,7 @@ impl LiveDaemon {
             data_dir: data_dir.clone(),
             bind: SocketAddr::from(([127, 0, 0, 1], 0)),
             default_offer_ttl_ms: 300_000,
+            discovery: false,
         })
         .await
         .expect("start wilco node");

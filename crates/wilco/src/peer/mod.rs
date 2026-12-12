@@ -4,6 +4,7 @@
 //! `implementation.md` §2.3).
 
 pub(crate) mod bulk;
+mod discovery;
 pub(crate) mod graph;
 pub(crate) mod groups;
 pub(crate) mod relay;
@@ -41,6 +42,7 @@ const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
 pub struct Config {
     pub data_dir: PathBuf,
     pub bind: SocketAddr,
+    pub discovery: bool,
     pub default_offer_ttl_ms: i64,
 }
 
@@ -69,6 +71,7 @@ pub struct Node {
     pub(crate) blobs: crate::blob_store::BlobStore,
     endpoint: quinn::Endpoint,
     local_addr: SocketAddr,
+    discovery: bool,
     /// Serializes `join`, listener pass step 4 and `leave`.
     admission_lock: tokio::sync::Mutex<()>,
     slots: Mutex<HashMap<u64, Slot>>,
@@ -182,6 +185,7 @@ impl Node {
             )),
             endpoint,
             local_addr,
+            discovery: cfg.discovery,
             admission_lock: tokio::sync::Mutex::new(()),
             slots: Mutex::new(HashMap::new()),
             hlc: Mutex::new(hlc),
@@ -200,6 +204,11 @@ impl Node {
             format!("{} {}\n", node.local_addr, node.id32()).as_bytes(),
             true,
         )?;
+        if cfg.discovery
+            && let Err(e) = discovery::listen(&node)
+        {
+            eprintln!("wilco: discovery: {e}; use the rpp:// URI");
+        }
         tokio::spawn(node.clone().accept_loop());
         tokio::spawn(node.clone().dispatcher_loop());
         tokio::spawn(node.clone().reconnect_admitted());
@@ -780,24 +789,25 @@ impl Node {
         let pass = parse_pass_target(target).map_err(|e| invalid_frame(format!("target: {e}")))?;
 
         // Store before act: authorize, then commit the signed record before dialing.
-        let endpoint = {
+        {
             let _admission = self.admission_lock.lock().await;
             if !by_owner && self.db.admitted_count()? > 0 {
                 return Err(unauthorized(
                     "a bound peer accepts join only from its owner",
                 ));
             }
-            let Some(endpoint) = pass.endpoint.clone() else {
-                return Err(unavailable(
-                    "pass names no endpoint and no discovered neighbor advertises its slot",
-                ));
-            };
+            if pass.endpoint.is_none() && !self.discovery {
+                return Err(unavailable("discovery disabled; use the rpp:// URI"));
+            }
             let signed = obj(vec![
                 ("record", record.clone()),
                 ("sig", Value::str(sig_b64)),
             ]);
             self.db.commit_join_record(&sha256_hex(&input), &signed)?;
-            endpoint
+        }
+        let endpoint = match &pass.endpoint {
+            Some(addr) => addr.clone(),
+            None => discovery::resolve(self, pass.slot).await?.to_string(),
         };
 
         let (conn, mut send, reader, chain, owner_chain) =
