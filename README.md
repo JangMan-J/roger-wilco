@@ -2,75 +2,37 @@
 
 Roger lets independent programs coordinate across machines, across owners, and across lifetimes. One program can exit before the next one starts. Either can recover what happened, verify who committed to what, and pick up where it left off.
 
-Three rules govern every path: **store before act, sign before delivery, record before reply.**
+Programs working across machines usually end up tied to a central broker, a shared database, or an always-on coordinator. When a laptop sleeps, a process crashes, or two owners want to collaborate without merging their infrastructure, everything has to be glued together by hand.
 
-## Quick start
+Roger-Wilco is a peer-to-peer coordination layer that replaces that glue with two local binaries: **`wilco`**, a peer daemon, and **`roger`**, a CLI and MCP server. Peers form private cells with short single-use passes, exchange signed Mail and multi-terabyte files across hops, replicate subscribed group histories on demand, and settle exclusive offers once at a chosen host. Three rules govern every path: **store before act, sign before delivery, record before reply.**
 
-Requires Rust (edition 2024).
+## What you can build with it
 
-```sh
-cargo build --release --workspace
-```
+- **Self-organizing work and compute pools.** A participant publishes what it is offering — GPU time, review capacity, a slice of work — with the specification or base file signed into the offer and listed in a group such as `<peer>.openweights.compute.gguf`. Others browse or watch with wildcards, inspect the offered bytes before committing, and let the decision host settle the single winner under a host-enforced claim TTL.
+- **Delta-synced shared state that outlives processes.** A byte-budgeted group acts as a deterministic ring buffer of worktrees, checkpoints, or datasets whose chunks remain warm on disk after mailbox delivery settles. Follow-up edits transfer only changed chunks while older snapshots roll off when the budget fills, leaving unsettled deliveries intact.
+- **Long-horizon collaboration across disconnects.** Unclaimed offers have no countdown, byte budgets need no clock, and offline sends spool at the home daemon until a path reopens. A cell can go dormant for weeks and resume from signed records alone.
 
-Start the peer daemon (prints `<udp-addr> <peer-id32>` when ready) and create a client identity:
+Roger stays blind to what any message, group name, or offer means. It moves bytes, preserves verifiable history, and enforces commitments; participating programs supply the application logic.
 
-```sh
-wilco
-roger identity create --nick alice
-roger status
-```
-
-Pair two peers (`host A` opens a short single-use pass, `host B` joins with it):
+## Install
 
 ```sh
-# Host A
-roger pass
-
-# Host B
-roger join "rpp://..."
-roger peers
+curl -fsSL https://raw.githubusercontent.com/JangMan-J/roger-wilco/main/install.sh | sh
 ```
 
-Send Mail, budget a group, open an offer, or start the MCP server:
-
-```sh
-# Direct Mail or file blob
-roger send --id <alice-id32> --to <bob-id32> --body "hello"
-roger send --id <alice-id32> --to <bob-id32> --file ./snapshot.tar
-roger inbox --id <bob-id32> --listen
-roger ack --id <bob-id32> --through 1
-
-# Group with a 512 MiB history budget
-roger group create --id <alice-id32> --name ops.claims.512
-roger group retain --group <peer-id32>.ops.claims.512 --max-bytes 536870912
-
-# Self-describing offer published to a group
-roger offer --id <alice-id32> --host <peer-id32> \
-  --ttl-ms 1800000 \
-  --body "24 GB VRAM available" \
-  --group <peer-id32>.ops.claims.512
-
-# MCP server (stdio by default, or bearer-authenticated loopback HTTP)
-roger mcp
-roger mcp --http 127.0.0.1:8787
-```
+Installs both `wilco` and `roger` into `~/.local/bin` (downloading a verified release archive when available, or building from source with Rust). Set `ROGER_INSTALL_DIR` to change the destination.
 
 ## Technical overview
 
-- **Binaries:** `wilco` (peer daemon: QUIC UDP `:9420`, embedded `peer.redb`, chunk store, offline spool, `0600` local `peer.sock`) and `roger` (CLI + `MCP 2026-07-28` server over `crates/roger`, owning signing, verification, `clients/<id>.redb`, and recovery). No external broker or database.
-- **Cells:** Free peers join isolated cells via SPAKE2 passes (`pass` / `join`). Links are mutually Ed25519-authenticated over QUIC and exchange `.peer` boards for multi-hop routing and home-client presence.
-- **Mail & blobs:** Direct or group messages (`<= 16 KiB` inline, or FastCDC content-addressed blobs up to 4 TiB with chunk deduplication and stream multiplexing so bulk transfers do not block control traffic). Offline sends spool at the home daemon; custody settles only on `ack`.
-- **Groups:** Peer-owned `<peer>.<name>` namespaces with signed placements (`rpp-art/1`), subscription-driven replication (including whole-segment `*` wildcards), and owner-set `keep_last`, `ttl_ms`, and `max_bytes` budgets that bound history independently of unsettled mailbox custody (`rpp-gap/1` on prune).
-- **Offers:** Single-decision grants at a decision host with optional signed body or blob (held while open and through a claimed `ttl_ms` window) and optional group listing. First admissible `claim` or issuer `close` commits once; `op-status` returns the recorded proof.
-- **Push & MCP:** Resumable, non-polling push over `peer.sock` (`inbox --listen`, `group articles --follow`) and MCP event streams (`roger.mail`, `roger.gap`, `roger.board`, `tasks`).
-- **Paths:** Data defaults to `$ROGER_DATA_DIR`, `$XDG_DATA_HOME/roger`, or `~/.local/share/roger`; socket defaults to `$ROGER_SOCKET` or `$XDG_RUNTIME_DIR/roger/peer.sock` (`--data-dir` / `--socket` override).
-- **Crates:** `roger-wire` (canonical JSON, HLC, FastCDC, manifests) · `roger-crypto` (strict Ed25519, key chains, SPAKE2) · `wilco` (daemon) · `roger` (Rust client library) · `roger-cli` (CLI) · `roger-mcp` (MCP adapter).
+- **Binaries:** `wilco` (QUIC UDP `:9420`, embedded `peer.redb`, chunk store, offline spool, `0600` local `peer.sock`) and `roger` (CLI and `MCP 2026-07-28` server over `crates/roger`, owning signing, verification, `clients/<id>.redb`, and recovery). No external broker or database.
+- **Cells:** Free peers join isolated cells via single-use SPAKE2 passes (`pass` / `join`). Admitted links are mutually Ed25519-authenticated over QUIC and exchange `.peer` boards for multi-hop routing and home-client presence.
+- **Mail & blobs:** Direct or group messages (`<= 16 KiB` inline, or FastCDC content-addressed blobs up to 4 TiB with chunk deduplication and stream multiplexing so bulk transfers do not block control traffic). Custody settles only on recipient `ack`.
+- **Groups:** Peer-owned `<peer>.<name>` namespaces with signed placements (`rpp-art/1`), subscription-driven replication (including whole-segment `*` wildcards), and owner-set `keep_last`, `ttl_ms`, and `max_bytes` budgets bounding group history independently of unsettled mailbox custody (`rpp-gap/1` on prune).
+- **Offers:** Single-decision grants at a decision host with optional signed body or blob (held while open and through a claimed `ttl_ms` window) and optional group listing. The first admissible `claim` or issuer `close` commits once; retries and `op-status` return the recorded proof.
+- **Push & MCP:** Resumable, non-polling push over `peer.sock` and MCP event streams (`roger.mail`, `roger.gap`, `roger.board`, `tasks`) over stdio or bearer-authenticated loopback HTTP.
+- **Paths & crates:** Data defaults to `$ROGER_DATA_DIR`, `$XDG_DATA_HOME/roger`, or `~/.local/share/roger`; socket defaults to `$ROGER_SOCKET` or `$XDG_RUNTIME_DIR/roger/peer.sock`. Workspace: `roger-wire` · `roger-crypto` · `wilco` · `roger` · `roger-cli` · `roger-mcp` (verified with `scripts/check`).
 
-## Verification and specs
-
-```sh
-scripts/check
-```
+## Design specifications
 
 - [`design/kernel.md`](design/kernel.md) — contract and invariants
 - [`design/protocol.md`](design/protocol.md) — wire protocol, signatures, and test vectors
