@@ -739,6 +739,37 @@ impl Client {
             .collect())
     }
 
+    /// Verify a pruned range and advance only the concrete history cursor.
+    pub async fn ack_gap(&self, group: &str, through: u64) -> Result<Value> {
+        let reply = self
+            .request(obj(vec![
+                ("type", Value::str("ack_gap")),
+                ("group", Value::str(group)),
+                ("through_article", Value::Int(through as i64)),
+            ]))
+            .await?;
+        let bad = || Error::local("unauthorized", "invalid gap proof");
+        let gap = reply.get("gap").ok_or_else(bad)?;
+        let chain = KeyChain::from_value(reply.get("group_owner_chain").ok_or_else(bad)?)?;
+        let number = |k| gap.get(k).and_then(Value::as_u64).ok_or_else(bad);
+        if chain.id32() != validate_group_name(group)?
+            || reply_str(gap, "group")? != group
+            || number("through_article")? != through
+        {
+            return Err(bad());
+        }
+        let from = number("from_article")?;
+        let input =
+            roger_crypto::sig::gap_signing_input(group, from, through, number("hlc")? as i64)?;
+        chain.verify_sig_at(
+            number("owner_signer_key_seq")?,
+            &input,
+            &roger_crypto::ed25519_strict::b64_decode_fixed(reply_str(gap, "owner_sig")?)?,
+        )?;
+        self.db.ack_gap(group, from, through)?;
+        Ok(reply)
+    }
+
     /// Groups (reservations and replicas) held at the home peer.
     pub async fn groups(&self, prefix: Option<&str>, include_retired: bool) -> Result<Value> {
         let mut pairs = vec![

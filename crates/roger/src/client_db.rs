@@ -25,6 +25,7 @@ const INBOX_LOCAL: TableDefinition<u64, &[u8]> = TableDefinition::new("INBOX_LOC
 /// `(from, mail)` -> `seq`.
 const INBOX_DEDUP: TableDefinition<(&str, &str), u64> = TableDefinition::new("INBOX_DEDUP");
 
+const GROUP_CURSORS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("GROUP_CURSORS");
 const META_HLC_LAST: &str = "hlc_last";
 const META_NEXT_OUT_ORDER: &str = "next_out_order";
 
@@ -362,6 +363,47 @@ impl ClientDb {
     }
 
     /// Locally stored deliveries in sequence order: `(seq, ack_confirmed, delivery)`.
+    pub fn ack_gap(&self, group: &str, from: u64, through: u64) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut cursors = txn.open_table(GROUP_CURSORS).map_err(db_err)?;
+            let key = ("default", group);
+            let prev = cursors
+                .get(key)
+                .map_err(db_err)?
+                .map(|r| decode(r.value()))
+                .transpose()?
+                .unwrap_or(Value::Null);
+            let last = prev
+                .get("last_article")
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            if through <= last {
+                return Ok(());
+            }
+            if from > last + 1 {
+                return Err(db_err("gap does not cover the next unread article"));
+            }
+            let mut missed = prev
+                .get("missed_ranges")
+                .and_then(Value::as_arr)
+                .unwrap_or_default()
+                .to_vec();
+            missed.push(Value::Arr(vec![
+                Value::Int((last + 1) as i64),
+                Value::Int(through as i64),
+            ]));
+            let next = Value::obj(vec![
+                ("last_article".into(), Value::Int(through as i64)),
+                ("missed_ranges".into(), Value::Arr(missed)),
+            ]);
+            cursors
+                .insert(key, canon_bytes(&next)?.as_slice())
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)
+    }
+
     pub fn inbox(&self) -> io::Result<Vec<(u64, bool, Value)>> {
         let txn = self.db.begin_read().map_err(db_err)?;
         let table = txn.open_table(INBOX_LOCAL).map_err(db_err)?;

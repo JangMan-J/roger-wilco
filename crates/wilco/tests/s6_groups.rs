@@ -86,6 +86,14 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
         .unwrap()
         .commit_admission(y_peer.chain(), y_owner.chain(), &y_addr.to_string(), 1)
         .unwrap();
+    // c1 first appears in an out-of-line board. Both intermediate and final
+    // peers must fetch it before a one-hash home lookup can work.
+    let f_db = PeerDb::open(&f_root.join("data/peer.redb")).unwrap();
+    for i in 0..80 {
+        let pad = SecretIdentity::create_client(f_peer.id32()).unwrap();
+        f_db.enroll_client(pad.chain(), i).unwrap();
+    }
+    drop(f_db);
     let y_db = PeerDb::open(&y_root.join("data/peer.redb")).unwrap();
     y_db.commit_admission(f_peer.chain(), f_owner.chain(), &f_addr.to_string(), 1)
         .unwrap();
@@ -117,6 +125,19 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
     )
     .await;
 
+    let peers = rj.peers().await.unwrap();
+    let board = peers
+        .get("boards")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .find(|b| s(b, "peer") == f.id)
+        .unwrap()
+        .get("board")
+        .unwrap();
+    assert!(roger_wire::canon::canon_bytes(board).unwrap().len() > 16_384);
+
     // Two creators race for `ops.msg` at F: one reservation, one conflict.
     let (a, b) = tokio::join!(
         c1.create_group("ops.msg", Some("create-1")),
@@ -147,13 +168,18 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
     let y_decision = y_created.get("proof").unwrap().get("body").unwrap();
     assert_eq!(s(y_decision, "group"), format!("{}.ops.msg", y.id));
 
+    // Catch up the article committed before either relay held interest.
+    winner
+        .post_body(&group, Some("m-1"), &[], "article 1")
+        .await
+        .unwrap();
     // J subscribes through Y with two overlapping patterns.
     rj.subscribe(&format!("{}.ops.*", f.id)).await.unwrap();
     rj.subscribe(&format!("{}.*.msg", f.id)).await.unwrap();
     assert_eq!(rj.subscriptions().await.unwrap().len(), 2);
 
     // F's group receives articles 1..7, then 8 with signed headers and a blob.
-    for i in 1..=7u64 {
+    for i in 2..=7u64 {
         let accepted = winner
             .post_body(
                 &group,
@@ -202,7 +228,7 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
     let at_j = dir.path().join("at-j");
     rj.export_blob(&root, &at_j).await.unwrap();
     assert_eq!(std::fs::read(&at_j).unwrap(), bytes);
-    rj.ack_through(8).await.unwrap();
+    assert!(rj.ack_gap(&group, 2).await.is_err());
 
     // The owner prunes past keep_last=6 and signs the gap.
     let mut f_owner_ipc = Ipc::connect(&f, &f.owner()).await;
@@ -220,6 +246,21 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
     );
     let at_f = winner.articles(&group, 0, 10).await.unwrap();
     assert_eq!(at_f.first().map(|a| a.article), Some(3));
+
+    wait_for(
+        || async { rj.ack_gap(&group, 2).await.is_ok() },
+        "signed gap through article two",
+    )
+    .await;
+    assert!(
+        rj.pull(0, 8)
+            .await
+            .unwrap()
+            .messages
+            .iter()
+            .all(|item| !item.settled)
+    );
+    rj.ack_through(8).await.unwrap();
 
     // F goes offline: Y serves the verified article 8 and its blob.
     drop(f_owner_ipc);

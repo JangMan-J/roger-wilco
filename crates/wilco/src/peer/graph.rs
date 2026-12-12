@@ -115,17 +115,26 @@ impl Node {
     /// Sign and publish a new local board article, then push it to every live
     /// admitted link. Called on membership and presence changes.
     pub(crate) async fn publish_board(&self) -> io::Result<()> {
+        let guard = self.board_lock.lock().await;
         let snapshot = self.build_board_snapshot()?;
         let body = String::from_utf8(canon_bytes(&snapshot)?)
             .map_err(|_| io::Error::other("board snapshot is not UTF-8"))?;
-        if body.len() > roger_wire::wire::MAX_INLINE_BODY_BYTES {
-            // Large rosters travel as blobs; S5 cells stay within the inline bound.
-            return Err(io::Error::other("board snapshot exceeds inline body bound"));
-        }
+        let (payload, lease) = if body.len() > roger_wire::wire::MAX_INLINE_BODY_BYTES {
+            let staging = self.blobs.local(self.id32());
+            let blob = tokio::task::spawn_blocking(move || staging.ingest(body.as_bytes()))
+                .await
+                .map_err(io::Error::other)??;
+            let lease = self
+                .blobs
+                .import(self.id32(), roger_wire::blob::Descriptor::parse(&blob)?)?;
+            (("blob", blob), Some(lease))
+        } else {
+            (("body", Value::str(body)), None)
+        };
         let group = peer_board_group(self.id32());
         let hlc = self.tick_hlc()?;
         let unsigned = obj(vec![
-            ("body", Value::str(body)),
+            payload,
             ("from", Value::str(self.id32())),
             ("headers", headers_to_value(&[])),
             ("hlc", Value::Int(hlc)),
@@ -147,8 +156,8 @@ impl Node {
             ("owner_signer_key_seq", Value::Int(owner_key_seq)),
             ("group_owner_chain", self.chain().to_value()),
         ]);
-        self.db().put_board(self.id32(), &record)?;
-        self.db().put_article(&group, article, &record)?;
+        self.db().put_board(self.id32(), &record, lease.as_ref())?;
+        drop(guard);
         let deliver = obj(vec![
             ("type", Value::str("deliver")),
             ("mail", envelope),
@@ -214,8 +223,20 @@ impl Node {
         }
         self.db().update_pin(&author)?;
         self.db().update_pin(&owner_chain)?;
-        let body = req_str(envelope, "body")?;
-        let board = parse_json_value(body).map_err(|e| invalid_frame(e.to_string()))?;
+        let (board, lease) = if let Some(blob) = envelope.get("blob") {
+            let d = roger_wire::blob::Descriptor::parse(blob)?;
+            let lease = link.receive(self, None, d).await?;
+            let mut bytes = Vec::new();
+            for &e in &lease.entries {
+                bytes.extend_from_slice(&self.blobs.files.read(e)?);
+            }
+            let board = parse_json_value(
+                std::str::from_utf8(&bytes).map_err(|_| invalid_frame("board UTF-8"))?,
+            )?;
+            (board, Some(lease))
+        } else {
+            (parse_json_value(req_str(envelope, "body")?)?, None)
+        };
         let record = obj(vec![
             ("article", Value::Int(article as i64)),
             ("board", board),
@@ -224,7 +245,9 @@ impl Node {
             ("owner_signer_key_seq", Value::Int(key_seq as i64)),
             ("group_owner_chain", owner_chain.to_value()),
         ]);
-        self.db().put_board(&owner, &record)?;
+        if !self.db().put_board(&owner, &record, lease.as_ref())? {
+            return Ok(());
+        }
         for other in self.live_links() {
             if other.peer != link.peer {
                 let _ = other.push(frame).await;

@@ -47,6 +47,9 @@ const OPS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OPS");
 const OFFERS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OFFERS");
 /// `(group, through_article)` -> `C({from_article,hlc,owner_sig,owner_signer_key_seq})`.
 const GAPS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("GAPS");
+const PROGRESS: TableDefinition<&str, u64> = TableDefinition::new("REPLICA_PROGRESS");
+const CONFLICTS: TableDefinition<(&str, u64, &str), &[u8]> =
+    TableDefinition::new("PLACEMENT_CONFLICTS");
 /// `(client, pattern)` -> `hlc`: durable home-client subscriptions.
 const SUBS_LOCAL: TableDefinition<(&str, &str), i64> = TableDefinition::new("SUBS_LOCAL");
 /// `(peer, pattern)` -> `hlc`: durable downstream `peer_subscribe` interest.
@@ -120,6 +123,7 @@ impl PeerDb {
         }
         txn.open_table(ARTICLES).map_err(db_err)?;
         txn.open_table(GAPS).map_err(db_err)?;
+        txn.open_table(PROGRESS).map_err(db_err)?;
         txn.open_table(SUBS_LOCAL).map_err(db_err)?;
         txn.open_table(SUBS_DOWNSTREAM).map_err(db_err)?;
         txn.open_table(ORIGIN_OUTBOX_SENDS).map_err(db_err)?;
@@ -938,13 +942,42 @@ impl PeerDb {
     }
 
     /// Store (or replace latest-wins) a verified peer board snapshot.
-    pub fn put_board(&self, owner: &str, record: &Value) -> io::Result<()> {
+    pub fn put_board(
+        &self,
+        owner: &str,
+        record: &Value,
+        lease: Option<&crate::blob_store::TransferLease>,
+    ) -> io::Result<bool> {
         let txn = self.db.begin_write().map_err(db_err)?;
-        txn.open_table(PEER_BOARDS)
-            .map_err(db_err)?
-            .insert(owner, canon_bytes(record)?.as_slice())
-            .map_err(db_err)?;
-        txn.commit().map_err(db_err)
+        let article = int_field(record, "article")?;
+        let group = roger_wire::wire::peer_board_group(owner);
+        {
+            let mut boards = txn.open_table(PEER_BOARDS).map_err(db_err)?;
+            let mut articles = txn.open_table(ARTICLES).map_err(db_err)?;
+            if let Some(row) = boards.get(owner).map_err(db_err)? {
+                let old = decode(row.value())?;
+                let previous = int_field(&old, "article")?;
+                if previous >= article {
+                    return Ok(false);
+                }
+                articles
+                    .remove((group.as_str(), previous as u64))
+                    .map_err(db_err)?;
+                if let Some(blob) = old.get("envelope").and_then(|e| e.get("blob")) {
+                    crate::blob_store::release(&txn, blob)?;
+                }
+            }
+            if let Some(lease) = lease {
+                lease.retain(&txn)?;
+            }
+            let bytes = canon_bytes(record)?;
+            articles
+                .insert((group.as_str(), article as u64), bytes.as_slice())
+                .map_err(db_err)?;
+            boards.insert(owner, bytes.as_slice()).map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)?;
+        Ok(true)
     }
 
     pub fn board(&self, owner: &str) -> io::Result<Option<Value>> {
@@ -993,15 +1026,6 @@ impl PeerDb {
         };
         txn.commit().map_err(db_err)?;
         Ok(article)
-    }
-
-    pub fn put_article(&self, group: &str, article: u64, record: &Value) -> io::Result<()> {
-        let txn = self.db.begin_write().map_err(db_err)?;
-        txn.open_table(ARTICLES)
-            .map_err(db_err)?
-            .insert((group, article), canon_bytes(record)?.as_slice())
-            .map_err(db_err)?;
-        txn.commit().map_err(db_err)
     }
 
     pub fn op(&self, from: &str, id: &str) -> io::Result<Option<Value>> {
@@ -1288,21 +1312,36 @@ impl PeerDb {
         let group = str_field(envelope, "group")?;
         let txn = self.db.begin_write().map_err(db_err)?;
         {
-            if let Some(held) = txn
+            let held = txn
                 .open_table(ARTICLES)
                 .map_err(db_err)?
                 .get((group, article))
                 .map_err(db_err)?
-            {
-                let held = decode(held.value())?;
-                return Ok(
-                    if held.get("envelope_sha256").and_then(Value::as_str) == Some(envelope_sha256)
-                    {
-                        Replica::Duplicate
-                    } else {
-                        Replica::Conflict
-                    },
-                );
+                .map(|v| decode(v.value()))
+                .transpose()?;
+            if let Some(held) = held {
+                if held.get("envelope_sha256").and_then(Value::as_str) == Some(envelope_sha256) {
+                    return Ok(Replica::Duplicate);
+                }
+                let competing = Value::obj(vec![
+                    ("mail".into(), envelope.clone()),
+                    ("chain".into(), author.to_value()),
+                    ("group_owner_chain".into(), owner_chain.to_value()),
+                    (
+                        "owner_signer_key_seq".into(),
+                        Value::Int(owner_signer_key_seq as i64),
+                    ),
+                    ("owner_sig".into(), Value::str(owner_sig)),
+                ]);
+                txn.open_table(CONFLICTS)
+                    .map_err(db_err)?
+                    .insert(
+                        (group, article, envelope_sha256),
+                        canon_bytes(&competing)?.as_slice(),
+                    )
+                    .map_err(db_err)?;
+                txn.commit().map_err(db_err)?;
+                return Ok(Replica::Conflict);
             }
             if let Some(held) = txn
                 .open_table(ENVELOPES)
@@ -1373,6 +1412,7 @@ impl PeerDb {
                 .map_err(db_err)?;
             self.place_locally(&txn, group, article, from, mail, lease)?;
         }
+        Self::advance_replica(&txn, group)?;
         txn.commit().map_err(db_err)?;
         Ok(Replica::New)
     }
@@ -1569,7 +1609,65 @@ impl PeerDb {
             .map_err(db_err)?
             .insert((group, through), canon_bytes(gap)?.as_slice())
             .map_err(db_err)?;
+        Self::advance_replica(&txn, group)?;
         txn.commit().map_err(db_err)
+    }
+
+    fn advance_replica(txn: &WriteTransaction, group: &str) -> io::Result<()> {
+        let mut progress = txn.open_table(PROGRESS).map_err(db_err)?;
+        let mut after = progress
+            .get(group)
+            .map_err(db_err)?
+            .map_or(0, |v| v.value());
+        let articles = txn.open_table(ARTICLES).map_err(db_err)?;
+        let gaps = txn.open_table(GAPS).map_err(db_err)?;
+        loop {
+            if articles.get((group, after + 1)).map_err(db_err)?.is_some() {
+                after += 1;
+                continue;
+            }
+            let Some(row) = gaps
+                .range((group, after + 1)..=(group, u64::MAX))
+                .map_err(db_err)?
+                .next()
+            else {
+                break;
+            };
+            let (key, v) = row.map_err(db_err)?;
+            if int_field(&decode(v.value())?, "from_article")? as u64 > after + 1 {
+                break;
+            }
+            after = key.value().1;
+        }
+        progress.insert(group, after).map_err(db_err)?;
+        Ok(())
+    }
+    pub fn replica_after(&self, group: &str) -> io::Result<u64> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        Ok(txn
+            .open_table(PROGRESS)
+            .map_err(db_err)?
+            .get(group)
+            .map_err(db_err)?
+            .map_or(0, |v| v.value()))
+    }
+    pub fn gaps(&self, group: &str, after: u64) -> io::Result<Vec<Value>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(GAPS).map_err(db_err)?;
+        let mut gaps = Vec::new();
+        for row in table
+            .range((group, after + 1)..=(group, u64::MAX))
+            .map_err(db_err)?
+        {
+            let (key, v) = row.map_err(db_err)?;
+            let g = set_field(
+                &decode(v.value())?,
+                "through_article",
+                Value::Int(key.value().1 as i64),
+            )?;
+            gaps.push(set_field(&g, "group", Value::str(group))?);
+        }
+        Ok(gaps)
     }
 
     pub fn subscribe_local(&self, client: &str, pattern: &str, hlc: i64) -> io::Result<()> {

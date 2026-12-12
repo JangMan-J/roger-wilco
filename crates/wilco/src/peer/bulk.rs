@@ -210,7 +210,8 @@ impl Link {
     /// transfer, then hold it briefly pending its `blob_need`/`blob_ready`.
     async fn deliver_incoming_uni(&self, node: &Arc<Node>, id: Digest, stream: RecvStream) {
         if let Some(stream) = node.relay_pipe(&self.peer, id, stream).await {
-            if let Some(wait) = self.waiting.lock().unwrap().remove(&id) {
+            let mut waiting = self.waiting.lock().unwrap();
+            if let Some(wait) = waiting.remove(&id) {
                 let _ = wait.send(stream);
             } else {
                 self.early.lock().unwrap().insert(id, stream);
@@ -317,7 +318,7 @@ impl Link {
                 }
                 crate::offers::status(node, frame, req)?
             }
-            "replicate" => node.handle_replicate(self, frame, req).await?,
+            "replicate" => node.handle_replicate(self, frame, Some(req)).await?,
             "peer_subscribe" => node.peer_subscription(self, frame, req, true).await?,
             "peer_unsubscribe" => node.peer_subscription(self, frame, req, false).await?,
             "gap" => node.ingest_gap(Some(&self.peer), frame, req).await?,
@@ -330,19 +331,18 @@ impl Link {
 
     async fn need(
         &self,
-        req: i64,
+        req: Option<i64>,
+        root: Digest,
         ranges: Option<&[(usize, usize)]>,
     ) -> Result<RecvStream, Reject> {
-        let id = new_id()?;
-        let mut fields = vec![
-            ("type", Value::str("blob_need")),
-            ("req", Value::Int(req)),
-            ("transfer_id", Value::str(hex_encode(&id))),
-            ("want_manifest", Value::Bool(ranges.is_none())),
-        ];
+        let mut fields = Vec::new();
         if let Some(ranges) = ranges {
             fields.push((
-                "missing_ranges",
+                if req.is_some() {
+                    "missing_ranges"
+                } else {
+                    "ranges"
+                },
                 Value::Arr(
                     ranges
                         .iter()
@@ -351,16 +351,47 @@ impl Link {
                 ),
             ));
         }
+        let id = if let Some(req) = req {
+            let id = new_id()?;
+            fields.extend([
+                ("type", Value::str("blob_need")),
+                ("req", Value::Int(req)),
+                ("transfer_id", Value::str(hex_encode(&id))),
+                ("want_manifest", Value::Bool(ranges.is_none())),
+            ]);
+            id
+        } else {
+            fields.extend([
+                ("type", Value::str("blob_fetch")),
+                ("root_sha256", Value::str(hex_encode(&root))),
+                ("manifest_only", Value::Bool(ranges.is_none())),
+            ]);
+            let ready = self.request(&obj(std::mem::take(&mut fields))).await?;
+            if frame_type(&ready) != "blob_ready"
+                || digest(
+                    ready
+                        .get("blob")
+                        .ok_or_else(|| invalid_frame("missing descriptor"))?,
+                    "root_sha256",
+                )? != root
+            {
+                return Err(invalid_frame("wrong blob_ready"));
+            }
+            digest(&ready, "transfer_id")?
+        };
         let (tx, rx) = oneshot::channel();
-        self.waiting.lock().unwrap().insert(id, tx);
-        // An early stream may already be held for this transfer.
-        if let Some(stream) = self.early.lock().unwrap().remove(&id)
-            && let Some(tx) = self.waiting.lock().unwrap().remove(&id)
         {
-            let _ = tx.send(stream);
+            let mut waiting = self.waiting.lock().unwrap();
+            if let Some(stream) = self.early.lock().unwrap().remove(&id) {
+                let _ = tx.send(stream);
+            } else {
+                waiting.insert(id, tx);
+            }
         }
         let result = async {
-            self.write(&obj(fields)).await?;
+            if req.is_some() {
+                self.write(&obj(fields)).await?;
+            }
             tokio::time::timeout(STREAM_DEADLINE, rx)
                 .await
                 .map_err(transport)?
@@ -374,9 +405,11 @@ impl Link {
     pub async fn receive(
         &self,
         node: &Node,
-        req: i64,
+        req: impl Into<Option<i64>>,
         d: Descriptor,
     ) -> Result<TransferLease, Reject> {
+        let req = req.into();
+        let root = d.root;
         let _permit = self.incoming.acquire().await.map_err(transport)?;
         let mut lease = node.blobs.lease(d);
         let files = &node.blobs.files;
@@ -391,7 +424,7 @@ impl Link {
             Ok(entries) => entries,
             Err(_) if lease.descriptor.indirect() => {
                 let mut pages = lease.descriptor.pages()?;
-                let mut stream = self.need(req, None).await?;
+                let mut stream = self.need(req, root, None).await?;
                 while !pages.is_complete() {
                     pages.push_page(&record(&mut stream).await?)?;
                 }
@@ -414,7 +447,7 @@ impl Link {
         })
         .await?;
         for batch in ranges.chunks(MAX_RANGES) {
-            let mut stream = self.need(req, Some(batch)).await?;
+            let mut stream = self.need(req, root, Some(batch)).await?;
             for &(start, through) in batch {
                 for &entry in &lease.entries[start..=through] {
                     let data = record(&mut stream).await?;
@@ -428,12 +461,14 @@ impl Link {
         Ok(lease)
     }
 
-    async fn fetch(&self, node: &Node, frame: &Value, req: i64) -> Result<(), Reject> {
+    async fn fetch(&self, node: &Arc<Node>, frame: &Value, req: i64) -> Result<(), Reject> {
         if frame.get("authority").is_some() && req_str(frame, "authority")? != node.id32() {
             return Err(unavailable("unknown blob authority"));
         }
         let root = digest(frame, "root_sha256")?;
-        let d = node.db().blob(root)?;
+        let holder = node.clone();
+        let lease = disk(move || holder.blobs.open(holder.db(), root)).await?;
+        let d = &lease.descriptor;
         let only = match frame.get("manifest_only") {
             Some(v) => v.as_bool().ok_or_else(|| invalid_frame("manifest_only"))?,
             None => false,
@@ -460,13 +495,6 @@ impl Link {
                 },
             ),
         ]);
-        let files = node.blobs.files.clone();
-        let mut lease = node.blobs.lease(d);
-        let lease = disk(move || {
-            lease.pin(files.entries(&lease.descriptor)?)?;
-            Ok(lease)
-        })
-        .await?;
         self.write(&reply).await?;
         if !empty {
             self.stream(&node.blobs.files, &lease, id, manifest, &ranges)

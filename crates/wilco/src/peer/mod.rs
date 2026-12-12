@@ -69,6 +69,7 @@ pub struct Node {
     admission_lock: tokio::sync::Mutex<()>,
     slots: Mutex<HashMap<u64, Slot>>,
     hlc: Mutex<i64>,
+    board_lock: tokio::sync::Mutex<()>,
     /// Live authenticated peer links, closed when their admission is removed.
     links: Mutex<HashMap<String, Vec<Arc<bulk::Link>>>>,
     /// Home clients with an open authenticated `peer.sock` session (presence).
@@ -172,6 +173,7 @@ impl Node {
             admission_lock: tokio::sync::Mutex::new(()),
             slots: Mutex::new(HashMap::new()),
             hlc: Mutex::new(hlc),
+            board_lock: tokio::sync::Mutex::new(()),
             links: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashSet::new()),
             dispatch_notify: Notify::new(),
@@ -532,6 +534,10 @@ impl Node {
             list.retain(|c| c.conn.stable_id() != link.conn.stable_id());
             if list.is_empty() {
                 links.remove(&link.peer);
+                self.upstream
+                    .lock()
+                    .unwrap()
+                    .retain(|_, peer| peer != &link.peer);
             }
         }
         let node = self.clone();

@@ -225,7 +225,7 @@ impl Node {
         self: &Arc<Self>,
         link: &Link,
         frame: &Value,
-        req: i64,
+        req: Option<i64>,
     ) -> Result<Value, Reject> {
         let group = req_str(frame, "group")?.to_string();
         let article = req_u64(frame, "article")?;
@@ -279,9 +279,78 @@ impl Node {
         Ok(obj(vec![
             ("article", Value::Int(article as i64)),
             ("group", Value::str(req_str(frame, "group")?)),
-            ("req", Value::Int(req)),
+            ("req", Value::Int(req.unwrap_or_default())),
             ("type", Value::str("peer_ack")),
         ]))
+    }
+
+    // Live interest is already attached. Pull each concrete history to its
+    // captured high-water mark and reuse the verified placement commit path.
+    async fn catch_up(
+        self: &Arc<Self>,
+        link: &Link,
+        pattern: &str,
+        owner: &str,
+    ) -> Result<(), Reject> {
+        let listing = link
+            .request(&obj(vec![
+                ("type", Value::str("groups")),
+                ("prefix", Value::str(format!("{owner}."))),
+                ("include_retired", Value::Bool(true)),
+            ]))
+            .await?;
+        for item in req_field(&listing, "groups")?
+            .as_arr()
+            .ok_or_else(|| invalid_frame("groups"))?
+        {
+            let group = req_str(item, "group")?;
+            if is_peer_board_group(group)
+                || !roger_wire::wire::group_matches_pattern(group, pattern)
+            {
+                continue;
+            }
+            let high = req_u64(item, "high_water")?;
+            let mut after = self.db().replica_after(group)?;
+            while after < high {
+                let page = link
+                    .request(&obj(vec![
+                        ("type", Value::str("articles")),
+                        ("group", Value::str(group)),
+                        ("after", Value::Int(after as i64)),
+                        ("limit", Value::Int(100)),
+                    ]))
+                    .await?;
+                let chain = req_field(&page, "group_owner_chain")?;
+                for gap in page.get("gaps").and_then(Value::as_arr).unwrap_or_default() {
+                    let mut gap = gap.clone();
+                    if let Value::Obj(fields) = &mut gap {
+                        fields.push(("group_owner_chain".into(), chain.clone()))
+                    }
+                    self.ingest_gap(Some(&link.peer), &gap, 0).await?;
+                }
+                for article in req_field(&page, "articles")?
+                    .as_arr()
+                    .ok_or_else(|| invalid_frame("articles"))?
+                {
+                    let mut fields = article
+                        .as_obj()
+                        .ok_or_else(|| invalid_frame("article"))?
+                        .to_vec();
+                    fields.extend([
+                        ("group".into(), Value::str(group)),
+                        ("group_owner_chain".into(), chain.clone()),
+                    ]);
+                    self.handle_replicate(link, &Value::Obj(fields), None)
+                        .await?;
+                }
+                let next = self.db().replica_after(group)?;
+                if next <= after {
+                    break;
+                }
+                after = next;
+            }
+        }
+        Ok(())
     }
 
     /// Ensure the upstream binding for `pattern` points at the current next hop
@@ -328,6 +397,7 @@ impl Node {
             ("type", Value::str("peer_subscribe")),
         ]))
         .await?;
+        self.catch_up(&link, pattern, owner).await?;
         self.upstream
             .lock()
             .map_err(|_| unavailable("upstream table"))?
@@ -466,14 +536,15 @@ impl Node {
         let placements = self.db().articles_page(group, after, limit as usize)?;
         let mut items = Vec::new();
         let mut next_after = after;
+        let gaps = self.db().gaps(group, after)?;
+        let mut bytes = roger_wire::canon::canon_bytes(&Value::Arr(gaps.clone()))?.len();
         for p in placements {
             let from = req_str(&p.envelope, "from")?;
             let chain = self
                 .db()
                 .pin(from)?
                 .ok_or_else(|| unavailable("author chain missing"))?;
-            next_after = p.article;
-            items.push(obj(vec![
+            let item = obj(vec![
                 ("article", Value::Int(p.article as i64)),
                 ("chain", chain.to_value()),
                 ("mail", p.envelope),
@@ -482,7 +553,13 @@ impl Node {
                     "owner_signer_key_seq",
                     Value::Int(p.owner_signer_key_seq as i64),
                 ),
-            ]));
+            ]);
+            bytes += roger_wire::canon::canon_bytes(&item)?.len() + 1;
+            if !items.is_empty() && bytes > 384 * 1024 {
+                break;
+            }
+            next_after = p.article;
+            items.push(item);
         }
         let owner_chain = self
             .db()
@@ -494,6 +571,7 @@ impl Node {
             .unwrap_or(0);
         Ok(obj(vec![
             ("articles", Value::Arr(items)),
+            ("gaps", Value::Arr(gaps)),
             ("group", Value::str(group)),
             ("group_owner_chain", owner_chain.to_value()),
             ("has_more", Value::Bool((next_after as i64) < high_water)),
@@ -627,8 +705,9 @@ impl Node {
             ("owner_sig", Value::str(req_str(frame, "owner_sig")?)),
             ("owner_signer_key_seq", Value::Int(key_seq as i64)),
         ]);
-        if self.db().group(group)?.is_some() {
-            self.db().put_gap(group, through, &gap)?;
+        self.db().update_pin(&owner_chain)?;
+        self.db().put_gap(group, through, &gap)?;
+        if frame_type(frame) == "gap" {
             let node = self.clone();
             let frame = frame.without_keys(&["req", "via"])?;
             let group = group.to_string();
@@ -640,6 +719,28 @@ impl Node {
             ("req", Value::Int(req)),
             ("through_article", Value::Int(through as i64)),
             ("type", Value::str("acked_gap")),
+        ]))
+    }
+
+    pub(crate) fn ack_gap(&self, frame: &Value, req: i64) -> Result<Value, Reject> {
+        let group = req_str(frame, "group")?;
+        let owner = group_owner(group)?;
+        let through = req_u64(frame, "through_article")?;
+        let gap = self
+            .db()
+            .gaps(group, through.saturating_sub(1))?
+            .into_iter()
+            .find(|g| g.get("through_article").and_then(Value::as_u64) == Some(through))
+            .ok_or_else(|| not_found("no verified gap at that position"))?;
+        let chain = self
+            .db()
+            .pin(owner)?
+            .ok_or_else(|| unavailable("missing gap owner"))?;
+        Ok(obj(vec![
+            ("type", Value::str("acked")),
+            ("req", Value::Int(req)),
+            ("gap", gap),
+            ("group_owner_chain", chain.to_value()),
         ]))
     }
 

@@ -395,6 +395,7 @@ async fn dispatch(
                 ])),
             }
         }
+        "ack_gap" => node.ack_gap(frame, req),
         "articles" => node.articles(frame, req).await,
         "groups" => node.groups_list(frame, req),
         "gap" => node.ingest_gap(None, frame, req).await,
