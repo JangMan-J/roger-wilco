@@ -1,0 +1,705 @@
+//! Peer daemon node: QUIC UDP peer-only listener and dialer, `wilco`/`roger`
+//! greetings, the one-shot pass slot table and `join`/`leave` admission
+//! mutations serialized under `admission_lock` (`protocol.md` §1,
+//! `implementation.md` §2.3).
+
+use crate::link::{
+    Code, FrameReader, Reject, frame_type, invalid_frame, obj, req_field, req_str, req_u64,
+    unauthorized, unavailable, write_frame,
+};
+use crate::peer_db::PeerDb;
+use crate::tls;
+use roger_crypto::ed25519_strict::{KeyPair, b64_decode_fixed};
+use roger_crypto::keychain::{KeyChain, SecretIdentity};
+use roger_crypto::pake::{
+    PakeClient, ParsedPass, generate_pass_phrase, pake_server_respond, parse_pass_target,
+    verify_pass_confirm,
+};
+use roger_crypto::sig::{join_signing_input, leave_signing_input};
+use roger_wire::canon::Value;
+use roger_wire::hlc::next_hlc;
+use roger_wire::sha256::sha256_hex;
+use roger_wire::wire::{DEFAULT_PASS_TTL_MS, MAX_PASS_ATTEMPTS, RPP_PROTOCOL, now_unix_ms};
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWrite;
+
+/// Deadline for a pairing or greeting exchange on one connection.
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
+/// Deadline for the remote end to read a final error frame before close.
+const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
+
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub bind: SocketAddr,
+}
+
+struct Slot {
+    phrase: String,
+    expires_ms: i64,
+    remaining: u8,
+}
+
+/// A pass opened by the owner (`protocol.md` §1).
+pub struct OpenedPass {
+    pub slot: u64,
+    pub phrase: String,
+    pub uri: String,
+    pub expires_ms: i64,
+}
+
+pub struct Node {
+    identity: SecretIdentity,
+    tls_key: Arc<KeyPair>,
+    owner_id: String,
+    db: PeerDb,
+    endpoint: quinn::Endpoint,
+    local_addr: SocketAddr,
+    /// Serializes `join`, listener pass step 4 and `leave`.
+    admission_lock: tokio::sync::Mutex<()>,
+    slots: Mutex<HashMap<u64, Slot>>,
+    hlc: Mutex<i64>,
+    /// Live authenticated inbound peer links, closed when their admission is removed.
+    links: Mutex<HashMap<String, Vec<quinn::Connection>>>,
+    _lock: std::fs::File,
+}
+
+/// Load `peer.key`, or provision it on first start by signing a daemon inception
+/// with `owner.key` (created when absent).
+fn load_or_provision(data_dir: &Path) -> io::Result<(SecretIdentity, Option<KeyChain>)> {
+    let peer_key = data_dir.join("peer.key");
+    if peer_key.exists() {
+        return Ok((SecretIdentity::load(&peer_key)?, None));
+    }
+    let owner_key = data_dir.join("owner.key");
+    let owner = if owner_key.exists() {
+        SecretIdentity::load(&owner_key)?
+    } else {
+        let owner = SecretIdentity::create_owner()?;
+        owner.save_0600(&owner_key)?;
+        owner
+    };
+    let daemon = SecretIdentity::create_daemon(&owner)?;
+    daemon.save_0600(&peer_key)?;
+    Ok((daemon, Some(owner.chain().clone())))
+}
+
+fn reject_from_frame(frame: &Value) -> Reject {
+    let code = match frame.get("code").and_then(Value::as_str) {
+        Some("unauthorized") => Code::Unauthorized,
+        Some("invalid_frame") => Code::InvalidFrame,
+        Some("not_found") => Code::NotFound,
+        Some("conflict") => Code::Conflict,
+        _ => Code::Unavailable,
+    };
+    let reason = frame
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("remote error");
+    Reject::new(code, format!("remote: {reason}"))
+}
+
+async fn send_reject<W: AsyncWrite + Unpin>(send: &mut W, rej: &Reject) {
+    let _ = write_frame(send, &rej.frame(None)).await;
+}
+
+async fn finish_stream(mut send: quinn::SendStream) {
+    let _ = send.finish();
+    let _ = tokio::time::timeout(CLOSE_DEADLINE, send.stopped()).await;
+}
+
+impl Node {
+    pub async fn start(cfg: Config) -> io::Result<Arc<Self>> {
+        crate::sys::create_private_dir(&cfg.data_dir)?;
+        let lock = crate::sys::lock_exclusive(&cfg.data_dir.join("peer.lock"))?;
+        let (identity, provisioned_owner) = load_or_provision(&cfg.data_dir)?;
+        let db = PeerDb::open(&cfg.data_dir.join("peer.redb"))?;
+        let owner_id = identity
+            .chain()
+            .owner_id32()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "peer.key is not a daemon"))?
+            .to_string();
+        let owner_chain = match provisioned_owner {
+            Some(chain) => chain,
+            None => db.pin(&owner_id)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "owner chain missing from peer.redb",
+                )
+            })?,
+        };
+        identity.chain().verify_daemon_owner(&owner_chain)?;
+        db.init_identity(identity.chain(), &owner_chain)?;
+
+        let tls_key = Arc::new(KeyPair::from_secret_bytes(
+            *identity.active_keypair().as_secret_bytes(),
+        ));
+        let mut endpoint = quinn::Endpoint::server(tls::server_config(&tls_key)?, cfg.bind)?;
+        endpoint.set_default_client_config(tls::client_config(&tls_key)?);
+        let local_addr = endpoint.local_addr()?;
+        let hlc = db.hlc_last()?;
+
+        let node = Arc::new(Self {
+            identity,
+            tls_key,
+            owner_id,
+            db,
+            endpoint,
+            local_addr,
+            admission_lock: tokio::sync::Mutex::new(()),
+            slots: Mutex::new(HashMap::new()),
+            hlc: Mutex::new(hlc),
+            links: Mutex::new(HashMap::new()),
+            _lock: lock,
+        });
+        roger_wire::wire::atomic_write_file(
+            &cfg.data_dir.join("peer.addr"),
+            format!("{} {}\n", node.local_addr, node.id32()).as_bytes(),
+            true,
+        )?;
+        tokio::spawn(node.clone().accept_loop());
+        Ok(node)
+    }
+
+    pub fn id32(&self) -> &str {
+        self.identity.id32()
+    }
+
+    pub fn owner_id32(&self) -> &str {
+        &self.owner_id
+    }
+
+    pub fn chain(&self) -> &KeyChain {
+        self.identity.chain()
+    }
+
+    pub fn identity(&self) -> &SecretIdentity {
+        &self.identity
+    }
+
+    pub fn db(&self) -> &PeerDb {
+        &self.db
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn tick_hlc(&self) -> io::Result<i64> {
+        let mut last = self.hlc.lock().map_err(|_| io::Error::other("hlc lock"))?;
+        let next = next_hlc(*last, now_unix_ms()?, None)?;
+        *last = next;
+        Ok(next)
+    }
+
+    pub fn owner_chain(&self) -> io::Result<KeyChain> {
+        self.db
+            .pin(&self.owner_id)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "owner chain not pinned"))
+    }
+
+    pub fn state(&self) -> io::Result<&'static str> {
+        Ok(if self.db.admitted_count()? == 0 {
+            "free"
+        } else {
+            "bound"
+        })
+    }
+
+    /// `wilco` (peer role) or `roger` greeting carrying this daemon's chains.
+    fn daemon_greeting(&self, ty: &str, pass_confirm: Option<&str>) -> Result<Value, Reject> {
+        let mut pairs = vec![
+            ("chain", self.chain().to_value()),
+            ("id", Value::str(self.id32())),
+            ("key_seq", Value::Int(self.chain().active_key_seq() as i64)),
+            ("owner_chain", self.owner_chain()?.to_value()),
+            ("proto", Value::str(RPP_PROTOCOL)),
+            ("type", Value::str(ty)),
+        ];
+        if ty == "wilco" {
+            pairs.push(("role", Value::str("peer")));
+        }
+        if let Some(confirm) = pass_confirm {
+            pairs.push(("pass_confirm", Value::str(confirm)));
+        }
+        Ok(obj(pairs))
+    }
+
+    /// Verify a daemon greeting against the TLS-authenticated key: full `id`,
+    /// active `key_seq`, daemon `chain` matching the key, and `owner_chain`
+    /// verifying `inception.owner_sig`.
+    fn verify_daemon_greeting(
+        &self,
+        frame: &Value,
+        tls_pk: &[u8; 32],
+    ) -> Result<(KeyChain, KeyChain), Reject> {
+        if req_str(frame, "proto")? != RPP_PROTOCOL {
+            return Err(unauthorized("expected proto rpp"));
+        }
+        let chain = KeyChain::from_value(req_field(frame, "chain")?)
+            .map_err(|e| unauthorized(format!("chain: {e}")))?;
+        if !chain.is_daemon() {
+            return Err(unauthorized("expected a peer daemon chain"));
+        }
+        if req_str(frame, "id")? != chain.id32() {
+            return Err(unauthorized("id does not match chain"));
+        }
+        if req_u64(frame, "key_seq")? != chain.active_key_seq() {
+            return Err(unauthorized("key_seq is not the chain's active key"));
+        }
+        if &chain.active_public_key() != tls_pk {
+            return Err(unauthorized("chain active key does not match the TLS key"));
+        }
+        if chain.id32() == self.id32() {
+            return Err(unauthorized("refusing a link to self"));
+        }
+        let owner_chain = KeyChain::from_value(req_field(frame, "owner_chain")?)
+            .map_err(|e| unauthorized(format!("owner_chain: {e}")))?;
+        chain
+            .verify_daemon_owner(&owner_chain)
+            .map_err(|e| unauthorized(format!("owner_sig: {e}")))?;
+        Ok((chain, owner_chain))
+    }
+
+    async fn accept_loop(self: Arc<Self>) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let node = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = node.serve_incoming(incoming).await {
+                    eprintln!("wilco: inbound link: {e}");
+                }
+            });
+        }
+    }
+
+    async fn serve_incoming(self: Arc<Self>, incoming: quinn::Incoming) -> io::Result<()> {
+        let conn = incoming.await?;
+        let remote = conn.remote_address();
+        let tls_pk = tls::remote_public_key(&conn)?;
+        let (mut send, recv) = conn.accept_bi().await?;
+        let mut reader = FrameReader::new(recv);
+        let greeted = tokio::time::timeout(
+            HANDSHAKE_DEADLINE,
+            self.greet_inbound(&conn, &tls_pk, remote, &mut send, &mut reader),
+        )
+        .await
+        .unwrap_or_else(|_| Err(unavailable("greeting deadline elapsed")));
+        let peer = match greeted {
+            Ok(Some(peer)) => peer,
+            Ok(None) => return Ok(()),
+            Err(rej) => {
+                send_reject(&mut send, &rej).await;
+                finish_stream(send).await;
+                conn.close(0u32.into(), b"rejected");
+                return Ok(());
+            }
+        };
+        self.register_link(&peer, &conn);
+        let served = self.serve_link(&mut send, &mut reader).await;
+        self.unregister_link(&peer, &conn);
+        served
+    }
+
+    /// Handle the first frame on Stream 0: `pass` (pairing) or peer-role `wilco`.
+    /// Returns the authenticated peer ID, or `None` if the stream ended first.
+    async fn greet_inbound(
+        &self,
+        conn: &quinn::Connection,
+        tls_pk: &[u8; 32],
+        remote: SocketAddr,
+        send: &mut quinn::SendStream,
+        reader: &mut FrameReader<quinn::RecvStream>,
+    ) -> Result<Option<String>, Reject> {
+        let Some(first) = reader.next().await? else {
+            return Ok(None);
+        };
+        match frame_type(&first) {
+            "pass" => {
+                self.listen_pass(&first, conn, tls_pk, remote, send, reader)
+                    .await
+            }
+            "wilco" => {
+                if req_str(&first, "role")? != "peer" {
+                    return Err(unauthorized("QUIC accepts only peer-role wilco"));
+                }
+                let (chain, owner_chain) = self.verify_daemon_greeting(&first, tls_pk)?;
+                if self.db.admission(chain.id32())?.is_none() {
+                    return Err(unauthorized("peer is not admitted"));
+                }
+                self.db.update_pin(&chain)?;
+                self.db.update_pin(&owner_chain)?;
+                write_frame(send, &self.daemon_greeting("roger", None)?).await?;
+                Ok(Some(chain.id32().to_string()))
+            }
+            other => Err(invalid_frame(format!(
+                "expected pass or wilco, saw {other:?}"
+            ))),
+        }
+    }
+
+    /// Listener side of the pass exchange (`protocol.md` §1 steps 2 and 4).
+    async fn listen_pass(
+        &self,
+        first: &Value,
+        _conn: &quinn::Connection,
+        tls_pk: &[u8; 32],
+        remote: SocketAddr,
+        send: &mut quinn::SendStream,
+        reader: &mut FrameReader<quinn::RecvStream>,
+    ) -> Result<Option<String>, Reject> {
+        let slot = req_u64(first, "slot")?;
+        let msg_a = req_str(first, "msg_a")?;
+
+        // Step 2: charge one attempt under the slot lock.
+        let (phrase, exhausted) = {
+            let now = now_unix_ms()?;
+            let mut slots = self.slots.lock().map_err(|_| unavailable("slot lock"))?;
+            let Some(entry) = slots.get_mut(&slot) else {
+                return Err(unauthorized("pass slot is not open"));
+            };
+            if now >= entry.expires_ms || entry.remaining == 0 {
+                slots.remove(&slot);
+                return Err(unauthorized("pass slot expired or exhausted"));
+            }
+            entry.remaining -= 1;
+            (entry.phrase.clone(), entry.remaining == 0)
+        };
+        // A connection that closes before step 4 with no attempts left deletes the slot.
+        let _guard = exhausted.then(|| SlotGuard { node: self, slot });
+
+        let own_pk = self.tls_key.public_bytes();
+        let step = pake_server_respond(slot, &phrase, tls_pk, &own_pk, msg_a)
+            .map_err(|e| unauthorized(format!("pass: {e}")))?;
+        let reply = obj(vec![
+            ("confirm_s", Value::str(step.confirm_s.clone())),
+            ("msg_b", Value::str(step.msg_b.clone())),
+            ("type", Value::str("pass_reply")),
+        ]);
+        write_frame(send, &reply).await?;
+
+        // Step 4: verify wilco and the confirmation, then commit the pin.
+        let Some(greeting) = reader.next().await? else {
+            return Ok(None);
+        };
+        if frame_type(&greeting) != "wilco" || req_str(&greeting, "role")? != "peer" {
+            return Err(unauthorized("expected peer-role wilco after pass_reply"));
+        }
+        let (chain, owner_chain) = self.verify_daemon_greeting(&greeting, tls_pk)?;
+        let confirm = req_str(&greeting, "pass_confirm")?;
+
+        let _admission = self.admission_lock.lock().await;
+        {
+            let now = now_unix_ms()?;
+            let mut slots = self.slots.lock().map_err(|_| unavailable("slot lock"))?;
+            let open = slots.get(&slot).map(|s| (now < s.expires_ms, s.remaining));
+            let matched = verify_pass_confirm(confirm, &step.confirm_c);
+            match open {
+                Some((true, _)) if matched => {
+                    slots.remove(&slot);
+                }
+                Some((unexpired, remaining)) => {
+                    if !unexpired || remaining == 0 {
+                        slots.remove(&slot);
+                    }
+                    return Err(unauthorized("pass confirmation failed"));
+                }
+                None => return Err(unauthorized("pass slot is no longer open")),
+            }
+        }
+        let hlc = self.tick_hlc()?;
+        self.db
+            .commit_admission(&chain, &owner_chain, &remote.to_string(), hlc)?;
+        drop(_admission);
+        write_frame(send, &self.daemon_greeting("roger", None)?).await?;
+        Ok(Some(chain.id32().to_string()))
+    }
+
+    /// Authenticated link: no peer operations exist yet, so every request gets an
+    /// `invalid_frame` reply until the stream ends.
+    async fn serve_link(
+        &self,
+        send: &mut quinn::SendStream,
+        reader: &mut FrameReader<quinn::RecvStream>,
+    ) -> io::Result<()> {
+        loop {
+            match reader.next().await {
+                Ok(Some(frame)) => {
+                    let rej =
+                        invalid_frame(format!("unsupported request type {:?}", frame_type(&frame)));
+                    let req = crate::link::frame_req(&frame);
+                    if write_frame(send, &rej.frame(req)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) | Err(_) => return Ok(()),
+            }
+        }
+    }
+
+    fn register_link(&self, peer: &str, conn: &quinn::Connection) {
+        if let Ok(mut links) = self.links.lock() {
+            links
+                .entry(peer.to_string())
+                .or_default()
+                .push(conn.clone());
+        }
+    }
+
+    fn unregister_link(&self, peer: &str, conn: &quinn::Connection) {
+        if let Ok(mut links) = self.links.lock()
+            && let Some(list) = links.get_mut(peer)
+        {
+            list.retain(|c| c.stable_id() != conn.stable_id());
+            if list.is_empty() {
+                links.remove(peer);
+            }
+        }
+    }
+
+    /// Owner `open`: allocate a monotonic slot and an in-memory pass.
+    pub fn open_pass(&self, ttl_ms: Option<i64>) -> Result<OpenedPass, Reject> {
+        let ttl_ms = ttl_ms.unwrap_or(DEFAULT_PASS_TTL_MS);
+        if ttl_ms <= 0 {
+            return Err(invalid_frame("ttl_ms must be positive"));
+        }
+        let expires_ms = now_unix_ms()?
+            .checked_add(ttl_ms)
+            .ok_or_else(|| invalid_frame("ttl_ms overflows"))?;
+        let slot = self.db.allocate_slot()?;
+        let phrase = generate_pass_phrase()?;
+        self.slots
+            .lock()
+            .map_err(|_| unavailable("slot lock"))?
+            .insert(
+                slot,
+                Slot {
+                    phrase: phrase.clone(),
+                    expires_ms,
+                    remaining: MAX_PASS_ATTEMPTS,
+                },
+            );
+        let uri = roger_crypto::pake::format_pass_uri(&self.local_addr.to_string(), slot, &phrase);
+        Ok(OpenedPass {
+            slot,
+            phrase,
+            uri,
+            expires_ms,
+        })
+    }
+
+    /// Redeem a pass for a signed `rpp-join/1` record from `signer` (the
+    /// authenticated session principal). Returns `(peer, endpoint)` once both
+    /// pins are committed.
+    pub async fn join(
+        &self,
+        signer: &KeyChain,
+        record: &Value,
+        sig_b64: &str,
+    ) -> Result<(String, String), Reject> {
+        let from = req_str(record, "from")?;
+        let hlc = record
+            .get("hlc")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| invalid_frame("join.hlc"))?;
+        let key_seq = req_u64(record, "key_seq")?;
+        let peer = req_str(record, "peer")?;
+        let target = req_str(record, "target")?;
+        if record.as_obj().map_or(0, <[_]>::len) != 5 {
+            return Err(invalid_frame(
+                "join record has exactly from,hlc,key_seq,peer,target",
+            ));
+        }
+        if from != signer.id32() {
+            return Err(unauthorized("join.from is not the authenticated caller"));
+        }
+        if peer != self.id32() {
+            return Err(unauthorized("join.peer names a different daemon"));
+        }
+        let input = join_signing_input(from, peer, target, key_seq, hlc)?;
+        let sig =
+            b64_decode_fixed::<64>(sig_b64).map_err(|e| invalid_frame(format!("sig: {e}")))?;
+        signer
+            .verify_sig_at(key_seq, &input, &sig)
+            .map_err(|e| unauthorized(format!("join signature: {e}")))?;
+        let by_owner = from == self.owner_id;
+        let by_client = signer.home_peer() == Some(self.id32()) && self.db.is_enrolled(from)?;
+        if !by_owner && !by_client {
+            return Err(unauthorized(
+                "join requires the owner or an enrolled home client",
+            ));
+        }
+        let pass = parse_pass_target(target).map_err(|e| invalid_frame(format!("target: {e}")))?;
+        let Some(endpoint) = pass.endpoint.clone() else {
+            return Err(unavailable(
+                "pass names no endpoint and no discovered neighbor advertises its slot",
+            ));
+        };
+
+        // Store before act: authorize and commit the signed record before dialing.
+        {
+            let _admission = self.admission_lock.lock().await;
+            if !by_owner && self.db.admitted_count()? > 0 {
+                return Err(unauthorized(
+                    "a bound peer accepts join only from its owner",
+                ));
+            }
+            let signed = obj(vec![
+                ("record", record.clone()),
+                ("sig", Value::str(sig_b64)),
+            ]);
+            self.db.commit_join_record(&sha256_hex(&input), &signed)?;
+        }
+
+        let (conn, mut send, chain, owner_chain) =
+            tokio::time::timeout(HANDSHAKE_DEADLINE, self.dial_pass(&endpoint, &pass))
+                .await
+                .unwrap_or_else(|_| Err(unavailable("pairing deadline elapsed")))?;
+
+        let committed = {
+            let _admission = self.admission_lock.lock().await;
+            let others = self
+                .db
+                .admitted_peers()?
+                .into_iter()
+                .filter(|p| p != chain.id32())
+                .count();
+            if !by_owner && others > 0 {
+                Err(unauthorized("this peer became bound during a client join"))
+            } else {
+                let hlc = self.tick_hlc()?;
+                self.db
+                    .commit_admission(&chain, &owner_chain, &endpoint, hlc)
+                    .map_err(Reject::from)
+            }
+        };
+        let _ = send.finish();
+        conn.close(0u32.into(), b"paired");
+        committed?;
+        Ok((chain.id32().to_string(), endpoint))
+    }
+
+    /// Joiner side of the pass exchange (`protocol.md` §1 steps 1 and 3).
+    async fn dial_pass(
+        &self,
+        endpoint: &str,
+        pass: &ParsedPass,
+    ) -> Result<(quinn::Connection, quinn::SendStream, KeyChain, KeyChain), Reject> {
+        let addr = tokio::net::lookup_host(endpoint)
+            .await
+            .ok()
+            .and_then(|mut addrs| addrs.next())
+            .ok_or_else(|| unavailable(format!("cannot resolve {endpoint}")))?;
+        let conn = self
+            .endpoint
+            .connect(addr, tls::TLS_SERVER_NAME)
+            .map_err(|e| unavailable(format!("dial {endpoint}: {e}")))?
+            .await
+            .map_err(|e| unavailable(format!("dial {endpoint}: {e}")))?;
+        let pk_s = tls::remote_public_key(&conn)?;
+        let (mut send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| unavailable(format!("open Stream 0: {e}")))?;
+        let mut reader = FrameReader::new(recv);
+
+        let (pake, msg_a) =
+            PakeClient::start(pass.slot, &pass.phrase, self.tls_key.public_bytes(), pk_s)?;
+        let pass_frame = obj(vec![
+            ("msg_a", Value::str(msg_a)),
+            ("slot", Value::Int(pass.slot as i64)),
+            ("type", Value::str("pass")),
+        ]);
+        write_frame(&mut send, &pass_frame).await?;
+        let reply = reader
+            .next()
+            .await?
+            .ok_or_else(|| unavailable("listener closed before pass_reply"))?;
+        match frame_type(&reply) {
+            "pass_reply" => {}
+            "error" => return Err(reject_from_frame(&reply)),
+            other => return Err(invalid_frame(format!("expected pass_reply, saw {other:?}"))),
+        }
+        let confirm_c = pake
+            .finish(req_str(&reply, "msg_b")?, req_str(&reply, "confirm_s")?)
+            .map_err(|e| unauthorized(format!("pass: {e}")))?;
+        write_frame(&mut send, &self.daemon_greeting("wilco", Some(&confirm_c))?).await?;
+        let greeting = reader
+            .next()
+            .await?
+            .ok_or_else(|| unavailable("listener closed before roger"))?;
+        match frame_type(&greeting) {
+            "roger" => {}
+            "error" => return Err(reject_from_frame(&greeting)),
+            other => return Err(invalid_frame(format!("expected roger, saw {other:?}"))),
+        }
+        let (chain, owner_chain) = self.verify_daemon_greeting(&greeting, &pk_s)?;
+        Ok((conn, send, chain, owner_chain))
+    }
+
+    /// Owner-signed `rpp-leave/1`: remove one or all admissions, advance
+    /// `last_leave_hlc`, and close affected links before returning.
+    pub async fn leave(&self, record: &Value, sig_b64: &str) -> Result<Vec<String>, Reject> {
+        let hlc = record
+            .get("hlc")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| invalid_frame("leave.hlc"))?;
+        let owner_key_seq = req_u64(record, "owner_key_seq")?;
+        let peer = req_str(record, "peer")?;
+        let target = match record.get("target_peer") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| invalid_frame("leave.target_peer"))?,
+            ),
+        };
+        let expected_len = 3 + usize::from(target.is_some());
+        if record.as_obj().map_or(0, <[_]>::len) != expected_len {
+            return Err(invalid_frame(
+                "leave record has exactly hlc,owner_key_seq,peer,[target_peer]",
+            ));
+        }
+        if peer != self.id32() {
+            return Err(unauthorized("leave.peer names a different daemon"));
+        }
+        let input = leave_signing_input(peer, target, owner_key_seq, hlc)?;
+        let sig =
+            b64_decode_fixed::<64>(sig_b64).map_err(|e| invalid_frame(format!("sig: {e}")))?;
+        self.owner_chain()?
+            .verify_sig_at(owner_key_seq, &input, &sig)
+            .map_err(|e| unauthorized(format!("leave signature: {e}")))?;
+
+        let _admission = self.admission_lock.lock().await;
+        let removed = self.db.apply_leave(hlc, target)?;
+        let closing: Vec<quinn::Connection> = {
+            let mut links = self.links.lock().map_err(|_| unavailable("link table"))?;
+            removed
+                .iter()
+                .filter_map(|p| links.remove(p))
+                .flatten()
+                .collect()
+        };
+        for conn in closing {
+            conn.close(0u32.into(), b"left");
+        }
+        Ok(removed)
+    }
+}
+
+struct SlotGuard<'a> {
+    node: &'a Node,
+    slot: u64,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.node.slots.lock()
+            && slots.get(&self.slot).is_some_and(|s| s.remaining == 0)
+        {
+            slots.remove(&self.slot);
+        }
+    }
+}
