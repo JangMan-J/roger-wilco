@@ -296,6 +296,11 @@ async fn pass_pairs_free_peer_once_and_bound_peer_only_by_owner() {
         code(&ipc_cj.join(&cj, &j.id, &fresh, 2).await),
         "unauthorized"
     );
+    // A bare `<slot>-<phrase>` from that bound client is refused before any lookup.
+    assert_eq!(
+        code(&ipc_cj.join(&cj, &j.id, "7-amber-wolf", 3).await),
+        "unauthorized"
+    );
 
     // Three wrong guesses exhaust a pass; the fourth (correct) attempt fails.
     let guarded = ipc_y_owner.open().await;

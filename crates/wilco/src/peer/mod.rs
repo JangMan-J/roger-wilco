@@ -298,7 +298,6 @@ impl Node {
                 return Ok(());
             }
         };
-        self.register_link(&peer, &conn);
         let served = self.serve_link(&mut send, &mut reader).await;
         self.unregister_link(&peer, &conn);
         served
@@ -306,6 +305,8 @@ impl Node {
 
     /// Handle the first frame on Stream 0: `pass` (pairing) or peer-role `wilco`.
     /// Returns the authenticated peer ID, or `None` if the stream ended first.
+    /// The link is registered under `admission_lock` together with the admission
+    /// check or commit, so a concurrent `leave` either refuses it or closes it.
     async fn greet_inbound(
         &self,
         conn: &quinn::Connection,
@@ -327,13 +328,16 @@ impl Node {
                     return Err(unauthorized("QUIC accepts only peer-role wilco"));
                 }
                 let (chain, owner_chain) = self.verify_daemon_greeting(&first, tls_pk)?;
-                if self.db.admission(chain.id32())?.is_none() {
-                    return Err(unauthorized("peer is not admitted"));
+                {
+                    let _admission = self.admission_lock.lock().await;
+                    if self.db.admission(chain.id32())?.is_none() {
+                        return Err(unauthorized("peer is not admitted"));
+                    }
+                    self.db.update_pin(&chain)?;
+                    self.db.update_pin(&owner_chain)?;
+                    self.register_link(chain.id32(), conn);
                 }
-                self.db.update_pin(&chain)?;
-                self.db.update_pin(&owner_chain)?;
-                write_frame(send, &self.daemon_greeting("roger", None)?).await?;
-                Ok(Some(chain.id32().to_string()))
+                self.send_roger(chain.id32(), conn, send).await
             }
             other => Err(invalid_frame(format!(
                 "expected pass or wilco, saw {other:?}"
@@ -345,7 +349,7 @@ impl Node {
     async fn listen_pass(
         &self,
         first: &Value,
-        _conn: &quinn::Connection,
+        conn: &quinn::Connection,
         tls_pk: &[u8; 32],
         remote: SocketAddr,
         send: &mut quinn::SendStream,
@@ -355,21 +359,26 @@ impl Node {
         let msg_a = req_str(first, "msg_a")?;
 
         // Step 2: charge one attempt under the slot lock.
-        let (phrase, exhausted) = {
+        let phrase = {
             let now = now_unix_ms()?;
             let mut slots = self.slots.lock().map_err(|_| unavailable("slot lock"))?;
             let Some(entry) = slots.get_mut(&slot) else {
                 return Err(unauthorized("pass slot is not open"));
             };
-            if now >= entry.expires_ms || entry.remaining == 0 {
+            if now >= entry.expires_ms {
                 slots.remove(&slot);
-                return Err(unauthorized("pass slot expired or exhausted"));
+                return Err(unauthorized("pass slot expired"));
+            }
+            if entry.remaining == 0 {
+                // Uncharged: leave the slot to attempts already in flight.
+                return Err(unauthorized("pass slot has no attempts left"));
             }
             entry.remaining -= 1;
-            (entry.phrase.clone(), entry.remaining == 0)
+            entry.phrase.clone()
         };
-        // A connection that closes before step 4 with no attempts left deletes the slot.
-        let _guard = exhausted.then(|| SlotGuard { node: self, slot });
+        // Any charged connection that closes before step 4 while no attempts
+        // remain deletes the slot; the guard checks `remaining` when dropped.
+        let _guard = SlotGuard { node: self, slot };
 
         let own_pk = self.tls_key.public_bytes();
         let step = pake_server_respond(slot, &phrase, tls_pk, &own_pk, msg_a)
@@ -413,9 +422,26 @@ impl Node {
         let hlc = self.tick_hlc()?;
         self.db
             .commit_admission(&chain, &owner_chain, &remote.to_string(), hlc)?;
+        self.register_link(chain.id32(), conn);
         drop(_admission);
-        write_frame(send, &self.daemon_greeting("roger", None)?).await?;
-        Ok(Some(chain.id32().to_string()))
+        self.send_roger(chain.id32(), conn, send).await
+    }
+
+    async fn send_roger(
+        &self,
+        peer: &str,
+        conn: &quinn::Connection,
+        send: &mut quinn::SendStream,
+    ) -> Result<Option<String>, Reject> {
+        let sent = match self.daemon_greeting("roger", None) {
+            Ok(roger) => write_frame(send, &roger).await,
+            Err(rej) => Err(rej),
+        };
+        if let Err(rej) = sent {
+            self.unregister_link(peer, conn);
+            return Err(rej);
+        }
+        Ok(Some(peer.to_string()))
     }
 
     /// Authenticated link: no peer operations exist yet, so every request gets an
@@ -533,26 +559,27 @@ impl Node {
             ));
         }
         let pass = parse_pass_target(target).map_err(|e| invalid_frame(format!("target: {e}")))?;
-        let Some(endpoint) = pass.endpoint.clone() else {
-            return Err(unavailable(
-                "pass names no endpoint and no discovered neighbor advertises its slot",
-            ));
-        };
 
-        // Store before act: authorize and commit the signed record before dialing.
-        {
+        // Store before act: authorize, then commit the signed record before dialing.
+        let endpoint = {
             let _admission = self.admission_lock.lock().await;
             if !by_owner && self.db.admitted_count()? > 0 {
                 return Err(unauthorized(
                     "a bound peer accepts join only from its owner",
                 ));
             }
+            let Some(endpoint) = pass.endpoint.clone() else {
+                return Err(unavailable(
+                    "pass names no endpoint and no discovered neighbor advertises its slot",
+                ));
+            };
             let signed = obj(vec![
                 ("record", record.clone()),
                 ("sig", Value::str(sig_b64)),
             ]);
             self.db.commit_join_record(&sha256_hex(&input), &signed)?;
-        }
+            endpoint
+        };
 
         let (conn, mut send, chain, owner_chain) =
             tokio::time::timeout(HANDSHAKE_DEADLINE, self.dial_pass(&endpoint, &pass))
