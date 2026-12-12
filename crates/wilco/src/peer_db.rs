@@ -23,6 +23,27 @@ const MAILBOX_DEDUP: TableDefinition<(&str, &str, &str), u64> =
     TableDefinition::new("MAILBOX_DEDUP");
 /// `(from, mail, recipient)` -> `settled_hlc`.
 const SETTLEMENTS: TableDefinition<(&str, &str, &str), i64> = TableDefinition::new("SETTLEMENTS");
+/// `group` -> `C({high_water,head_seq,keep_last,ttl_ms,retired,pruned_through})`.
+const GROUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("GROUPS");
+/// `(group, article)` -> `C({envelope,envelope_sha256,owner_sig,owner_signer_key_seq})`.
+const ARTICLES: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("ARTICLES");
+/// `owner_id32` -> `C({article,board,envelope,owner_sig,owner_signer_key_seq,group_owner_chain})`.
+const PEER_BOARDS: TableDefinition<&str, &[u8]> = TableDefinition::new("PEER_BOARDS");
+/// `(target_peer, order)` -> `C({envelope_sha256,from,mail,send_frame})`.
+const ORIGIN_OUTBOX_SENDS: TableDefinition<(&str, u64), &[u8]> =
+    TableDefinition::new("ORIGIN_OUTBOX_SENDS");
+/// `(host_peer, order)` -> `C({from,id,op_frame,request_sha256})`.
+const ORIGIN_OUTBOX_OPS: TableDefinition<(&str, u64), &[u8]> =
+    TableDefinition::new("ORIGIN_OUTBOX_OPS");
+/// `(kind, from, id_or_mail)` -> `C({proof_frame,target_peer})`.
+const ORIGIN_PROOFS: TableDefinition<(&str, &str, &str), &[u8]> =
+    TableDefinition::new("ORIGIN_PROOFS");
+/// `(from, id)` -> `C({request_sha256,op_result,status})` (op idempotency).
+const OPS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OPS");
+/// `(issuer, offer)` -> `C({state,ttl_ms,open_at_ms})` (offer state; S7 refines).
+const OFFERS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OFFERS");
+/// `target_peer` -> next spool order.
+const META_NEXT_SPOOL_ORDER: &str = "next_spool_order";
 
 /// Maximum settlements in one `receipt` page (`protocol.md` §3).
 pub const RECEIPT_PAGE: usize = 1_000;
@@ -82,6 +103,16 @@ impl PeerDb {
         txn.open_table(MAILBOX_QUEUE).map_err(db_err)?;
         txn.open_table(MAILBOX_DEDUP).map_err(db_err)?;
         txn.open_table(SETTLEMENTS).map_err(db_err)?;
+        for def in [GROUPS, PEER_BOARDS] {
+            txn.open_table(def).map_err(db_err)?;
+        }
+        for def in [OPS, OFFERS] {
+            txn.open_table(def).map_err(db_err)?;
+        }
+        txn.open_table(ARTICLES).map_err(db_err)?;
+        txn.open_table(ORIGIN_OUTBOX_SENDS).map_err(db_err)?;
+        txn.open_table(ORIGIN_OUTBOX_OPS).map_err(db_err)?;
+        txn.open_table(ORIGIN_PROOFS).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
         Ok(Self { db })
     }
@@ -249,6 +280,30 @@ impl PeerDb {
         let txn = self.db.begin_read().map_err(db_err)?;
         let table = txn.open_table(ENROLLED_CLIENTS).map_err(db_err)?;
         Ok(table.get(client).map_err(db_err)?.is_some())
+    }
+
+    /// All enrolled home clients with their stored enrollment records.
+    pub fn enrolled_clients(&self) -> io::Result<Vec<(String, Value)>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(ENROLLED_CLIENTS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            out.push((key.value().to_string(), decode(value.value())?));
+        }
+        Ok(out)
+    }
+
+    /// All admitted peers with their admission records (endpoint, admitted_hlc).
+    pub fn admitted_records(&self) -> io::Result<Vec<(String, Value)>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(ADMITTED_PEERS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            out.push((key.value().to_string(), decode(value.value())?));
+        }
+        Ok(out)
     }
 
     /// Store a verified signed join record before dialing its target (store before act).
@@ -613,5 +668,319 @@ impl PeerDb {
             settlements,
             has_more,
         }))
+    }
+}
+
+/// One pre-signed outbound submission spooled by the home daemon.
+pub struct OutboxSend {
+    pub target: String,
+    pub order: u64,
+    pub from: String,
+    pub mail: String,
+    pub envelope_sha256: String,
+    pub send_frame: Value,
+}
+
+pub struct OutboxOp {
+    pub host: String,
+    pub order: u64,
+    pub from: String,
+    pub id: String,
+    pub request_sha256: String,
+    pub op_frame: Value,
+}
+
+impl PeerDb {
+    fn allocate_spool_order(&self) -> io::Result<u64> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let order = {
+            let mut meta = txn.open_table(META).map_err(db_err)?;
+            let next = match meta.get(META_NEXT_SPOOL_ORDER).map_err(db_err)? {
+                Some(v) => bytes_i64(v.value())?,
+                None => 0,
+            };
+            meta.insert(META_NEXT_SPOOL_ORDER, i64_bytes(next + 1).as_slice())
+                .map_err(db_err)?;
+            next
+        };
+        txn.commit().map_err(db_err)?;
+        u64::try_from(order).map_err(db_err)
+    }
+
+    /// Commit a pre-signed outbound Mail into the origin spool, pinning its blob
+    /// references, before any forwarding attempt (store before act).
+    pub fn spool_send(
+        &self,
+        target: &str,
+        from: &str,
+        mail: &str,
+        envelope_sha256: &str,
+        send_frame: &Value,
+        lease: Option<&crate::blob_store::TransferLease>,
+    ) -> io::Result<u64> {
+        let order = self.allocate_spool_order()?;
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            if let Some(lease) = lease {
+                lease.retain(&txn)?;
+            }
+            let record = Value::obj(vec![
+                ("envelope_sha256".into(), Value::str(envelope_sha256)),
+                ("from".into(), Value::str(from)),
+                ("mail".into(), Value::str(mail)),
+                ("send_frame".into(), send_frame.clone()),
+            ]);
+            txn.open_table(ORIGIN_OUTBOX_SENDS)
+                .map_err(db_err)?
+                .insert((target, order), canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)?;
+        Ok(order)
+    }
+
+    pub fn spool_op(
+        &self,
+        host: &str,
+        from: &str,
+        id: &str,
+        request_sha256: &str,
+        op_frame: &Value,
+    ) -> io::Result<u64> {
+        let order = self.allocate_spool_order()?;
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let record = Value::obj(vec![
+                ("from".into(), Value::str(from)),
+                ("id".into(), Value::str(id)),
+                ("request_sha256".into(), Value::str(request_sha256)),
+                ("op_frame".into(), op_frame.clone()),
+            ]);
+            txn.open_table(ORIGIN_OUTBOX_OPS)
+                .map_err(db_err)?
+                .insert((host, order), canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)?;
+        Ok(order)
+    }
+
+    pub fn outbox_sends(&self) -> io::Result<Vec<OutboxSend>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(ORIGIN_OUTBOX_SENDS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            let (target, order) = key.value();
+            let record = decode(value.value())?;
+            out.push(OutboxSend {
+                target: target.to_string(),
+                order,
+                from: str_field(&record, "from")?.to_string(),
+                mail: str_field(&record, "mail")?.to_string(),
+                envelope_sha256: str_field(&record, "envelope_sha256")?.to_string(),
+                send_frame: record
+                    .get("send_frame")
+                    .cloned()
+                    .ok_or_else(|| db_err("outbox send lacks frame"))?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn outbox_ops(&self) -> io::Result<Vec<OutboxOp>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(ORIGIN_OUTBOX_OPS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            let (host, order) = key.value();
+            let record = decode(value.value())?;
+            out.push(OutboxOp {
+                host: host.to_string(),
+                order,
+                from: str_field(&record, "from")?.to_string(),
+                id: str_field(&record, "id")?.to_string(),
+                request_sha256: str_field(&record, "request_sha256")?.to_string(),
+                op_frame: record
+                    .get("op_frame")
+                    .cloned()
+                    .ok_or_else(|| db_err("outbox op lacks frame"))?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Move a spooled Mail to `ORIGIN_PROOFS` and release its blob reference in
+    /// one write transaction, only once a verified target proof is recorded.
+    pub fn settle_outbox_send(
+        &self,
+        target: &str,
+        order: u64,
+        from: &str,
+        mail: &str,
+        proof: &Value,
+        blob: Option<&Value>,
+    ) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            txn.open_table(ORIGIN_OUTBOX_SENDS)
+                .map_err(db_err)?
+                .remove((target, order))
+                .map_err(db_err)?;
+            if let Some(blob) = blob {
+                crate::blob_store::release(&txn, blob)?;
+            }
+            let record = Value::obj(vec![
+                ("proof_frame".into(), proof.clone()),
+                ("target_peer".into(), Value::str(target)),
+            ]);
+            txn.open_table(ORIGIN_PROOFS)
+                .map_err(db_err)?
+                .insert(("mail", from, mail), canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn settle_outbox_op(
+        &self,
+        host: &str,
+        order: u64,
+        from: &str,
+        id: &str,
+        proof: &Value,
+    ) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            txn.open_table(ORIGIN_OUTBOX_OPS)
+                .map_err(db_err)?
+                .remove((host, order))
+                .map_err(db_err)?;
+            let record = Value::obj(vec![
+                ("proof_frame".into(), proof.clone()),
+                ("target_peer".into(), Value::str(host)),
+            ]);
+            txn.open_table(ORIGIN_PROOFS)
+                .map_err(db_err)?
+                .insert(("op", from, id), canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn origin_proof(&self, kind: &str, from: &str, id: &str) -> io::Result<Option<Value>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(ORIGIN_PROOFS).map_err(db_err)?;
+        table
+            .get((kind, from, id))
+            .map_err(db_err)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    /// Store (or replace latest-wins) a verified peer board snapshot.
+    pub fn put_board(&self, owner: &str, record: &Value) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(PEER_BOARDS)
+            .map_err(db_err)?
+            .insert(owner, canon_bytes(record)?.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn board(&self, owner: &str) -> io::Result<Option<Value>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(PEER_BOARDS).map_err(db_err)?;
+        table
+            .get(owner)
+            .map_err(db_err)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    pub fn boards(&self) -> io::Result<Vec<(String, Value)>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(PEER_BOARDS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            out.push((key.value().to_string(), decode(value.value())?));
+        }
+        Ok(out)
+    }
+
+    /// Assign the next article number for `group`, creating its reservation.
+    pub fn next_article(&self, group: &str) -> io::Result<u64> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let article = {
+            let mut groups = txn.open_table(GROUPS).map_err(db_err)?;
+            let mut record = match groups.get(group).map_err(db_err)? {
+                Some(v) => decode(v.value())?,
+                None => Value::obj(vec![
+                    ("high_water".into(), Value::Int(0)),
+                    ("head_seq".into(), Value::Int(0)),
+                    ("keep_last".into(), Value::Int(1)),
+                    ("ttl_ms".into(), Value::Null),
+                    ("retired".into(), Value::Bool(false)),
+                    ("pruned_through".into(), Value::Int(0)),
+                ]),
+            };
+            let hw = int_field(&record, "high_water")?;
+            record = set_field(&record, "high_water", Value::Int(hw + 1))?;
+            groups
+                .insert(group, canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+            u64::try_from(hw + 1).map_err(db_err)?
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(article)
+    }
+
+    pub fn put_article(&self, group: &str, article: u64, record: &Value) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(ARTICLES)
+            .map_err(db_err)?
+            .insert((group, article), canon_bytes(record)?.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn op(&self, from: &str, id: &str) -> io::Result<Option<Value>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(OPS).map_err(db_err)?;
+        table
+            .get((from, id))
+            .map_err(db_err)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    pub fn put_op(&self, from: &str, id: &str, record: &Value) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(OPS)
+            .map_err(db_err)?
+            .insert((from, id), canon_bytes(record)?.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn offer(&self, issuer: &str, offer: &str) -> io::Result<Option<Value>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(OFFERS).map_err(db_err)?;
+        table
+            .get((issuer, offer))
+            .map_err(db_err)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    pub fn put_offer(&self, issuer: &str, offer: &str, record: &Value) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(OFFERS)
+            .map_err(db_err)?
+            .insert((issuer, offer), canon_bytes(record)?.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
     }
 }

@@ -93,13 +93,24 @@ async fn serve(node: Arc<Node>, stream: UnixStream) {
             return;
         }
     };
+    let client_id = match &session {
+        Session::Client(c) => Some(c.id32().to_string()),
+        Session::Owner(_) => None,
+    };
+    if let Some(id) = &client_id {
+        node.presence.lock().unwrap().insert(id.clone());
+        let n = node.clone();
+        tokio::spawn(async move {
+            let _ = n.publish_board().await;
+        });
+    }
     loop {
         let frame = match reader.next().await {
             Ok(Some(frame)) => frame,
-            Ok(None) => return,
+            Ok(None) => break,
             Err(rej) => {
                 let _ = write_frame(&mut write, &rej.frame(None)).await;
-                return;
+                break;
             }
         };
         let req = frame_req(&frame);
@@ -119,8 +130,15 @@ async fn serve(node: Arc<Node>, stream: UnixStream) {
             }
         });
         if write_frame(&mut write, &out).await.is_err() {
-            return;
+            break;
         }
+    }
+    if let Some(id) = &client_id {
+        node.presence.lock().unwrap().remove(id);
+        let n = node.clone();
+        tokio::spawn(async move {
+            let _ = n.publish_board().await;
+        });
     }
 }
 
@@ -268,6 +286,25 @@ async fn dispatch(
             Session::Client(chain) => crate::mailbox::send(node, chain, frame, req, None).await,
             Session::Owner(_) => Err(unauthorized("the owner session holds no mailbox")),
         },
+        "op" => match session {
+            Session::Client(chain) => {
+                let host = req_str(req_field(frame, "body")?, "host")?;
+                if host != node.id32() {
+                    crate::spool::queue_op(node, chain, frame, req).await
+                } else {
+                    crate::offers::handle(node, frame, req).await
+                }
+            }
+            Session::Owner(_) => Err(unauthorized("the owner session holds no mailbox")),
+        },
+        "op_status" => {
+            let host = req_str(frame, "host")?;
+            if host != node.id32() {
+                crate::spool::remote_op_status(node, frame, req).await
+            } else {
+                crate::offers::status(node, frame, req)
+            }
+        }
         "blob_fetch" => {
             if frame.get("authority").is_some() && req_str(frame, "authority")? != node.id32() {
                 return Err(unavailable("remote blob authority"));
@@ -290,10 +327,46 @@ async fn dispatch(
             ]))
         }
         "resolve" => crate::mailbox::resolve(node, frame, req),
+        "peers" => {
+            let boards: Vec<Value> = node
+                .db()
+                .boards()?
+                .into_iter()
+                .map(|(owner, rec)| {
+                    obj(vec![
+                        ("peer", Value::str(owner)),
+                        (
+                            "article",
+                            rec.get("article").cloned().unwrap_or(Value::Null),
+                        ),
+                        ("board", rec.get("board").cloned().unwrap_or(Value::Null)),
+                    ])
+                })
+                .collect();
+            let admitted = node
+                .db()
+                .admitted_peers()?
+                .into_iter()
+                .map(Value::Str)
+                .collect();
+            Ok(obj(vec![
+                ("type", Value::str("peers")),
+                ("self", Value::str(node.id32())),
+                ("admitted", Value::Arr(admitted)),
+                ("boards", Value::Arr(boards)),
+                ("req", Value::Int(req)),
+            ]))
+        }
         "pull" => crate::mailbox::pull(node, session.client(), frame, req),
         "ack" => crate::mailbox::ack(node, session.client(), frame, req, false),
         "ack_through" => crate::mailbox::ack(node, session.client(), frame, req, true),
-        "receipt" => crate::mailbox::receipt(node, frame, req),
+        "receipt" => {
+            if req_str(frame, "authority")? != node.id32() {
+                crate::spool::remote_receipt(node, frame, req).await
+            } else {
+                crate::mailbox::receipt(node, frame, req)
+            }
+        }
         other => Err(invalid_frame(format!("unsupported request type {other:?}"))),
     }
 }

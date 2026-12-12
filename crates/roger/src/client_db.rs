@@ -16,6 +16,10 @@ const SEND_OUTBOX_INDEX: TableDefinition<(&str, &str), (&str, u64)> =
     TableDefinition::new("SEND_OUTBOX_INDEX");
 /// `(from, mail)` -> `C({accepted_or_receipt,envelope_sha256,target_peer})`.
 const SENT_PROOFS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("SENT_PROOFS");
+/// `(host_peer, order)` -> `C({from,id,op_frame,request_sha256})`.
+const PENDING_OPS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("PENDING_OPS");
+/// `(from, id)` -> `C({op_result,target_peer})`.
+const OP_PROOFS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OP_PROOFS");
 /// `seq` -> `C({ack_confirmed,delivery_frame,envelope_sha256})`.
 const INBOX_LOCAL: TableDefinition<u64, &[u8]> = TableDefinition::new("INBOX_LOCAL");
 /// `(from, mail)` -> `seq`.
@@ -49,6 +53,16 @@ pub(crate) struct PendingSend {
     pub send_frame: Value,
 }
 
+/// A committed outbound `op` awaiting a decision proof.
+pub(crate) struct PendingOp {
+    pub host: String,
+    pub order: u64,
+    pub from: String,
+    pub id: String,
+    pub request_sha256: String,
+    pub op_frame: Value,
+}
+
 pub(crate) struct ClientDb {
     db: Database,
 }
@@ -61,6 +75,8 @@ impl ClientDb {
         txn.open_table(PENDING_SENDS).map_err(db_err)?;
         txn.open_table(SEND_OUTBOX_INDEX).map_err(db_err)?;
         txn.open_table(SENT_PROOFS).map_err(db_err)?;
+        txn.open_table(PENDING_OPS).map_err(db_err)?;
+        txn.open_table(OP_PROOFS).map_err(db_err)?;
         txn.open_table(INBOX_LOCAL).map_err(db_err)?;
         txn.open_table(INBOX_DEDUP).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
@@ -199,6 +215,112 @@ impl ClientDb {
             txn.open_table(PENDING_SENDS)
                 .map_err(db_err)?
                 .remove((pending.target.as_str(), pending.order))
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)
+    }
+
+    /// Sign and commit one outbound `op` before it is first sent (store before act).
+    pub fn commit_pending_op(
+        &self,
+        host: &str,
+        build: impl FnOnce() -> io::Result<(String, String, String, Value)>,
+    ) -> io::Result<PendingOp> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let pending = {
+            let mut meta = txn.open_table(CLIENT_META).map_err(db_err)?;
+            let order = u64::try_from(meta_i64(&meta, META_NEXT_OUT_ORDER)?).map_err(db_err)?;
+            let (from, id, request_sha256, op_frame) = build()?;
+            let proofs = txn.open_table(OP_PROOFS).map_err(db_err)?;
+            if proofs
+                .get((from.as_str(), id.as_str()))
+                .map_err(db_err)?
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("op ID {id:?} is already proven by this actor"),
+                ));
+            }
+            let record = Value::Obj(vec![
+                ("from".to_string(), Value::str(from.clone())),
+                ("id".to_string(), Value::str(id.clone())),
+                (
+                    "request_sha256".to_string(),
+                    Value::str(request_sha256.clone()),
+                ),
+                ("op_frame".to_string(), op_frame.clone()),
+            ]);
+            txn.open_table(PENDING_OPS)
+                .map_err(db_err)?
+                .insert((host, order), canon_bytes(&record)?.as_slice())
+                .map_err(db_err)?;
+            meta.insert(
+                META_NEXT_OUT_ORDER,
+                (order as i64 + 1).to_be_bytes().as_slice(),
+            )
+            .map_err(db_err)?;
+            PendingOp {
+                host: host.to_string(),
+                order,
+                from,
+                id,
+                request_sha256,
+                op_frame,
+            }
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(pending)
+    }
+
+    pub fn pending_ops(&self) -> io::Result<Vec<PendingOp>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(PENDING_OPS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for entry in table.iter().map_err(db_err)? {
+            let (key, value) = entry.map_err(db_err)?;
+            let (host, order) = key.value();
+            let record = decode(value.value())?;
+            let text = |k: &str| {
+                record
+                    .get(k)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .ok_or_else(|| db_err(format!("pending op lacks {k}")))
+            };
+            out.push(PendingOp {
+                host: host.to_string(),
+                order,
+                from: text("from")?,
+                id: text("id")?,
+                request_sha256: text("request_sha256")?,
+                op_frame: record
+                    .get("op_frame")
+                    .cloned()
+                    .ok_or_else(|| db_err("pending op lacks op_frame"))?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Clear a pending `op` only together with its verified decision proof.
+    pub fn record_op_proof(&self, pending: &PendingOp, proof: &Value) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let record = Value::Obj(vec![
+                ("op_result".to_string(), proof.clone()),
+                ("target_peer".to_string(), Value::str(pending.host.clone())),
+            ]);
+            txn.open_table(OP_PROOFS)
+                .map_err(db_err)?
+                .insert(
+                    (pending.from.as_str(), pending.id.as_str()),
+                    canon_bytes(&record)?.as_slice(),
+                )
+                .map_err(db_err)?;
+            txn.open_table(PENDING_OPS)
+                .map_err(db_err)?
+                .remove((pending.host.as_str(), pending.order))
                 .map_err(db_err)?;
         }
         txn.commit().map_err(db_err)

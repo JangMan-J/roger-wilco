@@ -102,13 +102,19 @@ impl Link {
         v
     }
     async fn reply(&mut self, expected: &str) -> Value {
-        let v = tokio::time::timeout(Duration::from_secs(30), self.reader.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(frame_type(&v), expected, "{v:?}");
-        v
+        loop {
+            let v = tokio::time::timeout(Duration::from_secs(30), self.reader.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            // Skip unsolicited board pushes; production boards still flow.
+            if frame_type(&v) == "deliver" {
+                continue;
+            }
+            assert_eq!(frame_type(&v), expected, "{v:?}");
+            return v;
+        }
     }
     async fn stream(&self, need: &Value) -> quinn::SendStream {
         let mut stream = self.conn.open_uni().await.unwrap();

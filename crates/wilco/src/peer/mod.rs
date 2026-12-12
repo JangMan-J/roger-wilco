@@ -4,6 +4,8 @@
 //! `implementation.md` §2.3).
 
 pub(crate) mod bulk;
+pub(crate) mod graph;
+pub(crate) mod relay;
 use crate::link::{
     Code, FrameReader, Reject, frame_type, invalid_frame, obj, req_field, req_str, req_u64,
     unauthorized, unavailable, write_frame,
@@ -21,13 +23,14 @@ use roger_wire::canon::Value;
 use roger_wire::hlc::next_hlc;
 use roger_wire::sha256::sha256_hex;
 use roger_wire::wire::{DEFAULT_PASS_TTL_MS, MAX_PASS_ATTEMPTS, RPP_PROTOCOL, now_unix_ms};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
+use tokio::sync::Notify;
 
 /// Deadline for a pairing or greeting exchange on one connection.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
@@ -65,8 +68,16 @@ pub struct Node {
     admission_lock: tokio::sync::Mutex<()>,
     slots: Mutex<HashMap<u64, Slot>>,
     hlc: Mutex<i64>,
-    /// Live authenticated inbound peer links, closed when their admission is removed.
-    links: Mutex<HashMap<String, Vec<quinn::Connection>>>,
+    /// Live authenticated peer links, closed when their admission is removed.
+    links: Mutex<HashMap<String, Vec<Arc<bulk::Link>>>>,
+    /// Home clients with an open authenticated `peer.sock` session (presence).
+    pub(crate) presence: Mutex<HashSet<String>>,
+    /// Signals the event-driven origin dispatcher (board update, link up/down).
+    pub(crate) dispatch_notify: Notify,
+    /// Pass-through relay pipes.
+    pub(crate) relay: relay::Relay,
+    /// Origin submissions currently dispatching, to avoid duplicate sends.
+    pub(crate) inflight: Mutex<HashSet<(String, String, String)>>,
     _lock: std::fs::File,
 }
 
@@ -159,6 +170,10 @@ impl Node {
             slots: Mutex::new(HashMap::new()),
             hlc: Mutex::new(hlc),
             links: Mutex::new(HashMap::new()),
+            presence: Mutex::new(HashSet::new()),
+            dispatch_notify: Notify::new(),
+            relay: relay::Relay::new(),
+            inflight: Mutex::new(HashSet::new()),
             _lock: lock,
         });
         roger_wire::wire::atomic_write_file(
@@ -167,7 +182,46 @@ impl Node {
             true,
         )?;
         tokio::spawn(node.clone().accept_loop());
+        tokio::spawn(node.clone().dispatcher_loop());
+        tokio::spawn(node.clone().reconnect_admitted());
         Ok(node)
+    }
+
+    /// Event-driven origin dispatch: rescan the spool on every signal, never poll.
+    async fn dispatcher_loop(self: Arc<Self>) {
+        loop {
+            crate::spool::dispatch_pending(self.clone()).await;
+            self.dispatch_notify.notified().await;
+        }
+    }
+
+    /// All live peer links across every admitted peer.
+    pub(crate) fn live_links(&self) -> Vec<Arc<bulk::Link>> {
+        self.links
+            .lock()
+            .map(|l| l.values().flatten().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Admitted peers with at least one live link.
+    pub(crate) fn live_peer_ids(&self) -> HashSet<String> {
+        self.links
+            .lock()
+            .map(|l| {
+                l.iter()
+                    .filter(|(_, v)| !v.is_empty())
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// One live link to `peer`, if any.
+    pub(crate) fn link_to(&self, peer: &str) -> Option<Arc<bulk::Link>> {
+        self.links
+            .lock()
+            .ok()
+            .and_then(|l| l.get(peer).and_then(|v| v.first().cloned()))
     }
 
     pub fn id32(&self) -> &str {
@@ -309,9 +363,7 @@ impl Node {
                 return Ok(());
             }
         };
-        let served = bulk::serve(self.clone(), peer.clone(), conn.clone(), send, reader).await;
-        self.unregister_link(&peer, &conn);
-        served
+        bulk::serve(self.clone(), peer.clone(), conn.clone(), send, reader).await
     }
 
     /// Handle the first frame on Stream 0: `pass` (pairing) or peer-role `wilco`.
@@ -346,7 +398,6 @@ impl Node {
                     }
                     self.db.update_pin(&chain)?;
                     self.db.update_pin(&owner_chain)?;
-                    self.register_link(chain.id32(), conn);
                 }
                 self.send_roger(chain.id32(), conn, send).await
             }
@@ -433,7 +484,6 @@ impl Node {
         let hlc = self.tick_hlc()?;
         self.db
             .commit_admission(&chain, &owner_chain, &remote.to_string(), hlc)?;
-        self.register_link(chain.id32(), conn);
         drop(_admission);
         self.send_roger(chain.id32(), conn, send).await
     }
@@ -441,36 +491,109 @@ impl Node {
     async fn send_roger(
         &self,
         peer: &str,
-        conn: &quinn::Connection,
+        _conn: &quinn::Connection,
         send: &mut quinn::SendStream,
     ) -> Result<Option<String>, Reject> {
         let sent = match self.daemon_greeting("roger", None) {
             Ok(roger) => write_frame(send, &roger).await,
             Err(rej) => Err(rej),
         };
-        if let Err(rej) = sent {
-            self.unregister_link(peer, conn);
-            return Err(rej);
-        }
+        sent?;
         Ok(Some(peer.to_string()))
     }
 
-    fn register_link(&self, peer: &str, conn: &quinn::Connection) {
+    pub(crate) fn register_link(self: &Arc<Self>, link: &Arc<bulk::Link>) {
         if let Ok(mut links) = self.links.lock() {
             links
-                .entry(peer.to_string())
+                .entry(link.peer.clone())
                 .or_default()
-                .push(conn.clone());
+                .push(link.clone());
         }
+        let node = self.clone();
+        tokio::spawn(async move {
+            let _ = node.publish_board().await;
+            node.dispatch_notify.notify_waiters();
+        });
     }
 
-    fn unregister_link(&self, peer: &str, conn: &quinn::Connection) {
+    pub(crate) fn unregister_link(self: &Arc<Self>, link: &Arc<bulk::Link>) {
         if let Ok(mut links) = self.links.lock()
-            && let Some(list) = links.get_mut(peer)
+            && let Some(list) = links.get_mut(&link.peer)
         {
-            list.retain(|c| c.stable_id() != conn.stable_id());
+            list.retain(|c| c.conn.stable_id() != link.conn.stable_id());
             if list.is_empty() {
-                links.remove(peer);
+                links.remove(&link.peer);
+            }
+        }
+        let node = self.clone();
+        tokio::spawn(async move {
+            let _ = node.publish_board().await;
+            node.dispatch_notify.notify_waiters();
+        });
+    }
+
+    /// Dial an admitted peer's endpoint and keep a persistent authenticated link
+    /// (no pass: admission is already pinned). Used on startup and reconnect.
+    pub(crate) async fn dial_peer(
+        self: &Arc<Self>,
+        endpoint: &str,
+        peer_id: &str,
+    ) -> Result<(), Reject> {
+        if self.link_to(peer_id).is_some() {
+            return Ok(());
+        }
+        let addr = tokio::net::lookup_host(endpoint)
+            .await
+            .ok()
+            .and_then(|mut a| a.next())
+            .ok_or_else(|| unavailable(format!("cannot resolve {endpoint}")))?;
+        let conn = self
+            .endpoint
+            .connect(addr, tls::TLS_SERVER_NAME)
+            .map_err(|e| unavailable(format!("dial {endpoint}: {e}")))?
+            .await
+            .map_err(|e| unavailable(format!("dial {endpoint}: {e}")))?;
+        let pk_s = tls::remote_public_key(&conn)?;
+        let (mut send, recv) = conn
+            .open_bi()
+            .await
+            .map_err(|e| unavailable(format!("open Stream 0: {e}")))?;
+        send.set_priority(100).map_err(io::Error::other)?;
+        let mut reader = FrameReader::new(recv);
+        write_frame(&mut send, &self.daemon_greeting("wilco", None)?).await?;
+        let roger = reader
+            .next()
+            .await?
+            .ok_or_else(|| unavailable("peer closed before roger"))?;
+        if frame_type(&roger) != "roger" {
+            return Err(reject_from_frame(&roger));
+        }
+        let (chain, owner_chain) = self.verify_daemon_greeting(&roger, &pk_s)?;
+        if chain.id32() != peer_id {
+            return Err(unauthorized("dialed peer identity mismatch"));
+        }
+        self.db.update_pin(&chain)?;
+        self.db.update_pin(&owner_chain)?;
+        let link = Arc::new(bulk::Link::new(conn, send, peer_id.to_string()));
+        self.register_link(&link);
+        let node = self.clone();
+        let run_link = link.clone();
+        let reg_link = link.clone();
+        tokio::spawn(async move {
+            let _ = run_link.run(node.clone(), reader).await;
+            node.unregister_link(&reg_link);
+        });
+        Ok(())
+    }
+
+    /// Reconnect to admitted peers with a known endpoint once at startup. Both
+    /// peers may dial; [`Node::register_link`] keeps a single link per pair.
+    async fn reconnect_admitted(self: Arc<Self>) {
+        for (peer, record) in self.db.admitted_records().unwrap_or_default() {
+            if let Some(endpoint) = record.get("endpoint").and_then(Value::as_str)
+                && let Err(e) = self.dial_peer(endpoint, &peer).await
+            {
+                eprintln!("wilco: reconnect {peer}: {e:?}");
             }
         }
     }
@@ -690,7 +813,7 @@ impl Node {
 
         let _admission = self.admission_lock.lock().await;
         let removed = self.db.apply_leave(hlc, target)?;
-        let closing: Vec<quinn::Connection> = {
+        let closing: Vec<Arc<bulk::Link>> = {
             let mut links = self.links.lock().map_err(|_| unavailable("link table"))?;
             removed
                 .iter()
@@ -698,9 +821,11 @@ impl Node {
                 .flatten()
                 .collect()
         };
-        for conn in closing {
-            conn.close(0u32.into(), b"left");
+        for link in closing {
+            link.close();
         }
+        let _ = self.publish_board().await;
+        self.dispatch_notify.notify_waiters();
         Ok(removed)
     }
 }

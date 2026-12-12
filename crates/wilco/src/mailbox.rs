@@ -25,7 +25,7 @@ fn with_req(frame: &Value, req: i64) -> Value {
 
 /// The Mail record carried by a `send` frame: routing fields removed and any
 /// verifier `auth.chain` stripped, so it holds exactly the signed content.
-fn mail_record(frame: &Value) -> Result<Value, Reject> {
+pub(crate) fn mail_record(frame: &Value) -> Result<Value, Reject> {
     let Value::Obj(mut pairs) = frame.without_keys(&["type", "req", "authority", "via"])? else {
         return Err(invalid_frame("send must be an object"));
     };
@@ -47,9 +47,7 @@ pub(crate) async fn send(
 ) -> Result<Value, Reject> {
     let authority = req_str(frame, "authority")?;
     if authority != node.id32() {
-        return Err(unavailable(
-            "no route to the accepting authority from this peer",
-        ));
+        return crate::spool::queue_send(node, caller, frame, req).await;
     }
     let record = mail_record(frame)?;
     if record.get("kind").and_then(Value::as_str) != Some("direct") {
@@ -138,15 +136,15 @@ pub(crate) async fn send(
 /// Report the accepting authority for a direct-Mail address known to this peer.
 pub fn resolve(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
     let address = req_str(frame, "address")?;
-    if !node.db().is_enrolled(address)? {
-        return Err(Reject::new(
+    let authority = node.resolve_home(address)?.ok_or_else(|| {
+        Reject::new(
             crate::link::Code::NotFound,
             "address has no known home peer",
-        ));
-    }
+        )
+    })?;
     Ok(obj(vec![
         ("address", Value::str(address)),
-        ("authority", Value::str(node.id32())),
+        ("authority", Value::str(authority)),
         ("req", Value::Int(req)),
         ("type", Value::str("resolved")),
     ]))
@@ -281,7 +279,7 @@ pub fn receipt(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
         ("type", Value::str("receipt")),
     ]);
     Ok(with_req(
-        &attach_authority_sig(node.identity(), &unsigned, false)?,
+        &attach_authority_sig(node.identity(), &unsigned, true)?,
         req,
     ))
 }

@@ -17,13 +17,17 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn spawn(root: &Path) -> Self {
+        Self::spawn_with_bind(root, "127.0.0.1:0")
+    }
+
+    pub fn spawn_with_bind(root: &Path, bind: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_wilco"))
             .arg("--data-dir")
             .arg(root.join("data"))
             .arg("--socket")
             .arg(root.join("run/peer.sock"))
             .arg("--bind")
-            .arg("127.0.0.1:0")
+            .arg(bind)
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawn wilco");

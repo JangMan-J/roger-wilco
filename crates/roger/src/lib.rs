@@ -7,11 +7,14 @@
 mod client_db;
 mod ipc_client;
 
-use client_db::{ClientDb, PendingSend};
+use client_db::{ClientDb, PendingOp, PendingSend};
 use ipc_client::{Greeted, Ipc, obj};
-use roger_crypto::ed25519_strict::fill_os_random;
+use roger_crypto::ed25519_strict::{b64_encode, fill_os_random};
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
-use roger_crypto::sig::{mail_signing_input, sign_mail, verify_authority_sig, verify_mail};
+use roger_crypto::sig::{
+    mail_signing_input, op_signing_input, sign_mail, verify_authority_sig, verify_mail,
+    verify_op_proof,
+};
 use roger_wire::blob::{BlobFiles, Descriptor};
 use roger_wire::canon::{Value, headers_to_value};
 use roger_wire::sha256::{hex_decode_fixed, hex_encode};
@@ -225,6 +228,15 @@ impl Client {
         Ok(reply_str(&reply, "authority")?.to_string())
     }
 
+    /// Admitted peers and the reachable `.peer` board snapshots known to the home
+    /// peer (`protocol.md` §4).
+    pub async fn peers(&self) -> Result<Value> {
+        let reply = self
+            .request(obj(vec![("type", Value::str("peers"))]))
+            .await?;
+        Ok(reply.without_keys(&["req"])?)
+    }
+
     /// Sign and durably store a direct body Mail without sending it. Returns
     /// the Mail ID; [`Client::submit_pending`] delivers it.
     pub async fn prepare_body(
@@ -407,19 +419,178 @@ impl Client {
 
     async fn submit(&self, pending: &PendingSend) -> Result<Value> {
         let reply = self.request(pending.send_frame.clone()).await?;
-        if reply.get("type").and_then(Value::as_str) != Some("accepted") {
-            return Err(Error::local("invalid_frame", "expected accepted"));
+        match reply.get("type").and_then(Value::as_str) {
+            Some("accepted") => {
+                self.verify_custody(&reply, &pending.target, &pending.from, &pending.mail)?;
+                if reply_str(&reply, "envelope_sha256")? != pending.envelope_sha256 {
+                    return Err(Error::local(
+                        "invalid_frame",
+                        "accepted proof names a different envelope",
+                    ));
+                }
+                let proof = reply.without_keys(&["req"])?;
+                self.db.record_proof(pending, &proof)?;
+                Ok(proof)
+            }
+            Some("queued") => {
+                // The home peer took spool custody; the target proof is still
+                // pending, so PENDING_SENDS stays intact until it arrives.
+                self.verify_queued_mail(&reply, pending)?;
+                Ok(reply.without_keys(&["req"])?)
+            }
+            _ => Err(Error::local("invalid_frame", "expected accepted or queued")),
         }
-        self.verify_custody(&reply, &pending.target, &pending.from, &pending.mail)?;
-        if reply_str(&reply, "envelope_sha256")? != pending.envelope_sha256 {
+    }
+
+    /// Verify a home-peer-signed `queued` Mail receipt naming this submission.
+    fn verify_queued_mail(&self, reply: &Value, pending: &PendingSend) -> Result<()> {
+        verify_authority_sig(reply, self.home.id32(), Some(&self.home))?;
+        if reply_str(reply, "kind")? != "mail"
+            || reply_str(reply, "target_peer")? != pending.target
+            || reply_str(reply, "from")? != pending.from
+            || reply_str(reply, "mail")? != pending.mail
+            || reply_str(reply, "envelope_sha256")? != pending.envelope_sha256
+        {
             return Err(Error::local(
                 "invalid_frame",
-                "accepted proof names a different envelope",
+                "queued receipt names a different submission",
             ));
         }
-        let proof = reply.without_keys(&["req"])?;
-        self.db.record_proof(pending, &proof)?;
-        Ok(proof)
+        Ok(())
+    }
+
+    /// Verify an `op_result` reply's proof against the expected host/actor/id.
+    fn verify_op_result_reply(
+        &self,
+        reply: &Value,
+        host: &str,
+        from: &str,
+        id: &str,
+    ) -> Result<()> {
+        let proof = reply
+            .get("proof")
+            .ok_or_else(|| Error::local("invalid_frame", "op_result lacks proof"))?;
+        let body = proof
+            .get("request")
+            .and_then(|r| r.get("body"))
+            .ok_or_else(|| Error::local("invalid_frame", "proof lacks request body"))?;
+        let (_, request_sha256) = op_signing_input(body)?;
+        let mut chains = Vec::new();
+        if let Some(arr) = reply.get("chains").and_then(Value::as_arr) {
+            for c in arr {
+                chains.push(KeyChain::from_value(c)?);
+            }
+        }
+        verify_op_proof(proof, &chains, host, from, id, &request_sha256)?;
+        Ok(())
+    }
+
+    /// Sign and commit an outbound `op`, then submit it; returns the verified
+    /// `op_result` proof, or a home-signed `queued` receipt (pending kept).
+    pub async fn submit_op(
+        &self,
+        host: &str,
+        op: &str,
+        id: Option<&str>,
+        extra: Vec<(String, Value)>,
+    ) -> Result<Value> {
+        let pending = self.prepare_op(host, op, id, extra).await?;
+        self.dispatch_op(&pending).await
+    }
+
+    async fn prepare_op(
+        &self,
+        host: &str,
+        op: &str,
+        id: Option<&str>,
+        extra: Vec<(String, Value)>,
+    ) -> Result<PendingOp> {
+        let id = match id {
+            Some(i) => i.to_string(),
+            None => random_mail_id()?,
+        };
+        let mut pairs = vec![
+            ("op".to_string(), Value::str(op)),
+            ("host".to_string(), Value::str(host)),
+            ("from".to_string(), Value::str(self.id())),
+            ("id".to_string(), Value::str(id.clone())),
+            (
+                "key_seq".to_string(),
+                Value::Int(self.identity.active_key_seq() as i64),
+            ),
+        ];
+        pairs.extend(extra);
+        let body = Value::Obj(pairs);
+        let (preimage, request_sha256) = op_signing_input(&body)?;
+        let sig = b64_encode(&self.identity.sign(&preimage));
+        let op_frame = obj(vec![
+            ("type", Value::str("op")),
+            ("body", body),
+            ("sig", Value::str(sig)),
+            ("chain", self.identity.chain().to_value()),
+        ]);
+        let from = self.id().to_string();
+        Ok(self
+            .db
+            .commit_pending_op(host, || Ok((from, id, request_sha256, op_frame)))?)
+    }
+
+    async fn dispatch_op(&self, pending: &PendingOp) -> Result<Value> {
+        let reply = self.request(pending.op_frame.clone()).await?;
+        match reply.get("type").and_then(Value::as_str) {
+            Some("op_result") => {
+                self.verify_op_result_reply(&reply, &pending.host, &pending.from, &pending.id)?;
+                let stored = reply.without_keys(&["req"])?;
+                self.db.record_op_proof(pending, &stored)?;
+                Ok(stored)
+            }
+            Some("queued") => {
+                verify_authority_sig(&reply, self.home.id32(), Some(&self.home))?;
+                if reply_str(&reply, "kind")? != "op"
+                    || reply_str(&reply, "target_peer")? != pending.host
+                    || reply_str(&reply, "from")? != pending.from
+                    || reply_str(&reply, "id")? != pending.id
+                    || reply_str(&reply, "request_sha256")? != pending.request_sha256
+                {
+                    return Err(Error::local(
+                        "invalid_frame",
+                        "queued op receipt names a different request",
+                    ));
+                }
+                Ok(reply.without_keys(&["req"])?)
+            }
+            _ => Err(Error::local(
+                "invalid_frame",
+                "expected op_result or queued",
+            )),
+        }
+    }
+
+    /// Resend every stored `op` that lacks a decision proof.
+    pub async fn submit_pending_ops(&self) -> Result<Vec<(String, Result<Value>)>> {
+        let mut out = Vec::new();
+        for pending in self.db.pending_ops()? {
+            let outcome = self.dispatch_op(&pending).await;
+            out.push((pending.id.clone(), outcome));
+        }
+        Ok(out)
+    }
+
+    /// Read and verify a decision proof by `(host, from, id)`.
+    pub async fn op_status(&self, host: &str, from: &str, id: &str) -> Result<Value> {
+        let reply = self
+            .request(obj(vec![
+                ("type", Value::str("op_status")),
+                ("host", Value::str(host)),
+                ("from", Value::str(from)),
+                ("id", Value::str(id)),
+            ]))
+            .await?;
+        if reply.get("type").and_then(Value::as_str) != Some("op_result") {
+            return Err(Error::local("invalid_frame", "expected op_result"));
+        }
+        self.verify_op_result_reply(&reply, host, from, id)?;
+        Ok(reply.without_keys(&["req"])?)
     }
 
     /// Verify a signed `accepted` or `receipt` from `authority` for `(from, mail)`.

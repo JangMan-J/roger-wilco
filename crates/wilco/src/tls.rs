@@ -233,6 +233,10 @@ pub fn transport_config() -> Arc<quinn::TransportConfig> {
         .stream_receive_window(STREAM_RECEIVE_WINDOW.into())
         .receive_window(CONNECTION_RECEIVE_WINDOW.into())
         .send_window(SEND_WINDOW);
+    // Keepalive maintains link liveness so a departed peer is detected by the
+    // inactivity timeout and its board edge drops (protocol.md §1 permits keepalive).
+    t.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
+    t.max_idle_timeout(Some(quinn::VarInt::from_u32(10_000).into()));
     Arc::new(t)
 }
 

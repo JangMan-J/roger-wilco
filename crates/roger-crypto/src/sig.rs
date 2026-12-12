@@ -498,6 +498,79 @@ pub fn verify_authority_sig(
     Ok(chain)
 }
 
+/// Verify a signed `op_result` proof `{request:{body,sig},body:D,sig}` against the
+/// expected host, actor, id and request digest, using the supplied verified chains
+/// (`protocol.md` §5). Returns the decision body `D`.
+pub fn verify_op_proof(
+    proof: &Value,
+    chains: &[KeyChain],
+    expected_host: &str,
+    expected_actor: &str,
+    expected_id: &str,
+    request_sha256: &str,
+) -> io::Result<Value> {
+    let request = proof
+        .get("request")
+        .ok_or_else(|| invalid_sig("proof.request missing"))?;
+    let body = request
+        .get("body")
+        .ok_or_else(|| invalid_sig("proof.request.body missing"))?;
+    let decision = proof
+        .get("body")
+        .ok_or_else(|| invalid_sig("proof.body missing"))?;
+    let str_field = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_sig(format!("proof field {k} missing")))
+            .map(str::to_string)
+    };
+    let actor = str_field(decision, "actor")?;
+    let id = str_field(decision, "id")?;
+    let host = str_field(decision, "host")?;
+    if actor != expected_actor || id != expected_id || host != expected_host {
+        return Err(invalid_sig("op proof names a different request"));
+    }
+    if str_field(decision, "request_sha256")? != request_sha256 {
+        return Err(invalid_sig("op proof request_sha256 mismatch"));
+    }
+    let (op_preimage, computed_sha) = op_signing_input(body)?;
+    if computed_sha != request_sha256 {
+        return Err(invalid_sig("op request digest mismatch"));
+    }
+    let actor_chain = chains
+        .iter()
+        .find(|c| c.id32() == actor)
+        .ok_or_else(|| invalid_sig("op proof lacks the actor chain"))?;
+    let key_seq = body
+        .get("key_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_sig("op body key_seq missing"))?;
+    let req_sig = b64_decode_fixed::<64>(
+        request
+            .get("sig")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_sig("request.sig missing"))?,
+    )?;
+    actor_chain.verify_sig_at(key_seq, &op_preimage, &req_sig)?;
+    let host_chain = chains
+        .iter()
+        .find(|c| c.id32() == host)
+        .ok_or_else(|| invalid_sig("op proof lacks the host chain"))?;
+    let host_key_seq = decision
+        .get("key_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_sig("decision key_seq missing"))?;
+    let host_sig = b64_decode_fixed::<64>(
+        proof
+            .get("sig")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_sig("proof.sig missing"))?,
+    )?;
+    let outcome_preimage = outcome_signing_input(decision)?;
+    host_chain.verify_sig_at(host_key_seq, &outcome_preimage, &host_sig)?;
+    Ok(decision.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
