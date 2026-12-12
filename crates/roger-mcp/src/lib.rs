@@ -178,7 +178,12 @@ impl McpEngine {
         }
         let mut pool = self.clients.lock().await;
         if let Some(c) = pool.get(id) {
-            return Ok(c.clone());
+            if !c.is_closed() {
+                return Ok(c.clone());
+            }
+            // Release the old identity lock before reopening. Only a new
+            // call reconnects; in-flight submissions are not retried here.
+            pool.remove(id);
         }
         let client = Arc::new(Client::open(&self.data_dir, &self.socket, id).await?);
         pool.insert(id.to_string(), client.clone());

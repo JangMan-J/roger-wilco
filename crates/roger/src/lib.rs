@@ -1096,6 +1096,12 @@ impl Client {
         })
     }
 
+    /// A terminated IPC reader cannot deliver further replies. A pool can
+    /// drop this client and open a new authenticated session for the next call.
+    pub fn is_closed(&self) -> bool {
+        self.ipc.is_closed()
+    }
+
     pub fn id(&self) -> &str {
         self.identity.id32()
     }

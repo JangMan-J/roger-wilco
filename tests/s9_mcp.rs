@@ -223,6 +223,60 @@ impl Sse {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_resubscribe_reopens_a_disconnected_home_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut daemon = LiveDaemon::start(tmp.path()).await;
+    let recipient = Client::create(&daemon.data_dir, &daemon.socket)
+        .await
+        .unwrap();
+    let rid = recipient.id().to_owned();
+    drop(recipient);
+    let sender = Client::create(&tmp.path().join("sender"), &daemon.socket)
+        .await
+        .unwrap();
+
+    // Relay the first session so we can sever it without killing MCP or the sender.
+    let home = daemon.socket.clone();
+    daemon.socket = tmp.path().join("relay.sock");
+    let listener = tokio::net::UnixListener::bind(&daemon.socket).unwrap();
+    let relay = tokio::spawn(async move {
+        let (mut inbound, _) = listener.accept().await.unwrap();
+        let mut outbound = tokio::net::UnixStream::connect(home).await.unwrap();
+        tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
+            .await
+            .unwrap();
+    });
+    let mcp = spawn_mcp(&daemon);
+    let params = json!({"name":"roger.mail", "arguments":{"id":rid}, "cursor":"0"});
+    let mut first = Sse::open(&mcp, 1, params.clone()).await;
+    assert_eq!(
+        first.next().await.unwrap()["method"],
+        "notifications/events/active"
+    );
+    relay.abort();
+    assert_eq!(
+        first.next().await.unwrap()["method"],
+        "notifications/events/terminated"
+    );
+
+    let listener = wilco::ipc_server::bind(&daemon.socket).unwrap();
+    let restored = tokio::spawn(wilco::ipc_server::accept_loop(
+        daemon._node.clone(),
+        listener,
+    ));
+    sender
+        .send_body(&rid, Some("missed"), &[], "while offline")
+        .await
+        .unwrap();
+    let mut resumed = Sse::open(&mcp, 2, params).await;
+    let active = resumed.next().await.unwrap();
+    assert_eq!(active["method"], "notifications/events/active", "{active}");
+    assert_eq!(resumed.event().await["eventId"], format!("mail:{rid}:1"));
+    restored.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_stream_resume_replay_only_webhooks_and_loopback_auth() {
     let tmp = tempfile::tempdir().unwrap();

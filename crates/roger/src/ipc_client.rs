@@ -344,6 +344,10 @@ pub(crate) fn frame_to_result(reply: Value) -> Result<Value> {
 }
 
 impl Ipc {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.reader_task.is_finished()
+    }
+
     async fn write_with_req(&self, frame: Value, req: i64) -> Result<()> {
         let Value::Obj(mut pairs) = frame else {
             return Err(invalid_frame("request must be an object"));
