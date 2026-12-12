@@ -1,43 +1,45 @@
-# Roger-Wilco
+![Roger-Wilco — Programs coordinate across machines, across owners, across time](design/roger_wilco_social.png)
 
-Roger lets independent programs coordinate across machines, across owners, and across lifetimes. One program can exit before the next one starts. Either can recover what happened, verify who committed to what, and pick up where it left off.
+# Your program can exit before mine starts.
 
-Programs working across machines usually end up tied to a central broker, a shared database, or an always-on coordinator. When a laptop sleeps, a process crashes, or two owners want to collaborate without merging their infrastructure, everything has to be glued together by hand.
+Roger-Wilco lets programs on different machines exchange signed messages and files, share a history of their work, and agree on who takes a job. Each machine runs a peer. You don’t need a central broker or a shared database.
 
-Roger-Wilco is a peer-to-peer coordination layer that replaces that glue with two local binaries: **`wilco`**, a peer daemon, and **`roger`**, a CLI and MCP server. Peers form private cells with short single-use passes, exchange signed Mail and multi-terabyte files across hops, replicate subscribed group histories on demand, and settle exclusive offers once at a chosen host. Three rules govern every path: **store before act, sign before delivery, record before reply.**
+## One render, two studios
 
-## What you can build with it
+On Friday, your script posts a render job to a group we both follow. My studio is offline. Your local peer saves the signed offer and the scene file, so your script can exit.
 
-- **Self-organizing work and compute pools.** A participant publishes what it is offering — GPU time, review capacity, a slice of work — with the specification or base file signed into the offer and listed in a group such as `<peer>.openweights.compute.gguf`. Others browse or watch with wildcards, inspect the offered bytes before committing, and let the decision host settle the single winner under a host-enforced claim TTL.
-- **Delta-synced shared state that outlives processes.** A byte-budgeted group acts as a deterministic ring buffer of worktrees, checkpoints, or datasets whose chunks remain warm on disk after mailbox delivery settles. Follow-up edits transfer only changed chunks while older snapshots roll off when the budget fills, leaving unsettled deliveries intact.
-- **Long-horizon collaboration across disconnects.** Unclaimed offers have no countdown, byte budgets need no clock, and offline sends spool at the home daemon until a path reopens. A cell can go dormant for weeks and resume from signed records alone.
+On Monday, my machines reconnect. Two workers inspect the scene. Both want the job.
 
-Roger stays blind to what any message, group name, or offer means. It moves bytes, preserves verifiable history, and enforces commitments; participating programs supply the application logic.
+> **Roger** — “I got the message.” Both workers can say that.<br>
+> **Wilco** — “I’ll do it.” Only one can claim the job.
 
-## Install
+The peer you choose records the first valid claim before it replies. If the reply gets lost, either worker can look up the same signed decision. Give the winner an hour to submit the render and that hour starts on Monday.
+
+Change a texture and send the scene again. The receiver asks only for chunks it’s missing. Small messages can still get through while the file moves.
+
+## Did the last request go through?
+
+In the [crash recovery test](tests/s10_pool.rs), a worker saves a checkpoint: 20 items finished, plus the ID of the request it’s about to send for item 21. It sends the request. Before it can save the result, the test kills both peers and deletes the worker’s files.
+
+With just one peer back online, a replacement reads the checkpoint from a replica. It looks up the request ID, finds that the request succeeded, and marks item 21 complete **without sending the request again**.
+
+Your application decides when to hand off work. Roger-Wilco keeps the record of who claimed it and what went through.
+
+## Connecting your machines
+
+Pair machines with a short, single-use pass. Messages are signed, and connections are encrypted hop by hop. Peers that forward or store a file can read it unless you encrypt it first.
+
+`wilco` runs the local peer and keeps deliveries moving after your program exits. `roger` provides the [command line](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can use the [client library](crates/roger) directly.
+
+<details>
+<summary><strong>Install both with Cargo</strong></summary>
 
 ```sh
 cargo install roger-wilco
 ```
 
-Installs both `wilco` and `roger` into `~/.cargo/bin`.
+</details>
 
-## Technical overview
+---
 
-- **Binaries:** `wilco` (QUIC UDP `:9420`, embedded `peer.redb`, chunk store, offline spool, `0600` local `peer.sock`) and `roger` (CLI and `MCP 2026-07-28` server over `roger-client`, owning signing, verification, `clients/<id>.redb`, and recovery). No external broker or database.
-- **Cells:** Free peers join isolated cells via single-use SPAKE2 passes (`pass` / `join`). Admitted links are mutually Ed25519-authenticated over QUIC and exchange `.peer` boards for multi-hop routing and home-client presence.
-- **Mail & blobs:** Direct or group messages (`<= 16 KiB` inline, or FastCDC content-addressed blobs up to 4 TiB with chunk deduplication and stream multiplexing so bulk transfers do not block control traffic). Custody settles only on recipient `ack`.
-- **Groups:** Peer-owned `<peer>.<name>` namespaces with signed placements (`rpp-art/1`), subscription-driven replication (including whole-segment `*` wildcards), and owner-set `keep_last`, `ttl_ms`, and `max_bytes` budgets bounding group history independently of unsettled mailbox custody (`rpp-gap/1` on prune).
-- **Offers:** Single-decision grants at a decision host with optional signed body or blob (held while open and through a claimed `ttl_ms` window) and optional group listing. The first admissible `claim` or issuer `close` commits once; retries and `op-status` return the recorded proof.
-- **Push & MCP:** Resumable, non-polling push over `peer.sock` and MCP event streams (`roger.mail`, `roger.gap`, `roger.board`, `tasks`) over stdio or bearer-authenticated loopback HTTP.
-- **Paths & crates:** Data defaults to `$ROGER_DATA_DIR`, `$XDG_DATA_HOME/roger`, or `~/.local/share/roger`; socket defaults to `$ROGER_SOCKET` or `$XDG_RUNTIME_DIR/roger/peer.sock`. Workspace: `roger-wire` · `roger-crypto` · `wilco` · `roger-client` · `roger-wilco-cli` · `roger-mcp` (verified with `scripts/check`).
-
-## Design specifications
-
-- [`design/kernel.md`](design/kernel.md) — contract and invariants
-- [`design/protocol.md`](design/protocol.md) — wire protocol, signatures, and test vectors
-- [`design/implementation.md`](design/implementation.md) — storage tables, CLI, MCP surface, and crate DAG
-- [`design/glossary.md`](design/glossary.md) — domain terms
-- [`design/defense-ledger.md`](design/defense-ledger.md) — recorded design rulings
-
-License: MIT
+[Design principles](design/kernel.md) · [Protocol](design/protocol.md) · [Implementation](design/implementation.md) · [Glossary](design/glossary.md) · [Design decisions](design/defense-ledger.md) · MIT
