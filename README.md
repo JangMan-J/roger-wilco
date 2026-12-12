@@ -1,4 +1,6 @@
-![Roger-Wilco — Programs coordinate across machines, across owners, across time](design/roger_wilco_social.png)
+<p align="center">
+  <img src="design/roger_wilco_readme.png" width="50%" alt="Roger-Wilco — Programs coordinate across machines, across owners, across time">
+</p>
 
 # Your program can exit before mine starts.
 
