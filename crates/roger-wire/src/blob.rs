@@ -8,7 +8,7 @@ use crate::sha256::{hex_decode_fixed, hex_encode, sha256, sha256_hex};
 use crate::wire::{atomic_write_file, atomic_write_with, sync_dir};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub type Digest = [u8; 32];
@@ -269,6 +269,7 @@ fn read_verified(file: &mut File, (len, hash): ManifestEntry) -> io::Result<Vec<
 fn clone_or_copy(from: &mut File, to: &mut File, entry: ManifestEntry) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
+        use std::io::Seek;
         use std::os::fd::AsRawFd;
         unsafe extern "C" {
             fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;

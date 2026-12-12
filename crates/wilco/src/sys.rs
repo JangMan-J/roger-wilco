@@ -13,6 +13,10 @@ pub fn resolve_data_dir(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
     if let Some(dir) = non_empty_env("ROGER_DATA_DIR") {
         return Ok(PathBuf::from(dir));
     }
+    #[cfg(windows)]
+    if let Some(dir) = non_empty_env("LOCALAPPDATA") {
+        return Ok(PathBuf::from(dir).join("roger"));
+    }
     if let Some(dir) = non_empty_env("XDG_DATA_HOME") {
         return Ok(PathBuf::from(dir).join("roger"));
     }
@@ -33,10 +37,13 @@ pub fn resolve_socket_path(explicit: Option<PathBuf>, data_dir: &Path) -> PathBu
     if let Some(path) = non_empty_env("ROGER_SOCKET") {
         return PathBuf::from(path);
     }
-    if let Some(dir) = non_empty_env("XDG_RUNTIME_DIR") {
-        return PathBuf::from(dir).join("roger/peer.sock");
-    }
-    data_dir.join("peer.sock")
+    #[cfg(windows)]
+    return roger_crypto::windows::pipe_path(data_dir);
+    #[cfg(unix)]
+    non_empty_env("XDG_RUNTIME_DIR").map_or_else(
+        || data_dir.join("peer.sock"),
+        |dir| PathBuf::from(dir).join("roger/peer.sock"),
+    )
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -63,6 +70,11 @@ pub fn lock_exclusive(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
     }
     let file = opts.open(path)?;
     file.try_lock().map_err(|e| {

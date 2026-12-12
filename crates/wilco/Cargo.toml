@@ -16,6 +16,9 @@ roger-wire.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization"] }
+
 [dev-dependencies]
 roger = { path = "../roger" }
 tempfile.workspace = true

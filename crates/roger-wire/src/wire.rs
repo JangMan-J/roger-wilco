@@ -248,6 +248,8 @@ pub fn atomic_write_with(
     private_0600: bool,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = private_0600; // Private files inherit the ACL of the data directory.
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())

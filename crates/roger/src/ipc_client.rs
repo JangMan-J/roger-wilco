@@ -17,8 +17,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
+#[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+#[cfg(windows)]
+type OwnedReadHalf = tokio::io::ReadHalf<NamedPipeClient>;
+#[cfg(windows)]
+type OwnedWriteHalf = tokio::io::WriteHalf<NamedPipeClient>;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -145,10 +151,49 @@ fn field<'a>(frame: &'a Value, key: &str) -> Result<&'a Value> {
         .ok_or_else(|| invalid_frame(format!("roger greeting lacks {key}")))
 }
 
+#[cfg(windows)]
+async fn connect_pipe(path: &Path) -> io::Result<NamedPipeClient> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{Foundation::ERROR_PIPE_BUSY, System::Pipes::WaitNamedPipeW};
+    if !path.starts_with(r"\\.\pipe\") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a local named pipe",
+        ));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match ClientOptions::new().open(path) {
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+                let wait = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_millis() as u32;
+                if wait == 0 {
+                    return Err(e);
+                }
+                tokio::task::spawn_blocking(move || {
+                    // SAFETY: name is a terminated UTF-16 path valid throughout the blocking wait.
+                    if unsafe { WaitNamedPipeW(name.as_ptr(), wait) } == 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+                .map_err(io::Error::other)??;
+            }
+            result => return result,
+        }
+    }
+}
+
 impl Greeted {
     pub async fn connect(socket: &Path) -> Result<Self> {
-        let stream = UnixStream::connect(socket).await?;
-        let (read, writer) = stream.into_split();
+        #[cfg(unix)]
+        let (read, writer) = tokio::net::UnixStream::connect(socket).await?.into_split();
+        #[cfg(windows)]
+        let (read, writer) = tokio::io::split(connect_pipe(socket).await?);
         let mut reader = LineReader {
             inner: BufReader::new(read),
             line: Vec::new(),

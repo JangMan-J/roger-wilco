@@ -22,10 +22,18 @@ use roger_wire::wire::{
 };
 use std::collections::HashMap;
 use std::io;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer as Transport;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream as Transport};
+#[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
+pub use pipe::{accept_loop, bind};
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -54,6 +62,7 @@ impl Session {
 }
 
 /// Bind `peer.sock` inside a `0700` directory and restrict the socket to `0600`.
+#[cfg(unix)]
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::sys::create_private_dir(parent)?;
@@ -72,6 +81,7 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+#[cfg(unix)]
 pub async fn accept_loop(node: Arc<Node>, listener: UnixListener) {
     loop {
         match listener.accept().await {
@@ -84,8 +94,8 @@ pub async fn accept_loop(node: Arc<Node>, listener: UnixListener) {
     }
 }
 
-async fn serve(node: Arc<Node>, stream: UnixStream) {
-    let (read, mut write) = stream.into_split();
+async fn serve(node: Arc<Node>, stream: Transport) {
+    let (read, mut write) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read);
     let session = match tokio::time::timeout(
         GREETING_DEADLINE,
@@ -226,8 +236,8 @@ async fn serve(node: Arc<Node>, stream: UnixStream) {
 
 async fn authenticate(
     node: &Node,
-    reader: &mut FrameReader<tokio::net::unix::OwnedReadHalf>,
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    reader: &mut FrameReader<tokio::io::ReadHalf<Transport>>,
+    write: &mut tokio::io::WriteHalf<Transport>,
 ) -> Result<Option<Session>, Reject> {
     let mut nonce = [0u8; 32];
     fill_os_random(&mut nonce)?;

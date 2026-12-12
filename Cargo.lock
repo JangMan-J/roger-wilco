@@ -654,6 +654,7 @@ dependencies = [
  "roger-crypto",
  "roger-wire",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -675,6 +676,7 @@ dependencies = [
  "roger-wire",
  "subtle",
  "tempfile",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -1139,6 +1141,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
