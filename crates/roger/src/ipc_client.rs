@@ -1,6 +1,7 @@
 //! `0600` `peer.sock` transport (`ipc_version: 1`): verify the home daemon's
 //! `roger` greeting, answer with client-role `wilco` signed under
-//! `rpp-local-auth/1`, then exchange request/reply frames (`protocol.md` §1).
+//! `rpp-local-auth/1`, then multiplex concurrent requests and `follow` streams
+//! by `req` (`protocol.md` §§1, 6).
 
 use crate::{Error, Result};
 use roger_crypto::ed25519_strict::b64_encode;
@@ -10,11 +11,16 @@ use roger_wire::canon::{Value, parse_control_frame};
 use roger_wire::wire::{
     IPC_VERSION, MAX_CONTROL_FRAME_BYTES, RPP_PROTOCOL, encode_control_line, strip_control_line,
 };
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 fn invalid_frame(reason: impl Into<String>) -> Error {
     Error::Rejected {
@@ -67,12 +73,70 @@ pub(crate) struct Greeted {
     writer: OwnedWriteHalf,
     nonce: String,
     pub home: KeyChain,
+    pub home_owner: KeyChain,
 }
 
+type PendingMap = Mutex<HashMap<i64, mpsc::UnboundedSender<Result<Value>>>>;
+
 pub(crate) struct Ipc {
-    reader: LineReader,
-    writer: OwnedWriteHalf,
-    next_req: i64,
+    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    pending: Arc<PendingMap>,
+    next_req: Arc<AtomicI64>,
+    reader_task: JoinHandle<()>,
+}
+
+impl Drop for Ipc {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+    }
+}
+
+pub(crate) struct RawStream {
+    req: i64,
+    rx: mpsc::UnboundedReceiver<Result<Value>>,
+    pending: Arc<PendingMap>,
+    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    next_req: Arc<AtomicI64>,
+}
+
+impl RawStream {
+    pub async fn next(&mut self) -> Option<Result<Value>> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for RawStream {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.req);
+        let unfollow_req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let target_req = self.req;
+        let writer = self.writer.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let frame = obj(vec![
+                    ("req", Value::Int(unfollow_req)),
+                    ("target_req", Value::Int(target_req)),
+                    ("type", Value::str("unfollow")),
+                ]);
+                if let Ok(line) = encode_control_line(&frame) {
+                    let mut guard = writer.lock().await;
+                    let _ = guard.write_all(&line).await;
+                    let _ = guard.flush().await;
+                }
+            });
+        }
+    }
+}
+
+struct PendingGuard {
+    req: i64,
+    pending: Arc<PendingMap>,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(&self.req);
+    }
 }
 
 fn field<'a>(frame: &'a Value, key: &str) -> Result<&'a Value> {
@@ -116,14 +180,15 @@ impl Greeted {
             writer,
             nonce,
             home,
+            home_owner,
         })
     }
 
     /// Send client-role `wilco` proving control of `who`'s active key.
-    pub async fn authenticate(self, who: &SecretIdentity) -> Result<Ipc> {
+    pub async fn authenticate(mut self, who: &SecretIdentity, nick: Option<&str>) -> Result<Ipc> {
         let key_seq = who.active_key_seq();
         let input = local_auth_signing_input(who.id32(), self.home.id32(), key_seq, &self.nonce)?;
-        let pairs = vec![
+        let mut pairs = vec![
             ("auth_sig", Value::str(b64_encode(&who.sign(&input)))),
             ("chain", who.chain().to_value()),
             ("id", Value::str(who.id32())),
@@ -133,13 +198,82 @@ impl Greeted {
             ("role", Value::str("client")),
             ("type", Value::str("wilco")),
         ];
-        let mut ipc = Ipc {
-            reader: self.reader,
-            writer: self.writer,
-            next_req: 1,
-        };
-        ipc.write(&obj(pairs)).await?;
-        Ok(ipc)
+        if let Some(n) = nick {
+            pairs.push(("nick", Value::str(n)));
+        }
+        let line = encode_control_line(&obj(pairs))?;
+        self.writer.write_all(&line).await?;
+        self.writer.flush().await?;
+
+        let pending: Arc<PendingMap> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = pending.clone();
+        let mut reader = self.reader;
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match reader.next().await {
+                    Ok(frame) => {
+                        if let Some(req) = frame.get("req").and_then(Value::as_i64) {
+                            let tx = pending_reader.lock().unwrap().get(&req).cloned();
+                            if let Some(tx) = tx {
+                                let _ = tx.send(Ok(frame));
+                            }
+                        } else if frame.get("type").and_then(Value::as_str) == Some("error") {
+                            let code = frame
+                                .get("code")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unavailable")
+                                .to_string();
+                            let reason = frame
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let waiters: Vec<_> = pending_reader
+                                .lock()
+                                .unwrap()
+                                .drain()
+                                .map(|(_, tx)| tx)
+                                .collect();
+                            for tx in waiters {
+                                let _ = tx.send(Err(Error::Rejected {
+                                    code: code.clone(),
+                                    reason: reason.clone(),
+                                }));
+                            }
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let waiters: Vec<_> = pending_reader
+                            .lock()
+                            .unwrap()
+                            .drain()
+                            .map(|(_, tx)| tx)
+                            .collect();
+                        for tx in waiters {
+                            let _ = tx.send(Err(match &err {
+                                Error::Rejected { code, reason } => Error::Rejected {
+                                    code: code.clone(),
+                                    reason: reason.clone(),
+                                },
+                                Error::Io(io_err) => {
+                                    io::Error::new(io_err.kind(), msg.clone()).into()
+                                }
+                            }));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Ipc {
+            writer: Arc::new(tokio::sync::Mutex::new(self.writer)),
+            pending,
+            next_req: Arc::new(AtomicI64::new(1)),
+            reader_task,
+        })
     }
 }
 
@@ -147,42 +281,75 @@ pub(crate) fn obj(pairs: Vec<(&str, Value)>) -> Value {
     Value::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
 
-impl Ipc {
-    async fn write(&mut self, frame: &Value) -> Result<()> {
-        let line = encode_control_line(frame)?;
-        self.writer.write_all(&line).await?;
-        self.writer.flush().await?;
-        Ok(())
+pub(crate) fn frame_to_result(reply: Value) -> Result<Value> {
+    if reply.get("type").and_then(Value::as_str) == Some("error") {
+        let text = |k: &str| {
+            reply
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        return Err(Error::Rejected {
+            code: text("code"),
+            reason: text("reason"),
+        });
     }
+    Ok(reply)
+}
 
-    /// Send one request and return its reply; an `error` reply becomes
-    /// [`Error::Rejected`].
-    pub async fn request(&mut self, frame: Value) -> Result<Value> {
-        let req = self.next_req;
-        self.next_req += 1;
+impl Ipc {
+    async fn write_with_req(&self, frame: Value, req: i64) -> Result<()> {
         let Value::Obj(mut pairs) = frame else {
             return Err(invalid_frame("request must be an object"));
         };
         pairs.retain(|(k, _)| k != "req");
         pairs.push(("req".to_string(), Value::Int(req)));
-        self.write(&Value::Obj(pairs)).await?;
-        let reply = self.reader.next().await?;
-        if reply.get("type").and_then(Value::as_str) == Some("error") {
-            let text = |k: &str| {
-                reply
-                    .get(k)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string()
-            };
-            return Err(Error::Rejected {
-                code: text("code"),
-                reason: text("reason"),
-            });
-        }
+        let line = encode_control_line(&Value::Obj(pairs))?;
+        let mut w = self.writer.lock().await;
+        w.write_all(&line).await?;
+        w.flush().await?;
+        Ok(())
+    }
+
+    /// Send one request and return its reply; an `error` reply becomes [`Error::Rejected`].
+    pub async fn request(&self, frame: Value) -> Result<Value> {
+        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        self.pending.lock().unwrap().insert(req, tx);
+        let _guard = PendingGuard {
+            req,
+            pending: self.pending.clone(),
+        };
+        self.write_with_req(frame, req).await?;
+        let reply = rx.recv().await.ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "home peer closed peer.sock before reply",
+            ))
+        })??;
+        let reply = frame_to_result(reply)?;
         if reply.get("req").and_then(Value::as_i64) != Some(req) {
             return Err(invalid_frame("reply does not echo the request's req"));
         }
         Ok(reply)
+    }
+
+    /// Open a multi-frame stream (such as `follow`) keyed by `req`.
+    pub async fn open_stream(&self, frame: Value) -> Result<RawStream> {
+        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.pending.lock().unwrap().insert(req, tx);
+        if let Err(err) = self.write_with_req(frame, req).await {
+            self.pending.lock().unwrap().remove(&req);
+            return Err(err);
+        }
+        Ok(RawStream {
+            req,
+            rx,
+            pending: self.pending.clone(),
+            writer: self.writer.clone(),
+            next_req: self.next_req.clone(),
+        })
     }
 }

@@ -7,13 +7,15 @@
 
 use roger_crypto::ed25519_strict::{KeyPair, validate_public_key_strict, verify_strict};
 use roger_wire::wire::RPP_ALPN;
+use rustls::client::ResolvesClientCert;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::{CertifiedKey, Signer, SigningKey};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureAlgorithm, SignatureScheme};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// DER prefix of an Ed25519 SubjectPublicKeyInfo (OID `1.3.101.112`).
 const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -240,14 +242,76 @@ pub fn transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
+/// Live-swappable Ed25519 Raw Public Key resolver shared by QUIC server and client configs.
+#[derive(Clone, Debug)]
+pub struct LiveRpkResolver {
+    current: Arc<RwLock<Arc<CertifiedKey>>>,
+}
+
+impl LiveRpkResolver {
+    pub fn new(keypair: &Arc<KeyPair>) -> Self {
+        Self {
+            current: Arc::new(RwLock::new(certified_key(keypair))),
+        }
+    }
+
+    pub fn update(&self, keypair: &Arc<KeyPair>) {
+        if let Ok(mut guard) = self.current.write() {
+            *guard = certified_key(keypair);
+        }
+    }
+
+    pub fn public_bytes(&self) -> [u8; 32] {
+        let key = self.load();
+        ed25519_from_spki_der(key.cert[0].as_ref()).unwrap_or([0; 32])
+    }
+
+    fn load(&self) -> Arc<CertifiedKey> {
+        self.current
+            .read()
+            .expect("LiveRpkResolver lock poisoned")
+            .clone()
+    }
+}
+
+impl ResolvesServerCert for LiveRpkResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.load())
+    }
+
+    fn only_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+impl ResolvesClientCert for LiveRpkResolver {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(self.load())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+
+    fn only_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
 pub fn server_config(keypair: &Arc<KeyPair>) -> io::Result<quinn::ServerConfig> {
+    server_config_live(&LiveRpkResolver::new(keypair))
+}
+
+pub fn server_config_live(resolver: &LiveRpkResolver) -> io::Result<quinn::ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_err)?
         .with_client_cert_verifier(Arc::new(RpkVerifier))
-        .with_cert_resolver(Arc::new(
-            rustls::server::AlwaysResolvesServerRawPublicKeys::new(certified_key(keypair)),
-        ));
+        .with_cert_resolver(Arc::new(resolver.clone()));
     tls.alpn_protocols = vec![RPP_ALPN.to_vec()];
     let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(tls_err)?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic));
@@ -256,14 +320,16 @@ pub fn server_config(keypair: &Arc<KeyPair>) -> io::Result<quinn::ServerConfig> 
 }
 
 pub fn client_config(keypair: &Arc<KeyPair>) -> io::Result<quinn::ClientConfig> {
+    client_config_live(&LiveRpkResolver::new(keypair))
+}
+
+pub fn client_config_live(resolver: &LiveRpkResolver) -> io::Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_err)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(RpkVerifier))
-        .with_client_cert_resolver(Arc::new(
-            rustls::client::AlwaysResolvesClientRawPublicKeys::new(certified_key(keypair)),
-        ));
+        .with_client_cert_resolver(Arc::new(resolver.clone()));
     tls.alpn_protocols = vec![RPP_ALPN.to_vec()];
     let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(tls_err)?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic));

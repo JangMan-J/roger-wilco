@@ -277,7 +277,11 @@ impl Link {
         self.write(frame).await
     }
 
-    async fn dispatch(&self, node: &Arc<Node>, frame: &Value) -> Result<Option<Value>, Reject> {
+    async fn dispatch(
+        self: &Arc<Self>,
+        node: &Arc<Node>,
+        frame: &Value,
+    ) -> Result<Option<Value>, Reject> {
         let req = frame_req(frame).ok_or_else(|| invalid_frame("missing req"))?;
         let reply = match frame_type(frame) {
             "send" => {
@@ -323,7 +327,7 @@ impl Link {
             "peer_unsubscribe" => node.peer_subscription(self, frame, req, false).await?,
             "gap" => node.ingest_gap(Some(&self.peer), frame, req).await?,
             "articles" => node.articles(frame, req).await?,
-            "groups" => node.groups_list(frame, req)?,
+            "groups" => node.groups_list(frame, req).await?,
             _ => return Err(invalid_frame("unknown peer request")),
         };
         Ok(Some(reply))
@@ -334,6 +338,7 @@ impl Link {
         req: Option<i64>,
         root: Digest,
         ranges: Option<&[(usize, usize)]>,
+        authority: Option<&str>,
     ) -> Result<RecvStream, Reject> {
         let mut fields = Vec::new();
         if let Some(ranges) = ranges {
@@ -366,6 +371,9 @@ impl Link {
                 ("root_sha256", Value::str(hex_encode(&root))),
                 ("manifest_only", Value::Bool(ranges.is_none())),
             ]);
+            if let Some(auth) = authority {
+                fields.push(("authority", Value::str(auth)));
+            }
             let ready = self.request(&obj(std::mem::take(&mut fields))).await?;
             if frame_type(&ready) != "blob_ready"
                 || digest(
@@ -408,7 +416,69 @@ impl Link {
         req: impl Into<Option<i64>>,
         d: Descriptor,
     ) -> Result<TransferLease, Reject> {
-        let req = req.into();
+        self.receive_with_authority(node, req.into(), d, None, None)
+            .await
+    }
+
+    /// Fetch a blob by `root` from a remote `authority` (across 1 or more hops)
+    /// when this peer does not yet hold the descriptor locally.
+    pub async fn fetch_remote(
+        &self,
+        node: &Node,
+        root: Digest,
+        authority: &str,
+    ) -> Result<TransferLease, Reject> {
+        let ready = self
+            .request(&obj(vec![
+                ("authority", Value::str(authority)),
+                ("manifest_only", Value::Bool(true)),
+                ("root_sha256", Value::str(hex_encode(&root))),
+                ("type", Value::str("blob_fetch")),
+            ]))
+            .await?;
+        if frame_type(&ready) != "blob_ready" {
+            return Err(invalid_frame("expected blob_ready"));
+        }
+        let d = Descriptor::parse(
+            ready
+                .get("blob")
+                .ok_or_else(|| invalid_frame("missing descriptor"))?,
+        )?;
+        if d.root != root {
+            return Err(invalid_frame("wrong blob_ready root_sha256"));
+        }
+        let initial_stream = if ready.get("transfer_id").is_some_and(|v| !v.is_null()) {
+            let id = digest(&ready, "transfer_id")?;
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut waiting = self.waiting.lock().unwrap();
+                if let Some(stream) = self.early.lock().unwrap().remove(&id) {
+                    let _ = tx.send(stream);
+                } else {
+                    waiting.insert(id, tx);
+                }
+            }
+            let res = tokio::time::timeout(STREAM_DEADLINE, rx)
+                .await
+                .map_err(transport)?
+                .map_err(transport);
+            self.waiting.lock().unwrap().remove(&id);
+            Some(res?)
+        } else {
+            None
+        };
+        self.receive_with_authority(node, None, d, Some(authority), initial_stream)
+            .await
+    }
+
+    async fn receive_with_authority(
+        &self,
+        node: &Node,
+        req: Option<i64>,
+        d: Descriptor,
+        authority: Option<&str>,
+        initial_manifest_stream: Option<RecvStream>,
+    ) -> Result<TransferLease, Reject> {
         let root = d.root;
         let _permit = self.incoming.acquire().await.map_err(transport)?;
         let mut lease = node.blobs.lease(d);
@@ -424,7 +494,10 @@ impl Link {
             Ok(entries) => entries,
             Err(_) if lease.descriptor.indirect() => {
                 let mut pages = lease.descriptor.pages()?;
-                let mut stream = self.need(req, root, None).await?;
+                let mut stream = match initial_manifest_stream {
+                    Some(s) => s,
+                    None => self.need(req, root, None, authority).await?,
+                };
                 while !pages.is_complete() {
                     pages.push_page(&record(&mut stream).await?)?;
                 }
@@ -447,7 +520,7 @@ impl Link {
         })
         .await?;
         for batch in ranges.chunks(MAX_RANGES) {
-            let mut stream = self.need(req, root, Some(batch)).await?;
+            let mut stream = self.need(req, root, Some(batch), authority).await?;
             for &(start, through) in batch {
                 for &entry in &lease.entries[start..=through] {
                     let data = record(&mut stream).await?;
@@ -461,9 +534,14 @@ impl Link {
         Ok(lease)
     }
 
-    async fn fetch(&self, node: &Arc<Node>, frame: &Value, req: i64) -> Result<(), Reject> {
+    async fn fetch(
+        self: &Arc<Self>,
+        node: &Arc<Node>,
+        frame: &Value,
+        req: i64,
+    ) -> Result<(), Reject> {
         if frame.get("authority").is_some() && req_str(frame, "authority")? != node.id32() {
-            return Err(unavailable("unknown blob authority"));
+            return node.relay_blob_fetch(self, frame, req).await;
         }
         let root = digest(frame, "root_sha256")?;
         let holder = node.clone();

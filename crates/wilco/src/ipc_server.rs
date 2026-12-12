@@ -1,29 +1,38 @@
 //! Host-local `0600` `peer.sock` server (`ipc_version: 1`). The daemon greets with
 //! `roger` and a random nonce; the caller answers with client-role `wilco` signed
-//! under `rpp-local-auth/1` (`protocol.md` §1).
+//! under `rpp-local-auth/1` (`protocol.md` §§1, 6).
 //!
-//! A chain homed at this peer enrolls as a client. The daemon's own owner (an
-//! unhomed chain named by `inception.owner`) may authenticate the same way; that
-//! session is what authorizes `open`. It enrolls no mailbox.
+//! Multiplexes concurrent requests and native `follow` streams over one socket
+//! session, refcounting client presence so `connected:false` publishes only when
+//! the last open session for that client closes.
 
 use crate::link::{
-    FrameReader, Reject, frame_req, frame_type, invalid_frame, obj, req_field, req_str, req_u64,
-    unauthorized, unavailable, write_frame,
+    Code, FrameReader, Reject, frame_req, frame_type, invalid_frame, obj, req_field, req_str,
+    req_u64, unauthorized, unavailable, write_frame,
 };
 use crate::peer::Node;
 use roger_crypto::ed25519_strict::{b64_decode_fixed, b64_encode, fill_os_random};
 use roger_crypto::keychain::KeyChain;
 use roger_crypto::sig::local_auth_signing_input;
 use roger_wire::canon::Value;
-use roger_wire::wire::{IPC_VERSION, RPP_PROTOCOL};
+use roger_wire::hlc::hlc_wall_ms;
+use roger_wire::wire::{
+    IPC_VERSION, RPP_PROTOCOL, group_matches_pattern, now_unix_ms, validate_group_name,
+    validate_group_pattern,
+};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, JoinSet};
 
 const GREETING_DEADLINE: Duration = Duration::from_secs(30);
+const DEFAULT_HEARTBEAT_MS: u64 = 15_000;
 
+#[derive(Clone)]
 enum Session {
     Client(KeyChain),
     Owner(KeyChain),
@@ -45,7 +54,6 @@ impl Session {
 }
 
 /// Bind `peer.sock` inside a `0700` directory and restrict the socket to `0600`.
-/// The caller holds `peer.lock`, so an existing socket file is stale.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::sys::create_private_dir(parent)?;
@@ -93,52 +101,126 @@ async fn serve(node: Arc<Node>, stream: UnixStream) {
             return;
         }
     };
+
     let client_id = match &session {
         Session::Client(c) => Some(c.id32().to_string()),
         Session::Owner(_) => None,
     };
     if let Some(id) = &client_id {
-        node.presence.lock().unwrap().insert(id.clone());
-        let n = node.clone();
-        tokio::spawn(async move {
-            let _ = n.publish_board().await;
-        });
+        let became_present = {
+            let mut presence = node.presence.lock().unwrap();
+            let count = presence.entry(id.clone()).or_insert(0);
+            *count += 1;
+            *count == 1
+        };
+        if became_present {
+            let n = node.clone();
+            tokio::spawn(async move {
+                let _ = n.publish_board().await;
+            });
+        }
     }
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if write_frame(&mut write, &frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let follows: Arc<Mutex<HashMap<i64, AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut tasks = JoinSet::new();
+
     loop {
+        while tasks.try_join_next().is_some() {}
         let frame = match reader.next().await {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(rej) => {
-                let _ = write_frame(&mut write, &rej.frame(None)).await;
+                let _ = tx.send(rej.frame(None));
                 break;
             }
         };
-        let req = frame_req(&frame);
-        let reply = match req {
-            None => Err(invalid_frame("requests carry an integer req")),
-            Some(req) => dispatch(&node, &session, &frame, req).await,
+        let Some(req) = frame_req(&frame) else {
+            let _ = tx.send(invalid_frame("requests carry an integer req").frame(None));
+            continue;
         };
-        let out = reply.unwrap_or_else(|rej| {
-            let err = rej.frame(req);
-            // An error rejecting a send names its Mail ID (`protocol.md` §1).
-            match (frame_type(&frame), frame.get("mail"), err) {
-                ("send", Some(mail), Value::Obj(mut pairs)) => {
-                    pairs.push(("mail".to_string(), mail.clone()));
-                    Value::Obj(pairs)
-                }
-                (_, _, err) => err,
+        if frame_type(&frame) == "unfollow" {
+            let target = frame.get("target_req").and_then(Value::as_i64).unwrap_or(0);
+            if let Some(handle) = follows.lock().unwrap().remove(&target) {
+                handle.abort();
             }
-        });
-        if write_frame(&mut write, &out).await.is_err() {
-            break;
+            let _ = tx.send(obj(vec![
+                ("req", Value::Int(req)),
+                ("target_req", Value::Int(target)),
+                ("type", Value::str("unfollowed")),
+            ]));
+            continue;
         }
-    }
-    if let Some(id) = &client_id {
-        node.presence.lock().unwrap().remove(id);
-        let n = node.clone();
-        tokio::spawn(async move {
-            let _ = n.publish_board().await;
+        if frame_type(&frame) == "follow" {
+            let node2 = node.clone();
+            let session2 = session.clone();
+            let tx2 = tx.clone();
+            let follows2 = follows.clone();
+            let abort = tasks.spawn(async move {
+                if let Err(rej) = run_follow(&node2, &session2, &frame, req, &tx2).await {
+                    let _ = tx2.send(rej.frame(Some(req)));
+                }
+                follows2.lock().unwrap().remove(&req);
+            });
+            follows.lock().unwrap().insert(req, abort);
+            continue;
+        }
+
+        let node2 = node.clone();
+        let session2 = session.clone();
+        let tx2 = tx.clone();
+        tasks.spawn(async move {
+            let reply = dispatch(&node2, &session2, &frame, req).await;
+            let out = reply.unwrap_or_else(|rej| {
+                let err = rej.frame(Some(req));
+                match (frame_type(&frame), frame.get("mail"), err) {
+                    ("send", Some(mail), Value::Obj(mut pairs)) => {
+                        pairs.push(("mail".to_string(), mail.clone()));
+                        Value::Obj(pairs)
+                    }
+                    (_, _, err) => err,
+                }
+            });
+            let _ = tx2.send(out);
         });
+    }
+
+    for (_, handle) in follows.lock().unwrap().drain() {
+        handle.abort();
+    }
+    while tasks.join_next().await.is_some() {}
+    drop(tx);
+    let _ = writer_task.await;
+
+    if let Some(id) = &client_id {
+        let departed = {
+            let mut presence = node.presence.lock().unwrap();
+            match presence.get_mut(id) {
+                Some(c) if *c > 1 => {
+                    *c -= 1;
+                    false
+                }
+                Some(_) => {
+                    presence.remove(id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if departed {
+            let n = node.clone();
+            tokio::spawn(async move {
+                let _ = n.publish_board().await;
+            });
+        }
     }
 }
 
@@ -150,11 +232,12 @@ async fn authenticate(
     let mut nonce = [0u8; 32];
     fill_os_random(&mut nonce)?;
     let nonce_b64 = b64_encode(&nonce);
+    let self_chain = node.chain();
     let greeting = obj(vec![
-        ("chain", node.chain().to_value()),
+        ("chain", self_chain.to_value()),
         ("id", Value::str(node.id32())),
         ("ipc_version", Value::Int(IPC_VERSION)),
-        ("key_seq", Value::Int(node.chain().active_key_seq() as i64)),
+        ("key_seq", Value::Int(self_chain.active_key_seq() as i64)),
         ("nonce", Value::str(nonce_b64.clone())),
         ("owner_chain", node.owner_chain()?.to_value()),
         ("proto", Value::str(RPP_PROTOCOL)),
@@ -190,12 +273,21 @@ async fn authenticate(
         .verify_sig_at(key_seq, &input, &sig)
         .map_err(|e| unauthorized(format!("auth_sig: {e}")))?;
 
+    let nick = match frame.get("nick") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_str()
+                .ok_or_else(|| invalid_frame("nick must be string"))?,
+        ),
+    };
+
     if chain.home_peer() == Some(node.id32()) {
         let hlc = node.tick_hlc()?;
-        node.db().enroll_client(&chain, hlc)?;
+        node.db().enroll_client_with_nick(&chain, hlc, nick)?;
         Ok(Some(Session::Client(chain)))
     } else if chain.id32() == node.owner_id32() {
-        node.db().update_pin(&chain)?;
+        let self_chain = node.chain();
+        node.db().init_identity(&self_chain, &chain)?;
         Ok(Some(Session::Owner(chain)))
     } else {
         Err(unauthorized(
@@ -218,14 +310,42 @@ async fn dispatch(
                 .into_iter()
                 .map(Value::Str)
                 .collect();
+            let clients = node
+                .db()
+                .enrolled_clients()?
+                .into_iter()
+                .map(|(id, rec)| {
+                    obj(vec![
+                        ("id", Value::str(id)),
+                        ("nick", rec.get("nick").cloned().unwrap_or(Value::Null)),
+                    ])
+                })
+                .collect();
             Ok(obj(vec![
                 ("admitted", Value::Arr(admitted)),
                 ("blob_dir", Value::str(node.blobs.files.0.to_string_lossy())),
+                ("clients", Value::Arr(clients)),
+                ("endpoint", Value::str(node.advertised_addr().to_string())),
                 ("id", Value::str(node.id32())),
+                ("key_seq", Value::Int(node.chain().active_key_seq() as i64)),
                 ("owner", Value::str(node.owner_id32())),
                 ("req", Value::Int(req)),
                 ("state", Value::str(node.state()?)),
                 ("type", Value::str("status")),
+            ]))
+        }
+        "rotate_peer" => {
+            if !matches!(session, Session::Owner(_)) {
+                return Err(unauthorized("only the owner rotates the peer daemon key"));
+            }
+            let updated = node.rotate_peer()?;
+            let _ = node.publish_board().await;
+            Ok(obj(vec![
+                ("chain", updated.to_value()),
+                ("id", Value::str(node.id32())),
+                ("key_seq", Value::Int(updated.active_key_seq() as i64)),
+                ("req", Value::Int(req)),
+                ("type", Value::str("rotated")),
             ]))
         }
         "open" => {
@@ -310,19 +430,47 @@ async fn dispatch(
             }
         }
         "blob_fetch" => {
-            if frame.get("authority").is_some() && req_str(frame, "authority")? != node.id32() {
-                return Err(unavailable("remote blob authority"));
-            }
             let root = roger_wire::blob::digest(frame, "root_sha256")?;
-            let node = node.clone();
+            let remote_authority = match frame.get("authority") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let a = v
+                        .as_str()
+                        .ok_or_else(|| invalid_frame("authority must be string"))?;
+                    (a != node.id32()).then(|| a.to_string())
+                }
+            };
             let local = node.blobs.local(session.chain().id32());
-            let blob = tokio::task::spawn_blocking(move || -> io::Result<_> {
-                let lease = node.blobs.open(node.db(), root)?;
-                local.import(&node.blobs.files, &lease.descriptor, &lease.entries)?;
+            let node_local = node.clone();
+            let local_clone = local.clone();
+            let try_local = tokio::task::spawn_blocking(move || -> io::Result<_> {
+                let lease = node_local.blobs.open(node_local.db(), root)?;
+                local_clone.import(&node_local.blobs.files, &lease.descriptor, &lease.entries)?;
                 Ok(lease.descriptor.value.clone())
             })
             .await
-            .map_err(|e| unavailable(e.to_string()))??;
+            .map_err(|e| unavailable(e.to_string()))?;
+
+            let blob = match (try_local, remote_authority) {
+                (Ok(desc), _) => desc,
+                (Err(e), None) => return Err(e.into()),
+                (Err(_), Some(authority)) => {
+                    let next = node
+                        .route_next_hop(&authority)?
+                        .ok_or_else(|| unavailable("no route to the blob authority"))?;
+                    let link = node
+                        .link_to(&next)
+                        .ok_or_else(|| unavailable("no live link to the next hop"))?;
+                    let lease = link.fetch_remote(node, root, &authority).await?;
+                    let node_imp = node.clone();
+                    tokio::task::spawn_blocking(move || -> io::Result<_> {
+                        local.import(&node_imp.blobs.files, &lease.descriptor, &lease.entries)?;
+                        Ok(lease.descriptor.value.clone())
+                    })
+                    .await
+                    .map_err(|e| unavailable(e.to_string()))??
+                }
+            };
             Ok(obj(vec![
                 ("type", Value::str("blob_ready")),
                 ("blob", blob),
@@ -356,6 +504,7 @@ async fn dispatch(
             Ok(obj(vec![
                 ("type", Value::str("peers")),
                 ("self", Value::str(node.id32())),
+                ("state", Value::str(node.state()?)),
                 ("admitted", Value::Arr(admitted)),
                 ("boards", Value::Arr(boards)),
                 ("req", Value::Int(req)),
@@ -401,7 +550,7 @@ async fn dispatch(
         }
         "ack_gap" => node.ack_gap(frame, req),
         "articles" => node.articles(frame, req).await,
-        "groups" => node.groups_list(frame, req),
+        "groups" => node.groups_list(frame, req).await,
         "gap" => node.ingest_gap(None, frame, req).await,
         "retain" | "retire" => {
             if !matches!(session, Session::Owner(_)) {
@@ -412,4 +561,638 @@ async fn dispatch(
         }
         other => Err(invalid_frame(format!("unsupported request type {other:?}"))),
     }
+}
+
+struct MailFilter {
+    kind: Option<String>,
+    from: Option<String>,
+    pattern: Option<String>,
+}
+
+impl MailFilter {
+    fn parse(filter: Option<&Value>) -> Result<Self, Reject> {
+        let Some(f) = filter.filter(|v| !v.is_null()) else {
+            return Ok(Self {
+                kind: None,
+                from: None,
+                pattern: None,
+            });
+        };
+        let opt_str = |k: &str| -> Result<Option<String>, Reject> {
+            match f.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_str()
+                    .map(|s| Some(s.to_string()))
+                    .ok_or_else(|| invalid_frame(format!("filter.{k} must be string"))),
+            }
+        };
+        let kind = opt_str("kind")?;
+        if let Some(k) = &kind
+            && !matches!(k.as_str(), "direct" | "group")
+        {
+            return Err(invalid_frame("filter.kind must be direct or group"));
+        }
+        let from = opt_str("from")?;
+        if let Some(id) = &from
+            && !roger_wire::wire::is_id32(id)
+        {
+            return Err(invalid_frame("filter.from must be id32"));
+        }
+        let pattern = opt_str("pattern")?;
+        if let Some(p) = &pattern {
+            validate_group_pattern(p).map_err(|e| invalid_frame(e.to_string()))?;
+        }
+        Ok(Self {
+            kind,
+            from,
+            pattern,
+        })
+    }
+
+    fn matches(&self, delivery: &Value) -> bool {
+        let Some(mail) = delivery.get("mail") else {
+            return false;
+        };
+        if let Some(k) = &self.kind
+            && mail.get("kind").and_then(Value::as_str) != Some(k.as_str())
+        {
+            return false;
+        }
+        if let Some(f) = &self.from
+            && mail.get("from").and_then(Value::as_str) != Some(f.as_str())
+        {
+            return false;
+        }
+        if let Some(pat) = &self.pattern {
+            let Some(group) = mail.get("group").and_then(Value::as_str) else {
+                return false;
+            };
+            if !group_matches_pattern(group, pat) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Native `follow` stream over `peer.sock` (`protocol.md` §6, `implementation.md` §4.2).
+/// Registers `commit_notify` *before* reading `watermark` when live (`!bounded`),
+/// emits `follow_active`, drains `(after, watermark]`, and either terminates with
+/// `follow_done` (`bounded:true`) or streams subsequent commits + `scanned` heartbeats.
+async fn run_follow(
+    node: &Arc<Node>,
+    session: &Session,
+    frame: &Value,
+    req: i64,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> Result<(), Reject> {
+    let channel = req_str(frame, "channel")?;
+    let bounded = frame.get("bounded").and_then(Value::as_bool) == Some(true);
+    let heartbeat_ms = match frame.get("heartbeat_ms") {
+        None | Some(Value::Null) => DEFAULT_HEARTBEAT_MS,
+        Some(v) => {
+            let ms = v
+                .as_u64()
+                .ok_or_else(|| invalid_frame("heartbeat_ms must be positive integer"))?;
+            if ms == 0 {
+                return Err(invalid_frame("heartbeat_ms must be positive"));
+            }
+            ms
+        }
+    };
+    let after_opt = match frame.get("after") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| invalid_frame("after must be nonnegative integer"))?,
+        ),
+    };
+    let lookback_ms = match frame.get("lookback_ms") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| invalid_frame("lookback_ms must be nonnegative integer"))?,
+        ),
+    };
+    let filter = frame.get("filter");
+
+    // 1. Validate channel & filter before attaching commit listener.
+    let mail_filter = if channel == "mail" {
+        let _ = session
+            .client()
+            .ok_or_else(|| unauthorized("the owner session holds no mailbox"))?;
+        Some(MailFilter::parse(filter)?)
+    } else {
+        None
+    };
+    let gap_filter = if channel == "gap" {
+        parse_gap_filter(filter)?
+    } else {
+        (None, None)
+    };
+    let board_peer_filter = if channel == "board" {
+        match filter.and_then(|f| f.get("peer")) {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let p = v
+                    .as_str()
+                    .ok_or_else(|| invalid_frame("filter.peer must be id32"))?;
+                if !roger_wire::wire::is_id32(p) {
+                    return Err(invalid_frame("filter.peer must be id32"));
+                }
+                Some(p.to_string())
+            }
+        }
+    } else {
+        None
+    };
+    let articles_group = if channel == "articles" {
+        let g = filter
+            .and_then(|f| f.get("group"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_frame("articles follow requires filter.group"))?;
+        validate_group_name(g).map_err(|e| invalid_frame(e.to_string()))?;
+        if node.db().group(g)?.is_none() {
+            return Err(Reject::new(Code::NotFound, "group is not held locally"));
+        }
+        Some(g.to_string())
+    } else {
+        None
+    };
+    if !matches!(channel, "mail" | "gap" | "board" | "articles") {
+        return Err(invalid_frame(format!(
+            "unsupported follow channel {channel:?}"
+        )));
+    }
+
+    // 2. Register commit listener BEFORE reading `watermark` (`protocol.md` §6.1).
+    let init_notified = node.commit_notify.notified();
+    tokio::pin!(init_notified);
+    if !bounded {
+        init_notified.as_mut().enable();
+    }
+
+    // 3. Capture watermark & effective `after`.
+    let (effective_after, watermark, truncated) = match channel {
+        "mail" => {
+            let client_id = session.client().unwrap().id32();
+            let wm = node.db().mailbox_watermark(client_id)?;
+            let eff = match (after_opt, lookback_ms) {
+                (Some(a), _) => a,
+                (None, Some(age_ms)) => mail_lookback_after(node, client_id, wm, age_ms)?,
+                (None, None) => wm,
+            };
+            (eff, wm, false)
+        }
+        "gap" => {
+            let wm = node.db().gap_watermark()?;
+            let eff = match after_opt {
+                Some(a) => a,
+                None if lookback_ms.is_some() => 0,
+                None => wm,
+            };
+            (eff, wm, false)
+        }
+        "board" => {
+            let wm = node.db().board_watermark()?;
+            let eff = after_opt.unwrap_or(wm);
+            (eff, wm, false)
+        }
+        "articles" => {
+            let g = articles_group.as_deref().unwrap();
+            let rec = node
+                .db()
+                .group(g)?
+                .ok_or_else(|| Reject::new(Code::NotFound, "group is not held locally"))?;
+            let wm = rec.get("high_water").and_then(Value::as_u64).unwrap_or(0);
+            let pruned = rec
+                .get("pruned_through")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let eff = after_opt.unwrap_or(0);
+            (eff.max(pruned), wm, eff < pruned)
+        }
+        _ => unreachable!(),
+    };
+
+    if tx
+        .send(obj(vec![
+            ("after", Value::Int(effective_after as i64)),
+            ("req", Value::Int(req)),
+            ("truncated", Value::Bool(truncated)),
+            ("type", Value::str("follow_active")),
+            ("watermark", Value::Int(watermark as i64)),
+        ]))
+        .is_err()
+    {
+        return Ok(());
+    }
+
+    // On current-state `board` with omitted `after`, emit current reachable snapshots.
+    if channel == "board" && after_opt.is_none() {
+        for (owner, rec) in node.db().boards()? {
+            if board_peer_filter
+                .as_deref()
+                .is_some_and(|want| want != owner)
+            {
+                continue;
+            }
+            if !emit_board_item(tx, req, watermark, &owner, &rec) {
+                return Ok(());
+            }
+        }
+    }
+
+    let mut last_scanned = effective_after;
+    let (alive, _) = drain_channel(
+        node,
+        session,
+        channel,
+        req,
+        &mut last_scanned,
+        Some(watermark),
+        mail_filter.as_ref(),
+        &gap_filter,
+        board_peer_filter.as_deref(),
+        articles_group.as_deref(),
+        tx,
+    )?;
+    if !alive {
+        return Ok(());
+    }
+
+    if bounded {
+        let _ = tx.send(obj(vec![
+            ("position", Value::Int(last_scanned as i64)),
+            ("req", Value::Int(req)),
+            ("type", Value::str("follow_done")),
+        ]));
+        return Ok(());
+    }
+
+    let heartbeat = Duration::from_millis(heartbeat_ms);
+    // no-poll: stream scanned-cursor heartbeat
+    let hb_timer = tokio::time::sleep(heartbeat);
+    tokio::pin!(hb_timer);
+    let mut first_wait = Some(init_notified);
+
+    loop {
+        let loop_notified = node.commit_notify.notified();
+        tokio::pin!(loop_notified);
+        loop_notified.as_mut().enable();
+
+        let (alive, emitted) = drain_channel(
+            node,
+            session,
+            channel,
+            req,
+            &mut last_scanned,
+            None,
+            mail_filter.as_ref(),
+            &gap_filter,
+            board_peer_filter.as_deref(),
+            articles_group.as_deref(),
+            tx,
+        )?;
+        if !alive {
+            return Ok(());
+        }
+        if emitted {
+            first_wait = None;
+            hb_timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + heartbeat);
+            continue;
+        }
+
+        if let Some(init) = first_wait.take() {
+            tokio::select! {
+                biased;
+                _ = &mut hb_timer => {
+                    if tx.send(obj(vec![
+                        ("position", Value::Int(last_scanned as i64)),
+                        ("req", Value::Int(req)),
+                        ("type", Value::str("scanned")),
+                    ])).is_err() {
+                        return Ok(());
+                    }
+                    hb_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + heartbeat);
+                }
+                _ = init => {}
+                _ = loop_notified => {}
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut hb_timer => {
+                    if tx.send(obj(vec![
+                        ("position", Value::Int(last_scanned as i64)),
+                        ("req", Value::Int(req)),
+                        ("type", Value::str("scanned")),
+                    ])).is_err() {
+                        return Ok(());
+                    }
+                    hb_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + heartbeat);
+                }
+                _ = loop_notified => {}
+            }
+        }
+    }
+}
+
+fn mail_lookback_after(
+    node: &Node,
+    client_id: &str,
+    watermark: u64,
+    lookback_ms: i64,
+) -> Result<u64, Reject> {
+    if watermark == 0 {
+        return Ok(0);
+    }
+    let cutoff_ms = now_unix_ms()?.saturating_sub(lookback_ms);
+    let mut cursor = 0u64;
+    while cursor < watermark {
+        let (items, _) = node.db().mailbox_page(client_id, cursor, 200)?;
+        if items.is_empty() {
+            break;
+        }
+        for item in items {
+            cursor = item.seq;
+            let hlc = item
+                .stored
+                .get("envelope")
+                .and_then(|e| e.get("hlc"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if hlc_wall_ms(hlc) >= cutoff_ms {
+                return Ok(item.seq - 1);
+            }
+        }
+    }
+    Ok(watermark)
+}
+
+fn parse_gap_filter(filter: Option<&Value>) -> Result<(Option<String>, Option<String>), Reject> {
+    let Some(f) = filter.filter(|v| !v.is_null()) else {
+        return Ok((None, None));
+    };
+    let group = match f.get("group") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let g = v
+                .as_str()
+                .ok_or_else(|| invalid_frame("filter.group must be string"))?;
+            validate_group_name(g).map_err(|e| invalid_frame(e.to_string()))?;
+            Some(g.to_string())
+        }
+    };
+    let pattern = match f.get("pattern") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let p = v
+                .as_str()
+                .ok_or_else(|| invalid_frame("filter.pattern must be string"))?;
+            validate_group_pattern(p).map_err(|e| invalid_frame(e.to_string()))?;
+            Some(p.to_string())
+        }
+    };
+    Ok((group, pattern))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_channel(
+    node: &Node,
+    session: &Session,
+    channel: &str,
+    req: i64,
+    last_scanned: &mut u64,
+    cap: Option<u64>,
+    mail_filter: Option<&MailFilter>,
+    gap_filter: &(Option<String>, Option<String>),
+    board_peer_filter: Option<&str>,
+    articles_group: Option<&str>,
+    tx: &mpsc::UnboundedSender<Value>,
+) -> Result<(bool, bool), Reject> {
+    let mut emitted = false;
+    match channel {
+        "mail" => {
+            let client_id = session.client().unwrap().id32();
+            let target = cap.unwrap_or(node.db().mailbox_watermark(client_id)?);
+            let mf = mail_filter.unwrap();
+            while *last_scanned < target {
+                let batch_limit = (target - *last_scanned).min(100) as usize;
+                let (items, _) = node
+                    .db()
+                    .mailbox_page(client_id, *last_scanned, batch_limit)?;
+                if items.is_empty() {
+                    break;
+                }
+                for item in items {
+                    if item.seq > target {
+                        break;
+                    }
+                    *last_scanned = item.seq;
+                    let delivery = crate::mailbox::format_delivery_item(node, client_id, &item)?;
+                    if mf.matches(&delivery) {
+                        emitted = true;
+                        let item_id = format!("mail:{client_id}:{}", item.seq);
+                        if tx
+                            .send(obj(vec![
+                                ("channel", Value::str("mail")),
+                                ("item", delivery),
+                                ("item_id", Value::str(item_id)),
+                                ("position", Value::Int(item.seq as i64)),
+                                ("req", Value::Int(req)),
+                                ("type", Value::str("follow_item")),
+                            ]))
+                            .is_err()
+                        {
+                            return Ok((false, emitted));
+                        }
+                    }
+                }
+            }
+            Ok((true, emitted))
+        }
+        "gap" => {
+            let target = cap.unwrap_or(node.db().gap_watermark()?);
+            for (seq, gap) in node.db().gaps_since(*last_scanned, target)? {
+                *last_scanned = seq;
+                let group = gap.get("group").and_then(Value::as_str).unwrap_or("");
+                if let Some(want_g) = &gap_filter.0
+                    && group != want_g
+                {
+                    continue;
+                }
+                if let Some(pat) = &gap_filter.1
+                    && !group_matches_pattern(group, pat)
+                {
+                    continue;
+                }
+                let Ok(owner) = validate_group_name(group) else {
+                    continue;
+                };
+                let Some(owner_chain) = node.db().pin(owner)? else {
+                    continue;
+                };
+                let from_art = gap.get("from_article").and_then(Value::as_u64).unwrap_or(0);
+                let through_art = gap
+                    .get("through_article")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let item_id = format!("gap:{group}:{from_art}-{through_art}");
+                let item = obj(vec![
+                    ("gap", gap),
+                    ("group_owner_chain", owner_chain.to_value()),
+                ]);
+                emitted = true;
+                if tx
+                    .send(obj(vec![
+                        ("channel", Value::str("gap")),
+                        ("item", item),
+                        ("item_id", Value::str(item_id)),
+                        ("position", Value::Int(seq as i64)),
+                        ("req", Value::Int(req)),
+                        ("type", Value::str("follow_item")),
+                    ]))
+                    .is_err()
+                {
+                    return Ok((false, emitted));
+                }
+            }
+            *last_scanned = (*last_scanned).max(target);
+            Ok((true, emitted))
+        }
+        "board" => {
+            let target = cap.unwrap_or(node.db().board_watermark()?);
+            for (seq, owner, rec) in node.db().boards_since(*last_scanned, target)? {
+                *last_scanned = seq;
+                if board_peer_filter.is_some_and(|want| want != owner) {
+                    continue;
+                }
+                emitted = true;
+                if !emit_board_item(tx, req, seq, &owner, &rec) {
+                    return Ok((false, emitted));
+                }
+            }
+            *last_scanned = (*last_scanned).max(target);
+            Ok((true, emitted))
+        }
+        "articles" => {
+            let group = articles_group.unwrap();
+            let owner = validate_group_name(group).map_err(|e| invalid_frame(e.to_string()))?;
+            let Some(rec) = node.db().group(group)? else {
+                return Ok((true, false));
+            };
+            let target = cap.unwrap_or(rec.get("high_water").and_then(Value::as_u64).unwrap_or(0));
+            let owner_chain = node
+                .db()
+                .pin(owner)?
+                .ok_or_else(|| unavailable("group owner chain missing"))?;
+            while *last_scanned < target {
+                let batch_limit = (target - *last_scanned).min(100) as usize;
+                let placements = node.db().articles_page(group, *last_scanned, batch_limit)?;
+                if placements.is_empty() {
+                    let pruned = rec
+                        .get("pruned_through")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if pruned > *last_scanned {
+                        *last_scanned = pruned.min(target);
+                        continue;
+                    }
+                    break;
+                }
+                for p in placements {
+                    if p.article > target {
+                        break;
+                    }
+                    *last_scanned = p.article;
+                    let from = req_str(&p.envelope, "from")?;
+                    let chain = node
+                        .db()
+                        .pin(from)?
+                        .ok_or_else(|| unavailable("author chain missing"))?;
+                    let item = obj(vec![
+                        ("article", Value::Int(p.article as i64)),
+                        ("chain", chain.to_value()),
+                        ("group", Value::str(group)),
+                        ("group_owner_chain", owner_chain.to_value()),
+                        ("mail", p.envelope),
+                        ("owner_sig", Value::str(p.owner_sig)),
+                        (
+                            "owner_signer_key_seq",
+                            Value::Int(p.owner_signer_key_seq as i64),
+                        ),
+                    ]);
+                    let item_id = format!("article:{group}:{}", p.article);
+                    emitted = true;
+                    if tx
+                        .send(obj(vec![
+                            ("channel", Value::str("articles")),
+                            ("item", item),
+                            ("item_id", Value::str(item_id)),
+                            ("position", Value::Int(p.article as i64)),
+                            ("req", Value::Int(req)),
+                            ("type", Value::str("follow_item")),
+                        ]))
+                        .is_err()
+                    {
+                        return Ok((false, emitted));
+                    }
+                }
+            }
+            Ok((true, emitted))
+        }
+        _ => Ok((true, false)),
+    }
+}
+
+fn emit_board_item(
+    tx: &mpsc::UnboundedSender<Value>,
+    req: i64,
+    position: u64,
+    owner: &str,
+    rec: &Value,
+) -> bool {
+    let article = rec.get("article").and_then(Value::as_u64).unwrap_or(0);
+    let item_id = format!("board:{owner}:{article}");
+    let item = obj(vec![
+        ("article", Value::Int(article as i64)),
+        ("board", rec.get("board").cloned().unwrap_or(Value::Null)),
+        (
+            "envelope",
+            rec.get("envelope").cloned().unwrap_or(Value::Null),
+        ),
+        (
+            "group_owner_chain",
+            rec.get("group_owner_chain").cloned().unwrap_or(Value::Null),
+        ),
+        (
+            "owner_sig",
+            rec.get("owner_sig").cloned().unwrap_or(Value::Null),
+        ),
+        (
+            "owner_signer_key_seq",
+            rec.get("owner_signer_key_seq")
+                .cloned()
+                .unwrap_or(Value::Null),
+        ),
+        ("peer", Value::str(owner)),
+    ]);
+    tx.send(obj(vec![
+        ("channel", Value::str("board")),
+        ("item", item),
+        ("item_id", Value::str(item_id)),
+        ("position", Value::Int(position as i64)),
+        ("req", Value::Int(req)),
+        ("type", Value::str("follow_item")),
+    ]))
+    .is_ok()
 }

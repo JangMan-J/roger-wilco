@@ -59,8 +59,10 @@ pub struct OpenedPass {
 }
 
 pub struct Node {
-    identity: SecretIdentity,
-    tls_key: Arc<KeyPair>,
+    id32: String,
+    data_dir: PathBuf,
+    identity: Mutex<SecretIdentity>,
+    rpk: tls::LiveRpkResolver,
     owner_id: String,
     db: PeerDb,
     pub(crate) default_offer_ttl_ms: i64,
@@ -74,10 +76,12 @@ pub struct Node {
     board_lock: tokio::sync::Mutex<()>,
     /// Live authenticated peer links, closed when their admission is removed.
     links: Mutex<HashMap<String, Vec<Arc<bulk::Link>>>>,
-    /// Home clients with an open authenticated `peer.sock` session (presence).
-    pub(crate) presence: Mutex<HashSet<String>>,
+    /// Open authenticated `peer.sock` session counts per home client (presence).
+    pub(crate) presence: Mutex<HashMap<String, usize>>,
     /// Signals the event-driven origin dispatcher (board update, link up/down).
     pub(crate) dispatch_notify: Notify,
+    /// Signals local `follow` streams when `peer.redb` commits new history/state.
+    pub(crate) commit_notify: Notify,
     /// Pass-through relay pipes.
     pub(crate) relay: relay::Relay,
     /// Origin submissions currently dispatching, to avoid duplicate sends.
@@ -157,19 +161,24 @@ impl Node {
         let tls_key = Arc::new(KeyPair::from_secret_bytes(
             *identity.active_keypair().as_secret_bytes(),
         ));
-        let mut endpoint = quinn::Endpoint::server(tls::server_config(&tls_key)?, cfg.bind)?;
-        endpoint.set_default_client_config(tls::client_config(&tls_key)?);
+        let rpk = tls::LiveRpkResolver::new(&tls_key);
+        let mut endpoint = quinn::Endpoint::server(tls::server_config_live(&rpk)?, cfg.bind)?;
+        endpoint.set_default_client_config(tls::client_config_live(&rpk)?);
         let local_addr = endpoint.local_addr()?;
         let hlc = db.hlc_last()?;
+        let id32 = identity.id32().to_string();
+        let canon_data_dir = cfg.data_dir.canonicalize()?;
 
         let node = Arc::new(Self {
-            identity,
-            tls_key,
+            id32,
+            data_dir: canon_data_dir.clone(),
+            identity: Mutex::new(identity),
+            rpk,
             owner_id,
             db,
             default_offer_ttl_ms: cfg.default_offer_ttl_ms,
             blobs: crate::blob_store::BlobStore::new(roger_wire::blob::BlobFiles(
-                cfg.data_dir.canonicalize()?.join("blobs"),
+                canon_data_dir.join("blobs"),
             )),
             endpoint,
             local_addr,
@@ -178,8 +187,9 @@ impl Node {
             hlc: Mutex::new(hlc),
             board_lock: tokio::sync::Mutex::new(()),
             links: Mutex::new(HashMap::new()),
-            presence: Mutex::new(HashSet::new()),
+            presence: Mutex::new(HashMap::new()),
             dispatch_notify: Notify::new(),
+            commit_notify: Notify::new(),
             relay: relay::Relay::new(),
             inflight: Mutex::new(HashSet::new()),
             upstream: Mutex::new(HashMap::new()),
@@ -239,19 +249,65 @@ impl Node {
     }
 
     pub fn id32(&self) -> &str {
-        self.identity.id32()
+        &self.id32
     }
 
     pub fn owner_id32(&self) -> &str {
         &self.owner_id
     }
 
-    pub fn chain(&self) -> &KeyChain {
-        self.identity.chain()
+    pub fn chain(&self) -> KeyChain {
+        self.identity
+            .lock()
+            .expect("daemon identity lock")
+            .chain()
+            .clone()
     }
 
-    pub fn identity(&self) -> &SecretIdentity {
-        &self.identity
+    pub fn identity(&self) -> SecretIdentity {
+        self.identity.lock().expect("daemon identity lock").clone()
+    }
+
+    /// Dialable UDP endpoint for URIs and `.peer` boards: resolves a routable or
+    /// loopback IP when bound to `0.0.0.0` / `::`.
+    pub fn advertised_addr(&self) -> SocketAddr {
+        if !self.local_addr.ip().is_unspecified() {
+            return self.local_addr;
+        }
+        use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+        let route = |dst: Ipv4Addr| -> Option<Ipv4Addr> {
+            let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+            sock.connect((dst, 9)).ok()?;
+            match sock.local_addr().ok()? {
+                SocketAddr::V4(v4) => Some(*v4.ip()),
+                SocketAddr::V6(_) => None,
+            }
+        };
+        let ip = route(Ipv4Addr::new(100, 100, 100, 100))
+            .filter(|ip| ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+            .or_else(|| route(Ipv4Addr::new(192, 0, 2, 1)).filter(Ipv4Addr::is_private))
+            .unwrap_or(Ipv4Addr::LOCALHOST);
+        SocketAddr::new(IpAddr::V4(ip), self.local_addr.port())
+    }
+
+    /// Rotate `peer.key` (`0600` file-before-redb, `implementation.md` §1) and
+    /// update the live QUIC TLS Raw Public Key resolver.
+    pub fn rotate_peer(&self) -> Result<KeyChain, Reject> {
+        let owner_chain = self.owner_chain()?;
+        let hlc = self.tick_hlc()?;
+        let mut guard = self
+            .identity
+            .lock()
+            .map_err(|_| unavailable("identity lock"))?;
+        guard.rotate(hlc)?;
+        guard.save_0600(&self.data_dir.join("peer.key"))?;
+        let new_chain = guard.chain().clone();
+        self.db.init_identity(&new_chain, &owner_chain)?;
+        let next_tls = Arc::new(KeyPair::from_secret_bytes(
+            *guard.active_keypair().as_secret_bytes(),
+        ));
+        self.rpk.update(&next_tls);
+        Ok(new_chain)
     }
 
     pub fn db(&self) -> &PeerDb {
@@ -456,7 +512,7 @@ impl Node {
         // remain deletes the slot; the guard checks `remaining` when dropped.
         let _guard = SlotGuard { node: self, slot };
 
-        let own_pk = self.tls_key.public_bytes();
+        let own_pk = self.rpk.public_bytes();
         let step = pake_server_respond(slot, &phrase, tls_pk, &own_pk, msg_a)
             .map_err(|e| unauthorized(format!("pass: {e}")))?;
         let reply = obj(vec![
@@ -524,8 +580,40 @@ impl Node {
                 .push(link.clone());
         }
         let node = self.clone();
+        let new_link = link.clone();
         tokio::spawn(async move {
             let _ = node.publish_board().await;
+            if let Ok(boards) = node.db().boards() {
+                for (owner, rec) in boards {
+                    if owner == node.id32() || owner == new_link.peer {
+                        continue;
+                    }
+                    if let (
+                        Some(mail),
+                        Some(article),
+                        Some(owner_sig),
+                        Some(key_seq),
+                        Some(owner_chain),
+                    ) = (
+                        rec.get("envelope"),
+                        rec.get("article"),
+                        rec.get("owner_sig"),
+                        rec.get("owner_signer_key_seq"),
+                        rec.get("group_owner_chain"),
+                    ) {
+                        let deliver = obj(vec![
+                            ("article", article.clone()),
+                            ("chain", owner_chain.clone()),
+                            ("group_owner_chain", owner_chain.clone()),
+                            ("mail", mail.clone()),
+                            ("owner_sig", owner_sig.clone()),
+                            ("owner_signer_key_seq", key_seq.clone()),
+                            ("type", Value::str("deliver")),
+                        ]);
+                        let _ = new_link.push(&deliver).await;
+                    }
+                }
+            }
             node.dispatch_notify.notify_waiters();
         });
     }
@@ -638,7 +726,8 @@ impl Node {
                     remaining: MAX_PASS_ATTEMPTS,
                 },
             );
-        let uri = roger_crypto::pake::format_pass_uri(&self.local_addr.to_string(), slot, &phrase);
+        let uri =
+            roger_crypto::pake::format_pass_uri(&self.advertised_addr().to_string(), slot, &phrase);
         Ok(OpenedPass {
             slot,
             phrase,
@@ -651,7 +740,7 @@ impl Node {
     /// authenticated session principal). Returns `(peer, endpoint)` once both
     /// pins are committed.
     pub async fn join(
-        &self,
+        self: &Arc<Self>,
         signer: &KeyChain,
         record: &Value,
         sig_b64: &str,
@@ -711,7 +800,7 @@ impl Node {
             endpoint
         };
 
-        let (conn, mut send, chain, owner_chain) =
+        let (conn, mut send, reader, chain, owner_chain) =
             tokio::time::timeout(HANDSHAKE_DEADLINE, self.dial_pass(&endpoint, &pass))
                 .await
                 .unwrap_or_else(|_| Err(unavailable("pairing deadline elapsed")))?;
@@ -733,10 +822,21 @@ impl Node {
                     .map_err(Reject::from)
             }
         };
-        let _ = send.finish();
-        conn.close(0u32.into(), b"paired");
-        committed?;
-        Ok((chain.id32().to_string(), endpoint))
+        if let Err(rej) = committed {
+            let _ = send.finish();
+            conn.close(0u32.into(), b"rejected");
+            return Err(rej);
+        }
+        let peer_id = chain.id32().to_string();
+        let link = Arc::new(bulk::Link::new(conn, send, peer_id.clone()));
+        self.register_link(&link);
+        let node = self.clone();
+        let run_link = link.clone();
+        tokio::spawn(async move {
+            let _ = run_link.run(node.clone(), reader).await;
+            node.unregister_link(&link);
+        });
+        Ok((peer_id, endpoint))
     }
 
     /// Joiner side of the pass exchange (`protocol.md` §1 steps 1 and 3).
@@ -744,7 +844,16 @@ impl Node {
         &self,
         endpoint: &str,
         pass: &ParsedPass,
-    ) -> Result<(quinn::Connection, quinn::SendStream, KeyChain, KeyChain), Reject> {
+    ) -> Result<
+        (
+            quinn::Connection,
+            quinn::SendStream,
+            FrameReader<quinn::RecvStream>,
+            KeyChain,
+            KeyChain,
+        ),
+        Reject,
+    > {
         let addr = tokio::net::lookup_host(endpoint)
             .await
             .ok()
@@ -761,10 +870,11 @@ impl Node {
             .open_bi()
             .await
             .map_err(|e| unavailable(format!("open Stream 0: {e}")))?;
+        send.set_priority(100).map_err(io::Error::other)?;
         let mut reader = FrameReader::new(recv);
 
         let (pake, msg_a) =
-            PakeClient::start(pass.slot, &pass.phrase, self.tls_key.public_bytes(), pk_s)?;
+            PakeClient::start(pass.slot, &pass.phrase, self.rpk.public_bytes(), pk_s)?;
         let pass_frame = obj(vec![
             ("msg_a", Value::str(msg_a)),
             ("slot", Value::Int(pass.slot as i64)),
@@ -794,7 +904,7 @@ impl Node {
             other => return Err(invalid_frame(format!("expected roger, saw {other:?}"))),
         }
         let (chain, owner_chain) = self.verify_daemon_greeting(&greeting, &pk_s)?;
-        Ok((conn, send, chain, owner_chain))
+        Ok((conn, send, reader, chain, owner_chain))
     }
 
     /// Owner-signed `rpp-leave/1`: remove one or all admissions, advance

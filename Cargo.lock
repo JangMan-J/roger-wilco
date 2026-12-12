@@ -497,6 +497,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "roger-cli"
+version = "0.1.0"
+dependencies = [
+ "roger",
+ "tokio",
+]
+
+[[package]]
 name = "roger-crypto"
 version = "0.1.0"
 dependencies = [
@@ -508,6 +516,17 @@ dependencies = [
  "subtle",
  "tempfile",
  "zeroize",
+]
+
+[[package]]
+name = "roger-wilco"
+version = "0.1.0"
+dependencies = [
+ "roger",
+ "roger-cli",
+ "tempfile",
+ "tokio",
+ "wilco",
 ]
 
 [[package]]

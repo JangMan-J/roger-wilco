@@ -45,7 +45,8 @@ fn queued_mail_receipt(
         ("envelope_sha256", Value::str(envelope_sha256)),
         ("hlc", Value::Int(hlc)),
     ]);
-    Ok(attach_authority_sig(node.identity(), &queued, false)?)
+    let ident = node.identity();
+    Ok(attach_authority_sig(&ident, &queued, false)?)
 }
 
 fn queued_op_receipt(
@@ -65,7 +66,8 @@ fn queued_op_receipt(
         ("request_sha256", Value::str(request_sha256)),
         ("hlc", Value::Int(hlc)),
     ]);
-    Ok(attach_authority_sig(node.identity(), &queued, false)?)
+    let ident = node.identity();
+    Ok(attach_authority_sig(&ident, &queued, false)?)
 }
 
 /// Spool a local client's pre-signed Mail to a remote authority and return a

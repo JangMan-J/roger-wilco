@@ -75,7 +75,10 @@ impl Node {
         for (id, rec) in self.db().enrolled_clients()? {
             let mut entry = vec![
                 ("address".to_string(), Value::str(id.clone())),
-                ("connected".to_string(), Value::Bool(presence.contains(&id))),
+                (
+                    "connected".to_string(),
+                    Value::Bool(presence.contains_key(&id)),
+                ),
                 (
                     "next_pk_hash_0".to_string(),
                     rec.get("next_pk_hash_0").cloned().unwrap_or(Value::Null),
@@ -106,7 +109,7 @@ impl Node {
             ("addresses", Value::Arr(addresses)),
             (
                 "endpoints",
-                Value::Arr(vec![Value::str(self.local_addr().to_string())]),
+                Value::Arr(vec![Value::str(self.advertised_addr().to_string())]),
             ),
             ("peers", Value::Arr(peers)),
         ]))
@@ -142,30 +145,33 @@ impl Node {
             ("mail", Value::str(format!("board-{hlc}"))),
             ("group", Value::str(group.clone())),
         ]);
-        let envelope = sign_mail(self.identity(), &unsigned)?;
+        let ident = self.identity();
+        let envelope = sign_mail(&ident, &unsigned)?;
         let (_, envelope_sha256) = mail_signing_input(&envelope)?;
         let article = self.db().next_article(&group)?;
         let art_input = article_signing_input(&group, article, &envelope_sha256)?;
-        let owner_sig = b64_encode(&self.identity().sign(&art_input));
-        let owner_key_seq = self.identity().active_key_seq() as i64;
+        let owner_sig = b64_encode(&ident.sign(&art_input));
+        let owner_key_seq = ident.active_key_seq() as i64;
+        let chain_val = ident.chain().to_value();
         let record = obj(vec![
             ("article", Value::Int(article as i64)),
             ("board", snapshot),
             ("envelope", envelope.clone()),
             ("owner_sig", Value::str(owner_sig.clone())),
             ("owner_signer_key_seq", Value::Int(owner_key_seq)),
-            ("group_owner_chain", self.chain().to_value()),
+            ("group_owner_chain", chain_val.clone()),
         ]);
         self.db().put_board(self.id32(), &record, lease.as_ref())?;
+        self.commit_notify.notify_waiters();
         drop(guard);
         let deliver = obj(vec![
             ("type", Value::str("deliver")),
             ("mail", envelope),
-            ("chain", self.chain().to_value()),
+            ("chain", chain_val.clone()),
             ("article", Value::Int(article as i64)),
             ("owner_sig", Value::str(owner_sig)),
             ("owner_signer_key_seq", Value::Int(owner_key_seq)),
-            ("group_owner_chain", self.chain().to_value()),
+            ("group_owner_chain", chain_val),
         ]);
         for link in self.live_links() {
             let _ = link.push(&deliver).await;
@@ -248,6 +254,7 @@ impl Node {
         if !self.db().put_board(&owner, &record, lease.as_ref())? {
             return Ok(());
         }
+        self.commit_notify.notify_waiters();
         for other in self.live_links() {
             if other.peer != link.peer {
                 let _ = other.push(frame).await;

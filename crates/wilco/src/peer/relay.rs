@@ -243,6 +243,39 @@ impl Node {
         self.relay_query(upstream, frame, req_up, authority).await
     }
 
+    /// Forward an inbound `blob_fetch` whose `authority` is remote, registering
+    /// a reverse bulk pipe back to `upstream` when `blob_ready` carries a stream.
+    pub(crate) async fn relay_blob_fetch(
+        self: &Arc<Self>,
+        upstream: &Arc<Link>,
+        frame: &Value,
+        req_up: i64,
+    ) -> Result<(), Reject> {
+        let authority = req_str(frame, "authority")?;
+        let next = self
+            .route_next_hop(authority)?
+            .ok_or_else(|| unavailable("no route to the blob authority"))?;
+        let downstream = self
+            .link_to(&next)
+            .ok_or_else(|| unavailable("no live link to the next hop"))?;
+        let forwarded = append_via(self, frame)?;
+        let reply = downstream.request(&forwarded).await?;
+        if frame_type(&reply) != "blob_ready" {
+            return Err(invalid_frame("expected blob_ready"));
+        }
+        if let Some(tid) = reply.get("transfer_id").filter(|v| !v.is_null()) {
+            let id = digest(&reply, "transfer_id").map_err(|e| invalid_frame(e.to_string()))?;
+            let _ = tid;
+            self.relay_register(id, upstream.clone())?;
+        }
+        let mut out = reply.without_keys(&["req", "via"])?;
+        if let Value::Obj(ref mut pairs) = out {
+            pairs.push(("req".into(), Value::Int(req_up)));
+        }
+        upstream.write(&out).await?;
+        Ok(())
+    }
+
     async fn relay_query(
         self: &Arc<Self>,
         upstream: &Link,

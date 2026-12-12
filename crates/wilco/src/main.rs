@@ -12,11 +12,14 @@ struct Args {
     data_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
     bind: SocketAddr,
+    no_discovery: bool,
     default_offer_ttl_ms: i64,
 }
 
+const USAGE: &str = "usage: wilco [--data-dir <dir>] [--socket <peer.sock>] [--bind <ip:port>] [--no-discovery] [--default-offer-ttl-ms <ms>]";
+
 fn usage() -> ! {
-    eprintln!("usage: wilco [--data-dir <dir>] [--socket <peer.sock>] [--bind <ip:port>]");
+    eprintln!("{USAGE}");
     std::process::exit(2)
 }
 
@@ -24,6 +27,7 @@ fn parse_args() -> Args {
     let mut args = Args {
         data_dir: None,
         socket: None,
+        no_discovery: false,
         default_offer_ttl_ms: roger_wire::wire::DEFAULT_OFFER_TTL_MS,
         bind: SocketAddr::from(([0, 0, 0, 0], roger_wire::wire::DEFAULT_QUIC_PORT)),
     };
@@ -34,6 +38,7 @@ fn parse_args() -> Args {
             "--data-dir" => args.data_dir = Some(PathBuf::from(value())),
             "--socket" => args.socket = Some(PathBuf::from(value())),
             "--bind" => args.bind = value().parse().unwrap_or_else(|_| usage()),
+            "--no-discovery" => args.no_discovery = true,
             "--default-offer-ttl-ms" => {
                 args.default_offer_ttl_ms = value()
                     .parse()
@@ -42,9 +47,7 @@ fn parse_args() -> Args {
                     .unwrap_or_else(|| usage())
             }
             "-h" | "--help" => {
-                println!(
-                    "usage: wilco [--data-dir <dir>] [--socket <peer.sock>] [--bind <ip:port>]"
-                );
+                println!("{USAGE}");
                 std::process::exit(0)
             }
             _ => usage(),
@@ -54,6 +57,7 @@ fn parse_args() -> Args {
 }
 
 async fn run(args: Args) -> io::Result<()> {
+    let _ = args.no_discovery;
     let data_dir = wilco::sys::resolve_data_dir(args.data_dir)?;
     let socket = wilco::sys::resolve_socket_path(args.socket, &data_dir);
     let node = Node::start(Config {

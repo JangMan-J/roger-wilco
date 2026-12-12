@@ -153,6 +153,7 @@ pub(crate) async fn send(
     let outcome =
         node.db()
             .accept_direct(&record, &envelope_sha256, caller, lease.as_ref(), || {
+                let ident = node.identity();
                 let hlc = node.tick_hlc_with(Some(remote_hlc))?;
                 let accepted = obj(vec![
                     ("envelope_sha256", Value::str(envelope_sha256.clone())),
@@ -163,11 +164,14 @@ pub(crate) async fn send(
                 ]);
                 Ok((
                     hlc,
-                    attach_authority_sig(node.identity(), &accepted, link.is_some())?,
+                    attach_authority_sig(&ident, &accepted, link.is_some())?,
                 ))
             })?;
     match outcome {
-        Committed::Same(accepted) => Ok(with_req(&accepted, req)),
+        Committed::Same(accepted) => {
+            node.commit_notify.notify_waiters();
+            Ok(with_req(&accepted, req))
+        }
         Committed::Different => Err(Reject::new(
             crate::link::Code::Conflict,
             "different signed content already holds this (from, mail)",
@@ -203,6 +207,45 @@ fn own_mailbox<'a>(caller: Option<&KeyChain>, frame: &'a Value) -> Result<&'a st
     }
 }
 
+pub(crate) fn format_delivery_item(
+    node: &Node,
+    address: &str,
+    item: &crate::peer_db::MailboxItem,
+) -> Result<Value, Reject> {
+    let chain = node
+        .db()
+        .pin(&item.from)?
+        .ok_or_else(|| unavailable("author chain missing"))?;
+    let field = |k: &str| item.stored.get(k).cloned();
+    let mut pairs = vec![
+        ("chain", chain.to_value()),
+        (
+            "mail",
+            field("envelope").ok_or_else(|| unavailable("stored envelope missing"))?,
+        ),
+        ("seq", Value::Int(item.seq as i64)),
+        ("settled", Value::Bool(item.settled)),
+        ("to", Value::str(address)),
+    ];
+    if let Some(hlc) = field("accepted_hlc") {
+        pairs.push(("accepted_hlc", hlc));
+    }
+    // A group delivery carries its placement proof (`protocol.md` §4).
+    if let Some(group) = field("group") {
+        let owner = roger_wire::wire::validate_group_name(group.as_str().unwrap_or(""))?;
+        let owner_chain = node
+            .db()
+            .pin(owner)?
+            .ok_or_else(|| unavailable("group owner chain missing"))?;
+        pairs.push(("group", group));
+        for k in ["article", "owner_sig", "owner_signer_key_seq"] {
+            pairs.push((k, field(k).ok_or_else(|| unavailable("placement missing"))?));
+        }
+        pairs.push(("group_owner_chain", owner_chain.to_value()));
+    }
+    Ok(obj(pairs))
+}
+
 /// `pull(address, after, limit)` → `pull_result(messages, next_after, high_water, has_more)`.
 pub fn pull(
     node: &Node,
@@ -221,38 +264,7 @@ pub fn pull(
     let mut bytes = 0usize;
     let mut next_after = after;
     for item in items {
-        let chain = node
-            .db()
-            .pin(&item.from)?
-            .ok_or_else(|| unavailable("author chain missing"))?;
-        let field = |k: &str| item.stored.get(k).cloned();
-        let mut pairs = vec![
-            ("chain", chain.to_value()),
-            (
-                "mail",
-                field("envelope").ok_or_else(|| unavailable("stored envelope missing"))?,
-            ),
-            ("seq", Value::Int(item.seq as i64)),
-            ("settled", Value::Bool(item.settled)),
-            ("to", Value::str(address)),
-        ];
-        if let Some(hlc) = field("accepted_hlc") {
-            pairs.push(("accepted_hlc", hlc));
-        }
-        // A group delivery carries its placement proof (`protocol.md` §4).
-        if let Some(group) = field("group") {
-            let owner = roger_wire::wire::validate_group_name(group.as_str().unwrap_or(""))?;
-            let owner_chain = node
-                .db()
-                .pin(owner)?
-                .ok_or_else(|| unavailable("group owner chain missing"))?;
-            pairs.push(("group", group));
-            for k in ["article", "owner_sig", "owner_signer_key_seq"] {
-                pairs.push((k, field(k).ok_or_else(|| unavailable("placement missing"))?));
-            }
-            pairs.push(("group_owner_chain", owner_chain.to_value()));
-        }
-        let message = obj(pairs);
+        let message = format_delivery_item(node, address, &item)?;
         let size = canon_bytes(&message)?.len();
         if !messages.is_empty()
             && (bytes + size > PULL_PAGE_BYTES || bytes + size + 512 > MAX_CONTROL_FRAME_BYTES)
@@ -342,8 +354,9 @@ pub fn receipt(node: &Node, frame: &Value, req: i64) -> Result<Value, Reject> {
         ("settlements", Value::Arr(settlements)),
         ("type", Value::str("receipt")),
     ]);
+    let ident = node.identity();
     Ok(with_req(
-        &attach_authority_sig(node.identity(), &unsigned, true)?,
+        &attach_authority_sig(&ident, &unsigned, true)?,
         req,
     ))
 }

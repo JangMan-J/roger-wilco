@@ -47,6 +47,10 @@ pub(crate) const OPS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::ne
 pub(crate) const OFFERS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("OFFERS");
 /// `(group, through_article)` -> `C({from_article,hlc,owner_sig,owner_signer_key_seq})`.
 const GAPS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("GAPS");
+/// Monotonic gap sequence -> `C({from_article,group,hlc,owner_sig,owner_signer_key_seq,through_article})`.
+const GAP_LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("GAP_LOG");
+/// Monotonic board sequence -> UTF-8 `owner_id32`.
+const BOARD_LOG: TableDefinition<u64, &str> = TableDefinition::new("BOARD_LOG");
 const PROGRESS: TableDefinition<&str, u64> = TableDefinition::new("REPLICA_PROGRESS");
 const CONFLICTS: TableDefinition<(&str, u64, &str), &[u8]> =
     TableDefinition::new("PLACEMENT_CONFLICTS");
@@ -56,6 +60,8 @@ const SUBS_LOCAL: TableDefinition<(&str, &str), i64> = TableDefinition::new("SUB
 const SUBS_DOWNSTREAM: TableDefinition<(&str, &str), i64> = TableDefinition::new("SUBS_DOWNSTREAM");
 /// `target_peer` -> next spool order.
 const META_NEXT_SPOOL_ORDER: &str = "next_spool_order";
+const META_NEXT_GAP_SEQ: &str = "next_gap_seq";
+const META_NEXT_BOARD_SEQ: &str = "next_board_seq";
 
 /// Maximum settlements in one `receipt` page (`protocol.md` §3).
 pub const RECEIPT_PAGE: usize = 1_000;
@@ -126,6 +132,8 @@ impl PeerDb {
         }
         txn.open_table(ARTICLES).map_err(db_err)?;
         txn.open_table(GAPS).map_err(db_err)?;
+        txn.open_table(GAP_LOG).map_err(db_err)?;
+        txn.open_table(BOARD_LOG).map_err(db_err)?;
         txn.open_table(PROGRESS).map_err(db_err)?;
         txn.open_table(SUBS_LOCAL).map_err(db_err)?;
         txn.open_table(SUBS_DOWNSTREAM).map_err(db_err)?;
@@ -266,30 +274,62 @@ impl PeerDb {
         txn.commit().map_err(db_err)
     }
 
-    /// Enroll (or refresh the pin of) a home client; `ENROLLED_CLIENTS` starts
-    /// `next_seq` at 1 and is never reset.
     pub fn enroll_client(&self, chain: &KeyChain, hlc: i64) -> io::Result<()> {
+        self.enroll_client_with_nick(chain, hlc, None)
+    }
+
+    /// Enroll (or refresh the pin/nick of) a home client; `ENROLLED_CLIENTS` starts
+    /// `next_seq` at 1 and is never reset.
+    pub fn enroll_client_with_nick(
+        &self,
+        chain: &KeyChain,
+        hlc: i64,
+        nick: Option<&str>,
+    ) -> io::Result<()> {
+        if let Some(n) = nick
+            && (n.is_empty() || n.len() > roger_wire::wire::MAX_NICK_BYTES)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "nick must be 1..=1024 UTF-8 bytes",
+            ));
+        }
         let txn = self.db.begin_write().map_err(db_err)?;
         {
             let mut pins = txn.open_table(PINS).map_err(db_err)?;
             merge_pin(&mut pins, chain)?;
             let mut clients = txn.open_table(ENROLLED_CLIENTS).map_err(db_err)?;
-            if clients.get(chain.id32()).map_err(db_err)?.is_none() {
-                let inception = chain.inception().to_value();
-                let field = |k: &str| inception.get(k).cloned().unwrap_or(Value::Null);
-                let record = Value::obj(vec![
-                    ("enrolled_hlc".to_string(), Value::Int(hlc)),
-                    ("next_pk_hash_0".to_string(), field("next_pk_hash_0")),
-                    ("next_seq".to_string(), Value::Int(1)),
-                    ("nick".to_string(), Value::Null),
-                    ("pk_0".to_string(), field("pk_0")),
-                ]);
-                clients
-                    .insert(chain.id32(), canon_bytes(&record)?.as_slice())
-                    .map_err(db_err)?;
-                let mut meta = txn.open_table(META).map_err(db_err)?;
-                meta.insert(META_HLC_LAST, i64_bytes(hlc).as_slice())
-                    .map_err(db_err)?;
+            let existing = clients
+                .get(chain.id32())
+                .map_err(db_err)?
+                .map(|v| decode(v.value()))
+                .transpose()?;
+            match existing {
+                None => {
+                    let inception = chain.inception().to_value();
+                    let field = |k: &str| inception.get(k).cloned().unwrap_or(Value::Null);
+                    let record = Value::obj(vec![
+                        ("enrolled_hlc".to_string(), Value::Int(hlc)),
+                        ("next_pk_hash_0".to_string(), field("next_pk_hash_0")),
+                        ("next_seq".to_string(), Value::Int(1)),
+                        ("nick".to_string(), nick.map_or(Value::Null, Value::str)),
+                        ("pk_0".to_string(), field("pk_0")),
+                    ]);
+                    clients
+                        .insert(chain.id32(), canon_bytes(&record)?.as_slice())
+                        .map_err(db_err)?;
+                    let mut meta = txn.open_table(META).map_err(db_err)?;
+                    meta.insert(META_HLC_LAST, i64_bytes(hlc).as_slice())
+                        .map_err(db_err)?;
+                }
+                Some(rec) => {
+                    if let Some(n) = nick {
+                        let updated = set_field(&rec, "nick", Value::str(n))?;
+                        clients
+                            .insert(chain.id32(), canon_bytes(&updated)?.as_slice())
+                            .map_err(db_err)?;
+                    }
+                }
             }
         }
         txn.commit().map_err(db_err)
@@ -985,6 +1025,17 @@ impl PeerDb {
                 .insert((group.as_str(), article as u64), bytes.as_slice())
                 .map_err(db_err)?;
             boards.insert(owner, bytes.as_slice()).map_err(db_err)?;
+            let mut meta = txn.open_table(META).map_err(db_err)?;
+            let seq = match meta.get(META_NEXT_BOARD_SEQ).map_err(db_err)? {
+                Some(v) => bytes_i64(v.value())? as u64,
+                None => 1,
+            };
+            meta.insert(META_NEXT_BOARD_SEQ, i64_bytes(seq as i64 + 1).as_slice())
+                .map_err(db_err)?;
+            txn.open_table(BOARD_LOG)
+                .map_err(db_err)?
+                .insert(seq, owner)
+                .map_err(db_err)?;
         }
         txn.commit().map_err(db_err)?;
         Ok(true)
@@ -1591,10 +1642,7 @@ impl PeerDb {
             groups
                 .insert(group, canon_bytes(&rec)?.as_slice())
                 .map_err(db_err)?;
-            txn.open_table(GAPS)
-                .map_err(db_err)?
-                .insert((group, through), canon_bytes(gap)?.as_slice())
-                .map_err(db_err)?;
+            Self::insert_gap_in(&txn, group, through, gap)?;
             from_article
         };
         txn.commit().map_err(db_err)?;
@@ -1604,12 +1652,110 @@ impl PeerDb {
     /// Record a verified owner-signed gap notice for a replica.
     pub fn put_gap(&self, group: &str, through: u64, gap: &Value) -> io::Result<()> {
         let txn = self.db.begin_write().map_err(db_err)?;
-        txn.open_table(GAPS)
-            .map_err(db_err)?
-            .insert((group, through), canon_bytes(gap)?.as_slice())
-            .map_err(db_err)?;
+        Self::insert_gap_in(&txn, group, through, gap)?;
         Self::advance_replica(&txn, group)?;
         txn.commit().map_err(db_err)
+    }
+
+    fn insert_gap_in(
+        txn: &WriteTransaction,
+        group: &str,
+        through: u64,
+        gap: &Value,
+    ) -> io::Result<()> {
+        let mut gaps = txn.open_table(GAPS).map_err(db_err)?;
+        let is_new = gaps.get((group, through)).map_err(db_err)?.is_none();
+        gaps.insert((group, through), canon_bytes(gap)?.as_slice())
+            .map_err(db_err)?;
+        if is_new {
+            let mut meta = txn.open_table(META).map_err(db_err)?;
+            let seq = match meta.get(META_NEXT_GAP_SEQ).map_err(db_err)? {
+                Some(v) => bytes_i64(v.value())? as u64,
+                None => 1,
+            };
+            meta.insert(META_NEXT_GAP_SEQ, i64_bytes(seq as i64 + 1).as_slice())
+                .map_err(db_err)?;
+            let entry = set_field(
+                &set_field(gap, "through_article", Value::Int(through as i64))?,
+                "group",
+                Value::str(group),
+            )?;
+            txn.open_table(GAP_LOG)
+                .map_err(db_err)?
+                .insert(seq, canon_bytes(&entry)?.as_slice())
+                .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    pub fn mailbox_watermark(&self, client: &str) -> io::Result<u64> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let clients = txn.open_table(ENROLLED_CLIENTS).map_err(db_err)?;
+        match clients.get(client).map_err(db_err)? {
+            Some(v) => {
+                u64::try_from(int_field(&decode(v.value())?, "next_seq")? - 1).map_err(db_err)
+            }
+            None => Ok(0),
+        }
+    }
+
+    pub fn gap_watermark(&self) -> io::Result<u64> {
+        Ok(self
+            .meta(META_NEXT_GAP_SEQ)?
+            .map(|b| bytes_i64(&b))
+            .transpose()?
+            .map_or(0, |n| (n - 1).max(0) as u64))
+    }
+
+    pub fn gaps_since(&self, after: u64, through: u64) -> io::Result<Vec<(u64, Value)>> {
+        if after >= through {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(GAP_LOG).map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in table.range((after + 1)..=through).map_err(db_err)? {
+            let (k, v) = row.map_err(db_err)?;
+            out.push((k.value(), decode(v.value())?));
+        }
+        Ok(out)
+    }
+
+    pub fn board_watermark(&self) -> io::Result<u64> {
+        Ok(self
+            .meta(META_NEXT_BOARD_SEQ)?
+            .map(|b| bytes_i64(&b))
+            .transpose()?
+            .map_or(0, |n| (n - 1).max(0) as u64))
+    }
+
+    pub fn boards_since(&self, after: u64, through: u64) -> io::Result<Vec<(u64, String, Value)>> {
+        if after >= through {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let log = txn.open_table(BOARD_LOG).map_err(db_err)?;
+        let boards = txn.open_table(PEER_BOARDS).map_err(db_err)?;
+        let mut latest_seq: std::collections::BTreeMap<u64, String> =
+            std::collections::BTreeMap::new();
+        let mut last_for_owner: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        for row in log.range((after + 1)..=through).map_err(db_err)? {
+            let (k, v) = row.map_err(db_err)?;
+            let seq = k.value();
+            let owner = v.value().to_string();
+            if let Some(prev) = last_for_owner.insert(owner.clone(), seq) {
+                latest_seq.remove(&prev);
+            }
+            latest_seq.insert(seq, owner);
+        }
+        let mut out = Vec::new();
+        for (seq, owner) in latest_seq {
+            if let Some(rec) = boards.get(owner.as_str()).map_err(db_err)? {
+                out.push((seq, owner, decode(rec.value())?));
+            }
+        }
+        Ok(out)
     }
 
     fn advance_replica(txn: &WriteTransaction, group: &str) -> io::Result<()> {

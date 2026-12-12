@@ -1,3 +1,22 @@
+[package]
+name = "roger-wilco"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "roger"
+path = "src/bin/roger.rs"
+
+[dependencies]
+roger-cli = { path = "crates/roger-cli" }
+
+[dev-dependencies]
+roger = { path = "crates/roger" }
+tempfile.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+wilco = { path = "crates/wilco" }
+
 [workspace]
 resolver = "2"
 members = [
@@ -5,6 +24,7 @@ members = [
     "crates/roger-crypto",
     "crates/wilco",
     "crates/roger",
+    "crates/roger-cli",
 ]
 
 [workspace.package]

@@ -1,28 +1,48 @@
-//! Embeddable Roger participant client over the home peer's `0600` `peer.sock`.
+//! Embeddable Roger participant client and local `OwnerAuthority` over the home
+//! peer's `0600` `peer.sock` (`protocol.md` §§1–6, `implementation.md` §§4–5).
 //!
-//! Every mutation commits locally before acting: an outbound Mail is signed and
-//! stored in `clients/<id32>.redb` before its first send and cleared only with a
-//! verified custody proof; a delivery is verified and stored before its `ack`.
+//! Every mutation commits locally before acting: an outbound Mail/op/join is
+//! signed and stored in `clients/<id32>.redb` before its first submission and
+//! cleared only with a verified proof; a delivery is verified and stored before
+//! its `ack`.
 
 mod client_db;
 mod ipc_client;
 
 use client_db::{ClientDb, PendingOp, PendingSend};
-use ipc_client::{Greeted, Ipc, obj};
-use roger_crypto::ed25519_strict::{b64_encode, fill_os_random};
+use ipc_client::{Greeted, Ipc, RawStream, frame_to_result, obj};
+pub use roger_crypto::ed25519_strict::{b64_decode, b64_encode, fill_os_random};
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
+pub use roger_crypto::pake::{ParsedPass, format_pass_code, format_pass_uri, parse_pass_target};
+pub use roger_crypto::sig::MailClaimRef;
 use roger_crypto::sig::{
-    article_signing_input, mail_signing_input, op_signing_input, sign_mail, verify_authority_sig,
-    verify_mail, verify_op_result,
+    article_signing_input, gap_signing_input, join_signing_input, leave_signing_input,
+    mail_signing_input, op_signing_input, sign_mail, verify_authority_sig, verify_mail,
+    verify_op_result,
 };
-use roger_wire::blob::{BlobFiles, Descriptor};
-use roger_wire::canon::{Value, headers_to_value};
-use roger_wire::sha256::{hex_decode_fixed, hex_encode};
-use roger_wire::wire::{MAX_INLINE_BODY_BYTES, validate_group_name};
+use roger_wire::blob::BlobFiles;
+pub use roger_wire::blob::Descriptor;
+pub use roger_wire::canon::{
+    Value, canon_bytes, canon_string, headers_to_value, parse_headers_value, parse_json_value,
+};
+use roger_wire::hlc::next_hlc;
+pub use roger_wire::sha256::{hex_decode_fixed, hex_encode, sha256, sha256_hex};
+pub use roger_wire::wire::{
+    MAX_INLINE_BODY_BYTES, check_id32, check_token_id, group_matches_pattern, is_id32,
+    is_valid_local_group_name, is_valid_token_id, now_unix_ms, peer_board_group,
+    validate_group_name, validate_group_pattern,
+};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+pub const MAX_BLOB_SLICE_BYTES: usize = 65_536;
 
 #[derive(Debug)]
 pub enum Error {
@@ -43,7 +63,7 @@ impl Error {
         }
     }
 
-    fn local(code: &str, reason: impl Into<String>) -> Self {
+    pub fn local(code: &str, reason: impl Into<String>) -> Self {
         Error::Rejected {
             code: code.to_string(),
             reason: reason.into(),
@@ -72,15 +92,387 @@ impl From<io::Error> for Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
-pub use roger_crypto::sig::MailClaimRef;
+
 pub enum Destination<'a> {
     Direct(&'a str),
     Group(&'a str),
 }
+
 pub enum Payload<'a> {
     Body(&'a str),
     File(&'a Path),
     Blob(&'a str),
+}
+
+/// Summary of a locally enrolled client identity in `<data-dir>/clients/`.
+#[derive(Debug, Clone)]
+pub struct IdentitySummary {
+    pub id: String,
+    pub key_seq: u64,
+    pub home_peer: Option<String>,
+    pub nick: Option<String>,
+}
+
+/// Resolve `<data-dir>` (`--data-dir`, `$ROGER_DATA_DIR`, `$XDG_DATA_HOME/roger`,
+/// `$HOME/.local/share/roger`, `%LOCALAPPDATA%\roger`).
+pub fn resolve_data_dir(explicit: Option<PathBuf>) -> io::Result<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    let env_var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if let Some(dir) = env_var("ROGER_DATA_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Some(dir) = env_var("XDG_DATA_HOME") {
+        return Ok(PathBuf::from(dir).join("roger"));
+    }
+    if let Some(home) = env_var("HOME") {
+        return Ok(PathBuf::from(home).join(".local/share/roger"));
+    }
+    if let Some(appdata) = env_var("LOCALAPPDATA") {
+        return Ok(PathBuf::from(appdata).join("roger"));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no data directory: pass --data-dir or set ROGER_DATA_DIR, XDG_DATA_HOME or HOME",
+    ))
+}
+
+/// Resolve `peer.sock` (`--socket`, `$ROGER_SOCKET`, `$XDG_RUNTIME_DIR/roger/peer.sock`,
+/// `<data-dir>/peer.sock`).
+pub fn resolve_socket_path(explicit: Option<PathBuf>, data_dir: &Path) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    let env_var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if let Some(path) = env_var("ROGER_SOCKET") {
+        return PathBuf::from(path);
+    }
+    if let Some(dir) = env_var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(dir).join("roger/peer.sock");
+    }
+    data_dir.join("peer.sock")
+}
+
+pub fn has_owner_key(data_dir: &Path) -> bool {
+    data_dir.join("owner.key").is_file()
+}
+
+/// List local client identities under `<data-dir>/clients/`, enriching `nick`
+/// from the running daemon when `socket` is reachable.
+pub async fn list_identities(
+    data_dir: &Path,
+    socket: Option<&Path>,
+) -> Result<Vec<IdentitySummary>> {
+    let clients_dir = data_dir.join("clients");
+    let mut out = Vec::new();
+    if clients_dir.is_dir() {
+        for entry in std::fs::read_dir(&clients_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("key") {
+                continue;
+            }
+            let ident = SecretIdentity::load(&path)?;
+            out.push(IdentitySummary {
+                id: ident.id32().to_string(),
+                key_seq: ident.active_key_seq(),
+                home_peer: ident.chain().home_peer().map(str::to_string),
+                nick: None,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+
+    if let Some(sock) = socket
+        && let Ok(status) = daemon_status(data_dir, sock).await
+        && let Some(clients) = status.get("clients").and_then(Value::as_arr)
+    {
+        let mut nicks: HashMap<&str, &str> = HashMap::new();
+        for c in clients {
+            if let (Some(id), Some(nick)) = (
+                c.get("id").and_then(Value::as_str),
+                c.get("nick").and_then(Value::as_str),
+            ) {
+                nicks.insert(id, nick);
+            }
+        }
+        for item in &mut out {
+            if let Some(&nick) = nicks.get(item.id.as_str()) {
+                item.nick = Some(nick.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Query home-daemon `status` using `owner.key` if mounted, else any local client
+/// identity, falling back to the verified `roger` greeting if no local key exists yet.
+pub async fn daemon_status(data_dir: &Path, socket: &Path) -> Result<Value> {
+    if has_owner_key(data_dir) {
+        let owner = OwnerAuthority::open(data_dir, socket).await?;
+        return owner.status().await;
+    }
+    if let Some(first_id) = first_client_id(data_dir)? {
+        let client = Client::open(data_dir, socket, &first_id).await?;
+        return client.status().await;
+    }
+    let greeted = Greeted::connect(socket).await?;
+    Ok(obj(vec![
+        ("admitted", Value::Arr(Vec::new())),
+        ("clients", Value::Arr(Vec::new())),
+        ("id", Value::str(greeted.home.id32())),
+        ("key_seq", Value::Int(greeted.home.active_key_seq() as i64)),
+        ("owner", Value::str(greeted.home_owner.id32())),
+        ("state", Value::str("unknown")),
+        ("type", Value::str("status")),
+    ]))
+}
+
+/// Query home-daemon `peers` using `owner.key` if mounted, else any local client identity.
+pub async fn daemon_peers(data_dir: &Path, socket: &Path) -> Result<Value> {
+    if has_owner_key(data_dir) {
+        let owner = OwnerAuthority::open(data_dir, socket).await?;
+        return owner.peers().await;
+    }
+    if let Some(first_id) = first_client_id(data_dir)? {
+        let client = Client::open(data_dir, socket, &first_id).await?;
+        return client.peers().await;
+    }
+    Err(Error::local(
+        "unauthorized",
+        "create a client identity or mount owner.key to query peers",
+    ))
+}
+
+fn first_client_id(data_dir: &Path) -> io::Result<Option<String>> {
+    let dir = data_dir.join("clients");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut ids = Vec::new();
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("key")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && is_id32(stem)
+        {
+            ids.push(stem.to_string());
+        }
+    }
+    ids.sort();
+    Ok(ids.into_iter().next())
+}
+
+/// Replace any inline `blob.chunks` array in a Mail record with a compact
+/// `{root_sha256, total_bytes, chunk_count}` descriptor (`protocol.md` §6.3).
+pub fn compact_mail_record(record: &Value) -> Value {
+    let Some(pairs) = record.as_obj() else {
+        return record.clone();
+    };
+    let mut out = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        if k == "blob"
+            && let Ok(desc) = Descriptor::parse(v)
+        {
+            out.push((
+                "blob".to_string(),
+                obj(vec![
+                    ("chunk_count", Value::Int(desc.count as i64)),
+                    ("root_sha256", Value::str(hex_encode(&desc.root))),
+                    ("total_bytes", Value::Int(desc.total as i64)),
+                ]),
+            ));
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    Value::Obj(out)
+}
+
+/// Owner signing authority backed by `<data-dir>/owner.key` (`protocol.md` §1, §6).
+pub struct OwnerAuthority {
+    data_dir: PathBuf,
+    socket: PathBuf,
+    identity: SecretIdentity,
+    home: KeyChain,
+    ipc: Ipc,
+    _lock: File,
+}
+
+impl OwnerAuthority {
+    pub async fn open(data_dir: &Path, socket: &Path) -> Result<Self> {
+        let key_path = data_dir.join("owner.key");
+        if !key_path.is_file() {
+            return Err(Error::local(
+                "unauthorized",
+                "owner.key is not present in data directory",
+            ));
+        }
+        std::fs::create_dir_all(data_dir)?;
+        let lock = lock_file(&data_dir.join("owner.lock"))?;
+        let identity = SecretIdentity::load(&key_path)?;
+        let greeted = Greeted::connect(socket).await?;
+        if greeted.home.owner_id32() != Some(identity.id32()) {
+            return Err(Error::local(
+                "unauthorized",
+                "owner.key is not the owner of the daemon serving peer.sock",
+            ));
+        }
+        let home = greeted.home.clone();
+        let ipc = greeted.authenticate(&identity, None).await?;
+        let _ = ipc
+            .request(obj(vec![("type", Value::str("status"))]))
+            .await?;
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            socket: socket.to_path_buf(),
+            identity,
+            home,
+            ipc,
+            _lock: lock,
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        self.identity.id32()
+    }
+
+    pub fn peer_id(&self) -> &str {
+        self.home.id32()
+    }
+
+    pub fn key_seq(&self) -> u64 {
+        self.identity.active_key_seq()
+    }
+
+    pub async fn status(&self) -> Result<Value> {
+        Ok(self
+            .ipc
+            .request(obj(vec![("type", Value::str("status"))]))
+            .await?
+            .without_keys(&["req"])?)
+    }
+
+    pub async fn peers(&self) -> Result<Value> {
+        Ok(self
+            .ipc
+            .request(obj(vec![("type", Value::str("peers"))]))
+            .await?
+            .without_keys(&["req"])?)
+    }
+
+    pub async fn open_pass(&self, ttl_ms: Option<i64>) -> Result<Value> {
+        let mut pairs = vec![("type", Value::str("open"))];
+        if let Some(ttl) = ttl_ms {
+            pairs.push(("ttl_ms", Value::Int(ttl)));
+        }
+        Ok(self.ipc.request(obj(pairs)).await?.without_keys(&["req"])?)
+    }
+
+    pub async fn join(&self, pass_or_uri: &str) -> Result<Value> {
+        let hlc = next_hlc(0, now_unix_ms()?, None).map_err(io::Error::from)?;
+        let key_seq = self.identity.active_key_seq();
+        let input = join_signing_input(self.id(), self.peer_id(), pass_or_uri, key_seq, hlc)?;
+        let sig = b64_encode(&self.identity.sign(&input));
+        let record = obj(vec![
+            ("from", Value::str(self.id())),
+            ("hlc", Value::Int(hlc)),
+            ("key_seq", Value::Int(key_seq as i64)),
+            ("peer", Value::str(self.peer_id())),
+            ("target", Value::str(pass_or_uri)),
+        ]);
+        let reply = self
+            .ipc
+            .request(obj(vec![
+                ("join", record),
+                ("sig", Value::str(sig)),
+                ("type", Value::str("join")),
+            ]))
+            .await?;
+        Ok(reply.without_keys(&["req"])?)
+    }
+
+    pub async fn leave(&self, target_peer: Option<&str>) -> Result<Value> {
+        let hlc = next_hlc(0, now_unix_ms()?, None).map_err(io::Error::from)?;
+        let key_seq = self.identity.active_key_seq();
+        let input = leave_signing_input(self.peer_id(), target_peer, key_seq, hlc)?;
+        let sig = b64_encode(&self.identity.sign(&input));
+        let mut pairs = vec![
+            ("hlc", Value::Int(hlc)),
+            ("owner_key_seq", Value::Int(key_seq as i64)),
+            ("peer", Value::str(self.peer_id())),
+        ];
+        if let Some(target) = target_peer {
+            pairs.push(("target_peer", Value::str(target)));
+        }
+        let reply = self
+            .ipc
+            .request(obj(vec![
+                ("leave", obj(pairs)),
+                ("sig", Value::str(sig)),
+                ("type", Value::str("leave")),
+            ]))
+            .await?;
+        Ok(reply.without_keys(&["req"])?)
+    }
+
+    pub async fn retain_group(
+        &self,
+        group: &str,
+        keep_last: Option<u64>,
+        ttl_ms: Option<i64>,
+    ) -> Result<Value> {
+        let reply = self
+            .ipc
+            .request(obj(vec![
+                ("group", Value::str(group)),
+                (
+                    "keep_last",
+                    keep_last.map_or(Value::Null, |n| Value::Int(n as i64)),
+                ),
+                ("ttl_ms", ttl_ms.map_or(Value::Null, Value::Int)),
+                ("type", Value::str("retain")),
+            ]))
+            .await?;
+        Ok(reply.without_keys(&["req"])?)
+    }
+
+    pub async fn retire_group(&self, group: &str) -> Result<Value> {
+        let reply = self
+            .ipc
+            .request(obj(vec![
+                ("group", Value::str(group)),
+                ("type", Value::str("retire")),
+            ]))
+            .await?;
+        Ok(reply.without_keys(&["req"])?)
+    }
+
+    /// Rotate `<data-dir>/owner.key` (`0600`) and push the extended chain to the
+    /// home daemon over a fresh authenticated `peer.sock` greeting.
+    pub async fn rotate_owner(&mut self) -> Result<u64> {
+        let hlc = next_hlc(0, now_unix_ms()?, None).map_err(io::Error::from)?;
+        let seq = self.identity.rotate(hlc)?;
+        self.identity.save_0600(&self.data_dir.join("owner.key"))?;
+        let greeted = Greeted::connect(&self.socket).await?;
+        self.home = greeted.home.clone();
+        self.ipc = greeted.authenticate(&self.identity, None).await?;
+        let _ = self
+            .ipc
+            .request(obj(vec![("type", Value::str("status"))]))
+            .await?;
+        Ok(seq)
+    }
+
+    /// Instruct the home daemon to rotate `peer.key` and its live QUIC TLS key.
+    pub async fn rotate_peer(&self) -> Result<Value> {
+        let reply = self
+            .ipc
+            .request(obj(vec![("type", Value::str("rotate_peer"))]))
+            .await?;
+        Ok(reply.without_keys(&["req"])?)
+    }
 }
 
 /// A verified mailbox delivery.
@@ -97,6 +489,12 @@ pub struct Delivery {
     pub record: Value,
 }
 
+impl Delivery {
+    pub fn body(&self) -> Option<&str> {
+        self.record.get("body").and_then(Value::as_str)
+    }
+}
+
 /// A verified retained group article (author and owner placement signatures).
 #[derive(Debug, Clone)]
 pub struct Article {
@@ -111,6 +509,303 @@ pub struct Article {
 impl Article {
     pub fn body(&self) -> Option<&str> {
         self.record.get("body").and_then(Value::as_str)
+    }
+}
+
+/// Filter options for [`Client::follow`].
+#[derive(Debug, Clone, Default)]
+pub struct FollowFilter {
+    pub kind: Option<String>,
+    pub from: Option<String>,
+    pub pattern: Option<String>,
+    pub group: Option<String>,
+    pub peer: Option<String>,
+}
+
+impl FollowFilter {
+    pub fn to_value(&self) -> Value {
+        let mut pairs = Vec::new();
+        if let Some(k) = &self.kind {
+            pairs.push(("kind", Value::str(k)));
+        }
+        if let Some(f) = &self.from {
+            pairs.push(("from", Value::str(f)));
+        }
+        if let Some(p) = &self.pattern {
+            pairs.push(("pattern", Value::str(p)));
+        }
+        if let Some(g) = &self.group {
+            pairs.push(("group", Value::str(g)));
+        }
+        if let Some(p) = &self.peer {
+            pairs.push(("peer", Value::str(p)));
+        }
+        obj(pairs)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FollowOptions {
+    pub after: Option<u64>,
+    pub lookback_ms: Option<i64>,
+    pub bounded: bool,
+    pub heartbeat_ms: u64,
+}
+
+impl Default for FollowOptions {
+    fn default() -> Self {
+        Self {
+            after: None,
+            lookback_ms: None,
+            bounded: false,
+            heartbeat_ms: 15_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowActive {
+    pub after: u64,
+    pub watermark: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum FollowEvent {
+    Mail {
+        item_id: String,
+        position: u64,
+        delivery: Delivery,
+    },
+    Article {
+        item_id: String,
+        position: u64,
+        article: Article,
+    },
+    Gap {
+        item_id: String,
+        position: u64,
+        group: String,
+        from_article: u64,
+        through_article: u64,
+        hlc: i64,
+        gap: Value,
+    },
+    Board {
+        item_id: String,
+        position: u64,
+        peer: String,
+        article: u64,
+        board: Value,
+    },
+    Transfer {
+        item_id: String,
+        position: u64,
+        transfer: Value,
+    },
+    Scanned {
+        position: u64,
+    },
+    Done {
+        position: u64,
+    },
+}
+
+enum StreamBackend {
+    Daemon {
+        client_id: String,
+        raw: RawStream,
+        done: bool,
+    },
+    Transfers {
+        backlog: std::collections::VecDeque<(u64, String, Value)>,
+        rx: Option<broadcast::Receiver<(u64, String, Value)>>,
+        last_scanned: u64,
+        bounded: bool,
+        heartbeat: Duration,
+        next_deadline: tokio::time::Instant,
+        done: bool,
+    },
+}
+
+pub struct FollowStream {
+    backend: StreamBackend,
+}
+
+impl FollowStream {
+    pub async fn next(&mut self) -> Result<Option<FollowEvent>> {
+        match &mut self.backend {
+            StreamBackend::Daemon {
+                client_id,
+                raw,
+                done,
+            } => {
+                if *done {
+                    return Ok(None);
+                }
+                let Some(item) = raw.next().await else {
+                    *done = true;
+                    return Ok(None);
+                };
+                let frame = frame_to_result(item?)?;
+                match frame.get("type").and_then(Value::as_str) {
+                    Some("follow_item") => {
+                        let channel = reply_str(&frame, "channel")?;
+                        let item_id = reply_str(&frame, "item_id")?.to_string();
+                        let position = frame
+                            .get("position")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| Error::local("invalid_frame", "missing position"))?;
+                        let payload = frame
+                            .get("item")
+                            .ok_or_else(|| Error::local("invalid_frame", "missing item"))?;
+                        match channel {
+                            "mail" => {
+                                let delivery = verify_delivery_item(client_id, payload)?;
+                                Ok(Some(FollowEvent::Mail {
+                                    item_id,
+                                    position,
+                                    delivery,
+                                }))
+                            }
+                            "articles" => {
+                                let group = reply_str(payload, "group")?;
+                                let owner = KeyChain::from_value(
+                                    payload.get("group_owner_chain").ok_or_else(|| {
+                                        Error::local("invalid_frame", "no group_owner_chain")
+                                    })?,
+                                )?;
+                                let article = verify_article_item(group, payload, &owner)?;
+                                Ok(Some(FollowEvent::Article {
+                                    item_id,
+                                    position,
+                                    article,
+                                }))
+                            }
+                            "gap" => {
+                                let gap = payload
+                                    .get("gap")
+                                    .ok_or_else(|| Error::local("invalid_frame", "no gap"))?;
+                                let owner = KeyChain::from_value(
+                                    payload.get("group_owner_chain").ok_or_else(|| {
+                                        Error::local("invalid_frame", "no group_owner_chain")
+                                    })?,
+                                )?;
+                                let (group, from_article, through_article, hlc) =
+                                    verify_gap_record(gap, &owner)?;
+                                Ok(Some(FollowEvent::Gap {
+                                    item_id,
+                                    position,
+                                    group,
+                                    from_article,
+                                    through_article,
+                                    hlc,
+                                    gap: gap.clone(),
+                                }))
+                            }
+                            "board" => {
+                                let (peer, article, board) = verify_board_item(payload)?;
+                                Ok(Some(FollowEvent::Board {
+                                    item_id,
+                                    position,
+                                    peer,
+                                    article,
+                                    board,
+                                }))
+                            }
+                            other => Err(Error::local(
+                                "invalid_frame",
+                                format!("unexpected follow channel {other:?}"),
+                            )),
+                        }
+                    }
+                    Some("scanned") => {
+                        let position = frame
+                            .get("position")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| Error::local("invalid_frame", "missing position"))?;
+                        Ok(Some(FollowEvent::Scanned { position }))
+                    }
+                    Some("follow_done") => {
+                        *done = true;
+                        let position = frame
+                            .get("position")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| Error::local("invalid_frame", "missing position"))?;
+                        Ok(Some(FollowEvent::Done { position }))
+                    }
+                    other => Err(Error::local(
+                        "invalid_frame",
+                        format!("unexpected follow frame {other:?}"),
+                    )),
+                }
+            }
+            StreamBackend::Transfers {
+                backlog,
+                rx,
+                last_scanned,
+                bounded,
+                heartbeat,
+                next_deadline,
+                done,
+            } => {
+                if *done {
+                    return Ok(None);
+                }
+                if let Some((pos, key, rec)) = backlog.pop_front() {
+                    *last_scanned = (*last_scanned).max(pos);
+                    *next_deadline = tokio::time::Instant::now() + *heartbeat;
+                    return Ok(Some(FollowEvent::Transfer {
+                        item_id: format!("transfer:{key}:{pos}"),
+                        position: pos,
+                        transfer: rec,
+                    }));
+                }
+                if *bounded {
+                    *done = true;
+                    return Ok(Some(FollowEvent::Done {
+                        position: *last_scanned,
+                    }));
+                }
+                let Some(receiver) = rx.as_mut() else {
+                    *done = true;
+                    return Ok(None);
+                };
+                loop {
+                    tokio::select! {
+                        biased;
+                        // no-poll: stream scanned-cursor heartbeat
+                        _ = tokio::time::sleep_until(*next_deadline) => {
+                            *next_deadline = tokio::time::Instant::now() + *heartbeat;
+                            return Ok(Some(FollowEvent::Scanned {
+                                position: *last_scanned,
+                            }));
+                        }
+                        msg = receiver.recv() => {
+                            match msg {
+                                Ok((pos, key, rec)) => {
+                                    if pos <= *last_scanned {
+                                        continue;
+                                    }
+                                    *last_scanned = pos;
+                                    *next_deadline = tokio::time::Instant::now() + *heartbeat;
+                                    return Ok(Some(FollowEvent::Transfer {
+                                        item_id: format!("transfer:{key}:{pos}"),
+                                        position: pos,
+                                        transfer: rec,
+                                    }));
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    *done = true;
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -142,10 +837,114 @@ fn verify_placement(
         .map_err(|e| bad(&e.to_string()))
 }
 
-impl Delivery {
-    pub fn body(&self) -> Option<&str> {
-        self.record.get("body").and_then(Value::as_str)
+fn verify_delivery_item(client_id: &str, item: &Value) -> Result<Delivery> {
+    let bad = |why: &str| Error::local("invalid_frame", format!("delivery: {why}"));
+    let record = item.get("mail").ok_or_else(|| bad("no mail"))?;
+    let chain = KeyChain::from_value(item.get("chain").ok_or_else(|| bad("no chain"))?)?;
+    if item.get("to").and_then(Value::as_str) != Some(client_id) {
+        return Err(bad("not delivered to this client"));
     }
+    let (envelope_sha256, _) = verify_mail(record, &chain)?;
+    let placement = match record.get("kind").and_then(Value::as_str) {
+        Some("direct") if record.get("to").and_then(Value::as_str) == Some(client_id) => None,
+        Some("group") => {
+            let group = reply_str(record, "group")?;
+            if item.get("group").and_then(Value::as_str) != Some(group) {
+                return Err(bad("placement names a different group"));
+            }
+            let article = item
+                .get("article")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| bad("no article"))?;
+            let owner = KeyChain::from_value(
+                item.get("group_owner_chain")
+                    .ok_or_else(|| bad("no group_owner_chain"))?,
+            )?;
+            verify_placement(group, article, &envelope_sha256, item, &owner)?;
+            Some((group.to_string(), article))
+        }
+        _ => return Err(bad("not Mail addressed to this client")),
+    };
+    Ok(Delivery {
+        seq: item
+            .get("seq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| bad("no seq"))?,
+        from: chain.id32().to_string(),
+        mail: reply_str(record, "mail")?.to_string(),
+        envelope_sha256,
+        settled: item.get("settled").and_then(Value::as_bool) == Some(true),
+        placement,
+        record: record.clone(),
+    })
+}
+
+fn verify_article_item(group: &str, item: &Value, owner: &KeyChain) -> Result<Article> {
+    let bad = |why: &str| Error::local("invalid_frame", format!("articles: {why}"));
+    let record = item.get("mail").ok_or_else(|| bad("no mail"))?;
+    if record.get("group").and_then(Value::as_str) != Some(group) {
+        return Err(bad("article Mail targets a different group"));
+    }
+    let chain = KeyChain::from_value(item.get("chain").ok_or_else(|| bad("no chain"))?)?;
+    let (envelope_sha256, _) = verify_mail(record, &chain)?;
+    let article = item
+        .get("article")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad("no article"))?;
+    verify_placement(group, article, &envelope_sha256, item, owner)?;
+    Ok(Article {
+        group: group.to_string(),
+        article,
+        from: chain.id32().to_string(),
+        mail: reply_str(record, "mail")?.to_string(),
+        envelope_sha256,
+        record: record.clone(),
+    })
+}
+
+fn verify_gap_record(gap: &Value, owner: &KeyChain) -> Result<(String, u64, u64, i64)> {
+    let bad = || Error::local("unauthorized", "invalid gap proof");
+    let group = reply_str(gap, "group")?.to_string();
+    if owner.id32() != validate_group_name(&group)? {
+        return Err(bad());
+    }
+    let num = |k: &str| gap.get(k).and_then(Value::as_u64).ok_or_else(bad);
+    let from = num("from_article")?;
+    let through = num("through_article")?;
+    let hlc = num("hlc")? as i64;
+    let input = gap_signing_input(&group, from, through, hlc)?;
+    owner.verify_sig_at(
+        num("owner_signer_key_seq")?,
+        &input,
+        &roger_crypto::ed25519_strict::b64_decode_fixed(reply_str(gap, "owner_sig")?)?,
+    )?;
+    Ok((group, from, through, hlc))
+}
+
+fn verify_board_item(item: &Value) -> Result<(String, u64, Value)> {
+    let bad = |why: &str| Error::local("unauthorized", format!("board: {why}"));
+    let peer = reply_str(item, "peer")?.to_string();
+    let article = item
+        .get("article")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad("missing article"))?;
+    let board = item
+        .get("board")
+        .cloned()
+        .ok_or_else(|| bad("missing board"))?;
+    if let (Some(env), Some(chain_val)) = (
+        item.get("envelope").filter(|v| !v.is_null()),
+        item.get("group_owner_chain").filter(|v| !v.is_null()),
+    ) {
+        let owner_chain = KeyChain::from_value(chain_val)?;
+        if owner_chain.id32() != peer {
+            return Err(bad("owner_chain id32 mismatch"));
+        }
+        let (env_sha256, _) = verify_mail(env, &owner_chain)?;
+        let group = peer_board_group(&peer);
+        verify_placement(&group, article, &env_sha256, item, &owner_chain)?;
+    }
+    Ok((peer, article, board))
 }
 
 #[derive(Debug, Clone)]
@@ -158,12 +957,16 @@ pub struct Page {
 
 /// A local participant identity homed at one peer daemon.
 pub struct Client {
+    data_dir: PathBuf,
+    socket: PathBuf,
     identity: SecretIdentity,
     home: KeyChain,
     db: ClientDb,
-    ipc: tokio::sync::Mutex<Ipc>,
+    ipc: Arc<Ipc>,
     peer_files: BlobFiles,
     local_files: BlobFiles,
+    transfer_seq: AtomicU64,
+    transfer_tx: broadcast::Sender<(u64, String, Value)>,
     _lock: File,
 }
 
@@ -208,32 +1011,50 @@ fn reply_str<'a>(reply: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Client {
-    /// Create a new client identity homed at the daemon behind `socket` and
-    /// enroll it.
+    /// Create a new client identity homed at the daemon behind `socket` and enroll it.
     pub async fn create(data_dir: &Path, socket: &Path) -> Result<Self> {
+        Self::create_with_nick(data_dir, socket, None).await
+    }
+
+    /// Create and enroll a new client identity with an optional `nick` (`<= 1,024` B).
+    pub async fn create_with_nick(
+        data_dir: &Path,
+        socket: &Path,
+        nick: Option<&str>,
+    ) -> Result<Self> {
         let greeted = Greeted::connect(socket).await?;
         let identity = SecretIdentity::create_client(greeted.home.id32())?;
         let (key, lock, db) = client_paths(data_dir, identity.id32());
         std::fs::create_dir_all(data_dir.join("clients"))?;
         let lock = lock_file(&lock)?;
         identity.save_0600(&key)?;
-        Self::finish(identity, greeted, lock, &db).await
+        Self::finish(data_dir, socket, identity, greeted, lock, &db, nick).await
     }
 
     /// Open an existing client identity `id`.
     pub async fn open(data_dir: &Path, socket: &Path, id: &str) -> Result<Self> {
+        check_id32(id, "client id")?;
         let (key, lock, db) = client_paths(data_dir, id);
+        if !key.is_file() {
+            return Err(Error::local(
+                "not_found",
+                format!("unknown local client identity {id}"),
+            ));
+        }
         let lock = lock_file(&lock)?;
         let identity = SecretIdentity::load(&key)?;
         let greeted = Greeted::connect(socket).await?;
-        Self::finish(identity, greeted, lock, &db).await
+        Self::finish(data_dir, socket, identity, greeted, lock, &db, None).await
     }
 
     async fn finish(
+        data_dir: &Path,
+        socket: &Path,
         identity: SecretIdentity,
         greeted: Greeted,
         lock: File,
-        db: &Path,
+        db_path: &Path,
+        nick: Option<&str>,
     ) -> Result<Self> {
         if identity.chain().home_peer() != Some(greeted.home.id32()) {
             return Err(Error::local(
@@ -242,22 +1063,26 @@ impl Client {
             ));
         }
         let home = greeted.home.clone();
-        let db = ClientDb::open(db)?;
-        let mut ipc = greeted.authenticate(&identity).await?;
-        // The daemon admits requests only after verifying the greeting; a
-        // status round trip surfaces a refusal here rather than on first use.
+        let db = ClientDb::open(db_path)?;
+        db.save_chain(&identity.chain().to_canon_bytes()?)?;
+        let ipc = greeted.authenticate(&identity, nick).await?;
         let status = ipc
             .request(obj(vec![("type", Value::str("status"))]))
             .await?;
         let peer_files = BlobFiles(PathBuf::from(reply_str(&status, "blob_dir")?));
         let local_files = BlobFiles(peer_files.0.join("local").join(identity.id32()));
+        let (transfer_tx, _) = broadcast::channel(128);
         Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            socket: socket.to_path_buf(),
             peer_files,
             local_files,
             identity,
             home,
             db,
-            ipc: tokio::sync::Mutex::new(ipc),
+            ipc: Arc::new(ipc),
+            transfer_seq: AtomicU64::new(1),
+            transfer_tx,
             _lock: lock,
         })
     }
@@ -270,8 +1095,65 @@ impl Client {
         self.home.id32()
     }
 
+    pub fn key_seq(&self) -> u64 {
+        self.identity.active_key_seq()
+    }
+
     async fn request(&self, frame: Value) -> Result<Value> {
-        self.ipc.lock().await.request(frame).await
+        self.ipc.request(frame).await
+    }
+
+    pub async fn status(&self) -> Result<Value> {
+        Ok(self
+            .request(obj(vec![("type", Value::str("status"))]))
+            .await?
+            .without_keys(&["req"])?)
+    }
+
+    /// Rotate `<data-dir>/clients/<id>.key` (`0600` file-before-redb) and re-greet
+    /// `peer.sock` to advance the home daemon's pinned `KeyChain`.
+    pub async fn rotate(&mut self) -> Result<u64> {
+        let hlc = self.db.tick_hlc()?;
+        let seq = self.identity.rotate(hlc)?;
+        let (key_path, _, _) = client_paths(&self.data_dir, self.id());
+        self.identity.save_0600(&key_path)?;
+        self.db
+            .save_chain(&self.identity.chain().to_canon_bytes()?)?;
+        let greeted = Greeted::connect(&self.socket).await?;
+        self.home = greeted.home.clone();
+        let ipc = greeted.authenticate(&self.identity, None).await?;
+        let _ = ipc
+            .request(obj(vec![("type", Value::str("status"))]))
+            .await?;
+        self.ipc = Arc::new(ipc);
+        Ok(seq)
+    }
+
+    /// Redeem a pass from a free peer using this client's signing authority,
+    /// committing `PENDING_JOINS` before submitting (`protocol.md` §1).
+    pub async fn join(&self, pass_or_uri: &str) -> Result<Value> {
+        let home_id = self.home_peer().to_string();
+        let client_id = self.id().to_string();
+        let key_seq = self.identity.active_key_seq();
+        let (hlc, join_frame) = self.db.commit_pending_join(pass_or_uri, |hlc| {
+            let input = join_signing_input(&client_id, &home_id, pass_or_uri, key_seq, hlc)?;
+            let sig = b64_encode(&self.identity.sign(&input));
+            let record = obj(vec![
+                ("from", Value::str(&client_id)),
+                ("hlc", Value::Int(hlc)),
+                ("key_seq", Value::Int(key_seq as i64)),
+                ("peer", Value::str(&home_id)),
+                ("target", Value::str(pass_or_uri)),
+            ]);
+            Ok(obj(vec![
+                ("join", record),
+                ("sig", Value::str(sig)),
+                ("type", Value::str("join")),
+            ]))
+        })?;
+        let reply = self.request(join_frame).await?;
+        self.db.clear_pending_join(hlc)?;
+        Ok(reply.without_keys(&["req"])?)
     }
 
     /// The accepting authority (home peer) for a direct-Mail recipient.
@@ -328,6 +1210,7 @@ impl Client {
             .await?;
         self.submit(&pending).await
     }
+
     async fn prepare_signed(
         &self,
         dest: Destination<'_>,
@@ -421,6 +1304,7 @@ impl Client {
         )
         .await
     }
+
     async fn file_payload(&self, path: &Path) -> Result<(&'static str, Value)> {
         let files = self.local_files.clone();
         let path = path.to_owned();
@@ -445,16 +1329,24 @@ impl Client {
 
     /// Resolve a locally retained descriptor, taking a verified disk copy on first use.
     pub async fn blob(&self, root: &str) -> Result<Descriptor> {
+        self.blob_at(root, None).await
+    }
+
+    /// Resolve a blob descriptor locally or from an optional remote `authority`.
+    pub async fn blob_at(&self, root: &str, authority: Option<&str>) -> Result<Descriptor> {
         let hash = hex_decode_fixed(root)?;
         if let Ok(d) = self.local_files.descriptor(&hash) {
             return Ok(d);
         }
-        let ready = self
-            .request(obj(vec![
-                ("type", Value::str("blob_fetch")),
-                ("root_sha256", Value::str(root)),
-            ]))
-            .await?;
+        let mut pairs = vec![
+            ("root_sha256", Value::str(root)),
+            ("type", Value::str("blob_fetch")),
+        ];
+        if let Some(auth) = authority {
+            check_id32(auth, "blob authority")?;
+            pairs.push(("authority", Value::str(auth)));
+        }
+        let ready = self.request(obj(pairs)).await?;
         let d = Descriptor::parse(
             ready
                 .get("blob")
@@ -463,10 +1355,9 @@ impl Client {
         if d.root != hash {
             return Err(Error::local("invalid_frame", "wrong blob root"));
         }
-        // blob_ready is sent after the daemon has cloned the verified chunks
-        // into this client's directory under its transfer lease.
         Ok(d)
     }
+
     pub async fn send_blob(
         &self,
         to: &str,
@@ -483,16 +1374,40 @@ impl Client {
         )
         .await
     }
+
     pub async fn export_blob(&self, root: &str, path: &Path) -> Result<()> {
-        let d = self.blob(root).await?;
+        let _ = self.export_blob_at(root, None, path).await?;
+        Ok(())
+    }
+
+    pub async fn export_blob_at(
+        &self,
+        root: &str,
+        authority: Option<&str>,
+        path: &Path,
+    ) -> Result<u64> {
+        let d = self.blob_at(root, authority).await?;
+        let total = d.total;
         let files = self.local_files.clone();
         let path = path.to_owned();
-        Ok(tokio::task::spawn_blocking(move || files.export(&d, &path))
+        tokio::task::spawn_blocking(move || files.export(&d, &path))
             .await
-            .map_err(io::Error::other)??)
+            .map_err(io::Error::other)??;
+        Ok(total)
     }
+
     pub async fn read_blob(&self, root: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let d = self.blob(root).await?;
+        self.read_blob_at(root, None, offset, len).await
+    }
+
+    pub async fn read_blob_at(
+        &self,
+        root: &str,
+        authority: Option<&str>,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let d = self.blob_at(root, authority).await?;
         let files = self.local_files.clone();
         Ok(
             tokio::task::spawn_blocking(move || files.slice(&d, offset, len))
@@ -501,8 +1416,7 @@ impl Client {
         )
     }
 
-    /// Sign, store, then send a direct body Mail; returns the verified
-    /// `accepted` proof.
+    /// Sign, store, then send a direct body Mail; returns the verified `accepted` proof.
     pub async fn send_body(
         &self,
         to: &str,
@@ -547,8 +1461,6 @@ impl Client {
                 Ok(proof)
             }
             Some("queued") => {
-                // The home peer took spool custody; the target proof is still
-                // pending, so PENDING_SENDS stays intact until it arrives.
                 self.verify_queued_mail(&reply, pending)?;
                 Ok(reply.without_keys(&["req"])?)
             }
@@ -579,6 +1491,7 @@ impl Client {
             .unwrap_or_default();
         self.submit_op(host, "offer", id, fields).await
     }
+
     pub async fn claim(
         &self,
         host: &str,
@@ -597,6 +1510,7 @@ impl Client {
         )
         .await
     }
+
     pub async fn close(&self, host: &str, offer: &str, id: Option<&str>) -> Result<Value> {
         self.submit_op(host, "close", id, vec![("offer".into(), Value::str(offer))])
             .await
@@ -711,8 +1625,7 @@ impl Client {
         .await
     }
 
-    /// Sign, store, then post to a concrete group at its owner. Bodies over
-    /// 16,384 bytes travel as a blob.
+    /// Sign, store, then post to a concrete group at its owner.
     pub async fn post_body(
         &self,
         group: &str,
@@ -750,21 +1663,25 @@ impl Client {
 
     /// Register a durable `<peer>.*` subscription pattern at the home peer.
     pub async fn subscribe(&self, pattern: &str) -> Result<Value> {
-        self.request(obj(vec![
-            ("address", Value::str(self.id())),
-            ("pattern", Value::str(pattern)),
-            ("type", Value::str("subscribe")),
-        ]))
-        .await
+        Ok(self
+            .request(obj(vec![
+                ("address", Value::str(self.id())),
+                ("pattern", Value::str(pattern)),
+                ("type", Value::str("subscribe")),
+            ]))
+            .await?
+            .without_keys(&["req"])?)
     }
 
     pub async fn unsubscribe(&self, pattern: &str) -> Result<Value> {
-        self.request(obj(vec![
-            ("address", Value::str(self.id())),
-            ("pattern", Value::str(pattern)),
-            ("type", Value::str("unsubscribe")),
-        ]))
-        .await
+        Ok(self
+            .request(obj(vec![
+                ("address", Value::str(self.id())),
+                ("pattern", Value::str(pattern)),
+                ("type", Value::str("unsubscribe")),
+            ]))
+            .await?
+            .without_keys(&["req"])?)
     }
 
     pub async fn subscriptions(&self) -> Result<Vec<String>> {
@@ -795,23 +1712,12 @@ impl Client {
         let bad = || Error::local("unauthorized", "invalid gap proof");
         let gap = reply.get("gap").ok_or_else(bad)?;
         let chain = KeyChain::from_value(reply.get("group_owner_chain").ok_or_else(bad)?)?;
-        let number = |k| gap.get(k).and_then(Value::as_u64).ok_or_else(bad);
-        if chain.id32() != validate_group_name(group)?
-            || reply_str(gap, "group")? != group
-            || number("through_article")? != through
-        {
+        let (verified_group, from, verified_through, _) = verify_gap_record(gap, &chain)?;
+        if verified_group != group || verified_through != through {
             return Err(bad());
         }
-        let from = number("from_article")?;
-        let input =
-            roger_crypto::sig::gap_signing_input(group, from, through, number("hlc")? as i64)?;
-        chain.verify_sig_at(
-            number("owner_signer_key_seq")?,
-            &input,
-            &roger_crypto::ed25519_strict::b64_decode_fixed(reply_str(gap, "owner_sig")?)?,
-        )?;
         self.db.ack_gap(group, from, through)?;
-        Ok(reply)
+        Ok(reply.without_keys(&["req"])?)
     }
 
     /// Groups (reservations and replicas) held at the home peer.
@@ -823,7 +1729,36 @@ impl Client {
         if let Some(prefix) = prefix {
             pairs.push(("prefix", Value::str(prefix)));
         }
-        self.request(obj(pairs)).await
+        Ok(self.request(obj(pairs)).await?.without_keys(&["req"])?)
+    }
+
+    /// List groups filtered by optional `peer` and segment `prefix`.
+    pub async fn groups_for_peer(
+        &self,
+        peer: Option<&str>,
+        seg_prefix: Option<&str>,
+        include_retired: bool,
+    ) -> Result<Value> {
+        if let Some(p) = peer {
+            check_id32(p, "peer")?;
+        }
+        let combined = match (peer, seg_prefix) {
+            (Some(p), Some(s)) => Some(format!("{p}.{}", s.trim_start_matches('.'))),
+            (Some(p), None) => Some(format!("{p}.")),
+            (None, Some(s)) => {
+                if s.split_once('.').is_some_and(|(h, _)| is_id32(h)) {
+                    Some(s.to_string())
+                } else {
+                    Some(format!(
+                        "{}.{}",
+                        self.home_peer(),
+                        s.trim_start_matches('.')
+                    ))
+                }
+            }
+            (None, None) => None,
+        };
+        self.groups(combined.as_deref(), include_retired).await
     }
 
     /// Read retained articles of `group` after `after` at the home peer (or its
@@ -849,27 +1784,134 @@ impl Client {
             .and_then(Value::as_arr)
             .ok_or_else(|| bad("no articles"))?
         {
-            let record = item.get("mail").ok_or_else(|| bad("no mail"))?;
-            if record.get("group").and_then(Value::as_str) != Some(group) {
-                return Err(bad("article Mail targets a different group"));
-            }
-            let chain = KeyChain::from_value(item.get("chain").ok_or_else(|| bad("no chain"))?)?;
-            let (envelope_sha256, _) = verify_mail(record, &chain)?;
-            let article = item
-                .get("article")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| bad("no article"))?;
-            verify_placement(group, article, &envelope_sha256, item, &owner)?;
-            out.push(Article {
-                group: group.to_string(),
-                article,
-                from: chain.id32().to_string(),
-                mail: reply_str(record, "mail")?.to_string(),
-                envelope_sha256,
-                record: record.clone(),
-            });
+            out.push(verify_article_item(group, item, &owner)?);
         }
         Ok(out)
+    }
+
+    /// Attach a native `follow` stream (`"mail"`, `"gap"`, `"board"`, `"articles"`,
+    /// or `"transfers"`) over `0600` `peer.sock` (`protocol.md` §6).
+    pub async fn follow(
+        &self,
+        channel: &str,
+        filter: FollowFilter,
+        opts: FollowOptions,
+    ) -> Result<(FollowActive, FollowStream)> {
+        if channel == "transfers" {
+            let rx = (!opts.bounded).then(|| self.transfer_tx.subscribe());
+            let list = self.db.list_transfers()?;
+            let watermark = list.len() as u64;
+            let after = opts.after.unwrap_or(0);
+            let mut backlog = std::collections::VecDeque::new();
+            for (idx, (key, rec)) in list.into_iter().enumerate() {
+                let pos = (idx + 1) as u64;
+                if pos > after {
+                    backlog.push_back((pos, key, rec));
+                }
+            }
+            let active = FollowActive {
+                after,
+                watermark,
+                truncated: false,
+            };
+            let heartbeat = Duration::from_millis(opts.heartbeat_ms.max(1));
+            let stream = FollowStream {
+                backend: StreamBackend::Transfers {
+                    backlog,
+                    rx,
+                    last_scanned: after.max(watermark),
+                    bounded: opts.bounded,
+                    heartbeat,
+                    next_deadline: tokio::time::Instant::now() + heartbeat,
+                    done: false,
+                },
+            };
+            return Ok((active, stream));
+        }
+
+        if channel == "mail"
+            && !opts.bounded
+            && let Some(pat) = &filter.pattern
+        {
+            self.subscribe(pat).await?;
+        }
+
+        let mut pairs = vec![
+            ("bounded", Value::Bool(opts.bounded)),
+            ("channel", Value::str(channel)),
+            ("filter", filter.to_value()),
+            ("heartbeat_ms", Value::Int(opts.heartbeat_ms.max(1) as i64)),
+            ("type", Value::str("follow")),
+        ];
+        if let Some(after) = opts.after {
+            pairs.push(("after", Value::Int(after as i64)));
+        }
+        if let Some(lookback) = opts.lookback_ms {
+            pairs.push(("lookback_ms", Value::Int(lookback)));
+        }
+
+        let mut raw = self.ipc.open_stream(obj(pairs)).await?;
+        let first = raw.next().await.ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer.sock closed before follow_active",
+            ))
+        })??;
+        let first = frame_to_result(first)?;
+        if first.get("type").and_then(Value::as_str) != Some("follow_active") {
+            return Err(Error::local("invalid_frame", "expected follow_active"));
+        }
+        let int = |k: &str| {
+            first
+                .get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| Error::local("invalid_frame", format!("follow_active lacks {k}")))
+        };
+        let active = FollowActive {
+            after: int("after")?,
+            watermark: int("watermark")?,
+            truncated: first.get("truncated").and_then(Value::as_bool) == Some(true),
+        };
+        let stream = FollowStream {
+            backend: StreamBackend::Daemon {
+                client_id: self.id().to_string(),
+                raw,
+                done: false,
+            },
+        };
+        Ok((active, stream))
+    }
+
+    pub fn save_stream_cursor(
+        &self,
+        stream_key: &str,
+        after: u64,
+        filter: &FollowFilter,
+    ) -> Result<()> {
+        Ok(self
+            .db
+            .save_stream_cursor(stream_key, after, &filter.to_value())?)
+    }
+
+    pub fn load_stream_cursor(&self, stream_key: &str) -> Result<Option<(u64, Value)>> {
+        Ok(self.db.load_stream_cursor(stream_key)?)
+    }
+
+    pub fn record_transfer(&self, key: &str, record: &Value) -> Result<u64> {
+        self.db.put_transfer(key, record)?;
+        let pos = self.transfer_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self
+            .transfer_tx
+            .send((pos, key.to_string(), record.clone()));
+        Ok(pos)
+    }
+
+    pub fn get_transfer(&self, key: &str) -> Result<Option<Value>> {
+        Ok(self.db.get_transfer(key)?)
+    }
+
+    pub fn list_transfers(&self) -> Result<Vec<(String, Value)>> {
+        Ok(self.db.list_transfers()?)
     }
 
     /// Read and verify a decision proof by `(host, from, id)`.
@@ -924,55 +1966,13 @@ impl Client {
             .and_then(Value::as_arr)
             .ok_or_else(|| Error::local("invalid_frame", "pull_result lacks messages"))?
         {
-            messages.push(self.verify_delivery(item)?);
+            messages.push(verify_delivery_item(self.id(), item)?);
         }
         Ok(Page {
             messages,
             next_after: int("next_after")?,
             high_water: int("high_water")?,
             has_more: reply.get("has_more").and_then(Value::as_bool) == Some(true),
-        })
-    }
-
-    fn verify_delivery(&self, item: &Value) -> Result<Delivery> {
-        let bad = |why: &str| Error::local("invalid_frame", format!("delivery: {why}"));
-        let record = item.get("mail").ok_or_else(|| bad("no mail"))?;
-        let chain = KeyChain::from_value(item.get("chain").ok_or_else(|| bad("no chain"))?)?;
-        if item.get("to").and_then(Value::as_str) != Some(self.id()) {
-            return Err(bad("not delivered to this client"));
-        }
-        let (envelope_sha256, _) = verify_mail(record, &chain)?;
-        let placement = match record.get("kind").and_then(Value::as_str) {
-            Some("direct") if record.get("to").and_then(Value::as_str) == Some(self.id()) => None,
-            Some("group") => {
-                let group = reply_str(record, "group")?;
-                if item.get("group").and_then(Value::as_str) != Some(group) {
-                    return Err(bad("placement names a different group"));
-                }
-                let article = item
-                    .get("article")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| bad("no article"))?;
-                let owner = KeyChain::from_value(
-                    item.get("group_owner_chain")
-                        .ok_or_else(|| bad("no group_owner_chain"))?,
-                )?;
-                verify_placement(group, article, &envelope_sha256, item, &owner)?;
-                Some((group.to_string(), article))
-            }
-            _ => return Err(bad("not Mail addressed to this client")),
-        };
-        Ok(Delivery {
-            seq: item
-                .get("seq")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| bad("no seq"))?,
-            from: chain.id32().to_string(),
-            mail: reply_str(record, "mail")?.to_string(),
-            envelope_sha256,
-            settled: item.get("settled").and_then(Value::as_bool) == Some(true),
-            placement,
-            record: record.clone(),
         })
     }
 
@@ -1001,7 +2001,7 @@ impl Client {
         Ok(self.db.inbox()?)
     }
 
-    /// Settle one stored delivery at the home peer.
+    /// Settle one already-stored delivery at the home peer.
     pub async fn ack(&self, seq: u64) -> Result<()> {
         self.ack_range(seq, seq).await
     }
@@ -1012,8 +2012,80 @@ impl Client {
         self.ack_range(1, through_seq).await
     }
 
+    /// CLI/MCP settlement (`implementation.md` §4.2, `defense-ledger.md` G-28):
+    /// ensures the verified record is stored in `<id>.redb` and any required blob
+    /// bytes were already fetched locally (`local_files`) before sending `ack`.
+    pub async fn settle_ack(&self, seq: u64) -> Result<()> {
+        self.ensure_durable_for_ack(seq, seq).await?;
+        self.ack_range(seq, seq).await
+    }
+
+    pub async fn settle_ack_through(&self, through_seq: u64) -> Result<()> {
+        self.ensure_durable_for_ack(1, through_seq).await?;
+        self.ack_range(1, through_seq).await
+    }
+
+    async fn ensure_durable_for_ack(&self, first: u64, through: u64) -> Result<()> {
+        if through == 0 || first == 0 || first > through {
+            return Err(Error::local(
+                "invalid_frame",
+                "mailbox sequences start at 1",
+            ));
+        }
+        let stored: BTreeSet<u64> = self
+            .db
+            .inbox()?
+            .into_iter()
+            .map(|(seq, _, _)| seq)
+            .collect();
+        let mut cursor = first - 1;
+        while cursor < through {
+            if stored.contains(&(cursor + 1)) {
+                cursor += 1;
+                continue;
+            }
+            let limit = (through - cursor).min(200);
+            let page = self.pull(cursor, limit).await?;
+            if page.messages.is_empty() {
+                return Err(Error::local(
+                    "not_found",
+                    format!("mailbox has no sequence {}", cursor + 1),
+                ));
+            }
+            for delivery in page.messages {
+                if delivery.seq > through {
+                    break;
+                }
+                if !stored.contains(&delivery.seq) {
+                    if let Some(blob_val) = delivery.record.get("blob") {
+                        let d = Descriptor::parse(blob_val)?;
+                        if self.local_files.descriptor(&d.root).is_err() {
+                            return Err(Error::local(
+                                "not_found",
+                                format!(
+                                    "blob {} for seq {} must be fetched locally via blob before ack",
+                                    hex_encode(&d.root),
+                                    delivery.seq
+                                ),
+                            ));
+                        }
+                    }
+                    self.db.store_delivery(
+                        delivery.seq,
+                        &delivery.from,
+                        &delivery.mail,
+                        &delivery.envelope_sha256,
+                        &delivery.record,
+                    )?;
+                }
+                cursor = delivery.seq;
+            }
+        }
+        Ok(())
+    }
+
     async fn ack_range(&self, first: u64, through: u64) -> Result<()> {
-        let stored: std::collections::BTreeSet<u64> = self
+        let stored: BTreeSet<u64> = self
             .db
             .inbox()?
             .into_iter()

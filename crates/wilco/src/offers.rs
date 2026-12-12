@@ -126,23 +126,18 @@ struct Request<'a> {
 }
 impl Request<'_> {
     fn proof(&self, status: &str, now: i64, mut extra: Vec<(&str, Value)>) -> io::Result<Value> {
+        let ident = self.node.identity();
         extra.extend([
             ("host", Value::str(self.node.id32())),
             ("actor", Value::str(self.from)),
             ("id", Value::str(self.id)),
             ("at_ms", Value::Int(now)),
-            (
-                "key_seq",
-                Value::Int(self.node.chain().active_key_seq() as i64),
-            ),
+            ("key_seq", Value::Int(ident.active_key_seq() as i64)),
             ("request_sha256", Value::str(&self.hash)),
             ("status", Value::str(status)),
         ]);
         let decision = obj(extra);
-        let sig = self
-            .node
-            .identity()
-            .sign(&outcome_signing_input(&decision)?);
+        let sig = ident.sign(&outcome_signing_input(&decision)?);
         Ok(obj(vec![
             (
                 "request",

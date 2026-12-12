@@ -1,5 +1,6 @@
-//! `clients/<id32>.redb`: pending outbound Mail, custody proofs, and locally
-//! stored deliveries with their acknowledgment state (`implementation.md` §2.2).
+//! `clients/<id32>.redb`: pending outbound Mail/ops/joins, custody proofs,
+//! locally stored deliveries with acknowledgment state, group/stream cursors,
+//! and local file-transfer records (`implementation.md` §2.2).
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use roger_wire::canon::{Value, canon_bytes, parse_json_value};
@@ -20,12 +21,20 @@ const SENT_PROOFS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("
 const PENDING_OPS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("PENDING_OPS");
 /// `(host, from, id)` -> `C({request_sha256,op_result,target_peer})`.
 const OP_PROOFS: TableDefinition<(&str, &str, &str), &[u8]> = TableDefinition::new("OP_PROOFS");
+/// `hlc` -> `C({join_record,target})`.
+const PENDING_JOINS: TableDefinition<i64, &[u8]> = TableDefinition::new("PENDING_JOINS");
 /// `seq` -> `C({ack_confirmed,delivery_frame,envelope_sha256})`.
 const INBOX_LOCAL: TableDefinition<u64, &[u8]> = TableDefinition::new("INBOX_LOCAL");
 /// `(from, mail)` -> `seq`.
 const INBOX_DEDUP: TableDefinition<(&str, &str), u64> = TableDefinition::new("INBOX_DEDUP");
-
+/// `(reader_key, group)` -> `C({last_article,missed_ranges})`.
 const GROUP_CURSORS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("GROUP_CURSORS");
+/// `stream_key` -> `C({after,filter,updated_ms})`.
+const STREAM_CURSORS: TableDefinition<&str, &[u8]> = TableDefinition::new("STREAM_CURSORS");
+/// `transfer_key` -> `C({bytes_done,created_ms,error,kind,result,state,total_bytes,updated_ms})`.
+const TRANSFERS: TableDefinition<&str, &[u8]> = TableDefinition::new("TRANSFERS");
+
+const META_CHAIN: &str = "chain";
 const META_HLC_LAST: &str = "hlc_last";
 const META_NEXT_OUT_ORDER: &str = "next_out_order";
 
@@ -78,10 +87,72 @@ impl ClientDb {
         txn.open_table(SENT_PROOFS).map_err(db_err)?;
         txn.open_table(PENDING_OPS).map_err(db_err)?;
         txn.open_table(OP_PROOFS).map_err(db_err)?;
+        txn.open_table(PENDING_JOINS).map_err(db_err)?;
         txn.open_table(INBOX_LOCAL).map_err(db_err)?;
         txn.open_table(INBOX_DEDUP).map_err(db_err)?;
+        txn.open_table(GROUP_CURSORS).map_err(db_err)?;
+        txn.open_table(STREAM_CURSORS).map_err(db_err)?;
+        txn.open_table(TRANSFERS).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
         Ok(Self { db })
+    }
+
+    pub fn tick_hlc(&self) -> io::Result<i64> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let hlc = {
+            let mut meta = txn.open_table(CLIENT_META).map_err(db_err)?;
+            let next = next_hlc(meta_i64(&meta, META_HLC_LAST)?, now_unix_ms()?, None)?;
+            meta.insert(META_HLC_LAST, next.to_be_bytes().as_slice())
+                .map_err(db_err)?;
+            next
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(hlc)
+    }
+
+    pub fn save_chain(&self, chain_canon: &[u8]) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(CLIENT_META)
+            .map_err(db_err)?
+            .insert(META_CHAIN, chain_canon)
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    /// Commit a signed `rpp-join/1` record before submitting `join` (store before act).
+    pub fn commit_pending_join(
+        &self,
+        target: &str,
+        build: impl FnOnce(i64) -> io::Result<Value>,
+    ) -> io::Result<(i64, Value)> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        let (hlc, join_frame) = {
+            let mut meta = txn.open_table(CLIENT_META).map_err(db_err)?;
+            let hlc = next_hlc(meta_i64(&meta, META_HLC_LAST)?, now_unix_ms()?, None)?;
+            let join_frame = build(hlc)?;
+            let row = Value::obj(vec![
+                ("join_record".into(), join_frame.clone()),
+                ("target".into(), Value::str(target)),
+            ]);
+            txn.open_table(PENDING_JOINS)
+                .map_err(db_err)?
+                .insert(hlc, canon_bytes(&row)?.as_slice())
+                .map_err(db_err)?;
+            meta.insert(META_HLC_LAST, hlc.to_be_bytes().as_slice())
+                .map_err(db_err)?;
+            (hlc, join_frame)
+        };
+        txn.commit().map_err(db_err)?;
+        Ok((hlc, join_frame))
+    }
+
+    pub fn clear_pending_join(&self, hlc: i64) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(PENDING_JOINS)
+            .map_err(db_err)?
+            .remove(hlc)
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
     }
 
     /// Sign and commit one outbound submission before it is first sent (store
@@ -370,7 +441,6 @@ impl ClientDb {
         Ok(fresh)
     }
 
-    /// Locally stored deliveries in sequence order: `(seq, ack_confirmed, delivery)`.
     pub fn ack_gap(&self, group: &str, from: u64, through: u64) -> io::Result<()> {
         let txn = self.db.begin_write().map_err(db_err)?;
         {
@@ -455,5 +525,69 @@ impl ClientDb {
             }
         }
         txn.commit().map_err(db_err)
+    }
+
+    pub fn save_stream_cursor(
+        &self,
+        stream_key: &str,
+        after: u64,
+        filter: &Value,
+    ) -> io::Result<()> {
+        let record = Value::obj(vec![
+            ("after".into(), Value::Int(after as i64)),
+            ("filter".into(), filter.clone()),
+            ("updated_ms".into(), Value::Int(now_unix_ms()?)),
+        ]);
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(STREAM_CURSORS)
+            .map_err(db_err)?
+            .insert(stream_key, canon_bytes(&record)?.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn load_stream_cursor(&self, stream_key: &str) -> io::Result<Option<(u64, Value)>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(STREAM_CURSORS).map_err(db_err)?;
+        let Some(row) = table.get(stream_key).map_err(db_err)? else {
+            return Ok(None);
+        };
+        let rec = decode(row.value())?;
+        let after = rec
+            .get("after")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| db_err("stream cursor lacks after"))?;
+        let filter = rec.get("filter").cloned().unwrap_or(Value::Null);
+        Ok(Some((after, filter)))
+    }
+
+    pub fn put_transfer(&self, transfer_key: &str, record: &Value) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        txn.open_table(TRANSFERS)
+            .map_err(db_err)?
+            .insert(transfer_key, canon_bytes(record)?.as_slice())
+            .map_err(db_err)?;
+        txn.commit().map_err(db_err)
+    }
+
+    pub fn get_transfer(&self, transfer_key: &str) -> io::Result<Option<Value>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(TRANSFERS).map_err(db_err)?;
+        table
+            .get(transfer_key)
+            .map_err(db_err)?
+            .map(|v| decode(v.value()))
+            .transpose()
+    }
+
+    pub fn list_transfers(&self) -> io::Result<Vec<(String, Value)>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(TRANSFERS).map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in table.iter().map_err(db_err)? {
+            let (k, v) = row.map_err(db_err)?;
+            out.push((k.value().to_string(), decode(v.value())?));
+        }
+        Ok(out)
     }
 }

@@ -86,10 +86,11 @@ impl Node {
         let (outcome, article) =
             self.db()
                 .accept_group(record, envelope_sha256, author, lease, |article| {
+                    let ident = self.identity();
                     let hlc = self.tick_hlc_with(Some(remote_hlc))?;
                     let art = article_signing_input(&group, article, envelope_sha256)?;
-                    let owner_sig = b64_encode(&self.identity().sign(&art));
-                    let key_seq = self.identity().active_key_seq();
+                    let owner_sig = b64_encode(&ident.sign(&art));
+                    let key_seq = ident.active_key_seq();
                     let accepted = obj(vec![
                         ("article", Value::Int(article as i64)),
                         ("envelope_sha256", Value::str(envelope_sha256)),
@@ -99,12 +100,13 @@ impl Node {
                         ("mail", Value::str(mail)),
                         ("type", Value::str("accepted")),
                     ]);
-                    let accepted = attach_authority_sig(self.identity(), &accepted, include_chain)?;
+                    let accepted = attach_authority_sig(&ident, &accepted, include_chain)?;
                     Ok((hlc, accepted, owner_sig, key_seq))
                 })?;
         match outcome {
             Committed::Same(accepted) => {
                 if let Some(article) = article {
+                    self.commit_notify.notify_waiters();
                     let node = self.clone();
                     tokio::spawn(async move {
                         node.replicate(&group, article, None).await;
@@ -267,6 +269,7 @@ impl Node {
             lease.as_ref(),
         )? {
             Replica::New => {
+                self.commit_notify.notify_waiters();
                 let node = self.clone();
                 let from = link.peer.clone();
                 tokio::spawn(async move { node.replicate(&group, article, Some(&from)).await });
@@ -607,12 +610,26 @@ impl Node {
     }
 
     /// `groups([prefix], [include_retired])`: reservations and replicas held
-    /// here; owned groups carry a signed `rpp-head/1`.
-    pub(crate) fn groups_list(&self, frame: &Value, req: i64) -> Result<Value, Reject> {
+    /// here (or routed to a reachable remote peer when `prefix` names `<remote>.`);
+    /// owned groups carry a signed `rpp-head/1`.
+    pub(crate) async fn groups_list(
+        self: &Arc<Self>,
+        frame: &Value,
+        req: i64,
+    ) -> Result<Value, Reject> {
         let prefix = match frame.get("prefix") {
             Some(v) => Some(v.as_str().ok_or_else(|| invalid_frame("prefix"))?),
             None => None,
         };
+        if let Some(p) = prefix
+            && let Some((owner, _)) = p.split_once('.')
+            && roger_wire::wire::is_id32(owner)
+            && owner != self.id32()
+            && self.route_next_hop(owner)?.is_some()
+            && let Ok(remote) = self.forward(owner, frame, req).await
+        {
+            return Ok(remote);
+        }
         let include_retired = frame.get("include_retired").and_then(Value::as_bool) == Some(true);
         let mut out = Vec::new();
         for (group, rec) in self.db().groups(prefix, include_retired)? {
@@ -707,6 +724,7 @@ impl Node {
         ]);
         self.db().update_pin(&owner_chain)?;
         self.db().put_gap(group, through, &gap)?;
+        self.commit_notify.notify_waiters();
         if frame_type(frame) == "gap" {
             let node = self.clone();
             let frame = frame.without_keys(&["req", "via"])?;
@@ -780,6 +798,7 @@ impl Node {
             ("owner_signer_key_seq", Value::Int(key_seq)),
         ]);
         self.db().prune(group, through, &gap, hlc)?;
+        self.commit_notify.notify_waiters();
         self.blobs.collect(self.db())?;
         let notice = obj(vec![
             ("from_article", Value::Int((pruned + 1) as i64)),
