@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Top-level repository gate: runs anchor & crate-boundary checks, vocabulary,
+# harness-free, no-poll, and (once Cargo.toml exists) workspace fmt, clippy,
+# and tests.
+# Usage: scripts/check
+set -euo pipefail
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "usage: $0"
+  exit 0
+fi
+[[ $# == 0 ]] || { echo "usage: $0" >&2; exit 2; }
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+step() { echo "== $*"; "$@"; }
+
+step scripts/check-boundaries
+step scripts/check-harness-free
+step scripts/check-vocabulary
+step scripts/check-no-poll
+
+if [[ -f Cargo.toml ]]; then
+  step cargo fmt --all -- --check
+  step cargo clippy --workspace --all-targets -- -D warnings
+  step cargo test --workspace
+fi
+
+echo "PASS check"

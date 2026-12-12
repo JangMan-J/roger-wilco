@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Enforces consumer-activity agnosticism and retired-term exclusions across all
+# project source, manifests, scripts, and documentation (including design/).
+#
+# Blocked categories:
+#   1. Consumer activity words: wake/wakes/woke/woken/waking, turn/turns, idle, busy
+#   2. Retired attempt01/02 terms: shim/shims, agent session(s), face adapter,
+#      X-Roger-Id, Mcp-Session-Id, Last-Event-ID
+#   3. Project banned phrases: golden set, source of truth, sanction, bless,
+#      rubber-stamp, ratify
+#
+# Escape hatches:
+#   - Markdown (.md): a closed leading YAML frontmatter block (lines 1..N between ---)
+#     is blanked while preserving line numbers.
+#   - Rust (.rs): a line (or the line directly above it) carrying
+#       // vocab-allow: <upstream API reason>
+#     exempts upstream identifiers such as quinn's `max_idle_timeout`.
+#
+# Usage: scripts/check-vocabulary [path ...]
+set -euo pipefail
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "usage: $0 [path ...] (default: whole repository)"
+  exit 0
+fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+ACTIVITY_WORDS='wake|wakes|woke|woken|waking|turn|turns|idle|busy'
+RETIRED_TERMS='shims?|agent[[:space:]]+sessions?|face[[:space:]]+adapter|x-roger-id|mcp-session-id|last-event-id'
+BANNED_PHRASES='golden[[:space:]]+sets?|sources?[[:space:]]+of[[:space:]]+truth|sanctions?|sanctioned|bless|blessed|rubber-stamps?|rubber-stamped|ratify|ratified'
+ALLOW_MARKER='//[[:space:]]*vocab-allow:[[:space:]]*[^[:space:]]'
+
+list_files() {
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    git ls-files --cached --others --exclude-standard -- "$@"
+  else
+    find "$@" -type f -not -path '*/target/*' -not -path '*/.git/*' | sed 's#^\./##'
+  fi
+}
+
+mapfile -t files < <(
+  list_files "${@:-.}" |
+    grep -vE '^(\.slice|vendor|target|crates/[^/]+/target)/|^AGENTS\.md$|^scripts/check-vocabulary$|^(Cargo\.lock|crates/[^/]+/Cargo\.lock)$' |
+    sort -u |
+    while IFS= read -r f; do
+      [[ -f "$f" ]] && printf '%s\n' "$f"
+    done
+)
+
+if (( ${#files[@]} == 0 )); then
+  echo "FAIL vocabulary: no scannable files found under ${*:-.}" >&2
+  exit 1
+fi
+
+scan_category() {
+  local pattern="$1"
+  local f
+  for f in "${files[@]}"; do
+    if [[ "$f" == *.md ]]; then
+      awk '
+        NR == 1 && /^---[[:space:]]*$/ { fm = 1; buf[1] = $0; n = 1; next }
+        fm {
+          buf[++n] = $0
+          if (/^---[[:space:]]*$/) {
+            for (i = 1; i <= n; i++) print ""
+            fm = 0; n = 0
+          }
+          next
+        }
+        { print }
+        END {
+          if (fm) {
+            for (i = 1; i <= n; i++) print buf[i]
+          }
+        }
+      ' "$f" | grep -HniIE --label="$f" "\b($pattern)\b" || true
+    elif [[ "$f" == *.rs ]]; then
+      ALLOW="$ALLOW_MARKER" awk '
+        BEGIN { allow = ENVIRON["ALLOW"] }
+        FNR == 1 { prev = "" }
+        {
+          if ($0 ~ allow || prev ~ allow) {
+            print ""
+          } else {
+            print $0
+          }
+          prev = $0
+        }
+      ' "$f" | grep -HniIE --label="$f" "\b($pattern)\b" || true
+    else
+      grep -HniIE "\b($pattern)\b" -- "$f" || true
+    fi
+  done
+}
+
+status=0
+
+hits="$(scan_category "$ACTIVITY_WORDS")"
+if [[ -n "$hits" ]]; then
+  echo "FAIL vocabulary: consumer-activity words (turn, wake, idle, busy) found:" >&2
+  echo "$hits" >&2
+  status=1
+fi
+
+hits="$(scan_category "$RETIRED_TERMS")"
+if [[ -n "$hits" ]]; then
+  echo "FAIL vocabulary: retired prototype terms found:" >&2
+  echo "$hits" >&2
+  status=1
+fi
+
+hits="$(scan_category "$BANNED_PHRASES")"
+if [[ -n "$hits" ]]; then
+  echo "FAIL vocabulary: banned non-language phrases found:" >&2
+  echo "$hits" >&2
+  status=1
+fi
+
+if (( status == 0 )); then
+  echo "PASS vocabulary: ${#files[@]} files clean under ${*:-.}"
+fi
+exit "$status"

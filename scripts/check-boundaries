@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Enforces design-document integrity (required design files and valid relative
+# Markdown links) and, once Cargo.toml exists, enforces the six-crate
+# dependency firewall from design/implementation.md §5:
+#
+#   roger-wire   -> no workspace crates; no tokio/quinn/rustls/hyper/http/redb
+#   roger-crypto -> only roger-wire in workspace; no tokio/quinn/rustls/hyper/http/redb
+#   wilco        -> no hyper/http; no roger/roger-cli/roger-mcp
+#   roger        -> no quinn/rustls/hyper/http; no wilco/roger-cli/roger-mcp
+#   roger-cli    -> no quinn/rustls/hyper/http; no wilco/roger-mcp
+#   roger-mcp    -> no quinn/rustls; no wilco/roger-cli
+#
+# Usage: scripts/check-boundaries
+set -euo pipefail
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "usage: $0"
+  exit 0
+fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+python3 - <<'PY'
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+root = Path.cwd()
+design = root / "design"
+errors = []
+
+# 1. Verify the five core working design documents exist (no frozen snapshot duplicates here)
+required_docs = [
+    "kernel.md",
+    "protocol.md",
+    "glossary.md",
+    "implementation.md",
+    "defense-ledger.md",
+]
+for name in required_docs:
+    p = design / name
+    if not p.is_file():
+        errors.append(f"missing design file: {p.relative_to(root)}")
+
+for snap in sorted(design.glob("*.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md")) if design.is_dir() else []:
+    errors.append(f"frozen dated snapshot belongs in Notes archive, not working repo: {snap.relative_to(root)}")
+
+# 2. Verify relative Markdown links in design/*.md
+if design.is_dir():
+    link_re = re.compile(r"\]\(([^)#\s]+)(?:#[^)]*)?\)")
+    for md in sorted(design.glob("*.md")):
+        text = md.read_text(encoding="utf-8")
+        for m in link_re.finditer(text):
+            target = m.group(1)
+            if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+                continue
+            resolved = (md.parent / target).resolve()
+            if not resolved.exists():
+                errors.append(f"broken relative link in {md.relative_to(root)}: {target}")
+
+# 3. Verify six-crate Cargo dependency firewall when Cargo.toml exists
+cargo_toml = root / "Cargo.toml"
+if cargo_toml.is_file():
+    res = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        errors.append(f"cargo metadata --no-deps failed:\n{res.stderr.strip()}")
+    else:
+        meta = json.loads(res.stdout)
+        forbidden = {
+            "roger-wire": {
+                "roger-crypto", "wilco", "roger", "roger-cli", "roger-mcp",
+                "tokio", "quinn", "rustls", "hyper", "http", "redb",
+            },
+            "roger-crypto": {
+                "wilco", "roger", "roger-cli", "roger-mcp",
+                "tokio", "quinn", "rustls", "hyper", "http", "redb",
+            },
+            "wilco": {
+                "roger", "roger-cli", "roger-mcp",
+                "hyper", "hyper-util", "http", "http-body", "http-body-util",
+            },
+            "roger": {
+                "wilco", "roger-cli", "roger-mcp",
+                "quinn", "rustls", "hyper", "hyper-util", "http", "http-body", "http-body-util",
+            },
+            "roger-cli": {
+                "wilco", "roger-mcp",
+                "quinn", "rustls", "hyper", "hyper-util", "http", "http-body", "http-body-util",
+            },
+            "roger-mcp": {
+                "wilco", "roger-cli",
+                "quinn", "rustls",
+            },
+        }
+        for pkg in meta.get("packages", []):
+            name = pkg["name"]
+            banned = forbidden.get(name)
+            if not banned:
+                continue
+            for dep in pkg.get("dependencies", []):
+                if dep.get("kind") == "dev":
+                    continue
+                dep_name = dep["name"]
+                if dep_name in banned:
+                    errors.append(
+                        f"crate boundary violation: package '{name}' depends on forbidden crate '{dep_name}'"
+                    )
+
+if errors:
+    sys.stderr.write("FAIL boundaries:\n")
+    for e in errors:
+        sys.stderr.write(f"  - {e}\n")
+    sys.exit(1)
+
+suffix = " + Cargo DAG" if cargo_toml.is_file() else " (pre-Cargo design tree)"
+print(f"PASS boundaries: 5 design docs + links valid{suffix}")
+PY

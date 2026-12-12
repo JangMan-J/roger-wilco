@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Enforces harness and model independence across all project source, manifests,
+# lockfiles, vendored crate names, scripts, and documentation (including design/).
+#
+# Escape hatch:
+#   - Markdown (.md): a closed leading YAML frontmatter block (lines 1..N between ---)
+#     is blanked while preserving line numbers.
+#
+# Usage: scripts/check-harness-free [path ...]
+set -euo pipefail
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+  echo "usage: $0 [path ...] (default: whole repository)"
+  exit 0
+fi
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+HARNESSES='pi|claude|claude-code|codex|gemini|aider|copilot|herdr|zellij|opencode|goose|cline|roo|amp|letta|windsurf'
+MODELS='anthropic|openai|fireworks|opus|sonnet|haiku|gpt|deepseek|llama|qwen|mistral|grok|kimi|glm'
+
+list_files() {
+  if git rev-parse --git-dir >/dev/null 2>&1; then
+    git ls-files --cached --others --exclude-standard -- "$@"
+  else
+    find "$@" -type f -not -path '*/target/*' -not -path '*/.git/*' | sed 's#^\./##'
+  fi
+}
+
+mapfile -t files < <(
+  list_files "${@:-.}" |
+    grep -vE '^(\.slice|vendor|target|crates/[^/]+/target)/|^AGENTS\.md$|^scripts/check-harness-free$' |
+    sort -u |
+    while IFS= read -r f; do
+      [[ -f "$f" ]] && printf '%s\n' "$f"
+    done
+)
+
+if (( ${#files[@]} == 0 )); then
+  echo "FAIL harness-free: no scannable files found under ${*:-.}" >&2
+  exit 1
+fi
+
+status=0
+
+hits="$(
+  for f in "${files[@]}"; do
+    if [[ "$f" == *.md ]]; then
+      awk '
+        NR == 1 && /^---[[:space:]]*$/ { fm = 1; buf[1] = $0; n = 1; next }
+        fm {
+          buf[++n] = $0
+          if (/^---[[:space:]]*$/) {
+            for (i = 1; i <= n; i++) print ""
+            fm = 0; n = 0
+          }
+          next
+        }
+        { print }
+        END {
+          if (fm) {
+            for (i = 1; i <= n; i++) print buf[i]
+          }
+        }
+      ' "$f" | grep -HniIE --label="$f" "\b($HARNESSES|$MODELS)\b" || true
+    else
+      grep -HniIE "\b($HARNESSES|$MODELS)\b" -- "$f" || true
+    fi
+  done
+)"
+
+if [[ -n "$hits" ]]; then
+  echo "FAIL harness-free: harness or model identifier found:" >&2
+  echo "$hits" >&2
+  status=1
+fi
+
+if [[ -d vendor ]]; then
+  vendor_hits="$(ls -1 vendor | grep -iE "\b($HARNESSES|$MODELS)\b" || true)"
+  if [[ -n "$vendor_hits" ]]; then
+    echo "FAIL harness-free: vendored crate names a harness or model SDK:" >&2
+    echo "$vendor_hits" >&2
+    status=1
+  fi
+fi
+
+if (( status == 0 )); then
+  echo "PASS harness-free: ${#files[@]} files clean under ${*:-.}"
+fi
+exit "$status"
