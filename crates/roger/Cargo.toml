@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 redb = "5.0"
-roger-crypto = { version = "0.1.1", path = "../roger-crypto" }
+roger-crypto = { version = "0.1.3", path = "../roger-crypto" }
 roger-wire.workspace = true
 tokio = { version = "1", features = ["macros", "net", "io-util", "sync", "rt", "time"] }
 
