@@ -22,9 +22,10 @@ detect_target() {
   os=$(uname -s)
   arch=$(uname -m)
   case "$os" in
-    Linux)  os_part="unknown-linux-gnu" ;;
-    Darwin) os_part="apple-darwin" ;;
-    *)      return 1 ;;
+    Linux)              os_part="unknown-linux-gnu" ;;
+    Darwin)             os_part="apple-darwin" ;;
+    MINGW*|MSYS*|CYGWIN*) os_part="pc-windows-msvc" ;;
+    *)                  return 1 ;;
   esac
   case "$arch" in
     x86_64|amd64)  arch_part="x86_64" ;;
@@ -48,8 +49,13 @@ install_from_dir() {
   src_dir="$1"
   mkdir -p "$INSTALL_DIR"
   for bin in wilco roger; do
-    [ -f "$src_dir/$bin" ] || die "missing expected binary: $bin"
-    install -m 755 "$src_dir/$bin" "$INSTALL_DIR/$bin"
+    if [ -f "$src_dir/$bin" ]; then
+      install -m 755 "$src_dir/$bin" "$INSTALL_DIR/$bin"
+    elif [ -f "$src_dir/$bin.exe" ]; then
+      install -m 755 "$src_dir/$bin.exe" "$INSTALL_DIR/$bin.exe"
+    else
+      die "missing expected binary: $bin"
+    fi
   done
 }
 
@@ -76,7 +82,10 @@ try_prebuilt() {
   fi
 
   base_url="${ROGER_BASE_URL:-https://github.com/$REPO/releases/download/$tag}"
-  archive="roger-wilco-${tag}-${target}.tar.gz"
+  case "$target" in
+    *-windows-*) archive="roger-wilco-${tag}-${target}.zip" ;;
+    *)           archive="roger-wilco-${tag}-${target}.tar.gz" ;;
+  esac
 
   printf 'Downloading %s...\n' "$archive" >&2
   curl -fsSL --retry 3 "$base_url/$archive" -o "$tmp/$archive" 2>/dev/null || return 1
@@ -88,7 +97,11 @@ try_prebuilt() {
   [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $archive (expected $expected, got $actual)"
 
   mkdir -p "$tmp/extract"
-  tar -xzf "$tmp/$archive" -C "$tmp/extract"
+  case "$archive" in
+    *.zip) command -v unzip >/dev/null 2>&1 || die "unzip is required for the Windows archive"
+           unzip -q "$tmp/$archive" -d "$tmp/extract" ;;
+    *)     tar -xzf "$tmp/$archive" -C "$tmp/extract" ;;
+  esac
   install_from_dir "$tmp/extract"
   printf 'Installed wilco and roger (%s) to %s\n' "$tag" "$INSTALL_DIR" >&2
   return 0

@@ -31,6 +31,8 @@ jobs:
             target: x86_64-apple-darwin
           - os: macos-latest
             target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,10 +57,17 @@ jobs:
       - name: Package the release archive
         shell: bash
         run: |
-          archive="roger-wilco-${{ steps.tag.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          base="roger-wilco-${{ steps.tag.outputs.tag }}-${{ matrix.target }}"
           mkdir -p dist
-          cp "target/release/roger" "target/release/wilco" dist/
-          tar -czf "$archive" -C dist roger wilco
+          if [[ "${{ matrix.target }}" == *-windows-* ]]; then
+            cp target/release/roger.exe target/release/wilco.exe dist/
+            (cd dist && 7z a "../$base.zip" roger.exe wilco.exe >/dev/null)
+            archive="$base.zip"
+          else
+            cp target/release/roger target/release/wilco dist/
+            tar -czf "$base.tar.gz" -C dist roger wilco
+            archive="$base.tar.gz"
+          fi
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum "$archive" > "sha256-${{ matrix.target }}.txt"
           else
@@ -96,5 +105,5 @@ jobs:
           fi
           cat sha256-*.txt > SHA256SUMS
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
-            && gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber -- *.tar.gz SHA256SUMS \
-            || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --generate-notes -- *.tar.gz SHA256SUMS
+            && gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber -- *.tar.gz *.zip SHA256SUMS \
+            || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --generate-notes -- *.tar.gz *.zip SHA256SUMS
