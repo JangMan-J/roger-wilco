@@ -23,15 +23,15 @@ name = "wilco"
 path = "src/bin/wilco.rs"
 
 [dependencies]
-roger-mcp = { version = "0.1.3", path = "crates/roger-mcp" }
-roger-wilco-cli = { version = "0.1.3", path = "crates/roger-cli" }
-wilco = { version = "0.1.3", path = "crates/wilco" }
+roger-mcp = { version = "0.1.4", path = "crates/roger-mcp" }
+roger-wilco-cli = { version = "0.1.4", path = "crates/roger-cli" }
+wilco = { version = "0.1.4", path = "crates/wilco" }
 
 [dev-dependencies]
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 redb = "5.0"
-roger = { package = "roger-client", version = "0.1.3", path = "crates/roger" }
-roger-crypto = { version = "0.1.3", path = "crates/roger-crypto" }
+roger = { package = "roger-client", version = "0.1.4", path = "crates/roger" }
+roger-crypto = { version = "0.1.4", path = "crates/roger-crypto" }
 roger-wire.workspace = true
 serde_json = "1"
 tempfile.workspace = true
@@ -49,13 +49,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/JangMan-J/roger-wilco"
 
 [workspace.dependencies]
-roger-wire = { version = "0.1.3", path = "crates/roger-wire" }
+roger-wire = { version = "0.1.4", path = "crates/roger-wire" }
 base64 = "0.22"
 curve25519-dalek = "5.1"
 ed25519-dalek = "3.0"
