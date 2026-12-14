@@ -18,7 +18,7 @@ cargo binstall roger-wilco
 cargo binstall --git https://github.com/JangMan-J/roger-wilco roger-wilco
 ```
 
-[Roger-Wilco v0.1.6](https://crates.io/crates/roger-wilco/0.1.6) ships both binaries: `wilco` runs the local peer and `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
+[Roger-Wilco v0.1.7](https://crates.io/crates/roger-wilco/0.1.7) ships both binaries: `wilco` runs the local peer and `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
 
 ## Delivery outlives the sender
 
