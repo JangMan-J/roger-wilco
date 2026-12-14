@@ -1,0 +1,100 @@
+name: Release binaries
+
+# Builds prebuilt roger/wilco binaries for every target install.sh and
+# cargo-binstall know about, and attaches them to a GitHub release:
+#
+#   roger-wilco-<tag>-<target>.tar.gz   (roger and wilco at the top level)
+#   SHA256SUMS
+#
+# Tag pushes made with GITHUB_TOKEN (see bump.yml) do not trigger this
+# workflow, so bump.yml dispatches it explicitly after pushing the tag.
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-latest
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the release tag
+        id: tag
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$(git describe --tags --abbrev=0)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Match the tag to the workspace version
+        shell: bash
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e --arg tag "${{ steps.tag.outputs.tag }}" 'all(.packages[]; "v" + .version == $tag)'
+      - run: cargo fetch --locked
+      - run: cargo build --release --locked --bin roger --bin wilco
+      - name: Package the release archive
+        shell: bash
+        run: |
+          archive="roger-wilco-${{ steps.tag.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist
+          cp "target/release/roger" "target/release/wilco" dist/
+          tar -czf "$archive" -C dist roger wilco
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$archive" > "sha256-${{ matrix.target }}.txt"
+          else
+            shasum -a 256 "$archive" > "sha256-${{ matrix.target }}.txt"
+          fi
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            ${{ env.ARCHIVE }}
+            sha256-${{ matrix.target }}.txt
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - name: Create or update the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag=$(git describe --tags --abbrev=0)
+          fi
+          cat sha256-*.txt > SHA256SUMS
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            && gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber -- *.tar.gz SHA256SUMS \
+            || gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --generate-notes -- *.tar.gz SHA256SUMS

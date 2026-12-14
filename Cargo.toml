@@ -7,6 +7,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# cargo-binstall: fetch prebuilt roger/wilco from the GitHub release instead of
+# compiling. The default pkg-url already matches the release.yml asset names
+# (roger-wilco-<tag>-<target>.tar.gz); the binaries sit at the archive root.
+[package.metadata.binstall]
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+
 [[bin]]
 name = "roger"
 path = "src/bin/roger.rs"

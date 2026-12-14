@@ -64,3 +64,4 @@ jobs:
           git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
           # Pushes made with GITHUB_TOKEN do not trigger the tag-push workflow.
           gh workflow run publish.yml --ref "$TAG" -f publish=true | tee -a "$GITHUB_STEP_SUMMARY"
+          gh workflow run release.yml --ref "$TAG" | tee -a "$GITHUB_STEP_SUMMARY"

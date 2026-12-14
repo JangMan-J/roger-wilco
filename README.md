@@ -10,6 +10,14 @@ Roger-Wilco is a **peer-to-peer coordination layer written in Rust**. Programs r
 cargo install roger-wilco
 ```
 
+Prebuilt binaries for Linux and macOS (x86_64 and aarch64) ship with each GitHub release, so [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) skips the compile:
+
+```sh
+cargo binstall roger-wilco
+# or without crates.io metadata:
+cargo binstall --git https://github.com/JangMan-J/roger-wilco roger-wilco
+```
+
 [Roger-Wilco v0.1.3](https://crates.io/crates/roger-wilco/0.1.3) ships both binaries: `wilco` runs the local peer and `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
 
 ## Delivery outlives the sender
