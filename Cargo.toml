@@ -15,7 +15,7 @@ pkg-fmt = "tgz"
 bin-dir = "{ bin }{ binary-ext }"
 
 # Windows releases ship as .zip (roger.exe/wilco.exe at the archive root).
-[[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]]
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
 pkg-fmt = "zip"
 
 [[bin]]
