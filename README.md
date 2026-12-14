@@ -18,6 +18,13 @@ cargo binstall roger-wilco
 cargo binstall --git https://github.com/JangMan-J/roger-wilco roger-wilco
 ```
 
+To pin the tools per-project with [cargo-run-bin](https://github.com/dustinblackman/cargo-run-bin), add this to your `Cargo.toml` and run `cargo bin roger` / `cargo bin wilco` (uses cargo-binstall when installed, so no compile):
+
+```toml
+[package.metadata.bin] # or [workspace.metadata.bin]
+roger-wilco = { version = "0.1.7", bins = ["roger", "wilco"], locked = true }
+```
+
 [Roger-Wilco v0.1.7](https://crates.io/crates/roger-wilco/0.1.7) ships both binaries: `wilco` runs the local peer and `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
 
 ## Delivery outlives the sender
