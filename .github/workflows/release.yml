@@ -25,8 +25,12 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - os: macos-15-intel
             target: x86_64-apple-darwin
           - os: macos-latest
@@ -52,19 +56,25 @@ jobs:
         run: |
           cargo metadata --locked --no-deps --format-version 1 |
             jq -e --arg tag "${{ steps.tag.outputs.tag }}" 'all(.packages[]; "v" + .version == $tag)'
+      - name: Install the musl toolchain
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add ${{ matrix.target }}
       - run: cargo fetch --locked
-      - run: cargo build --release --locked --bin roger --bin wilco
+      - run: cargo build --release --locked --target ${{ matrix.target }} --bin roger --bin wilco
       - name: Package the release archive
         shell: bash
         run: |
           base="roger-wilco-${{ steps.tag.outputs.tag }}-${{ matrix.target }}"
           mkdir -p dist
           if [[ "${{ matrix.target }}" == *-windows-* ]]; then
-            cp target/release/roger.exe target/release/wilco.exe dist/
+            cp target/${{ matrix.target }}/release/roger.exe target/${{ matrix.target }}/release/wilco.exe dist/
             (cd dist && 7z a "../$base.zip" roger.exe wilco.exe >/dev/null)
             archive="$base.zip"
           else
-            cp target/release/roger target/release/wilco dist/
+            cp target/${{ matrix.target }}/release/roger target/${{ matrix.target }}/release/wilco dist/
             tar -czf "$base.tar.gz" -C dist roger wilco
             archive="$base.tar.gz"
           fi

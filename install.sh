@@ -22,7 +22,12 @@ detect_target() {
   os=$(uname -s)
   arch=$(uname -m)
   case "$os" in
-    Linux)              os_part="unknown-linux-gnu" ;;
+    Linux)
+      if ldd --version 2>&1 | grep -qi musl; then
+        os_part="unknown-linux-musl"
+      else
+        os_part="unknown-linux-gnu"
+      fi ;;
     Darwin)             os_part="apple-darwin" ;;
     MINGW*|MSYS*|CYGWIN*) os_part="pc-windows-msvc" ;;
     *)                  return 1 ;;
