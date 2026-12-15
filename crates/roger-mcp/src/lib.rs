@@ -407,3 +407,10 @@ async fn serve(args: Args) -> io::Result<()> {
         }
     }
 }
+
+/// Serve MCP over stdin/stdout on an engine the caller already built, in the caller's runtime.
+/// Lets a host (e.g. cellar-sentinel) run the Wilco node and the MCP endpoint on one runtime so
+/// the node's accept-loop task stays alive for the life of the endpoint.
+pub async fn serve_stdio(engine: Arc<McpEngine>) -> io::Result<()> {
+    stdio::serve(engine).await
+}
