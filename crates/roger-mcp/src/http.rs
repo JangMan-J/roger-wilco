@@ -61,6 +61,53 @@ pub(crate) fn load_or_mint_token(path: &Path) -> io::Result<String> {
     }
 }
 
+/// Load every per-client bearer token from a directory (one token per file). Each file is a
+/// distinct admitted client credential; the file name is a human label. A missing dir admits no
+/// clients yet.
+pub fn load_client_tokens(dir: &Path) -> io::Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let token = std::fs::read_to_string(&path)?.trim().to_string();
+                    if !token.is_empty() {
+                        tokens.push(token);
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(tokens)
+}
+
+/// Mint a fresh per-client bearer token into `dir/<label>` (`0600`) and return it. The label names
+/// the client (e.g. a leash worker); each minted token is a distinct admitted credential, so no
+/// shared secret exists to migrate away from later.
+pub fn mint_client_token(dir: &Path, label: &str) -> io::Result<String> {
+    if label.is_empty() || label.contains('/') || label.contains('\\') || label == "." || label == ".." {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid token label"));
+    }
+    std::fs::create_dir_all(dir)?;
+    let mut raw = [0u8; 32];
+    roger::fill_os_random(&mut raw)?;
+    let token = roger::hex_encode(&raw);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(dir.join(label))?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    Ok(token)
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -70,7 +117,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 struct Gate {
     endpoint: String,
-    token: String,
+    tokens: Vec<String>,
     allow_origins: Vec<String>,
 }
 
@@ -135,7 +182,11 @@ impl Gate {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .unwrap_or("");
-        if !constant_time_eq(presented.as_bytes(), self.token.as_bytes()) {
+        if !self
+            .tokens
+            .iter()
+            .any(|t| constant_time_eq(presented.as_bytes(), t.as_bytes()))
+        {
             return Err(plain(StatusCode::UNAUTHORIZED, "bearer token required"));
         }
         if req.method() != Method::POST {
@@ -230,11 +281,11 @@ async fn route(
     })
 }
 
-pub(crate) async fn serve(
+pub async fn serve(
     engine: Arc<McpEngine>,
     bind: &str,
     endpoint: String,
-    token: String,
+    tokens: Vec<String>,
     allow_origins: Vec<String>,
 ) -> io::Result<()> {
     let addr: SocketAddr = bind
@@ -255,7 +306,7 @@ pub(crate) async fn serve(
     }
     let gate = Arc::new(Gate {
         endpoint,
-        token,
+        tokens,
         allow_origins,
     });
     loop {
@@ -269,5 +320,37 @@ pub(crate) async fn serve(
                 .serve_connection(TokioIo::new(stream), service)
                 .await;
         });
+    }
+}
+
+#[cfg(test)]
+mod token_store_tests {
+    use super::{load_client_tokens, mint_client_token};
+
+    #[test]
+    fn per_client_tokens_are_distinct_and_reloadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert!(load_client_tokens(d).unwrap().is_empty(), "missing dir admits none");
+        let a = mint_client_token(d, "worker-a").unwrap();
+        let b = mint_client_token(d, "worker-b").unwrap();
+        assert_ne!(a, b, "each client gets a distinct credential");
+        assert_eq!(a.len(), 64, "32 random bytes hex-encoded");
+        let mut loaded = load_client_tokens(d).unwrap();
+        loaded.sort();
+        let mut want = vec![a.clone(), b.clone()];
+        want.sort();
+        assert_eq!(loaded, want, "both admitted on reload");
+        // Re-minting the same label is refused (credential already exists).
+        assert!(mint_client_token(d, "worker-a").is_err());
+        // Path-traversal labels are refused.
+        assert!(mint_client_token(d, "../escape").is_err());
+        assert!(mint_client_token(d, "").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.join("worker-a")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "token file is 0600");
+        }
     }
 }

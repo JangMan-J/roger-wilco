@@ -9,6 +9,20 @@ mod stdio;
 mod tasks;
 mod tools;
 
+pub use http::{load_client_tokens, mint_client_token};
+
+/// Serve MCP over loopback Streamable HTTP with per-client bearer tokens (one admitted credential
+/// per client). Lets a host (e.g. cellar-sentinel) admit leashed/remote clients alongside stdio.
+pub async fn serve_http(
+    engine: std::sync::Arc<McpEngine>,
+    bind: &str,
+    endpoint: String,
+    tokens: Vec<String>,
+    allow_origins: Vec<String>,
+) -> std::io::Result<()> {
+    http::serve(engine, bind, endpoint, tokens, allow_origins).await
+}
+
 use roger::{Client, Value as RValue};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -403,7 +417,7 @@ async fn serve(args: Args) -> io::Result<()> {
                 .token_file
                 .unwrap_or_else(|| data_dir.join("mcp.token"));
             let token = http::load_or_mint_token(&token_path)?;
-            http::serve(engine, &bind, args.endpoint, token, args.allow_origins).await
+            http::serve(engine, &bind, args.endpoint, vec![token], args.allow_origins).await
         }
     }
 }
