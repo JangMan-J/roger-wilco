@@ -1809,6 +1809,7 @@ version = "0.1.9"
 dependencies = [
  "quinn",
  "redb",
+ "roger-acp",
  "roger-client",
  "roger-crypto",
  "roger-mcp",
@@ -1818,6 +1819,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "wilco",
+ "wilco-acp",
 ]
 
 [[package]]
