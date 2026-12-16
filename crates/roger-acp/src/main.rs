@@ -11,8 +11,10 @@ usage:
   roger-acp agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [-- PROGRAM [ARG]...]
   roger-acp serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
-                  [--env KEY=VALUE]... -- PROGRAM [ARG]...
-  roger-acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] --peer ID32";
+                  [--env KEY=VALUE]... [-- PROGRAM [ARG]...]
+  roger-acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] --peer ID32
+
+agent and serve default to the local peer and `ROGER_ACP_AGENT` (or `agy acp`).";
 
 struct HomeOptions {
     data_dir: Option<PathBuf>,
@@ -46,6 +48,19 @@ fn parse_env_kv(text: &str) -> Result<(String, String), String> {
     Ok((name.to_string(), value.to_string()))
 }
 
+fn default_agent() -> (String, Vec<String>) {
+    if let Ok(spec) = std::env::var("ROGER_ACP_AGENT") {
+        let mut parts = spec.split_whitespace();
+        if let Some(program) = parts.next() {
+            return (
+                program.to_string(),
+                parts.map(str::to_string).collect::<Vec<_>>(),
+            );
+        }
+    }
+    ("agy".to_string(), vec!["acp".to_string()])
+}
+
 fn parse_agent(args: &[String]) -> Result<AcpAgentConfig, String> {
     let mut program = None;
     let mut cmd_args = Vec::new();
@@ -74,7 +89,13 @@ fn parse_agent(args: &[String]) -> Result<AcpAgentConfig, String> {
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
-    let program = program.ok_or_else(|| format!("missing agent program\n{USAGE}"))?;
+    let (program, default_args) = match program {
+        Some(program) => (program, Vec::new()),
+        None => default_agent(),
+    };
+    if cmd_args.is_empty() {
+        cmd_args = default_args;
+    }
     Ok(AcpAgentConfig::new(program).args(cmd_args).envs(env))
 }
 
