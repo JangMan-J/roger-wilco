@@ -26,7 +26,8 @@ const STREAM_RECEIVE_WINDOW: u32 = 4_194_304;
 const CONNECTION_RECEIVE_WINDOW: u32 = 67_108_864;
 const SEND_WINDOW: u64 = 67_108_864;
 const MAX_UNI_STREAMS: u32 = 8;
-const MAX_BIDI_STREAMS: u32 = 1;
+/// Stream 0 carries control; up to 4 concurrent ACP streams share the link.
+const MAX_BIDI_STREAMS: u32 = 5;
 
 /// TLS server name presented by dialers; peers authenticate by key, not by name.
 pub const TLS_SERVER_NAME: &str = "rpp";

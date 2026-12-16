@@ -6,6 +6,7 @@
 //! inbound bulk streams by `transfer_id` (holding an early stream briefly pending
 //! `blob_ready`). Stream 0 keeps priority over bulk (`implementation.md` §3).
 use super::Node;
+use super::acp::ACP_STREAM_MAGIC;
 use crate::blob_store::TransferLease;
 use crate::link::{
     FrameReader, Reject, frame_req, frame_type, invalid_frame, obj, req_str, unauthorized,
@@ -202,7 +203,28 @@ impl Link {
                 }
             }
         };
-        tokio::select! {_=accept=>{},_=requests=>{}}
+        let acp = async {
+            let mut streams = JoinSet::new();
+            while let Ok((send, mut recv)) = self.conn.accept_bi().await {
+                while streams.try_join_next().is_some() {}
+                let link = self.clone();
+                let node = node.clone();
+                streams.spawn(async move {
+                    let mut magic = [0u8; ACP_STREAM_MAGIC.len()];
+                    let read =
+                        tokio::time::timeout(STREAM_DEADLINE, recv.read_exact(&mut magic)).await;
+                    if !matches!(read, Ok(Ok(()))) || magic != *ACP_STREAM_MAGIC {
+                        return;
+                    }
+                    let _ = send.set_priority(50);
+                    if node.db.admission(&link.peer).ok().flatten().is_none() {
+                        return;
+                    }
+                    let _ = node.deliver_acp_stream(link.peer.clone(), send, recv);
+                });
+            }
+        };
+        tokio::select! {_=accept=>{},_=requests=>{},_=acp=>{}}
         Ok(())
     }
 
@@ -231,6 +253,15 @@ impl Link {
     /// Remove a held early bulk stream for `id`, if one arrived.
     pub(crate) fn take_early(&self, id: &Digest) -> Option<RecvStream> {
         self.early.lock().unwrap().remove(id)
+    }
+
+    /// Open an authenticated ACP data stream over this peer link. The peer must have been
+    /// admitted when the link was registered; the receiver rechecks admission before delivery.
+    pub(crate) async fn open_acp_stream(&self) -> Result<(SendStream, RecvStream), Reject> {
+        let (mut send, recv) = self.conn.open_bi().await.map_err(transport)?;
+        let _ = send.set_priority(50);
+        send.write_all(ACP_STREAM_MAGIC).await.map_err(transport)?;
+        Ok((send, recv))
     }
 
     pub(crate) async fn write(&self, v: &Value) -> Result<(), Reject> {

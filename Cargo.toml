@@ -50,6 +50,7 @@ members = [
     "crates/roger",
     "crates/roger-cli",
     "crates/roger-mcp",
+    "crates/roger-acp",
 ]
 
 [workspace.package]

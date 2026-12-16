@@ -3,17 +3,20 @@
 //! mutations serialized under `admission_lock` (`protocol.md` §1,
 //! `implementation.md` §2.3).
 
+pub mod acp;
 pub(crate) mod bulk;
 mod discovery;
 pub(crate) mod graph;
 pub(crate) mod groups;
 pub(crate) mod relay;
+
 use crate::link::{
     Code, FrameReader, Reject, frame_type, invalid_frame, obj, req_field, req_str, req_u64,
     unauthorized, unavailable, write_frame,
 };
 use crate::peer_db::PeerDb;
 use crate::tls;
+pub use acp::AcpStream;
 use roger_crypto::ed25519_strict::{KeyPair, b64_decode_fixed};
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
 use roger_crypto::pake::{
@@ -91,6 +94,9 @@ pub struct Node {
     pub(crate) inflight: Mutex<HashMap<u64, bool>>,
     /// Current upstream next hop per subscribed pattern (`peer_subscribe` binding).
     pub(crate) upstream: Mutex<HashMap<String, String>>,
+    /// Inbound ACP streams accepted on authenticated peer links.
+    acp_tx: tokio::sync::mpsc::UnboundedSender<acp::AcpStream>,
+    acp_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<acp::AcpStream>>>,
     _lock: std::fs::File,
 }
 
@@ -171,6 +177,7 @@ impl Node {
         let hlc = db.hlc_last()?;
         let id32 = identity.id32().to_string();
         let canon_data_dir = cfg.data_dir.canonicalize()?;
+        let (acp_tx, acp_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let node = Arc::new(Self {
             id32,
@@ -197,6 +204,8 @@ impl Node {
             relay: relay::Relay::new(),
             inflight: Mutex::new(HashMap::new()),
             upstream: Mutex::new(HashMap::new()),
+            acp_tx,
+            acp_rx: Mutex::new(Some(acp_rx)),
             _lock: lock,
         });
         roger_wire::wire::atomic_write_file(
