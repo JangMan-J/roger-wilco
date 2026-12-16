@@ -9,18 +9,15 @@ mod stdio;
 mod tasks;
 mod tools;
 
-pub use http::{load_client_tokens, mint_client_token};
-
-/// Serve MCP over loopback Streamable HTTP with per-client bearer tokens (one admitted credential
-/// per client). Lets a host (e.g. cellar-sentinel) admit leashed/remote clients alongside stdio.
+/// Serve MCP over local Streamable HTTP, admitting loopback clients only (the sandbox + loopback
+/// bind is the boundary). Remote access is a Roger peer (`pass`/`join` over QUIC), not this endpoint.
 pub async fn serve_http(
     engine: std::sync::Arc<McpEngine>,
     bind: &str,
     endpoint: String,
-    tokens: Vec<String>,
     allow_origins: Vec<String>,
 ) -> std::io::Result<()> {
-    http::serve(engine, bind, endpoint, tokens, allow_origins).await
+    http::serve(engine, bind, endpoint, allow_origins).await
 }
 
 use roger::{Client, Value as RValue};
@@ -342,13 +339,12 @@ struct Args {
     socket: Option<PathBuf>,
     http: Option<String>,
     endpoint: String,
-    token_file: Option<PathBuf>,
     allow_origins: Vec<String>,
 }
 
 fn usage() -> &'static str {
     "usage: roger mcp [--data-dir <dir>] [--socket <peer.sock>] [--http <127.0.0.1:port>] \
-     [--endpoint </mcp>] [--token-file <path>] [--allow-origin <origin>]..."
+     [--endpoint </mcp>] [--allow-origin <origin>]..."
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
@@ -357,7 +353,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         socket: None,
         http: None,
         endpoint: "/mcp".to_string(),
-        token_file: None,
         allow_origins: Vec::new(),
     };
     let mut it = args.into_iter();
@@ -369,7 +364,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--socket" => out.socket = Some(PathBuf::from(value()?)),
             "--http" => out.http = Some(value()?),
             "--endpoint" => out.endpoint = value()?,
-            "--token-file" => out.token_file = Some(PathBuf::from(value()?)),
             "--allow-origin" => out.allow_origins.push(value()?),
             "-h" | "--help" => return Err(usage().to_string()),
             other => return Err(format!("unknown argument {other}\n{}", usage())),
@@ -412,13 +406,7 @@ async fn serve(args: Args) -> io::Result<()> {
     let engine = McpEngine::new(data_dir.clone(), socket);
     match args.http {
         None => stdio::serve(engine).await,
-        Some(bind) => {
-            let token_path = args
-                .token_file
-                .unwrap_or_else(|| data_dir.join("mcp.token"));
-            let token = http::load_or_mint_token(&token_path)?;
-            http::serve(engine, &bind, args.endpoint, vec![token], args.allow_origins).await
-        }
+        Some(bind) => http::serve(engine, &bind, args.endpoint, args.allow_origins).await,
     }
 }
 
