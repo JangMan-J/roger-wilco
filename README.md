@@ -22,10 +22,10 @@ To pin the tools per-project with [cargo-run-bin](https://github.com/dustinblack
 
 ```toml
 [package.metadata.bin] # or [workspace.metadata.bin]
-roger-wilco = { version = "0.1.7", bins = ["roger", "wilco"], locked = true }
+roger-wilco = { version = "0.1.8", bins = ["roger", "wilco"], locked = true }
 ```
 
-[Roger-Wilco v0.1.7](https://crates.io/crates/roger-wilco/0.1.7) ships both binaries: `wilco` runs the local peer and `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
+[Roger-Wilco v0.1.8](https://crates.io/crates/roger-wilco/0.1.8) ships both binaries: `wilco` runs the local peer and `roger` provides the [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) and [MCP server](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface). Rust programs can embed the [same client library](crates/roger) directly.
 
 ## Delivery outlives the sender
 
