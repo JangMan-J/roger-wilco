@@ -5,18 +5,18 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, Implementation, InitializeRequest, InitializeResponse,
 };
 use agent_client_protocol::v2::{ConnectionTo as V2ConnectionTo, schema as v2};
-use agent_client_protocol::{Agent, Client};
+use agent_client_protocol::{Agent, BoxFuture, Client, Error as AcpError};
 use roger_crypto::ed25519_strict::b64_encode;
 use roger_crypto::keychain::SecretIdentity;
 use roger_crypto::sig::join_signing_input;
 use roger_wire::canon::Value;
 use roger_wire::wire::DEFAULT_OFFER_TTL_MS;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wilco::link::obj;
 use wilco::peer::{Config, Node};
-use wilco_acp::{AcpAgentConfig, WilcoAcpTransport, serve_peer_agent};
+use wilco_acp::{AcpAgentConfig, AcpFace, AcpLauncher, WilcoAcpTransport};
 
 async fn start_node(root: &std::path::Path) -> Arc<Node> {
     Node::start(Config {
@@ -179,6 +179,23 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#;
 
+struct RecordingLauncher {
+    config: AcpAgentConfig,
+    seen: Arc<Mutex<Option<String>>>,
+}
+
+impl AcpLauncher for RecordingLauncher {
+    fn launch(&self, peer: &str) -> BoxFuture<'_, Result<AcpAgentConfig, AcpError>> {
+        let config = self.config.clone();
+        let peer = peer.to_string();
+        let seen = self.seen.clone();
+        Box::pin(async move {
+            *seen.lock().unwrap() = Some(peer);
+            Ok(config)
+        })
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_agent_process_serves_acp_over_wilco_quic() {
     let tmp = tempfile::tempdir().unwrap();
@@ -189,7 +206,12 @@ async fn peer_agent_process_serves_acp_over_wilco_quic() {
     pair(&a, &b, &b_root).await;
 
     let config = AcpAgentConfig::new("python3").args(["-u", "-c", PYTHON_ACP_AGENT]);
-    let server = tokio::spawn(serve_peer_agent(b.clone(), config));
+    let seen = Arc::new(Mutex::new(None));
+    let launcher = RecordingLauncher {
+        config,
+        seen: seen.clone(),
+    };
+    let server = tokio::spawn(AcpFace::new(b.clone(), launcher).serve());
 
     let stream = a.open_acp(b.id32()).await.unwrap();
     Client
@@ -212,5 +234,6 @@ async fn peer_agent_process_serves_acp_over_wilco_quic() {
         .unwrap();
 
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(seen.lock().unwrap().as_deref(), Some(a.id32()));
     server.abort();
 }
