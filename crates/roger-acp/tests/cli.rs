@@ -19,8 +19,29 @@ for line in sys.stdin:
         if version == 2:
             result = {"protocolVersion": version, "info": info, "capabilities": {}}
         else:
-            result = {"protocolVersion": version, "agentCapabilities": {}, "agentInfo": info}
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+            result = {"protocolVersion": version, "agentCapabilities": {"mcpCapabilities": {"http": True}}, "agentInfo": info}
+    elif msg.get("method") == "session/new":
+        import http.client, urllib.parse
+        server, = msg["params"]["mcpServers"]
+        assert server["type"] == "http"
+        url = urllib.parse.urlsplit(server["url"])
+        assert url.hostname == "127.0.0.1"
+        version = "2026-07-28"
+        headers = {h["name"]: h["value"] for h in server["headers"]}
+        headers.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                        "MCP-Protocol-Version": version, "MCP-Method": "tools/list"})
+        body = {"jsonrpc": "2.0", "id": "local", "method": "tools/list", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": version,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}}
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+        conn.request("POST", url.path, json.dumps(body), headers)
+        response = json.load(conn.getresponse())
+        assert response["id"] == "local"
+        result = {"sessionId": "ready", "_meta": {"tools": response["result"]["tools"]}}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#;
 
 async fn start_node(root: &std::path::Path, socket: &std::path::Path) -> Arc<Node> {
@@ -175,8 +196,56 @@ async fn local_agent_and_client_speak_over_wilco_quic_via_home_peers() {
         };
         assert_eq!(name, &json!("python-acp-agent"), "{response}");
 
+        if version == 1 {
+            assert_eq!(
+                response["result"]["agentCapabilities"]["mcpCapabilities"]["acp"], true,
+                "{response}"
+            );
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                http_tool_round_trip(&mut connect_in, &mut connect_out),
+            )
+            .await
+            .expect("MCP over ACP deadline");
+        }
         drop(connect_in);
         let _ = connect.kill().await;
     }
     let _ = serve.kill().await;
+}
+
+// The remote agent only speaks HTTP. The declaration and the tool request
+// cross the paired peers as ACP, without sending a loopback URL to the client.
+async fn http_tool_round_trip(
+    stdin: &mut tokio::process::ChildStdin,
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+) {
+    let setup = json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{
+        "cwd":std::env::current_dir().unwrap(),
+        "mcpServers":[{"type":"acp","name":"workspace","serverId":"remote-tools"}]
+    }});
+    stdin
+        .write_all(format!("{setup}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).await.unwrap();
+    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["method"], "mcp/message");
+    assert_eq!(request["params"]["method"], "tools/list");
+    assert_eq!(request["params"]["serverId"], "remote-tools");
+    assert!(request["params"].get("sessionId").is_none());
+    let tools = json!([{"name":"read","inputSchema":{"type":"object"}}]);
+    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{"result":{
+        "tools":tools, "cacheScope":"private","ttlMs":0,"resultType":"complete"
+    }}});
+    stdin
+        .write_all(format!("{reply}\n").as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    stdout.read_line(&mut line).await.unwrap();
+    let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["id"], 2);
+    assert_eq!(response["result"]["_meta"]["tools"], tools);
 }

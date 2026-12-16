@@ -9,7 +9,8 @@ pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::{
     AcpAgent, Agent, BoxFuture, ByteStreams, ConnectTo, Error, Role, Stdio,
 };
-use agent_client_protocol_conductor::{AgentOnly, ConductorImpl};
+use agent_client_protocol_conductor::{ConductorImpl, ProxiesAndAgent};
+use agent_client_protocol_polyfill::mcp_over_acp::McpOverAcpPolyfill;
 use roger::Client;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -49,7 +50,10 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
     let agent = AcpAgent::new(config);
-    let conductor = ConductorImpl::new_agent("roger-acp", AgentOnly(agent));
+    // Keep the MCP 2026-07-28 HTTP adapter on the agent host. Agents that
+    // support native MCP-over-ACP pass through without a loopback server.
+    let chain = ProxiesAndAgent::new(agent).proxy(McpOverAcpPolyfill::http());
+    let conductor = ConductorImpl::new_agent("roger-acp", chain);
     conductor.run(transport).await
 }
 

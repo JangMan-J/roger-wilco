@@ -43,6 +43,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-uti
 
 [workspace]
 resolver = "2"
+default-members = [".", "crates/roger-acp"]
 members = [
     "crates/roger-wire",
     "crates/roger-crypto",
