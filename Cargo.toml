@@ -27,10 +27,8 @@ name = "wilco"
 path = "src/bin/wilco.rs"
 
 [dependencies]
-roger-acp = { version = "0.1.9", path = "crates/roger-acp" }
 roger-mcp = { version = "0.1.9", path = "crates/roger-mcp" }
 roger-wilco-cli = { version = "0.1.9", path = "crates/roger-cli" }
-wilco-acp = { version = "0.1.9", path = "crates/wilco-acp" }
 wilco = { version = "0.1.9", path = "crates/wilco" }
 
 [dev-dependencies]
@@ -53,7 +51,6 @@ members = [
     "crates/roger-cli",
     "crates/roger-mcp",
     "crates/roger-acp",
-    "crates/wilco-acp",
 ]
 
 [workspace.package]

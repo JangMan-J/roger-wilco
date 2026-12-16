@@ -1809,7 +1809,6 @@ version = "0.1.9"
 dependencies = [
  "quinn",
  "redb",
- "roger-acp",
  "roger-client",
  "roger-crypto",
  "roger-mcp",
@@ -1819,7 +1818,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "wilco",
- "wilco-acp",
 ]
 
 [[package]]
@@ -2593,20 +2591,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "wilco-acp"
-version = "0.1.9"
-dependencies = [
- "agent-client-protocol",
- "roger-acp",
- "roger-crypto",
- "roger-wire",
- "tempfile",
- "tokio",
- "tokio-util",
- "wilco",
 ]
 
 [[package]]
