@@ -6,6 +6,9 @@
 //! identical with or without `owner.key`; loopback calls need no bearer token and
 //! cross-origin calls fail `403`. Raw HTTP/1.1 keeps the check free of client libraries.
 
+#[path = "common/mcp.rs"]
+mod mcp_wire;
+
 use roger::Client;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -98,10 +101,11 @@ async fn post(
     extra: &[(&str, &str)],
 ) -> (u16, Vec<(String, String)>, BufReader<TcpStream>) {
     let mut stream = TcpStream::connect(mcp.addr).await.unwrap();
+    let (routing, body) = mcp_wire::request(body.clone());
     let body = body.to_string();
     let mut req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
-         Accept: application/json, text/event-stream\r\nContent-Length: {}\r\n",
+         Accept: application/json, text/event-stream\r\n{routing}Content-Length: {}\r\n",
         mcp.path,
         mcp.addr,
         body.len()
@@ -339,6 +343,7 @@ async fn mcp_stream_resume_replay_only_webhooks_and_loopback_auth() {
         active["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"],
         7
     );
+    assert_eq!(active["params"]["heartbeatMs"], 60_000);
     for i in 1..=12u64 {
         let ev = first.event().await;
         assert_eq!(ev["cursor"], i.to_string());
@@ -426,21 +431,15 @@ fn mcp_stdio_serves_the_same_static_tools() {
     {
         use std::io::Write as _;
         let stdin = child.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{{}}}}"#
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{{}}}}"#
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"events/unsubscribe","params":{{}}}}"#
-        )
-        .unwrap();
+        for (id, method) in [
+            (1, "server/discover"),
+            (2, "tools/list"),
+            (3, "events/unsubscribe"),
+        ] {
+            let (_, msg) =
+                mcp_wire::request(json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}}));
+            writeln!(stdin, "{msg}").unwrap();
+        }
     }
     drop(child.stdin.take());
     let out = child.wait_with_output().unwrap();
@@ -542,6 +541,16 @@ async fn mcp_results_carry_result_type_and_gate_tasks_and_elicitation() {
     assert_eq!(done["result"]["structuredContent"]["status"], "accepted");
     assert_eq!(done["result"]["structuredContent"]["mail"], "big-2");
 
+    let after_cancel = rpc(&mcp, "tasks/cancel", json!({"taskId":task_id})).await;
+    assert_eq!(after_cancel["result"]["status"], "completed");
+    let after_update = rpc(
+        &mcp,
+        "tasks/update",
+        json!({"taskId":task_id,"inputResponses":{}}),
+    )
+    .await;
+    assert_eq!(after_update["error"]["code"], -32602);
+
     // join without a pass: a tool error unless the caller declared elicitation.
     let join = |meta: Option<Value>| {
         let mut p = json!({"name": "join", "arguments": {"id": rid}});
@@ -561,6 +570,23 @@ async fn mcp_results_carry_result_type_and_gate_tasks_and_elicitation() {
     );
     assert!(asked["result"]["requestState"].is_string());
 
+    let mut retry = join(Some(declared(json!({}), true)));
+    retry["inputResponses"] = json!({"pass":{"action":"decline"}});
+    retry["requestState"] = json!("unrelated");
+    assert_eq!(
+        rpc(&mcp, "tools/call", retry.clone()).await["error"]["code"],
+        -32602
+    );
+    retry["requestState"] = asked["result"]["requestState"].clone();
+    assert_eq!(
+        rpc(&mcp, "tools/call", retry.clone()).await["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        rpc(&mcp, "tools/call", retry).await["error"]["code"],
+        -32602
+    );
+
     // Both sends were delivered.
     let inbox = rpc(
         &mcp,
@@ -575,4 +601,22 @@ async fn mcp_results_carry_result_type_and_gate_tasks_and_elicitation() {
         .map(|m| m["mail"].as_str().unwrap())
         .collect();
     assert_eq!(mails, vec!["big-1", "big-2"]);
+    drop(mcp);
+    let reopened = spawn_mcp(&daemon);
+    let replay = rpc(
+        &reopened,
+        "events/poll",
+        json!({"name":"tasks","arguments":{"id":rid},"cursor":"1"}),
+    )
+    .await;
+    assert_eq!(replay["result"]["events"][0]["data"]["taskId"], task_id);
+    assert_eq!(
+        replay["result"]["events"][0]["data"]["transfer"]["state"],
+        "completed"
+    );
+    assert_eq!(replay["result"]["cursor"], "2");
+    assert_eq!(
+        rpc(&reopened, "tasks/get", json!({"taskId":task_id})).await["result"],
+        done
+    );
 }

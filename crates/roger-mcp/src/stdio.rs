@@ -21,6 +21,8 @@ pub(crate) async fn serve(engine: Arc<McpEngine>) -> io::Result<()> {
         }
     });
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut legacy = false;
+    let mut requests = tokio::task::JoinSet::new();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -34,15 +36,20 @@ pub(crate) async fn serve(engine: Arc<McpEngine>) -> io::Result<()> {
         };
         // Requests run concurrently so a long-lived events/stream never holds
         // up other calls on the same pipe.
+        if msg["method"] == "initialize" {
+            legacy = msg["params"]["protocolVersion"] == crate::LEGACY_PROTOCOL_VERSION;
+        }
         let engine = engine.clone();
         let tx = tx.clone();
-        tokio::spawn(async move {
-            if let Reply::Now(response) = engine.handle(msg, tx.clone()).await {
+        while requests.try_join_next().is_some() {}
+        requests.spawn(async move {
+            if let Reply::Now(response) = engine.handle(msg, tx.clone(), legacy).await {
                 let _ = tx.send(response);
             }
         });
     }
     // stdin closed: end the streams so their sinks release the writer.
+    while requests.join_next().await.is_some() {}
     engine.abort_streams();
     drop(tx);
     let _ = writer.await;

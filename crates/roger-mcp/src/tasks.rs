@@ -7,8 +7,13 @@
 //! finished, the tool's `CallToolResult` or a JSON-RPC error object.
 
 use crate::tools::{offer_open_summary, send_summary};
-use crate::{INVALID_PARAMS, McpEngine, to_json};
-use roger::{Client, Destination, MailClaimRef, OfferOptions, Payload, Value as RValue};
+use crate::{
+    INTERNAL_ERROR, McpEngine,
+    protocol::{self, invalid},
+    subscriptions::Change,
+    to_json,
+};
+use roger::{Client, Destination, MailClaimRef, OfferOptions, Payload};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,7 +22,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone)]
 struct TaskState {
     client: String,
-    kind: &'static str,
+    kind: String,
     status: &'static str,
     created_ms: i64,
     updated_ms: i64,
@@ -25,15 +30,22 @@ struct TaskState {
     error: Option<Value>,
 }
 
-#[derive(Default)]
-pub(crate) struct TaskTable {
-    tasks: Mutex<HashMap<String, (TaskState, Option<tokio::task::AbortHandle>)>>,
+struct Entry {
+    state: TaskState,
+    running: Option<(tokio::task::AbortHandle, Arc<Client>)>,
 }
 
-fn new_task_id() -> String {
+#[derive(Default)]
+pub(crate) struct TaskTable {
+    tasks: Mutex<HashMap<String, Entry>>,
+}
+
+// Scope the opaque handle to the native transfer store. Resuming a handle
+// after process exit should not open (and lock) unrelated identities.
+fn new_task_id(client: &Client) -> String {
     let mut raw = [0u8; 16];
-    let _ = roger::fill_os_random(&mut raw);
-    roger::hex_encode(&raw)
+    roger::fill_os_random(&mut raw).expect("OS randomness");
+    format!("{}:{}", client.id(), roger::hex_encode(&raw))
 }
 
 pub(crate) fn new_mail_id() -> String {
@@ -48,27 +60,105 @@ pub(crate) fn new_op_id() -> String {
     format!("o-{}", roger::hex_encode(&raw))
 }
 
-fn transfer_record(state: &TaskState, extra: Option<&Value>) -> RValue {
-    let mut pairs = vec![
-        ("kind".to_string(), RValue::str(state.kind)),
-        ("state".to_string(), RValue::str(state.status)),
-        (
-            "updated_ms".to_string(),
-            RValue::Int(roger::now_unix_ms().unwrap_or(0)),
-        ),
-    ];
-    if let Some(Ok(v)) = extra.map(crate::from_json) {
-        pairs.push(("result".to_string(), v));
+fn internal(e: impl std::fmt::Display) -> protocol::RpcError {
+    (INTERNAL_ERROR, e.to_string())
+}
+
+impl TaskState {
+    fn record(&mut self, client: &Client, key: &str) -> protocol::Result<()> {
+        self.updated_ms = roger::now_unix_ms().map_err(internal)?;
+        let mut record = json!({
+            "kind":self.kind,"state":self.status,"created_ms":self.created_ms,"updated_ms":self.updated_ms,
+        });
+        if let Some(v) = &self.result {
+            record["result"] = v.clone();
+        }
+        if let Some(v) = &self.error {
+            record["error"] = v["message"].clone();
+        }
+        client
+            .record_transfer(key, &crate::from_json(&record).map_err(internal)?)
+            .map_err(internal)?;
+        Ok(())
     }
-    if let Some(err) = &state.error
-        && let Some(reason) = err.get("message").and_then(Value::as_str)
-    {
-        pairs.push(("error".to_string(), RValue::str(reason)));
+}
+
+impl McpEngine {
+    pub(crate) async fn restore_task(&self, key: &str) -> protocol::Result<()> {
+        if self.tasks.get(key).is_ok() {
+            return Ok(());
+        }
+        let unknown = || invalid("unknown task");
+        let (id, _) = key
+            .split_once(':')
+            .filter(|(id, n)| {
+                roger::is_id32(id) && n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .ok_or_else(unknown)?;
+        let client = self.client(id).await.map_err(internal)?;
+        let record = client
+            .get_transfer(key)
+            .map_err(internal)?
+            .ok_or_else(unknown)?;
+        self.tasks.restore(&client, key, &to_json(&record))
     }
-    RValue::Obj(pairs)
+
+    pub(crate) async fn task(&self, method: &str, params: &Value) -> protocol::Result {
+        let key = protocol::required(params, "taskId")?;
+        self.restore_task(key).await?;
+        match method {
+            "tasks/cancel" => self.tasks.cancel(key, self),
+            "tasks/update" => Err(invalid("transfer tasks do not await input")),
+            _ => self.tasks.get(key),
+        }
+    }
 }
 
 impl TaskTable {
+    fn restore(&self, client: &Client, key: &str, record: &Value) -> protocol::Result<()> {
+        let mut table = self.tasks.lock().map_err(|_| internal("task table"))?;
+        if table.contains_key(key) {
+            return Ok(());
+        }
+        let updated = record["updated_ms"]
+            .as_i64()
+            .ok_or_else(|| invalid("invalid transfer"))?;
+        let mut state = TaskState {
+            client: client.id().to_owned(),
+            kind: protocol::required(record, "kind")?.to_owned(),
+            status: match record["state"].as_str() {
+                Some("completed") => "completed",
+                Some("failed") => "failed",
+                Some("cancelled") => "cancelled",
+                Some("working") => "working",
+                _ => return Err(invalid("unknown transfer status")),
+            },
+            created_ms: record["created_ms"].as_i64().unwrap_or(updated),
+            updated_ms: updated,
+            result: record.get("result").cloned(),
+            error: record
+                .get("error")
+                .map(|message| json!({"code":INTERNAL_ERROR,"message":message})),
+        };
+        // The exclusive client lock is ours and no worker owns this transfer.
+        // An interrupted send may already have committed. Do not execute it again.
+        if state.status == "working" {
+            state.status = "failed";
+            state.error = Some(
+                json!({"code":INTERNAL_ERROR,"message":"transfer interrupted; check the operation outcome before retrying"}),
+            );
+            state.record(client, key)?;
+        }
+        table.insert(
+            key.to_owned(),
+            Entry {
+                state,
+                running: None,
+            },
+        );
+        Ok(())
+    }
+
     fn start(
         &self,
         client: &Arc<Client>,
@@ -76,26 +166,29 @@ impl TaskTable {
         task_id: &str,
         fut: impl std::future::Future<Output = Result<Value, roger::Error>> + Send + 'static,
         engine: &Arc<McpEngine>,
-    ) {
-        let now = roger::now_unix_ms().unwrap_or(0);
-        let state = TaskState {
+    ) -> protocol::Result<()> {
+        let now = roger::now_unix_ms().map_err(internal)?;
+        let mut state = TaskState {
             client: client.id().to_string(),
-            kind,
+            kind: kind.into(),
             status: "working",
             created_ms: now,
             updated_ms: now,
             result: None,
             error: None,
         };
-        let _ = client.record_transfer(task_id, &transfer_record(&state, None));
-        let engine2 = engine.clone();
-        let client2 = client.clone();
-        let id = task_id.to_string();
-        let started = state.clone();
+        let mut table = self.tasks.lock().map_err(|_| internal("task table"))?;
+        state.record(client, task_id)?;
+        let owner = engine.clone();
+        let id = task_id.to_owned();
         let handle = tokio::spawn(async move {
             let outcome = fut.await;
-            let mut done = started;
-            done.updated_ms = roger::now_unix_ms().unwrap_or(done.created_ms);
+            let mut tasks = owner.tasks.tasks.lock().unwrap();
+            let entry = tasks.get_mut(&id).unwrap();
+            let Some((_, client)) = entry.running.take() else {
+                return;
+            }; // cancellation won
+            let done = &mut entry.state;
             match outcome {
                 Ok(v) => {
                     done.status = "completed";
@@ -103,87 +196,60 @@ impl TaskTable {
                 }
                 Err(e) => {
                     done.status = "failed";
-                    done.error = Some(json!({
-                        "code": crate::INTERNAL_ERROR,
-                        "message": e.to_string(),
-                        "data": {"code": e.code().unwrap_or("unavailable")},
-                    }));
+                    done.error = Some(json!({"code":INTERNAL_ERROR,"message":e.to_string(),
+                        "data":{"code":e.code().unwrap_or("unavailable")}}));
                 }
             }
-            let _ = client2.record_transfer(&id, &transfer_record(&done, done.result.as_ref()));
-            if let Ok(mut t) = engine2.tasks.tasks.lock() {
-                t.insert(id, (done, None));
+            if let Err((code, message)) = done.record(&client, &id) {
+                done.status = "failed";
+                done.result = None;
+                done.error = Some(
+                    json!({"code":code,"message":format!("cannot persist transfer outcome: {message}")}),
+                );
             }
+            let _ = owner.changes.send(Change::Task(id));
         });
-        if let Ok(mut t) = self.tasks.lock() {
-            t.entry(task_id.to_string())
-                .or_insert((state, Some(handle.abort_handle())));
+        table.insert(
+            task_id.to_owned(),
+            Entry {
+                state,
+                running: Some((handle.abort_handle(), client.clone())),
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, key: &str) -> protocol::Result {
+        let tasks = self.tasks.lock().map_err(|_| internal("task table"))?;
+        let entry = tasks.get(key).ok_or_else(|| invalid("unknown task"))?;
+        Ok(task_json(key, &entry.state))
+    }
+
+    pub(crate) fn list(&self, params: &Value) -> protocol::Result {
+        let tasks = self.tasks.lock().map_err(|_| internal("task table"))?;
+        let mut values: Vec<_> = tasks.iter().map(|(k, e)| task_json(k, &e.state)).collect();
+        values.sort_by(|a, b| a["taskId"].as_str().cmp(&b["taskId"].as_str()));
+        protocol::page(params, "tasks", values)
+    }
+
+    fn cancel(&self, key: &str, engine: &McpEngine) -> protocol::Result {
+        let mut tasks = self.tasks.lock().map_err(|_| internal("task table"))?;
+        let entry = tasks.get_mut(key).ok_or_else(|| invalid("unknown task"))?;
+        if let Some((handle, client)) = &entry.running {
+            let mut cancelled = entry.state.clone();
+            cancelled.status = "cancelled";
+            cancelled.record(client, key)?;
+            handle.abort();
+            entry.running = None;
+            entry.state = cancelled;
+            let _ = engine.changes.send(Change::Task(key.to_owned()));
         }
+        Ok(task_json(key, &entry.state))
     }
 
-    fn with_task<T>(
-        &self,
-        params: &Value,
-        f: impl FnOnce(&str, &mut TaskState, &mut Option<tokio::task::AbortHandle>) -> T,
-    ) -> Result<T, (i64, String)> {
-        let id = params
-            .get("taskId")
-            .and_then(Value::as_str)
-            .ok_or((INVALID_PARAMS, "taskId is required".to_string()))?;
-        let mut tasks = self
-            .tasks
-            .lock()
-            .map_err(|_| (crate::INTERNAL_ERROR, "task table".to_string()))?;
-        let (state, handle) = tasks
-            .get_mut(id)
-            .ok_or((INVALID_PARAMS, format!("unknown task {id}")))?;
-        Ok(f(id, state, handle))
-    }
-
-    /// `tasks/get`: the current task state and, when finished, its outcome.
-    pub(crate) fn get(&self, params: &Value) -> Result<Value, (i64, String)> {
-        self.with_task(params, |id, state, _| task_json(id, state))
-    }
-
-    pub(crate) fn list(&self) -> Value {
-        let tasks = self.tasks.lock().map(|t| {
-            t.iter()
-                .map(|(id, (state, _))| task_json(id, state))
-                .collect::<Vec<_>>()
-        });
-        json!({"tasks": tasks.unwrap_or_default()})
-    }
-
-    /// `tasks/cancel`: stop the attempt in flight. A send already committed to
-    /// the client store stays pending and is retried by the client later.
-    pub(crate) fn cancel(&self, params: &Value) -> Result<Value, (i64, String)> {
-        self.with_task(params, |_, state, handle| {
-            if state.status == "working" {
-                if let Some(h) = handle.take() {
-                    h.abort();
-                }
-                state.status = "cancelled";
-                state.updated_ms = roger::now_unix_ms().unwrap_or(state.updated_ms);
-            }
-            json!({})
-        })
-    }
-
-    /// `tasks/update`: these tasks never ask for input, so there is nothing to
-    /// apply; acknowledge a known task.
-    pub(crate) fn update(&self, params: &Value) -> Result<Value, (i64, String)> {
-        self.with_task(params, |_, _, _| json!({}))
-    }
-
-    /// The `CreateTaskResult` for a started task, carrying the design's tool
-    /// payload (`implementation.md` §4.2) as `structuredContent`.
-    pub(crate) fn create_result(&self, task_id: &str, structured: Value) -> Value {
-        let mut v = self
-            .tasks
-            .lock()
-            .ok()
-            .and_then(|t| t.get(task_id).map(|(s, _)| task_json(task_id, s)))
-            .unwrap_or_else(|| json!({"taskId": task_id, "status": "working", "ttlMs": null}));
+    pub(crate) fn create_result(&self, task_id: &str, mut structured: Value) -> Value {
+        let mut v = self.get(task_id).expect("task registered");
+        structured["status"] = v["status"].clone();
         v["resultType"] = json!("task");
         v["structuredContent"] = structured;
         v
@@ -219,8 +285,8 @@ pub(crate) fn spawn_send(
     mail: String,
     headers: Vec<(String, String)>,
     claim: Option<MailClaimRef>,
-) -> String {
-    let task_id = new_task_id();
+) -> Result<String, roger::Error> {
+    let task_id = new_task_id(&client);
     let c = client.clone();
     let fut = async move {
         let dest = match (&to, &group) {
@@ -239,8 +305,11 @@ pub(crate) fn spawn_send(
             .await?;
         Ok(send_summary(c.id(), &proof))
     };
-    engine.tasks.start(&client, "send", &task_id, fut, engine);
-    task_id
+    engine
+        .tasks
+        .start(&client, "send", &task_id, fut, engine)
+        .map_err(|(_, message)| roger::Error::local("unavailable", message))?;
+    Ok(task_id)
 }
 
 /// Start a background file-bearing `offer` opening; returns the task ID.
@@ -255,8 +324,8 @@ pub(crate) fn spawn_offer(
     group: Option<String>,
     publish: Option<bool>,
     publish_mail: Option<String>,
-) -> String {
-    let task_id = new_task_id();
+) -> Result<String, roger::Error> {
+    let task_id = new_task_id(&client);
     let c = client.clone();
     let fut = async move {
         let outcome = c
@@ -274,8 +343,11 @@ pub(crate) fn spawn_offer(
             .await?;
         Ok(offer_open_summary(c.id(), &outcome, group.is_some()))
     };
-    engine.tasks.start(&client, "offer", &task_id, fut, engine);
-    task_id
+    engine
+        .tasks
+        .start(&client, "offer", &task_id, fut, engine)
+        .map_err(|(_, message)| roger::Error::local("unavailable", message))?;
+    Ok(task_id)
 }
 
 /// Start a background blob export to `path`; returns the task ID.
@@ -285,8 +357,8 @@ pub(crate) fn spawn_export(
     root: String,
     authority: Option<String>,
     path: PathBuf,
-) -> String {
-    let task_id = new_task_id();
+) -> Result<String, roger::Error> {
+    let task_id = new_task_id(&client);
     let c = client.clone();
     let fut = async move {
         let d = c.blob_at(&root, authority.as_deref()).await?;
@@ -299,8 +371,11 @@ pub(crate) fn spawn_export(
             "descriptor": to_json(&d.value),
         }))
     };
-    engine.tasks.start(&client, "blob", &task_id, fut, engine);
-    task_id
+    engine
+        .tasks
+        .start(&client, "blob", &task_id, fut, engine)
+        .map_err(|(_, message)| roger::Error::local("unavailable", message))?;
+    Ok(task_id)
 }
 
 /// Synchronous blob export for a caller that did not declare tasks.

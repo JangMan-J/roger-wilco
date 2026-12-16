@@ -38,9 +38,8 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::watch;
 
 pub const MAX_BLOB_SLICE_BYTES: usize = 65_536;
 
@@ -800,8 +799,9 @@ enum StreamBackend {
         done: bool,
     },
     Transfers {
-        backlog: std::collections::VecDeque<(u64, String, Value)>,
-        rx: Option<broadcast::Receiver<(u64, String, Value)>>,
+        db: Arc<ClientDb>,
+        watermark: u64,
+        rx: watch::Receiver<()>,
         last_scanned: u64,
         bounded: bool,
         heartbeat: Duration,
@@ -923,7 +923,8 @@ impl FollowStream {
                 }
             }
             StreamBackend::Transfers {
-                backlog,
+                db,
+                watermark,
                 rx,
                 last_scanned,
                 bounded,
@@ -934,55 +935,33 @@ impl FollowStream {
                 if *done {
                     return Ok(None);
                 }
-                if let Some((pos, key, rec)) = backlog.pop_front() {
-                    *last_scanned = (*last_scanned).max(pos);
-                    *next_deadline = tokio::time::Instant::now() + *heartbeat;
-                    return Ok(Some(FollowEvent::Transfer {
-                        item_id: format!("transfer:{key}:{pos}"),
-                        position: pos,
-                        transfer: rec,
-                    }));
-                }
-                if *bounded {
-                    *done = true;
-                    return Ok(Some(FollowEvent::Done {
-                        position: *last_scanned,
-                    }));
-                }
-                let Some(receiver) = rx.as_mut() else {
-                    *done = true;
-                    return Ok(None);
-                };
                 loop {
+                    if *last_scanned < *watermark {
+                        let position = *last_scanned + 1;
+                        let (key, transfer) = db.transfer_at(position)?;
+                        *last_scanned = position;
+                        *next_deadline = tokio::time::Instant::now() + *heartbeat;
+                        return Ok(Some(FollowEvent::Transfer {
+                            item_id: format!("transfer:{key}:{position}"),
+                            position,
+                            transfer,
+                        }));
+                    }
+                    if *bounded {
+                        *done = true;
+                        return Ok(Some(FollowEvent::Done {
+                            position: *last_scanned,
+                        }));
+                    }
                     tokio::select! {
-                        biased;
-                        // no-poll: stream scanned-cursor heartbeat
-                        _ = tokio::time::sleep_until(*next_deadline) => {
-                            *next_deadline = tokio::time::Instant::now() + *heartbeat;
-                            return Ok(Some(FollowEvent::Scanned {
-                                position: *last_scanned,
-                            }));
+                        // no-poll: report scanned progress on a quiet stream
+                        _=tokio::time::sleep_until(*next_deadline)=>{
+                            *next_deadline=tokio::time::Instant::now()+*heartbeat;
+                            return Ok(Some(FollowEvent::Scanned{position:*last_scanned}));
                         }
-                        msg = receiver.recv() => {
-                            match msg {
-                                Ok((pos, key, rec)) => {
-                                    if pos <= *last_scanned {
-                                        continue;
-                                    }
-                                    *last_scanned = pos;
-                                    *next_deadline = tokio::time::Instant::now() + *heartbeat;
-                                    return Ok(Some(FollowEvent::Transfer {
-                                        item_id: format!("transfer:{key}:{pos}"),
-                                        position: pos,
-                                        transfer: rec,
-                                    }));
-                                }
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                Err(broadcast::error::RecvError::Closed) => {
-                                    *done = true;
-                                    return Ok(None);
-                                }
-                            }
+                        wake=rx.changed()=>{
+                            if wake.is_err(){*done=true;return Ok(None);}
+                            *watermark=db.transfer_window()?.1;
                         }
                     }
                 }
@@ -1143,12 +1122,11 @@ pub struct Client {
     socket: PathBuf,
     identity: SecretIdentity,
     home: KeyChain,
-    db: ClientDb,
+    db: Arc<ClientDb>,
     ipc: Arc<Ipc>,
     peer_files: BlobFiles,
     local_files: BlobFiles,
-    transfer_seq: AtomicU64,
-    transfer_tx: broadcast::Sender<(u64, String, Value)>,
+    transfer_tx: watch::Sender<()>,
     _lock: File,
 }
 
@@ -1258,7 +1236,7 @@ impl Client {
             .await?;
         let peer_files = BlobFiles(PathBuf::from(reply_str(&status, "blob_dir")?));
         let local_files = BlobFiles(peer_files.0.join("local").join(identity.id32()));
-        let (transfer_tx, _) = broadcast::channel(128);
+        let (transfer_tx, _) = watch::channel(());
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
             socket: socket.to_path_buf(),
@@ -1266,9 +1244,8 @@ impl Client {
             local_files,
             identity,
             home,
-            db,
+            db: Arc::new(db),
             ipc: Arc::new(ipc),
-            transfer_seq: AtomicU64::new(1),
             transfer_tx,
             _lock: lock,
         })
@@ -2205,28 +2182,24 @@ impl Client {
         opts: FollowOptions,
     ) -> Result<(FollowActive, FollowStream)> {
         if channel == "transfers" {
-            let rx = (!opts.bounded).then(|| self.transfer_tx.subscribe());
-            let list = self.db.list_transfers()?;
-            let watermark = list.len() as u64;
-            let after = opts.after.unwrap_or(0);
-            let mut backlog = std::collections::VecDeque::new();
-            for (idx, (key, rec)) in list.into_iter().enumerate() {
-                let pos = (idx + 1) as u64;
-                if pos > after {
-                    backlog.push_back((pos, key, rec));
-                }
-            }
+            // Subscribe before reading the watermark. The watch only wakes a
+            // reader; coalesced writes are recovered by position from redb.
+            let rx = self.transfer_tx.subscribe();
+            let (floor, watermark) = self.db.transfer_window()?;
+            let requested = opts.after.unwrap_or(watermark);
+            let after = requested.max(floor);
             let active = FollowActive {
                 after,
                 watermark,
-                truncated: false,
+                truncated: requested < floor,
             };
             let heartbeat = Duration::from_millis(opts.heartbeat_ms.max(1));
             let stream = FollowStream {
                 backend: StreamBackend::Transfers {
-                    backlog,
+                    db: self.db.clone(),
+                    watermark,
                     rx,
-                    last_scanned: after.max(watermark),
+                    last_scanned: after,
                     bounded: opts.bounded,
                     heartbeat,
                     next_deadline: tokio::time::Instant::now() + heartbeat,
@@ -2305,11 +2278,8 @@ impl Client {
     }
 
     pub fn record_transfer(&self, key: &str, record: &Value) -> Result<u64> {
-        self.db.put_transfer(key, record)?;
-        let pos = self.transfer_seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self
-            .transfer_tx
-            .send((pos, key.to_string(), record.clone()));
+        let pos = self.db.put_transfer(key, record)?;
+        self.transfer_tx.send_replace(());
         Ok(pos)
     }
 

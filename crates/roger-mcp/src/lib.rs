@@ -5,7 +5,11 @@
 
 mod events;
 mod http;
+mod protocol;
+mod resources;
+mod skills;
 mod stdio;
+mod subscriptions;
 mod tasks;
 mod tools;
 
@@ -57,6 +61,7 @@ pub(crate) enum Reply {
 pub(crate) fn rpc_result(id: &Value, mut result: Value) -> Value {
     if let Value::Object(map) = &mut result {
         map.entry("resultType").or_insert_with(|| json!("complete"));
+        result["_meta"]["io.modelcontextprotocol/serverInfo"] = server_info();
     }
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
@@ -93,7 +98,14 @@ pub(crate) fn request_caps(params: &Value) -> Caps {
 }
 
 pub(crate) fn rpc_error(id: &Value, code: i64, message: impl Into<String>) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
+    let mut error = json!({"code": code, "message": message.into()});
+    if code == -32022 {
+        error["data"] = json!({"supported":[PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION]});
+    }
+    if code == -32021 {
+        error["data"] = json!({"requiredCapabilities":{"extensions":{TASKS_EXTENSION:{}}}});
+    }
+    json!({"jsonrpc":"2.0","id":id,"error":error})
 }
 
 /// Convert a roger canonical value into serde JSON.
@@ -165,6 +177,9 @@ pub struct McpEngine {
     pub(crate) socket: PathBuf,
     clients: tokio::sync::Mutex<HashMap<String, Arc<Client>>>,
     pub(crate) tasks: tasks::TaskTable,
+    changes: tokio::sync::broadcast::Sender<subscriptions::Change>,
+    joins: protocol::Joins,
+    event_id: Option<String>,
     streams: std::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
@@ -175,6 +190,9 @@ impl McpEngine {
             socket,
             clients: tokio::sync::Mutex::new(HashMap::new()),
             tasks: tasks::TaskTable::default(),
+            changes: tokio::sync::broadcast::channel(256).0,
+            joins: protocol::Joins::default(),
+            event_id: None,
             streams: std::sync::Mutex::new(HashMap::new()),
         })
     }
@@ -234,7 +252,13 @@ impl McpEngine {
     }
 
     /// Handle one inbound JSON-RPC message.
-    pub(crate) async fn handle(self: &Arc<Self>, msg: Value, sink: Sink) -> Reply {
+    pub(crate) async fn handle(self: &Arc<Self>, msg: Value, sink: Sink, legacy: bool) -> Reply {
+        if msg["jsonrpc"] != "2.0"
+            || !msg["method"].is_string()
+            || msg.get("id").is_some_and(|v| !v.is_string() && !v.is_i64())
+        {
+            return Reply::Now(rpc_error(&Value::Null, -32600, "invalid request"));
+        }
         let Some(method) = msg
             .get("method")
             .and_then(Value::as_str)
@@ -251,6 +275,9 @@ impl McpEngine {
             }
             return Reply::None;
         };
+        if let Err((code, message)) = protocol::validate(&method, &params, legacy) {
+            return Reply::Now(rpc_error(&id, code, message));
+        }
         let answer = match method.as_str() {
             "server/discover" => Ok(discover(PROTOCOL_VERSION)),
             "initialize" => {
@@ -266,19 +293,27 @@ impl McpEngine {
                 Ok(discover(version))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools::list()})),
-            "tools/call" => Ok(tools::call(self, &params).await),
-            "events/list" => Ok(events::list()),
+            "tools/list" => protocol::page(&params, "tools", tools::list()),
+            "tools/call" => tools::call(self, &params).await,
+            "events/list" => events::list(&params, self.event_id.is_some()),
+            "subscriptions/listen" => return subscriptions::listen(self, id, params, sink).await,
+            "skills/list" => skills::list(&params),
+            "skills/get" => skills::get(&params),
+            "resources/list" => resources::list(self, &params).await,
+            "resources/templates/list" => resources::templates(&params),
+            "resources/directory/read" => skills::directory(&params),
+            "resources/read" => resources::read(self, &params).await,
+            "prompts/list" => resources::prompts(&params),
+            "prompts/get" => resources::prompt(&params),
+            "completion/complete" => resources::complete(self, &params).await,
             "events/subscribe" | "events/unsubscribe" => Err((
                 WEBHOOKS_UNSUPPORTED,
                 "webhooks unsupported: use events/stream or events/poll".to_string(),
             )),
             "events/poll" => events::poll(self, &params).await,
             "events/stream" => return events::stream(self, id, params, sink).await,
-            "tasks/get" => self.tasks.get(&params),
-            "tasks/list" => Ok(self.tasks.list()),
-            "tasks/cancel" => self.tasks.cancel(&params),
-            "tasks/update" => self.tasks.update(&params),
+            "tasks/get" | "tasks/update" | "tasks/cancel" => self.task(&method, &params).await,
+            "tasks/list" => self.tasks.list(&params),
             other => Err((METHOD_NOT_FOUND, format!("unknown method {other}"))),
         };
         Reply::Now(match answer {
@@ -312,9 +347,13 @@ impl McpEngine {
     }
 }
 
+fn server_info() -> Value {
+    json!({"name": "roger", "version": env!("CARGO_PKG_VERSION")})
+}
+
 fn discover(version: &str) -> Value {
-    let server_info = json!({"name": "roger", "version": env!("CARGO_PKG_VERSION")});
-    json!({
+    let server_info = server_info();
+    protocol::cache(json!({
         "resultType": "complete",
         "protocolVersion": version,
         "supportedVersions": [PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION],
@@ -323,20 +362,25 @@ fn discover(version: &str) -> Value {
         "_meta": {"io.modelcontextprotocol/serverInfo": server_info},
         "capabilities": {
             "tools": {"listChanged": false},
+            "resources":{"subscribe":true,"listChanged":true},
+            "prompts":{"listChanged":false},
+            "completions":{},
             "extensions": {
-                EVENTS_EXTENSION: {"listChanged": true},
+                EVENTS_EXTENSION: {"revision":PROTOCOL_VERSION,"listChanged":false},
+                (skills::EXTENSION): {"revision":"2026-10-30","directoryRead":true},
                 TASKS_EXTENSION: {},
             },
         },
         "instructions": "Roger Mail, groups, offers and blobs for local identities. \
             Every client-scoped tool takes the 64-hex `id` of a local identity \
-            (list them with the `identity` tool).",
-    })
+            (list them with the `identity` tool). Use events/stream with arguments.id for mail.",
+    }))
 }
 
 struct Args {
     data_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
+    event_id: Option<String>,
     http: Option<String>,
     endpoint: String,
     allow_origins: Vec<String>,
@@ -344,13 +388,14 @@ struct Args {
 
 fn usage() -> &'static str {
     "usage: roger mcp [--data-dir <dir>] [--socket <peer.sock>] [--http <127.0.0.1:port>] \
-     [--endpoint </mcp>] [--allow-origin <origin>]..."
+     [--id <default-event-id>] [--endpoint </mcp>] [--allow-origin <origin>]..."
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut out = Args {
         data_dir: None,
         socket: None,
+        event_id: None,
         http: None,
         endpoint: "/mcp".to_string(),
         allow_origins: Vec::new(),
@@ -361,6 +406,13 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         match flag.as_str() {
             "mcp" => {}
             "--data-dir" => out.data_dir = Some(PathBuf::from(value()?)),
+            "--id" => {
+                let id = value()?;
+                if !roger::is_id32(&id) {
+                    return Err("invalid --id".into());
+                }
+                out.event_id = Some(id);
+            }
             "--socket" => out.socket = Some(PathBuf::from(value()?)),
             "--http" => out.http = Some(value()?),
             "--endpoint" => out.endpoint = value()?,
@@ -403,7 +455,8 @@ pub fn run(args: Vec<String>) -> i32 {
 async fn serve(args: Args) -> io::Result<()> {
     let data_dir = roger::resolve_data_dir(args.data_dir)?;
     let socket = roger::resolve_socket_path(args.socket, &data_dir);
-    let engine = McpEngine::new(data_dir.clone(), socket);
+    let mut engine = McpEngine::new(data_dir, socket);
+    Arc::get_mut(&mut engine).unwrap().event_id = args.event_id;
     match args.http {
         None => stdio::serve(engine).await,
         Some(bind) => http::serve(engine, &bind, args.endpoint, args.allow_origins).await,

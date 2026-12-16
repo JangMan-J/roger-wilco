@@ -2,6 +2,9 @@
 //! optional group discovery (Peek / Watch / Decide) and `max_bytes` group
 //! retention independent of mailbox delivery custody (`design/offers-and-retention.md`).
 
+#[path = "common/mcp.rs"]
+mod mcp_wire;
+
 use roger::{
     Client, Descriptor, OfferOptions, OwnerAuthority, Payload, Value, parse_json_value,
     parse_offer_listing, verify_offer_listing,
@@ -171,11 +174,12 @@ fn spawn_mcp(d: &LiveDaemon) -> Mcp {
 
 async fn post(mcp: &Mcp, body: &Json) -> (u16, Vec<(String, String)>, BufReader<TcpStream>) {
     let mut stream = TcpStream::connect(mcp.addr).await.unwrap();
+    let (headers, body) = mcp_wire::request(body.clone());
     let body = body.to_string();
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
          Accept: application/json, text/event-stream\r\n\
-         Content-Length: {}\r\n\r\n{}",
+         {headers}Content-Length: {}\r\n\r\n{}",
         mcp.path,
         mcp.addr,
         body.len(),

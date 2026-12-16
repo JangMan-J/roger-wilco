@@ -35,6 +35,12 @@ const STREAM_CURSORS: TableDefinition<&str, &[u8]> = TableDefinition::new("STREA
 /// `transfer_key` -> `C({bytes_done,created_ms,error,kind,result,state,total_bytes,updated_ms})`.
 const TRANSFERS: TableDefinition<&str, &[u8]> = TableDefinition::new("TRANSFERS");
 
+// Positions belong to transitions, not to the sorted set of task IDs.
+// Retaining recent frames is independent of retaining the latest result.
+const TRANSFER_EVENTS: TableDefinition<u64, (&str, &[u8])> =
+    TableDefinition::new("TRANSFER_EVENTS");
+const TRANSFER_HISTORY: u64 = 1024;
+
 const META_CHAIN: &str = "chain";
 const META_HLC_LAST: &str = "hlc_last";
 const META_NEXT_OUT_ORDER: &str = "next_out_order";
@@ -123,7 +129,23 @@ impl ClientDb {
         txn.open_table(INBOX_DEDUP).map_err(db_err)?;
         txn.open_table(GROUP_CURSORS).map_err(db_err)?;
         txn.open_table(STREAM_CURSORS).map_err(db_err)?;
-        txn.open_table(TRANSFERS).map_err(db_err)?;
+        {
+            let current = txn.open_table(TRANSFERS).map_err(db_err)?;
+            let mut events = txn.open_table(TRANSFER_EVENTS).map_err(db_err)?;
+            if events.last().map_err(db_err)?.is_none() {
+                // Upgrade the previous key-ordered snapshot at its old positions.
+                for (index, row) in current.iter().map_err(db_err)?.enumerate() {
+                    let (key, value) = row.map_err(db_err)?;
+                    let pos = index as u64 + 1;
+                    events
+                        .insert(pos, (key.value(), value.value()))
+                        .map_err(db_err)?;
+                    if pos > TRANSFER_HISTORY {
+                        events.remove(pos - TRANSFER_HISTORY).map_err(db_err)?;
+                    }
+                }
+            }
+        }
         txn.commit().map_err(db_err)?;
         Ok(Self { db })
     }
@@ -667,13 +689,47 @@ impl ClientDb {
         Ok(Some((after, filter)))
     }
 
-    pub fn put_transfer(&self, transfer_key: &str, record: &Value) -> io::Result<()> {
+    pub fn put_transfer(&self, transfer_key: &str, record: &Value) -> io::Result<u64> {
+        let bytes = canon_bytes(record)?;
         let txn = self.db.begin_write().map_err(db_err)?;
         txn.open_table(TRANSFERS)
             .map_err(db_err)?
-            .insert(transfer_key, canon_bytes(record)?.as_slice())
+            .insert(transfer_key, bytes.as_slice())
             .map_err(db_err)?;
-        txn.commit().map_err(db_err)
+        let pos = {
+            let mut events = txn.open_table(TRANSFER_EVENTS).map_err(db_err)?;
+            let pos = events
+                .last()
+                .map_err(db_err)?
+                .map_or(1, |(p, _)| p.value() + 1);
+            events
+                .insert(pos, (transfer_key, bytes.as_slice()))
+                .map_err(db_err)?;
+            if pos > TRANSFER_HISTORY {
+                events.remove(pos - TRANSFER_HISTORY).map_err(db_err)?;
+            }
+            pos
+        };
+        txn.commit().map_err(db_err)?;
+        Ok(pos)
+    }
+
+    pub fn transfer_window(&self) -> io::Result<(u64, u64)> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let events = txn.open_table(TRANSFER_EVENTS).map_err(db_err)?;
+        let end = events.last().map_err(db_err)?.map_or(0, |(p, _)| p.value());
+        Ok((end.saturating_sub(TRANSFER_HISTORY), end))
+    }
+
+    pub fn transfer_at(&self, pos: u64) -> io::Result<(String, Value)> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let table = txn.open_table(TRANSFER_EVENTS).map_err(db_err)?;
+        let row = table
+            .get(pos)
+            .map_err(db_err)?
+            .ok_or_else(|| db_err("transfer history pruned; resume from last cursor"))?;
+        let (key, bytes) = row.value();
+        Ok((key.to_owned(), decode(bytes)?))
     }
 
     pub fn get_transfer(&self, transfer_key: &str) -> io::Result<Option<Value>> {

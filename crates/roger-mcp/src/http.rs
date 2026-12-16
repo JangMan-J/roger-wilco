@@ -12,7 +12,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
@@ -28,6 +28,7 @@ type HttpBody = BoxBody<Bytes, Infallible>;
 struct Gate {
     endpoint: String,
     allow_origins: Vec<String>,
+    local: SocketAddr,
 }
 
 fn plain(status: StatusCode, text: &'static str) -> Response<HttpBody> {
@@ -49,9 +50,6 @@ impl Gate {
     /// Path, Origin, locality, method. The peer address (not the spoofable Host header) decides
     /// locality: only loopback peers are admitted. Remote callers go through Roger peer admission.
     fn check(&self, req: &Request<Incoming>, peer: SocketAddr) -> Result<(), Response<HttpBody>> {
-        if req.uri().path() != self.endpoint {
-            return Err(plain(StatusCode::NOT_FOUND, "not found"));
-        }
         if let Some(origin) = req.headers().get(hyper::header::ORIGIN) {
             let origin = origin.to_str().unwrap_or("");
             if !self.allow_origins.iter().any(|o| o == origin) {
@@ -61,11 +59,140 @@ impl Gate {
         if !peer.ip().is_loopback() {
             return Err(plain(StatusCode::FORBIDDEN, "local clients only"));
         }
+        if req.method() == Method::GET
+            && (req.uri().path() == self.card_path()
+                || req.uri().path() == "/.well-known/ai-catalog.json")
+        {
+            return Ok(());
+        }
+        if req.uri().path() != self.endpoint {
+            return Err(plain(StatusCode::NOT_FOUND, "not found"));
+        }
         if req.method() != Method::POST {
             return Err(plain(StatusCode::METHOD_NOT_ALLOWED, "POST only"));
         }
+        let accepts = |media: &str| {
+            req.headers().get_all("accept").iter().any(|value| {
+                value.to_str().unwrap_or("").split(',').any(|range| {
+                    let mut parts = range.trim().split(';');
+                    let kind = parts.next().unwrap_or("").trim();
+                    (kind.eq_ignore_ascii_case(media)
+                        || kind == "*/*"
+                        || (kind == "application/*" && media == "application/json")
+                        || (kind == "text/*" && media == "text/event-stream"))
+                        && !parts.any(|v| {
+                            v.trim()
+                                .strip_prefix("q=")
+                                .is_some_and(|q| q.parse::<f32>().unwrap_or(0.0) <= 0.0)
+                        })
+                })
+            })
+        };
+        if !accepts("application/json") || !accepts("text/event-stream") {
+            return Err(plain(
+                StatusCode::NOT_ACCEPTABLE,
+                "Accept must allow JSON and event streams",
+            ));
+        }
+        if !req
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/json")
+            })
+        {
+            return Err(plain(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "expected application/json",
+            ));
+        }
         Ok(())
     }
+
+    fn card_path(&self) -> String {
+        format!("{}/server-card", self.endpoint.trim_end_matches('/'))
+    }
+
+    fn metadata(&self, path: &str) -> Response<HttpBody> {
+        let (kind, doc) = if path == self.card_path() {
+            (
+                "application/mcp-server-card+json",
+                json!({
+                    "$schema":"https://modelcontextprotocol.io/schemas/server-card.json",
+                    "name":"roger","version":env!("CARGO_PKG_VERSION"),
+                    "description":"Local Roger mail, groups, offers, and event subscriptions.",
+                    "remotes":[{"type":"streamable-http","url":format!("http://{}{}",self.local,self.endpoint),
+                        "supportedVersions":[crate::PROTOCOL_VERSION,crate::LEGACY_PROTOCOL_VERSION]}]
+                }),
+            )
+        } else {
+            (
+                "application/ai-catalog+json",
+                json!({"entries":[{"type":"application/mcp-server-card+json","url":self.card_path()}]}),
+            )
+        };
+        let mut response = json_response(&doc);
+        response.headers_mut().insert(
+            "content-type",
+            hyper::header::HeaderValue::from_static(kind),
+        );
+        response
+    }
+}
+
+// Legacy callers explicitly select their binding. Modern routing hints must
+// agree with the message the adapter will actually execute.
+fn headers(headers: &hyper::HeaderMap, msg: &Value) -> Result<bool, &'static str> {
+    let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok());
+    let params = &msg["params"];
+    let method = msg["method"].as_str().unwrap_or("");
+    let legacy = header("mcp-protocol-version") == Some(crate::LEGACY_PROTOCOL_VERSION);
+    if (legacy || matches!(method, "initialize" | "ping"))
+        && params.get("_meta").is_none()
+        && header("mcp-method").is_none()
+    {
+        return Ok(legacy);
+    }
+    let version = header("mcp-protocol-version").ok_or("missing MCP-Protocol-Version")?;
+    if headers.get_all("mcp-method").iter().count() != 1 || header("mcp-method") != Some(method) {
+        return Err("missing or mismatched Mcp-Method");
+    }
+    if headers.get_all("mcp-protocol-version").iter().count() != 1
+        || params["_meta"]["io.modelcontextprotocol/protocolVersion"]
+            .as_str()
+            .is_some_and(|v| v != version)
+    {
+        return Err("MCP-Protocol-Version mismatch");
+    }
+    let field = match method {
+        "tools/call" | "prompts/get" | "events/poll" | "events/stream" | "events/subscribe"
+        | "events/unsubscribe" => "name",
+        "resources/read" => "uri",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
+        _ => return Ok(legacy),
+    };
+    let raw = header("mcp-name").ok_or("missing Mcp-Name")?;
+    let decoded = if let Some(enc) = raw
+        .strip_prefix("=?base64?")
+        .and_then(|v| v.strip_suffix("?="))
+    {
+        String::from_utf8(roger::b64_decode(enc).map_err(|_| "invalid Mcp-Name")?)
+            .map_err(|_| "invalid Mcp-Name")?
+    } else {
+        raw.to_owned()
+    };
+    if headers.get_all("mcp-name").iter().count() != 1
+        || decoded.is_empty()
+        || params[field] != decoded
+    {
+        return Err("Mcp-Name mismatch");
+    }
+    Ok(legacy)
 }
 
 /// SSE body draining one stream's messages until its final JSON-RPC response.
@@ -113,10 +240,11 @@ async fn route(
     if let Err(resp) = gate.check(&req, peer) {
         return Ok(resp);
     }
-    let body = match Limited::new(req.into_body(), MAX_REQUEST_BYTES)
-        .collect()
-        .await
-    {
+    if req.method() == Method::GET {
+        return Ok(gate.metadata(req.uri().path()));
+    }
+    let (parts, body) = req.into_parts();
+    let body = match Limited::new(body, MAX_REQUEST_BYTES).collect().await {
         Ok(b) => b.to_bytes(),
         Err(_) => return Ok(plain(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
     };
@@ -130,8 +258,16 @@ async fn route(
             )));
         }
     };
+    let legacy = match headers(&parts.headers, &msg) {
+        Ok(v) => v,
+        Err(reason) => {
+            let mut res = json_response(&crate::rpc_error(&msg["id"], -32020, reason));
+            *res.status_mut() = StatusCode::BAD_REQUEST;
+            return Ok(res);
+        }
+    };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    Ok(match engine.handle(msg, tx).await {
+    Ok(match engine.handle(msg, tx, legacy).await {
         Reply::Now(v) => json_response(&v),
         Reply::None => {
             let mut resp = Response::new(Full::new(Bytes::new()).boxed());
@@ -163,6 +299,12 @@ pub async fn serve(
     let addr: SocketAddr = bind
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("--http {bind}: {e}")))?;
+    if !addr.ip().is_loopback() || !endpoint.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected loopback --http and absolute endpoint path",
+        ));
+    }
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let local = listener.local_addr()?;
     {
@@ -173,6 +315,7 @@ pub async fn serve(
     let gate = Arc::new(Gate {
         endpoint,
         allow_origins,
+        local,
     });
     loop {
         let (stream, peer) = listener.accept().await?;

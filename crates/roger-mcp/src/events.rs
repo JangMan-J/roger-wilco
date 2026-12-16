@@ -18,7 +18,11 @@ const DEFAULT_HEARTBEAT_MS: u64 = 15_000;
 const POLL_MAX_EVENTS: usize = 500;
 
 const CHANNELS: [(&str, &str, &str); 5] = [
-    ("roger.article", "articles", "Verified articles of a locally held group. Supply group; cursor is the article number."),
+    (
+        "roger.article",
+        "articles",
+        "Verified articles of a locally held group. Supply group; cursor is the article number.",
+    ),
     (
         "roger.mail",
         "mail",
@@ -44,7 +48,9 @@ const CHANNELS: [(&str, &str, &str); 5] = [
 fn schema(channel: &str, default_id: bool) -> Value {
     let mut fields = json!({"id":{"type":"string","pattern":"^[0-9a-f]{64}$"}});
     let mut required = Vec::new();
-    if !default_id { required.push("id"); }
+    if !default_id {
+        required.push("id");
+    }
     match channel {
         "mail" => {
             fields["kind"] = json!({"type":"string","enum":["direct","group"]});
@@ -66,10 +72,19 @@ fn schema(channel: &str, default_id: bool) -> Value {
 }
 
 pub(crate) fn list(params: &Value, default_id: bool) -> crate::protocol::Result {
-    page(params, "events", CHANNELS.iter().map(|(name,channel,description)| json!({
-        "name": name, "description": description, "delivery": ["push", "poll"],
-        "inputSchema": schema(channel, default_id),
-    })).collect())
+    page(
+        params,
+        "events",
+        CHANNELS
+            .iter()
+            .map(|(name, channel, description)| {
+                json!({
+                    "name": name, "description": description, "delivery": ["push", "poll"],
+                    "inputSchema": schema(channel, default_id),
+                })
+            })
+            .collect(),
+    )
 }
 
 struct Request {
@@ -80,7 +95,11 @@ struct Request {
     opts: FollowOptions,
 }
 
-fn parse(params: &Value, bounded: bool, default_id: Option<&str>) -> Result<Request, (i64, String)> {
+fn parse(
+    params: &Value,
+    bounded: bool,
+    default_id: Option<&str>,
+) -> Result<Request, (i64, String)> {
     let bad = |m: &str| (INVALID_PARAMS, m.to_string());
     let name = params
         .get("name")
@@ -95,11 +114,13 @@ fn parse(params: &Value, bounded: bool, default_id: Option<&str>) -> Result<Requ
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if !args.is_object() { return Err(invalid("arguments must be an object")); }
-    if args.get("id").is_none() {
-        args["id"] = json!(default_id.ok_or_else(||invalid("arguments.id is required"))?);
+    if !args.is_object() {
+        return Err(invalid("arguments must be an object"));
     }
-    if !jsonschema::is_valid(&schema(channel,false), &args) {
+    if args.get("id").is_none() {
+        args["id"] = json!(default_id.ok_or_else(|| invalid("arguments.id is required"))?);
+    }
+    if !jsonschema::is_valid(&schema(channel, false), &args) {
         return Err(invalid("invalid event arguments"));
     }
     let id = args["id"].as_str().unwrap().to_string();
@@ -107,23 +128,35 @@ fn parse(params: &Value, bounded: bool, default_id: Option<&str>) -> Result<Requ
     let after = match params.get("cursor") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(
-            s.parse::<i64>().ok().filter(|n| *n >= 0 && s.bytes().all(|b| b.is_ascii_digit()))
+            s.parse::<i64>()
+                .ok()
+                .filter(|n| *n >= 0 && s.bytes().all(|b| b.is_ascii_digit()))
                 .ok_or_else(|| bad("cursor must be a decimal position"))? as u64,
         ),
         Some(_) => return Err(bad("cursor must be a string")),
     };
     // A saved cursor wins; maxAgeMs only bounds the initial lookback.
     let lookback_ms = match (after, params.get("maxAgeMs")) {
-        (None, Some(n)) => Some(n.as_i64().filter(|n| *n >= 0).ok_or_else(||invalid("maxAgeMs must be nonnegative"))?),
+        (None, Some(n)) => Some(
+            n.as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| invalid("maxAgeMs must be nonnegative"))?,
+        ),
         _ => None,
     };
     let heartbeat_ms = match params.get("heartbeatMs") {
         None => DEFAULT_HEARTBEAT_MS,
-        Some(n) => n.as_u64().filter(|n| *n > 0).ok_or_else(||invalid("heartbeatMs must be positive"))?.clamp(100,60_000),
+        Some(n) => n
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("heartbeatMs must be positive"))?
+            .clamp(100, 60_000),
     };
     let replay_only = match params.get("replayOnly") {
         None => false,
-        Some(v) => v.as_bool().ok_or_else(||invalid("replayOnly must be boolean"))?,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("replayOnly must be boolean"))?,
     };
     Ok(Request {
         name: name.to_string(),
@@ -344,7 +377,11 @@ pub(crate) async fn poll(engine: &Arc<McpEngine>, params: &Value) -> Result<Valu
     let req = parse(params, true, engine.event_id.as_deref())?;
     let max = match params.get("maxEvents") {
         None => POLL_MAX_EVENTS,
-        Some(n) => n.as_u64().filter(|n| *n > 0).ok_or_else(||invalid("maxEvents must be positive"))?.min(POLL_MAX_EVENTS as u64) as usize,
+        Some(n) => n
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("maxEvents must be positive"))?
+            .min(POLL_MAX_EVENTS as u64) as usize,
     };
     let internal = |e: roger::Error| (crate::INTERNAL_ERROR, e.to_string());
     let client = engine.client(&req.id).await.map_err(internal)?;

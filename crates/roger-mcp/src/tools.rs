@@ -1,7 +1,12 @@
 //! Static `tools/list` (identical whether or not `owner.key` is mounted) and
 //! `tools/call` dispatch onto `roger` primitives (`implementation.md` §4.2).
 
-use crate::{McpEngine, from_json, to_json};
+use crate::{
+    McpEngine, from_json,
+    protocol::{self, invalid},
+    subscriptions::Change,
+    to_json,
+};
 use roger::{
     Client, Destination, MailClaimRef, OfferOptions, OfferOutcome, OwnerAuthority, Payload,
     Value as RValue, compact_mail_record,
@@ -9,6 +14,7 @@ use roger::{
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 const ID_PATTERN: &str = "^[0-9a-f]{64}$";
 
@@ -16,19 +22,165 @@ fn id_prop() -> Value {
     json!({"type": "string", "pattern": ID_PATTERN, "description": "Local client identity (id32)."})
 }
 
+// Stable, action-independent result fields. Additional fields carry the
+// original signed records and proofs; those are deliberately not rewritten.
+fn output_schema(name: &str) -> Value {
+    let (fields, required): (&[(&str, &str)], &[&str]) = match name {
+        "identity" => (
+            &[
+                ("identities", "array"),
+                ("owner_key", "boolean"),
+                ("home_peer", "string"),
+                ("key_seq", "integer"),
+            ],
+            &[],
+        ),
+        "status" => (
+            &[
+                ("state", "string"),
+                ("admitted", "array"),
+                ("clients", "array"),
+            ],
+            &["state"],
+        ),
+        "pass" => (
+            &[
+                ("uri", "string"),
+                ("code", "string"),
+                ("expires_ms", "integer"),
+            ],
+            &["uri", "expires_ms"],
+        ),
+        "join" => (
+            &[("peer", "string"), ("state", "string")],
+            &["peer", "state"],
+        ),
+        "leave" => (
+            &[("removed", "array"), ("state", "string")],
+            &["removed", "state"],
+        ),
+        "peers" => (
+            &[
+                ("self", "string"),
+                ("admitted", "array"),
+                ("boards", "array"),
+            ],
+            &["boards", "admitted"],
+        ),
+        "send" => (
+            &[
+                ("mail", "string"),
+                ("status", "string"),
+                ("proof", "object"),
+                ("envelope_sha256", "string"),
+            ],
+            &["id", "mail", "status", "proof"],
+        ),
+        "inbox" => (
+            &[
+                ("messages", "array"),
+                ("next_after", "integer"),
+                ("high_water", "integer"),
+                ("has_more", "boolean"),
+            ],
+            &["id", "messages", "high_water", "has_more"],
+        ),
+        "ack" => (
+            &[("settled_through", "integer")],
+            &["id", "settled_through"],
+        ),
+        "receipt" => (
+            &[
+                ("from", "string"),
+                ("mail", "string"),
+                ("settlements", "array"),
+                ("has_more", "boolean"),
+            ],
+            &["id", "from", "mail"],
+        ),
+        "blob" => (
+            &[
+                ("root_sha256", "string"),
+                ("path", "string"),
+                ("total_bytes", "integer"),
+                ("offset", "integer"),
+                ("length", "integer"),
+                ("data_base64", "string"),
+            ],
+            &["id"],
+        ),
+        "group" => (
+            &[
+                ("articles", "array"),
+                ("groups", "array"),
+                ("patterns", "array"),
+                ("proof", "object"),
+            ],
+            &["id"],
+        ),
+        "offer" => (&[("opening", "object"), ("publication", "object")], &["id"]),
+        _ => unreachable!(),
+    };
+    let mut properties = json!({"id":id_prop(),"error":{"type":"object","required":["code","reason"],
+        "properties":{"code":{"type":"string"},"reason":{"type":"string"}}}});
+    for &(key, kind) in fields {
+        properties[key] = json!({"type":kind});
+    }
+    let success = match name {
+        "identity" => {
+            json!({"anyOf":[{"required":["identities","owner_key"]},{"required":["id","key_seq"]}]})
+        }
+        "blob" => {
+            json!({"required":["id"],"anyOf":[{"required":["path","total_bytes"]},{"required":["offset","length","data_base64"]}]})
+        }
+        _ => json!({"required":required}),
+    };
+    json!({"type":"object","properties":properties,"anyOf":[success,{"required":["error"]}]})
+}
+
+struct Definition {
+    descriptor: Value,
+    input: jsonschema::Validator,
+    output: jsonschema::Validator,
+}
+
+static CATALOG: LazyLock<Vec<Definition>> = LazyLock::new(|| {
+    definitions()
+        .into_iter()
+        .map(|descriptor| Definition {
+            input: jsonschema::validator_for(&descriptor["inputSchema"])
+                .expect("static tool input schema"),
+            output: jsonschema::validator_for(&descriptor["outputSchema"])
+                .expect("static tool output schema"),
+            descriptor,
+        })
+        .collect()
+});
+
+pub(crate) fn list() -> Vec<Value> {
+    CATALOG.iter().map(|t| t.descriptor.clone()).collect()
+}
+
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "name": name,
         "description": description,
-        "inputSchema": {"type": "object", "properties": properties, "required": required},
+        "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties":false},
+        "outputSchema": output_schema(name),
     })
 }
 
 /// The static tool catalog.
-pub(crate) fn list() -> Vec<Value> {
+fn definitions() -> Vec<Value> {
     let s = |d: &str| json!({"type": "string", "description": d});
-    let n = |d: &str| json!({"type": "integer", "minimum": 0, "description": d});
+    let n = |d: &str| json!({"type": "integer", "minimum": 0, "maximum": 9007199254740991_i64, "description": d});
     vec![
+        tool(
+            "status",
+            "Inspect the local peer status without changing admission.",
+            json!({"id":id_prop()}),
+            &[],
+        ),
         tool(
             "identity",
             "List local identities, create one enrolled at the home peer, or rotate a key.",
@@ -242,7 +394,49 @@ fn with_id(id: &str, mut v: Value) -> Value {
 }
 
 /// `tools/call`: run the named tool and return an MCP tool result.
-pub(crate) async fn call(engine: &Arc<McpEngine>, params: &Value) -> Value {
+pub(crate) async fn call(engine: &Arc<McpEngine>, params: &Value) -> protocol::Result {
+    let name = protocol::required(params, "name")?;
+    let tool = CATALOG
+        .iter()
+        .find(|d| d.descriptor["name"] == name)
+        .ok_or_else(|| invalid("unknown tool"))?;
+    let empty = json!({});
+    let args = params.get("arguments").unwrap_or(&empty);
+    if let Err(e) = tool.input.validate(args) {
+        return Err(invalid(format!(
+            "invalid {name} arguments at {}",
+            e.instance_path()
+        )));
+    }
+    if params.get("requestState").is_some() || params.get("inputResponses").is_some() {
+        if name != "join" {
+            return Err(invalid("unexpected elicitation response"));
+        }
+        engine.joins.consume(params, args)?;
+    }
+    let result = execute(engine, params).await;
+    if result.get("resultType").is_none() && result["isError"] != true {
+        let output = &result["structuredContent"];
+        if !tool.output.is_valid(output) {
+            return Err((crate::INTERNAL_ERROR, format!("invalid {name} result")));
+        }
+        match name {
+            "identity" if args["action"] == "create" => {
+                let _ = engine.changes.send(Change::ResourceList);
+            }
+            "ack" => {
+                let _ = engine.changes.send(Change::Updated(format!(
+                    "roger://{}/inbox",
+                    args["id"].as_str().unwrap()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+async fn execute(engine: &Arc<McpEngine>, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params
         .get("arguments")
@@ -252,6 +446,7 @@ pub(crate) async fn call(engine: &Arc<McpEngine>, params: &Value) -> Value {
     let caps = crate::request_caps(params);
     let outcome = match name {
         "identity" => identity(engine, &args).await,
+        "status" => status(engine, &args).await,
         "pass" => pass(engine, &args).await,
         "join" => return join(engine, params, &args, caps).await,
         "leave" => leave(engine, &args).await,
@@ -371,6 +566,10 @@ async fn join(engine: &Arc<McpEngine>, params: &Value, args: &Value, caps: crate
                 bad("join needs a pass: give `pass`, or declare elicitation to be asked for it"),
             );
         }
+        let state = match engine.joins.issue(args) {
+            Ok(state) => state,
+            Err(e) => return error_result(id.as_deref(), bad(e)),
+        };
         return json!({
             "resultType": "input_required",
             "inputRequests": {
@@ -387,7 +586,7 @@ async fn join(engine: &Arc<McpEngine>, params: &Value, args: &Value, caps: crate
                     },
                 },
             },
-            "requestState": roger::b64_encode(args.to_string().as_bytes()),
+            "requestState": state,
         });
     };
     let outcome: ToolResult = async {
@@ -412,6 +611,16 @@ async fn join(engine: &Arc<McpEngine>, params: &Value, args: &Value, caps: crate
 async fn leave(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     let owner = owner(engine).await?;
     Ok(to_json(&owner.leave(arg_str(args, "peer")).await?))
+}
+
+async fn status(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    if arg_str(args, "id").is_some() {
+        let (_, client) = client_for(engine, args).await?;
+        return Ok(to_json(&client.status().await?));
+    }
+    Ok(to_json(
+        &roger::daemon_status(&engine.data_dir, &engine.socket).await?,
+    ))
 }
 
 async fn peers(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
@@ -457,6 +666,14 @@ async fn send(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolR
     if to.is_some() == group.is_some() {
         return Err(bad("give exactly one of to or group"));
     }
+    if ["file", "body", "root_sha256"]
+        .iter()
+        .filter(|k| arg_str(args, k).is_some())
+        .count()
+        != 1
+    {
+        return Err(bad("give exactly one of body, file or root_sha256"));
+    }
     if let Some(file) = arg_str(args, "file") {
         let path = PathBuf::from(file);
         let size = std::fs::metadata(&path)?.len();
@@ -473,7 +690,7 @@ async fn send(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolR
                 mail.clone(),
                 headers,
                 claim,
-            );
+            )?;
             return Ok(engine.tasks.create_result(
                 &task,
                 json!({"id": id, "mail": mail, "taskId": task, "status": "working"}),
@@ -592,7 +809,7 @@ async fn blob(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolR
                 crate::tasks::export_now(&client, &root, authority.as_deref(), &path).await?,
             );
         }
-        let task = crate::tasks::spawn_export(engine, client, root.clone(), authority, path);
+        let task = crate::tasks::spawn_export(engine, client, root.clone(), authority, path)?;
         return Ok(engine.tasks.create_result(
             &task,
             json!({"id": id, "root_sha256": root, "taskId": task, "status": "working"}),
@@ -614,6 +831,13 @@ async fn blob(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolR
     }))
 }
 
+pub(crate) fn article_json(a: &roger::Article) -> Value {
+    json!({
+        "group":a.group, "article":a.article, "from":a.from, "mail":a.mail,
+        "envelope_sha256":a.envelope_sha256,"record":to_json(&compact_mail_record(&a.record)),
+    })
+}
+
 async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     let action = need(args, "action")?;
     if matches!(action, "retain" | "retire") {
@@ -632,7 +856,7 @@ async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
                 )
                 .await?
         };
-        return Ok(to_json(&v));
+        return Ok(with_id(need(args, "id")?, to_json(&v)));
     }
     let (id, client) = client_for(engine, args).await?;
     let v = match action {
@@ -656,16 +880,7 @@ async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
                 .articles(group, after, limit)
                 .await?
                 .iter()
-                .map(|a| {
-                    json!({
-                        "group": a.group,
-                        "article": a.article,
-                        "from": a.from,
-                        "mail": a.mail,
-                        "envelope_sha256": a.envelope_sha256,
-                        "record": to_json(&compact_mail_record(&a.record)),
-                    })
-                })
+                .map(article_json)
                 .collect();
             json!({"articles": arts})
         }
@@ -736,7 +951,7 @@ async fn offer(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> Tool
                         group,
                         publish,
                         publish_mail,
-                    );
+                    )?;
                     return Ok(engine.tasks.create_result(
                         &task,
                         json!({"id": id, "op_id": op_id, "taskId": task, "status": "working"}),
