@@ -7,5 +7,5 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-roger = { package = "roger-client", version = "0.1.8", path = "../roger" }
+roger = { package = "roger-client", version = "0.1.9", path = "../roger" }
 tokio = { version = "1", features = ["rt-multi-thread"] }

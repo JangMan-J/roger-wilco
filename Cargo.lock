@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "roger-acp"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-conductor",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "roger-client"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "redb",
  "roger-crypto",
@@ -1777,7 +1777,7 @@ dependencies = [
 
 [[package]]
 name = "roger-crypto"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "curve25519-dalek",
@@ -1792,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "roger-mcp"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -1805,7 +1805,7 @@ dependencies = [
 
 [[package]]
 name = "roger-wilco"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "quinn",
  "redb",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "roger-wilco-cli"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "roger-client",
  "tokio",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "roger-wire"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "sha2 0.10.9",
  "tempfile",
@@ -2577,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "wilco"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "bytes",
  "quinn",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "wilco-acp"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "agent-client-protocol",
  "roger-acp",
