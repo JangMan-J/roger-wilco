@@ -1,8 +1,8 @@
 //! ACP transport face over authenticated Wilco peer QUIC streams.
 //!
 //! Wilco's peer link already authenticates the remote daemon (KeyChain, owner
-//! signature, TLS key binding) and checks `peer.redb` admission. This crate turns
-//! an [`AcpStream`] into an ACP transport for the official
+//! signature, TLS key binding) and checks `peer.redb` admission. This crate
+//! adapts an [`AcpStream`] as an ACP transport for the official
 //! `agent-client-protocol` SDK: ACP NDJSON passes unchanged over the
 //! bidirectional QUIC stream.
 

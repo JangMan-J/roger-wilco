@@ -44,6 +44,8 @@ fi
 
 status=0
 
+# `iana-time-zone-haiku` is a third-party OS timezone crate recorded in Cargo.lock,
+# not a model identifier.
 hits="$(
   for f in "${files[@]}"; do
     if [[ "$f" == *.md ]]; then
@@ -67,7 +69,7 @@ hits="$(
     else
       grep -HniIE "\b($HARNESSES|$MODELS)\b" -- "$f" || true
     fi
-  done
+  done | { grep -vE '^Cargo\.lock:[0-9]+:.*"?iana-time-zone-haiku"?,?$' || true; }
 )"
 
 if [[ -n "$hits" ]]; then
