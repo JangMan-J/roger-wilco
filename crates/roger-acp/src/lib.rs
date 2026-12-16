@@ -126,7 +126,7 @@ impl<Counterpart: Role> ConnectTo<Counterpart> for PeerAcpTransport {
 }
 
 /// Serve inbound ACP streams routed through the home peer to a local agent process.
-pub async fn serve_local_agent(client: Client, launcher: impl AcpLauncher) -> Result<(), Error> {
+pub async fn serve_local_agent(client: &Client, launcher: impl AcpLauncher) -> Result<(), Error> {
     let launcher: Arc<dyn AcpLauncher> = Arc::new(launcher);
     let mut serve = client.serve_acp().await.map_err(acp_error)?;
     while let Some(incoming) = serve.next_incoming().await.map_err(acp_error)? {
