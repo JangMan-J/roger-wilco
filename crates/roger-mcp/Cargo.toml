@@ -12,5 +12,6 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 roger = { package = "roger-client", version = "0.1.9", path = "../roger" }
+jsonschema = { version = "0.66", default-features = false }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "fs"] }
