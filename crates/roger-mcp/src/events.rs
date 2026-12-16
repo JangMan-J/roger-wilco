@@ -4,6 +4,7 @@
 //! cursor), and the bounded `events/poll`. Every notification names its stream by
 //! `_meta["io.modelcontextprotocol/subscriptionId"]` = the request id.
 
+use crate::protocol::{invalid, page};
 use crate::tools::delivery_json;
 use crate::{
     INVALID_PARAMS, META_SUBSCRIPTION_ID, McpEngine, Reply, Sink, rfc3339, rpc_error, rpc_result,
@@ -16,7 +17,8 @@ use std::sync::Arc;
 const DEFAULT_HEARTBEAT_MS: u64 = 15_000;
 const POLL_MAX_EVENTS: usize = 500;
 
-const CHANNELS: [(&str, &str, &str); 4] = [
+const CHANNELS: [(&str, &str, &str); 5] = [
+    ("roger.article", "articles", "Verified articles of a locally held group. Supply group; cursor is the article number."),
     (
         "roger.mail",
         "mail",
@@ -39,29 +41,35 @@ const CHANNELS: [(&str, &str, &str); 4] = [
     ),
 ];
 
-pub(crate) fn list() -> Value {
-    let events: Vec<Value> = CHANNELS
-        .iter()
-        .map(|(name, _, description)| {
-            json!({
-                "name": name,
-                "description": description,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "id": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-                        "kind": {"type": "string", "enum": ["direct", "group"]},
-                        "from": {"type": "string"},
-                        "pattern": {"type": "string"},
-                        "group": {"type": "string"},
-                        "peer": {"type": "string"},
-                    },
-                    "required": ["id"],
-                },
-            })
-        })
-        .collect();
-    json!({"events": events})
+fn schema(channel: &str, default_id: bool) -> Value {
+    let mut fields = json!({"id":{"type":"string","pattern":"^[0-9a-f]{64}$"}});
+    let mut required = Vec::new();
+    if !default_id { required.push("id"); }
+    match channel {
+        "mail" => {
+            fields["kind"] = json!({"type":"string","enum":["direct","group"]});
+            fields["from"] = fields["id"].clone();
+            fields["pattern"] = json!({"type":"string","minLength":1});
+        }
+        "gap" => {
+            fields["group"] = json!({"type":"string","minLength":1});
+            fields["pattern"] = json!({"type":"string","minLength":1});
+        }
+        "board" => fields["peer"] = fields["id"].clone(),
+        "articles" => {
+            fields["group"] = json!({"type":"string","minLength":1});
+            required.push("group");
+        }
+        _ => {}
+    }
+    json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
+}
+
+pub(crate) fn list(params: &Value, default_id: bool) -> crate::protocol::Result {
+    page(params, "events", CHANNELS.iter().map(|(name,channel,description)| json!({
+        "name": name, "description": description, "delivery": ["push", "poll"],
+        "inputSchema": schema(channel, default_id),
+    })).collect())
 }
 
 struct Request {
@@ -72,7 +80,7 @@ struct Request {
     opts: FollowOptions,
 }
 
-fn parse(params: &Value, bounded: bool) -> Result<Request, (i64, String)> {
+fn parse(params: &Value, bounded: bool, default_id: Option<&str>) -> Result<Request, (i64, String)> {
     let bad = |m: &str| (INVALID_PARAMS, m.to_string());
     let name = params
         .get("name")
@@ -83,35 +91,40 @@ fn parse(params: &Value, bounded: bool) -> Result<Request, (i64, String)> {
         .find(|(n, _, _)| *n == name)
         .map(|(_, c, _)| *c)
         .ok_or_else(|| bad("unknown event name"))?;
-    let args = params
+    let mut args = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    let id = args
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad("arguments.id is required"))?
-        .to_string();
+    if !args.is_object() { return Err(invalid("arguments must be an object")); }
+    if args.get("id").is_none() {
+        args["id"] = json!(default_id.ok_or_else(||invalid("arguments.id is required"))?);
+    }
+    if !jsonschema::is_valid(&schema(channel,false), &args) {
+        return Err(invalid("invalid event arguments"));
+    }
+    let id = args["id"].as_str().unwrap().to_string();
     let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
     let after = match params.get("cursor") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(
-            s.parse::<u64>()
-                .map_err(|_| bad("cursor must be a decimal position"))?,
+            s.parse::<i64>().ok().filter(|n| *n >= 0 && s.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| bad("cursor must be a decimal position"))? as u64,
         ),
         Some(_) => return Err(bad("cursor must be a string")),
     };
     // A saved cursor wins; maxAgeMs only bounds the initial lookback.
-    let lookback_ms = match after {
-        Some(_) => None,
-        None => params.get("maxAgeMs").and_then(Value::as_i64),
+    let lookback_ms = match (after, params.get("maxAgeMs")) {
+        (None, Some(n)) => Some(n.as_i64().filter(|n| *n >= 0).ok_or_else(||invalid("maxAgeMs must be nonnegative"))?),
+        _ => None,
     };
-    let heartbeat_ms = params
-        .get("heartbeatMs")
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_HEARTBEAT_MS);
-    let replay_only = params.get("replayOnly").and_then(Value::as_bool) == Some(true);
+    let heartbeat_ms = match params.get("heartbeatMs") {
+        None => DEFAULT_HEARTBEAT_MS,
+        Some(n) => n.as_u64().filter(|n| *n > 0).ok_or_else(||invalid("heartbeatMs must be positive"))?.clamp(100,60_000),
+    };
+    let replay_only = match params.get("replayOnly") {
+        None => false,
+        Some(v) => v.as_bool().ok_or_else(||invalid("replayOnly must be boolean"))?,
+    };
     Ok(Request {
         name: name.to_string(),
         channel,
@@ -209,14 +222,15 @@ fn event_body(client: &str, ev: &FollowEvent) -> Option<(String, String, Value, 
         } => (
             format!("article:{}:{}", article.group, article.article),
             now,
-            json!({"group": article.group, "article": article.article, "from": article.from, "mail": article.mail}),
+            json!({"group": article.group, "article": article.article, "from": article.from, "mail": article.mail,
+                "envelope_sha256":article.envelope_sha256,"record":to_json(&roger::compact_mail_record(&article.record))}),
             *position,
         ),
         FollowEvent::Scanned { .. } | FollowEvent::Done { .. } => return None,
     })
 }
 
-fn notification(method: &str, id: &Value, mut params: Value) -> Value {
+pub(crate) fn notification(method: &str, id: &Value, mut params: Value) -> Value {
     params["_meta"] = json!({META_SUBSCRIPTION_ID: id});
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
@@ -224,7 +238,7 @@ fn notification(method: &str, id: &Value, mut params: Value) -> Value {
 /// `events/stream`: attach a native follow and stream notifications on `sink`
 /// until the client leaves (sink closed), a bounded replay completes, or an error.
 pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, sink: Sink) -> Reply {
-    let req = match parse(&params, false) {
+    let req = match parse(&params, false, engine.event_id.as_deref()) {
         Ok(r) => r,
         Err((code, msg)) => return Reply::Now(rpc_error(&id, code, msg)),
     };
@@ -248,6 +262,7 @@ pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, si
             Ok(c) => c,
             Err(e) => return fail(e.code().unwrap_or("unavailable"), e.to_string()),
         };
+        let heartbeat_ms = req.opts.heartbeat_ms;
         let (active, mut follow) = match client.follow(req.channel, req.filter, req.opts).await {
             Ok(v) => v,
             Err(e) => return fail(e.code().unwrap_or("unavailable"), e.to_string()),
@@ -260,6 +275,7 @@ pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, si
                 json!({
                     "name": req.name,
                     "cursor": active.after.to_string(),
+                    "heartbeatMs": heartbeat_ms,
                     "watermarkCursor": watermark,
                     "truncated": active.truncated,
                 }),
@@ -269,7 +285,10 @@ pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, si
             return;
         }
         loop {
-            let ev = match follow.next().await {
+            let ev = match tokio::select! {
+                _ = sink.closed() => return,
+                item = follow.next() => item,
+            } {
                 Ok(Some(ev)) => ev,
                 Ok(None) => return,
                 Err(e) => return fail(e.code().unwrap_or("unavailable"), e.to_string()),
@@ -322,7 +341,11 @@ pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, si
 
 /// `events/poll`: a bounded replay returned as one result.
 pub(crate) async fn poll(engine: &Arc<McpEngine>, params: &Value) -> Result<Value, (i64, String)> {
-    let req = parse(params, true)?;
+    let req = parse(params, true, engine.event_id.as_deref())?;
+    let max = match params.get("maxEvents") {
+        None => POLL_MAX_EVENTS,
+        Some(n) => n.as_u64().filter(|n| *n > 0).ok_or_else(||invalid("maxEvents must be positive"))?.min(POLL_MAX_EVENTS as u64) as usize,
+    };
     let internal = |e: roger::Error| (crate::INTERNAL_ERROR, e.to_string());
     let client = engine.client(&req.id).await.map_err(internal)?;
     let (active, mut follow) = client
@@ -348,7 +371,7 @@ pub(crate) async fn poll(engine: &Arc<McpEngine>, params: &Value) -> Result<Valu
                         "data": data,
                         "cursor": pos.to_string(),
                     }));
-                    if events.len() >= POLL_MAX_EVENTS {
+                    if events.len() >= max {
                         break;
                     }
                 }
@@ -360,5 +383,7 @@ pub(crate) async fn poll(engine: &Arc<McpEngine>, params: &Value) -> Result<Valu
         "cursor": cursor.to_string(),
         "watermarkCursor": active.watermark.to_string(),
         "hasMore": cursor < active.watermark,
+        "truncated": active.truncated,
+        "nextPollMs": if cursor < active.watermark { 0 } else { 1000 },
     }))
 }
