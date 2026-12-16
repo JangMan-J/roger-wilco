@@ -42,7 +42,7 @@ commands:
   close [--id <client-id32>] [--host <peer-id32>] --offer <offer-id> [--op-id <id>]
   op-status [--id <client-id32>] [--host <peer-id32>] [--from <id32>] --op-id <id>
 
-local defaults: --id defaults to the only enrolled client identity; --host, --peer,
+local defaults: --id defaults to the first enrolled client identity; --host, --peer,
 --authority, --issuer, and --from default to the local peer/client where applicable;
 unqualified group names default to the home peer.";
 
@@ -148,18 +148,13 @@ async fn resolve_client_id(
         return Ok(id);
     }
     let ids = list_identities(&g.data_dir, Some(&g.socket)).await?;
-    match ids.as_slice() {
-        [] => Err(Error::local(
+    ids.into_iter().next().map(|one| one.id).ok_or_else(|| {
+        Error::local(
             "unauthorized",
             "no local client identity; run `roger identity create` or pass --id <client-id32>",
         )
-        .into()),
-        [one] => Ok(one.id.clone()),
-        many => Err(CliError::Usage(format!(
-            "{} local client identities; pass --id <client-id32>",
-            many.len()
-        ))),
-    }
+        .into()
+    })
 }
 
 async fn open_client(
