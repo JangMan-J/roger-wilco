@@ -18,33 +18,33 @@ commands:
   status
   peers
   pass [--ttl-ms <ms>]
-  join [<pass-or-uri>] [--id <client-id32>]
+  join [<pass-or-uri>]
   leave [<peer-id32> | --all]
   identity create [--nick <name>]
   identity list
-  identity rotate [--id <client-id32> | --owner | --peer]
-  send [--id <client-id32>] (--to <id32> | --group <peer.local>) (--body <text> | --file <path> | --blob <root>) [--mail <id>] [--header <k=v>]... [--claim <host>/<issuer>/<offer>]
-  inbox [--id <client-id32>] [--after <seq>] [--limit <1..200>] [--listen]
-  ack [--id <client-id32>] (--seq <n> | --through <n>)
-  receipt [--id <client-id32>] [--from <id32>] --mail <mail-id> [--authority <peer-id32>] [--after-recipient <id32>]
-  blob [--id <client-id32>] --root <root_sha256> (--out <path> | --offset <u64> --len <1..65536>) [--authority <peer-id32>]
-  group create [--id <client-id32>] --name <local-name> [--op-id <id>]
-  group list [--id <client-id32>] [--peer <peer-id32>] [--prefix <seg-prefix>] [--include-retired]
-  group articles [--id <client-id32>] --group <peer.local> [--after <n>] [--limit <1..500>] [--follow]
-  group subscribe [--id <client-id32>] --pattern <peer.pattern>
-  group unsubscribe [--id <client-id32>] --pattern <peer.pattern>
-  group subscriptions [--id <client-id32>]
-  group ack-gap [--id <client-id32>] --group <peer.local> --through <article>
+  identity rotate [--owner | --peer]
+  send (--to <id32> | --group <peer.local>) (--body <text> | --file <path> | --blob <root>) [--mail <id>] [--header <k=v>]... [--claim <host>/<issuer>/<offer>]
+  inbox [--after <seq>] [--limit <1..200>] [--listen]
+  ack (--seq <n> | --through <n>)
+  receipt [--from <id32>] --mail <mail-id> [--authority <peer-id32>] [--after-recipient <id32>]
+  blob --root <root_sha256> (--out <path> | --offset <u64> --len <1..65536>) [--authority <peer-id32>]
+  group create --name <local-name> [--op-id <id>]
+  group list [--peer <peer-id32>] [--prefix <seg-prefix>] [--include-retired]
+  group articles --group <peer.local> [--after <n>] [--limit <1..500>] [--follow]
+  group subscribe --pattern <peer.pattern>
+  group unsubscribe --pattern <peer.pattern>
+  group subscriptions
+  group ack-gap --group <peer.local> --through <article>
   group retain --group <peer.local> [--keep-last <n|none>] [--ttl-ms <ms|none>] [--max-bytes <n|none>]
   group retire --group <peer.local>
-  offer [--id <client-id32>] [--host <peer-id32>] [--op-id <id>] [--ttl-ms <ms>] [--body <text> | --file <path> | --blob <root>] [--group <peer.local>] [--no-publish] [--mail <mail-id>]
-  claim [--id <client-id32>] [--host <peer-id32>] [--issuer <id32>] --offer <offer-id> [--op-id <id>]
-  close [--id <client-id32>] [--host <peer-id32>] --offer <offer-id> [--op-id <id>]
-  op-status [--id <client-id32>] [--host <peer-id32>] [--from <id32>] --op-id <id>
+  offer [--host <peer-id32>] [--op-id <id>] [--ttl-ms <ms>] [--body <text> | --file <path> | --blob <root>] [--group <peer.local>] [--no-publish] [--mail <mail-id>]
+  claim [--host <peer-id32>] [--issuer <id32>] --offer <offer-id> [--op-id <id>]
+  close [--host <peer-id32>] --offer <offer-id> [--op-id <id>]
+  op-status [--host <peer-id32>] [--from <id32>] --op-id <id>
 
-local defaults: --id defaults to the first enrolled client identity; --host, --peer,
---authority, --issuer, and --from default to the local peer/client where applicable;
-unqualified group names default to the home peer.";
+local defaults: the enrolled client identity is assumed; --host, --peer, --authority,
+--issuer, and --from default to the local peer/client where applicable; unqualified group
+names default to the home peer.";
 
 struct Global {
     data_dir: PathBuf,
@@ -151,7 +151,7 @@ async fn resolve_client_id(
     ids.into_iter().next().map(|one| one.id).ok_or_else(|| {
         Error::local(
             "unauthorized",
-            "no local client identity; run `roger identity create` or pass --id <client-id32>",
+            "no local client identity; run `roger identity create`",
         )
         .into()
     })
@@ -377,7 +377,7 @@ async fn cmd_join(
         let Some(first) = ids.first() else {
             return Err(Error::local(
                 "unauthorized",
-                "mount owner.key or pass --id <client-id32> to join",
+                "mount owner.key to join", 
             )
             .into());
         };
@@ -537,12 +537,12 @@ async fn cmd_identity(
             }
             if owner_mode && peer_mode {
                 return Err(CliError::Usage(
-                    "specify exactly one of --id <client-id32>, --owner, or --peer".into(),
+                    "specify at most one rotation mode".into(),
                 ));
             }
             if client_id.is_some() && (owner_mode || peer_mode) {
                 return Err(CliError::Usage(
-                    "specify exactly one of --id <client-id32>, --owner, or --peer".into(),
+                    "specify at most one rotation mode".into(),
                 ));
             }
             if owner_mode {
