@@ -1,13 +1,15 @@
 [package]
-name = "roger-acp"
-description = "ACP transport face over authenticated Roger-Wilco peer QUIC streams"
+name = "wilco-acp"
+description = "ACP transport and agent-process face over authenticated Wilco peer QUIC streams"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
-agent-client-protocol = { version = "5.9.0", features = ["unstable_protocol_v2"] }
+agent-client-protocol = { version = "5.9.0", features = ["process", "unstable_protocol_v2"] }
+agent-client-protocol-conductor = { version = "5.9.0", features = ["unstable_protocol_v2"] }
+tokio = { version = "1", features = ["rt"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 wilco = { version = "0.1.8", path = "../wilco" }
 

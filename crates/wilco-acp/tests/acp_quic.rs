@@ -6,7 +6,6 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::v2::{ConnectionTo as V2ConnectionTo, schema as v2};
 use agent_client_protocol::{Agent, Client};
-use roger_acp::WilcoAcpTransport;
 use roger_crypto::ed25519_strict::b64_encode;
 use roger_crypto::keychain::SecretIdentity;
 use roger_crypto::sig::join_signing_input;
@@ -17,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use wilco::link::obj;
 use wilco::peer::{Config, Node};
+use wilco_acp::{AcpAgentConfig, WilcoAcpTransport, serve_peer_agent};
 
 async fn start_node(root: &std::path::Path) -> Arc<Node> {
     Node::start(Config {
@@ -67,13 +67,13 @@ async fn acp_initialize_over_wilco_quic() {
         assert_eq!(transport.peer(), a_for_agent.id32());
         Agent
             .v1()
-            .name("roger-acp-test-agent")
+            .name("wilco-acp-test-agent")
             .on_receive_request(
                 async move |initialize: InitializeRequest, responder, _cx| {
                     responder.respond(
                         InitializeResponse::new(initialize.protocol_version)
                             .agent_capabilities(AgentCapabilities::new())
-                            .agent_info(Implementation::new("roger-acp-test-agent", "0.1.0")),
+                            .agent_info(Implementation::new("wilco-acp-test-agent", "0.1.0")),
                     )
                 },
                 on_receive_request!(),
@@ -95,7 +95,7 @@ async fn acp_initialize_over_wilco_quic() {
                 .await?;
             assert_eq!(
                 response.agent_info.as_ref().map(|i| i.name.as_str()),
-                Some("roger-acp-test-agent")
+                Some("wilco-acp-test-agent")
             );
             Ok(())
         })
@@ -125,13 +125,13 @@ async fn acp_v2_initialize_over_wilco_quic() {
         assert_eq!(transport.peer(), a_for_agent.id32());
         Agent
             .v2()
-            .name("roger-acp-test-agent-v2")
+            .name("wilco-acp-test-agent-v2")
             .on_receive_request(
                 async move |initialize: v2::InitializeRequest, responder, _cx| {
                     responder.respond(
                         v2::InitializeResponse::new(
                             initialize.protocol_version,
-                            v2::Implementation::new("roger-acp-test-agent-v2", "0.1.0"),
+                            v2::Implementation::new("wilco-acp-test-agent-v2", "0.1.0"),
                         )
                         .capabilities(v2::AgentCapabilities::new()),
                     )
@@ -152,16 +152,65 @@ async fn acp_v2_initialize_over_wilco_quic() {
             let response = connection
                 .send_request(v2::InitializeRequest::new(
                     ProtocolVersion::V2,
-                    v2::Implementation::new("roger-acp-test-client-v2", "0.1.0"),
+                    v2::Implementation::new("wilco-acp-test-client-v2", "0.1.0"),
                 ))
                 .block_task()
                 .await?;
             assert_eq!(response.protocol_version, ProtocolVersion::V2);
-            assert_eq!(response.info.name, "roger-acp-test-agent-v2");
+            assert_eq!(response.info.name, "wilco-acp-test-agent-v2");
             Ok(())
         })
         .await
         .unwrap();
 
     agent.await.unwrap();
+}
+
+const PYTHON_ACP_AGENT: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "agentCapabilities": {},
+            "agentInfo": {"name": "python-acp-agent", "version": "0.1.0"},
+        }
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_agent_process_serves_acp_over_wilco_quic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a_root = tmp.path().join("a");
+    let b_root = tmp.path().join("b");
+    let a = start_node(&a_root).await;
+    let b = start_node(&b_root).await;
+    pair(&a, &b, &b_root).await;
+
+    let config = AcpAgentConfig::new("python3").args(["-u", "-c", PYTHON_ACP_AGENT]);
+    let server = tokio::spawn(serve_peer_agent(b.clone(), config));
+
+    let stream = a.open_acp(b.id32()).await.unwrap();
+    Client
+        .v1()
+        .connect_with(
+            WilcoAcpTransport::new(stream),
+            |connection: ConnectionTo<Agent>| async move {
+                let response = connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    response.agent_info.as_ref().map(|i| i.name.as_str()),
+                    Some("python-acp-agent")
+                );
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    server.abort();
 }
