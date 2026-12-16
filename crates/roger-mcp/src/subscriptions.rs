@@ -37,7 +37,7 @@ fn strings<'a>(filter: &'a Value, field: &str) -> Result<BTreeSet<&'a str>> {
 
 pub(crate) async fn listen(engine: &Arc<McpEngine>, id: Value, params: Value, sink: Sink) -> Reply {
     let mut changes = engine.changes.subscribe();
-    let mut follows = JoinSet::new();
+    let mut follows = Vec::new();
     let mut uris = BTreeSet::new();
     let mut tasks = BTreeSet::new();
     let mut granted = json!({});
@@ -76,26 +76,28 @@ pub(crate) async fn listen(engine: &Arc<McpEngine>, id: Value, params: Value, si
             let Ok(parts) = crate::resources::parts(uri) else {
                 continue;
             };
+            let mut filter = FollowFilter::default();
             let channel = match parts[1..] {
                 ["inbox"] => "mail",
                 ["boards"] => "board",
+                ["groups", group, "articles"] => {
+                    filter.group = Some(group.to_owned());
+                    "articles"
+                }
                 _ => continue,
             };
             let client = engine
                 .client(parts[0])
                 .await
                 .map_err(|e| invalid(e.to_string()))?;
-            let (_, mut follow) = client
-                .follow(channel, FollowFilter::default(), FollowOptions::default())
+            // Subscribe before the ack. Only changes past attachment invalidate
+            // a resource; older records remain available through events/stream.
+            let (active, follow) = client
+                .follow(channel, filter, FollowOptions::default())
                 .await
                 .map_err(|e| invalid(e.to_string()))?;
             uris.insert(uri.to_owned());
-            // Attach before acknowledging; defer forwarding until after the ack.
-            let uri = uri.to_owned();
-            follows.spawn(async move {
-                let item = follow.next().await;
-                (uri, client, follow, item)
-            });
+            follows.push((uri.to_owned(), client, active.watermark, follow));
         }
         if !uris.is_empty() {
             granted["resourceSubscriptions"] = json!(uris);
@@ -107,9 +109,7 @@ pub(crate) async fn listen(engine: &Arc<McpEngine>, id: Value, params: Value, si
         return Reply::Now(rpc_error(&id, code, msg));
     }
     let engine2 = engine.clone();
-    let stream_id = id.clone();
     let handle = tokio::spawn(async move {
-        let id = stream_id;
         let send = |method: &str, p| sink.send(notification(method, &id, p)).is_ok();
         if !send(
             "notifications/subscriptions/acknowledged",
@@ -117,17 +117,41 @@ pub(crate) async fn listen(engine: &Arc<McpEngine>, id: Value, params: Value, si
         ) {
             return;
         }
-        let task = |key: &str| {
-            engine2
-                .tasks
-                .get(key)
-                .is_ok_and(|state| send("notifications/tasks", state))
-        };
-        for key in &tasks {
-            if !task(key) {
-                return;
-            }
+        let mut watchers = JoinSet::new();
+        for (uri, client, watermark, mut follow) in follows {
+            let sink = sink.clone();
+            let id = id.clone();
+            watchers.spawn(async move {
+                let _client = client;
+                while let Ok(Some(ev)) = follow.next().await {
+                    let position = match ev {
+                        FollowEvent::Mail { position, .. }
+                        | FollowEvent::Article { position, .. }
+                        | FollowEvent::Board { position, .. } => position,
+                        _ => continue,
+                    };
+                    if position > watermark
+                        && sink
+                            .send(notification(
+                                "notifications/resources/updated",
+                                &id,
+                                json!({"uri":uri}),
+                            ))
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
         }
+        let task = |key: &str| {
+            let state = engine2.tasks.get(key).expect("registered task");
+            let working = state["status"] == "working";
+            send("notifications/tasks", state) && working
+        };
+        // Send a snapshot after acknowledgement so quick transfers cannot
+        // finish in the window between tools/call and subscriptions/listen.
+        tasks.retain(|key| task(key));
         loop {
             let ok = tokio::select! {
                 _ = sink.closed() => return,
@@ -136,21 +160,15 @@ pub(crate) async fn listen(engine: &Arc<McpEngine>, id: Value, params: Value, si
                         send("notifications/resources/list_changed",json!({})),
                     Ok(Change::Updated(uri)) if uris.contains(&uri) =>
                         send("notifications/resources/updated",json!({"uri":uri})),
-                    Ok(Change::Task(key)) if tasks.contains(&key) => task(&key),
+                    Ok(Change::Task(key)) if tasks.contains(&key) => {
+                        if !task(&key) {tasks.remove(&key);}
+                        continue;
+                    }
                     Ok(_) => continue,
                     Err(broadcast::error::RecvError::Lagged(_)) => break,
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
-                item = follows.join_next(), if !follows.is_empty() => {
-                    let Some(Ok((uri,client,mut follow,Ok(Some(ev))))) = item else { break };
-                    let ok = matches!(ev,FollowEvent::Scanned{..}) ||
-                        send("notifications/resources/updated",json!({"uri":uri}));
-                    follows.spawn(async move {
-                        let item = follow.next().await;
-                        (uri,client,follow,item)
-                    });
-                    ok
-                }
+                _ = watchers.join_next(), if !watchers.is_empty() => break,
             };
             if !ok {
                 return;
@@ -162,6 +180,5 @@ pub(crate) async fn listen(engine: &Arc<McpEngine>, id: Value, params: Value, si
             "subscription interrupted; resubscribe",
         ));
     });
-    engine.register_stream(&id, &handle);
-    Reply::Stream
+    Reply::Stream(handle)
 }

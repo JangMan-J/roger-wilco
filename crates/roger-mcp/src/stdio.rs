@@ -23,6 +23,8 @@ pub(crate) async fn serve(engine: Arc<McpEngine>) -> io::Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut legacy = false;
     let mut requests = tokio::task::JoinSet::new();
+    let mut pending = std::collections::HashMap::<String, tokio::sync::oneshot::Sender<()>>::new();
+    let (open, _) = tokio::sync::watch::channel(());
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -34,23 +36,55 @@ pub(crate) async fn serve(engine: Arc<McpEngine>) -> io::Result<()> {
                 continue;
             }
         };
-        // Requests run concurrently so a long-lived events/stream never holds
-        // up other calls on the same pipe.
+        // Register cancellation in input order, before dispatching work. An
+        // immediately following cancellation can otherwise overtake setup.
+        if msg["jsonrpc"] == "2.0"
+            && msg.get("id").is_none()
+            && msg["method"] == "notifications/cancelled"
+        {
+            if let Some(cancel) = pending.remove(&msg["params"]["requestId"].to_string()) {
+                let _ = cancel.send(());
+            }
+            continue;
+        }
         if msg["method"] == "initialize" {
             legacy = msg["params"]["protocolVersion"] == crate::LEGACY_PROTOCOL_VERSION;
         }
         let engine = engine.clone();
         let tx = tx.clone();
         while requests.try_join_next().is_some() {}
+        pending.retain(|_, sender| !sender.is_closed());
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
+        let mut closed = open.subscribe();
+        if let Some(id) = msg.get("id") {
+            let key = id.to_string();
+            if pending.contains_key(&key) {
+                let _ = tx.send(rpc_error(id, -32600, "duplicate in-flight request ID"));
+                continue;
+            }
+            pending.insert(key, cancel);
+        }
         requests.spawn(async move {
-            if let Reply::Now(response) = engine.handle(msg, tx.clone(), legacy).await {
-                let _ = tx.send(response);
+            let reply = tokio::select! {
+                biased;
+                _ = &mut cancelled => return,
+                value = engine.handle(msg,tx.clone(),legacy) => value,
+            };
+            match reply {
+                Reply::Now(response) => {
+                    let _ = tx.send(response);
+                }
+                Reply::Stream(mut stream) => tokio::select! {
+                    _ = &mut stream => {},
+                    _ = closed.changed() => stream.abort(),
+                    _ = cancelled => stream.abort(),
+                },
+                Reply::None => {}
             }
         });
     }
-    // stdin closed: end the streams so their sinks release the writer.
+    drop(open);
     while requests.join_next().await.is_some() {}
-    engine.abort_streams();
     drop(tx);
     let _ = writer.await;
     Ok(())

@@ -198,7 +198,16 @@ fn headers(headers: &hyper::HeaderMap, msg: &Value) -> Result<bool, &'static str
 /// SSE body draining one stream's messages until its final JSON-RPC response.
 struct SseBody {
     rx: UnboundedReceiver<Value>,
+    stream: tokio::task::JoinHandle<()>,
     done: bool,
+}
+
+// HTTP request IDs are not unique across clients. Disconnect cancels only
+// this response's work, even when another HTTP client reused the same ID.
+impl Drop for SseBody {
+    fn drop(&mut self) {
+        self.stream.abort();
+    }
 }
 
 impl Body for SseBody {
@@ -274,8 +283,15 @@ async fn route(
             *resp.status_mut() = StatusCode::ACCEPTED;
             resp
         }
-        Reply::Stream => {
-            let mut resp = Response::new(SseBody { rx, done: false }.boxed());
+        Reply::Stream(stream) => {
+            let mut resp = Response::new(
+                SseBody {
+                    rx,
+                    stream,
+                    done: false,
+                }
+                .boxed(),
+            );
             let headers = resp.headers_mut();
             headers.insert(
                 hyper::header::CONTENT_TYPE,

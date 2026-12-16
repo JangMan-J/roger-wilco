@@ -51,7 +51,7 @@ pub(crate) enum Reply {
     /// A response ready now.
     Now(Value),
     /// A long-lived request whose notifications and final response arrive on the sink.
-    Stream,
+    Stream(tokio::task::JoinHandle<()>),
     /// A notification: nothing to answer.
     None,
 }
@@ -180,7 +180,6 @@ pub struct McpEngine {
     changes: tokio::sync::broadcast::Sender<subscriptions::Change>,
     joins: protocol::Joins,
     event_id: Option<String>,
-    streams: std::sync::Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
 impl McpEngine {
@@ -193,7 +192,6 @@ impl McpEngine {
             changes: tokio::sync::broadcast::channel(256).0,
             joins: protocol::Joins::default(),
             event_id: None,
-            streams: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -259,26 +257,15 @@ impl McpEngine {
         {
             return Reply::Now(rpc_error(&Value::Null, -32600, "invalid request"));
         }
-        let Some(method) = msg
-            .get("method")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-        else {
-            return Reply::None;
-        };
+        let method = msg["method"].as_str().unwrap();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         let Some(id) = msg.get("id").cloned() else {
-            if method == "notifications/cancelled"
-                && let Some(req) = params.get("requestId")
-            {
-                self.cancel_stream(&req.to_string());
-            }
             return Reply::None;
         };
-        if let Err((code, message)) = protocol::validate(&method, &params, legacy) {
+        if let Err((code, message)) = protocol::validate(method, &params, legacy) {
             return Reply::Now(rpc_error(&id, code, message));
         }
-        let answer = match method.as_str() {
+        let answer = match method {
             "server/discover" => Ok(discover(PROTOCOL_VERSION)),
             "initialize" => {
                 let asked = params
@@ -312,7 +299,7 @@ impl McpEngine {
             )),
             "events/poll" => events::poll(self, &params).await,
             "events/stream" => return events::stream(self, id, params, sink).await,
-            "tasks/get" | "tasks/update" | "tasks/cancel" => self.task(&method, &params).await,
+            "tasks/get" | "tasks/update" | "tasks/cancel" => self.task(method, &params).await,
             "tasks/list" => self.tasks.list(&params),
             other => Err((METHOD_NOT_FOUND, format!("unknown method {other}"))),
         };
@@ -320,30 +307,6 @@ impl McpEngine {
             Ok(result) => rpc_result(&id, result),
             Err((code, message)) => rpc_error(&id, code, message),
         })
-    }
-
-    pub(crate) fn register_stream(&self, id: &Value, handle: &tokio::task::JoinHandle<()>) {
-        if let Ok(mut s) = self.streams.lock() {
-            s.retain(|_, h| !h.is_finished());
-            s.insert(id.to_string(), handle.abort_handle());
-        }
-    }
-
-    /// Stop every long-lived stream (the caller's pipe closed).
-    pub(crate) fn abort_streams(&self) {
-        if let Ok(mut s) = self.streams.lock() {
-            for (_, h) in s.drain() {
-                h.abort();
-            }
-        }
-    }
-
-    fn cancel_stream(&self, id: &str) {
-        if let Ok(mut s) = self.streams.lock()
-            && let Some(h) = s.remove(id)
-        {
-            h.abort();
-        }
     }
 }
 
@@ -357,9 +320,8 @@ fn discover(version: &str) -> Value {
         "resultType": "complete",
         "protocolVersion": version,
         "supportedVersions": [PROTOCOL_VERSION, LEGACY_PROTOCOL_VERSION],
-        // Top-level for readers that look there (cellar), and in `_meta` (SEP-2575).
+        // rpc_result also supplies _meta serverInfo for modern clients.
         "serverInfo": server_info,
-        "_meta": {"io.modelcontextprotocol/serverInfo": server_info},
         "capabilities": {
             "tools": {"listChanged": false},
             "resources":{"subscribe":true,"listChanged":true},

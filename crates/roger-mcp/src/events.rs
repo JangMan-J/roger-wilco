@@ -255,8 +255,7 @@ fn event_body(client: &str, ev: &FollowEvent) -> Option<(String, String, Value, 
         } => (
             format!("article:{}:{}", article.group, article.article),
             now,
-            json!({"group": article.group, "article": article.article, "from": article.from, "mail": article.mail,
-                "envelope_sha256":article.envelope_sha256,"record":to_json(&roger::compact_mail_record(&article.record))}),
+            crate::tools::article_json(article),
             *position,
         ),
         FollowEvent::Scanned { .. } | FollowEvent::Done { .. } => return None,
@@ -276,9 +275,7 @@ pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, si
         Err((code, msg)) => return Reply::Now(rpc_error(&id, code, msg)),
     };
     let engine2 = engine.clone();
-    let id2 = id.clone();
     let handle = tokio::spawn(async move {
-        let id = id2;
         let fail = |code: &str, reason: String| {
             let _ = sink.send(notification(
                 "notifications/events/terminated",
@@ -368,8 +365,7 @@ pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, si
             }
         }
     });
-    engine.register_stream(&id, &handle);
-    Reply::Stream
+    Reply::Stream(handle)
 }
 
 /// `events/poll`: a bounded replay returned as one result.

@@ -955,13 +955,16 @@ impl FollowStream {
                     }
                     tokio::select! {
                         // no-poll: report scanned progress on a quiet stream
-                        _=tokio::time::sleep_until(*next_deadline)=>{
-                            *next_deadline=tokio::time::Instant::now()+*heartbeat;
-                            return Ok(Some(FollowEvent::Scanned{position:*last_scanned}));
+                        _ = tokio::time::sleep_until(*next_deadline) => {
+                            *next_deadline = tokio::time::Instant::now() + *heartbeat;
+                            return Ok(Some(FollowEvent::Scanned { position: *last_scanned }));
                         }
-                        wake=rx.changed()=>{
-                            if wake.is_err(){*done=true;return Ok(None);}
-                            *watermark=db.transfer_window()?.1;
+                        signal = rx.changed() => {
+                            if signal.is_err() {
+                                *done = true;
+                                return Ok(None);
+                            }
+                            *watermark = db.transfer_window()?.1;
                         }
                     }
                 }
@@ -2182,7 +2185,7 @@ impl Client {
         opts: FollowOptions,
     ) -> Result<(FollowActive, FollowStream)> {
         if channel == "transfers" {
-            // Subscribe before reading the watermark. The watch only wakes a
+            // Subscribe before reading the watermark. The watch only signals a
             // reader; coalesced writes are recovered by position from redb.
             let rx = self.transfer_tx.subscribe();
             let (floor, watermark) = self.db.transfer_window()?;
