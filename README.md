@@ -60,6 +60,26 @@ A group is an ordered log with two signatures per entry: the author signs the po
 
 Give a checkpoint group a byte budget and older snapshots roll off as new ones arrive. The owner signs the range it removed, so a returning reader can tell which entries it missed. Mailbox delivery and group history have [independent lifetimes](tests/offers_and_retention.rs). Acknowledging a snapshot leaves the retained copy available to the next worker. Pruning it from the group leaves pending deliveries intact.
 
+## Connect an MCP client
+
+With `wilco` running, start `roger mcp` over stdio. Use the `identity` tool with `action: "list"` to find a local ID. For clients that support event subscriptions in `mcp.json`, this configuration follows new mail:
+
+```json
+{
+  "mcpServers": {
+    "roger": {
+      "command": "roger",
+      "args": ["mcp", "--id", "<64-hex-local-id>"],
+      "subscribe": ["roger.mail"]
+    }
+  }
+}
+```
+
+`--id` supplies a default for events only. To follow multiple identities, pass `arguments.id` in each subscription instead. Use `cursor: "0"` to include mailbox history. Reading an event does not acknowledge delivery.
+
+The [MCP adapter](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface) also serves group articles, resource and task notifications, and three guides: `roger-mail`, `roger-groups` and `roger-offers`. For HTTP, `roger mcp --http 127.0.0.1:0` prints the endpoint. Use it only where local processes can be trusted with the same files and keys as Roger. It has no bearer-token check.
+
 ## Pull the plug
 
 **Store before act. Sign before delivery. Record before reply.**

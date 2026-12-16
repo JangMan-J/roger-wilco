@@ -6,8 +6,6 @@ use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const PARSE_ERROR: i64 = -32700;
-
 pub(crate) async fn serve(engine: Arc<McpEngine>) -> io::Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
@@ -29,24 +27,23 @@ pub(crate) async fn serve(engine: Arc<McpEngine>) -> io::Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(&line) {
+        let msg = match crate::protocol::parse_message(line.as_bytes()) {
             Ok(v) => v,
             Err(e) => {
-                let _ = tx.send(rpc_error(&Value::Null, PARSE_ERROR, e.to_string()));
+                let _ = tx.send(e);
                 continue;
             }
         };
         // Register cancellation in input order, before dispatching work. An
         // immediately following cancellation can otherwise overtake setup.
-        if msg["jsonrpc"] == "2.0"
-            && msg.get("id").is_none()
-            && msg["method"] == "notifications/cancelled"
-        {
-            if let Some(cancel) = pending.remove(&msg["params"]["requestId"].to_string()) {
+        let Some(id) = msg.get("id") else {
+            if msg["method"] == "notifications/cancelled"
+                && let Some(cancel) = pending.remove(&msg["params"]["requestId"].to_string())
+            {
                 let _ = cancel.send(());
             }
             continue;
-        }
+        };
         if msg["method"] == "initialize" {
             legacy = msg["params"]["protocolVersion"] == crate::LEGACY_PROTOCOL_VERSION;
         }
@@ -56,19 +53,17 @@ pub(crate) async fn serve(engine: Arc<McpEngine>) -> io::Result<()> {
         pending.retain(|_, sender| !sender.is_closed());
         let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
         let mut closed = open.subscribe();
-        if let Some(id) = msg.get("id") {
-            let key = id.to_string();
-            if pending.contains_key(&key) {
-                let _ = tx.send(rpc_error(id, -32600, "duplicate in-flight request ID"));
-                continue;
-            }
-            pending.insert(key, cancel);
+        let key = id.to_string();
+        if pending.contains_key(&key) {
+            let _ = tx.send(rpc_error(id, -32600, "duplicate in-flight request ID"));
+            continue;
         }
+        pending.insert(key, cancel);
         requests.spawn(async move {
             let reply = tokio::select! {
                 biased;
                 _ = &mut cancelled => return,
-                value = engine.handle(msg,tx.clone(),legacy) => value,
+                value = engine.handle(msg, tx.clone(), legacy) => value,
             };
             match reply {
                 Reply::Now(response) => {

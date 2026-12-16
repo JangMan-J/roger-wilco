@@ -162,10 +162,27 @@ pub(crate) fn list() -> Vec<Value> {
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    let mut input = json!({"type": "object", "properties": properties, "required": required, "additionalProperties":false});
+    match name {
+        "send" => {
+            input["allOf"] = json!([
+                {"oneOf":[{"required":["to"]},{"required":["group"]}]},
+                {"oneOf":[{"required":["body"]},{"required":["file"]},{"required":["root_sha256"]}]}
+            ])
+        }
+        "ack" => input["oneOf"] = json!([{"required":["seq"]},{"required":["through_seq"]}]),
+        "blob" => {
+            input["oneOf"] = json!([
+                {"required":["path"],"not":{"anyOf":[{"required":["offset"]},{"required":["length"]}]}},
+                {"required":["offset","length"],"not":{"required":["path"]}}
+            ])
+        }
+        _ => {}
+    }
     json!({
         "name": name,
         "description": description,
-        "inputSchema": {"type": "object", "properties": properties, "required": required, "additionalProperties":false},
+        "inputSchema": input,
         "outputSchema": output_schema(name),
     })
 }
@@ -344,7 +361,10 @@ fn bad(reason: impl Into<String>) -> ToolError {
 
 type ToolResult = Result<Value, ToolError>;
 
-pub(crate) fn text_result(structured: Value) -> Value {
+pub(crate) fn text_result(mut structured: Value) -> Value {
+    // The native store sorts object keys. Keep the JSON text identical before
+    // and after restoring a task, even with serde_json's preserve_order feature.
+    structured.sort_all_objects();
     json!({
         "content": [{"type": "text", "text": structured.to_string()}],
         "structuredContent": structured,
@@ -663,17 +683,6 @@ async fn send(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolR
     let mail = arg_str(args, "mail").map(str::to_string);
     let to = arg_str(args, "to").map(str::to_string);
     let group = arg_str(args, "group").map(str::to_string);
-    if to.is_some() == group.is_some() {
-        return Err(bad("give exactly one of to or group"));
-    }
-    if ["file", "body", "root_sha256"]
-        .iter()
-        .filter(|k| arg_str(args, k).is_some())
-        .count()
-        != 1
-    {
-        return Err(bad("give exactly one of body, file or root_sha256"));
-    }
     if let Some(file) = arg_str(args, "file") {
         let path = PathBuf::from(file);
         let size = std::fs::metadata(&path)?.len();
@@ -698,8 +707,8 @@ async fn send(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolR
         }
     }
     let dest = match (&to, &group) {
-        (Some(t), _) => Destination::Direct(t),
-        (_, Some(g)) => Destination::Group(g),
+        (Some(t), None) => Destination::Direct(t),
+        (None, Some(g)) => Destination::Group(g),
         _ => unreachable!(),
     };
     let file_path = arg_str(args, "file").map(PathBuf::from);

@@ -1,5 +1,5 @@
 //! Local Streamable HTTP (`HTTP/1.1` and `h2c` prior knowledge). Each POST carries one JSON-RPC
-//! message; requests answer with JSON, `events/stream` answers with an SSE body that ends after
+//! message; requests answer with JSON, streams and listens use an SSE body that ends after
 //! its final response. Only loopback peers are admitted: the sandbox + loopback bind is the
 //! security boundary for local clients (e.g. leashed vendor agents). Remote access is a Roger
 //! peer (owner-signed `pass`/`join` admission over QUIC), not this endpoint — so there is no
@@ -154,7 +154,8 @@ fn headers(headers: &hyper::HeaderMap, msg: &Value) -> Result<bool, &'static str
     let legacy = header("mcp-protocol-version") == Some(crate::LEGACY_PROTOCOL_VERSION);
     if (legacy || matches!(method, "initialize" | "ping"))
         && params.get("_meta").is_none()
-        && header("mcp-method").is_none()
+        && !headers.contains_key("mcp-method")
+        && headers.get_all("mcp-protocol-version").iter().count() <= 1
     {
         return Ok(legacy);
     }
@@ -257,23 +258,18 @@ async fn route(
         Ok(b) => b.to_bytes(),
         Err(_) => return Ok(plain(StatusCode::PAYLOAD_TOO_LARGE, "request too large")),
     };
-    let msg: Value = match serde_json::from_slice(&body) {
-        Ok(v @ Value::Object(_)) => v,
-        _ => {
-            return Ok(json_response(&crate::rpc_error(
-                &Value::Null,
-                -32700,
-                "expected one JSON-RPC object",
-            )));
-        }
+    let bad_request = |error: Value| {
+        let mut response = json_response(&error);
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        response
+    };
+    let msg = match crate::protocol::parse_message(&body) {
+        Ok(v) => v,
+        Err(error) => return Ok(bad_request(error)),
     };
     let legacy = match headers(&parts.headers, &msg) {
         Ok(v) => v,
-        Err(reason) => {
-            let mut res = json_response(&crate::rpc_error(&msg["id"], -32020, reason));
-            *res.status_mut() = StatusCode::BAD_REQUEST;
-            return Ok(res);
-        }
+        Err(reason) => return Ok(bad_request(crate::rpc_error(&msg["id"], -32020, reason))),
     };
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     Ok(match engine.handle(msg, tx, legacy).await {

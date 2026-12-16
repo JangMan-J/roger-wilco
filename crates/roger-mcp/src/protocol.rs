@@ -12,6 +12,12 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Joins(Mutex<HashMap<String, (Instant, String)>>);
 
+fn argument_digest(args: &Value) -> String {
+    let mut args = args.clone();
+    args.sort_all_objects();
+    roger::sha256_hex(args.to_string().as_bytes())
+}
+
 impl Joins {
     pub(crate) fn issue(&self, args: &Value) -> std::result::Result<String, String> {
         let mut raw = [0; 32];
@@ -25,10 +31,7 @@ impl Joins {
         }
         pending.insert(
             token.clone(),
-            (
-                now + Duration::from_secs(300),
-                roger::sha256_hex(args.to_string().as_bytes()),
-            ),
+            (now + Duration::from_secs(300), argument_digest(args)),
         );
         Ok(token)
     }
@@ -45,7 +48,7 @@ impl Joins {
         }
         let mut pending = self.0.lock().unwrap();
         if !pending.get(token).is_some_and(|(expires, digest)| {
-            *expires > Instant::now() && digest == &roger::sha256_hex(args.to_string().as_bytes())
+            *expires > Instant::now() && digest == &argument_digest(args)
         }) {
             return Err(invalid("unknown, expired or mismatched join state"));
         }
@@ -68,10 +71,33 @@ pub(crate) fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("{key} is required")))
 }
 
-pub(crate) fn validate(method: &str, params: &Value, legacy: bool) -> Result<()> {
-    if !params.is_object() {
-        return Err(invalid("params must be an object"));
+/// Reject malformed envelopes before a transport uses the ID or method for routing.
+pub(crate) fn parse_message(bytes: &[u8]) -> std::result::Result<Value, Value> {
+    use crate::rpc_error;
+    let msg: Value = serde_json::from_slice(bytes)
+        .map_err(|e| rpc_error(&Value::Null, -32700, e.to_string()))?;
+    if let Some(id) = msg.get("id")
+        && !id.as_str().is_some_and(|s| !s.is_empty())
+        && !id
+            .as_i64()
+            .is_some_and(|n| n.unsigned_abs() <= 9_007_199_254_740_991)
+    {
+        return Err(rpc_error(&Value::Null, -32600, "invalid request ID"));
     }
+    if msg["jsonrpc"] != "2.0" || msg["method"].as_str().is_none_or(str::is_empty) {
+        return Err(rpc_error(&msg["id"], -32600, "invalid request"));
+    }
+    if msg.get("params").is_some_and(|p| !p.is_object()) {
+        return Err(rpc_error(
+            &msg["id"],
+            INVALID_PARAMS,
+            "params must be an object",
+        ));
+    }
+    Ok(msg)
+}
+
+pub(crate) fn validate(method: &str, params: &Value, legacy: bool) -> Result<()> {
     let meta = &params["_meta"];
     if params.get("_meta").is_none() && (legacy || matches!(method, "initialize" | "ping")) {
         return Ok(());

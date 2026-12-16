@@ -251,12 +251,6 @@ impl McpEngine {
 
     /// Handle one inbound JSON-RPC message.
     pub(crate) async fn handle(self: &Arc<Self>, msg: Value, sink: Sink, legacy: bool) -> Reply {
-        if msg["jsonrpc"] != "2.0"
-            || !msg["method"].is_string()
-            || msg.get("id").is_some_and(|v| !v.is_string() && !v.is_i64())
-        {
-            return Reply::Now(rpc_error(&Value::Null, -32600, "invalid request"));
-        }
         let method = msg["method"].as_str().unwrap();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
         let Some(id) = msg.get("id").cloned() else {

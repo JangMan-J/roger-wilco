@@ -964,7 +964,7 @@ impl FollowStream {
                                 *done = true;
                                 return Ok(None);
                             }
-                            *watermark = db.transfer_window()?.1;
+                            *watermark = db.transfer_window(None, None)?.watermark;
                         }
                     }
                 }
@@ -2176,8 +2176,8 @@ impl Client {
         Ok(out)
     }
 
-    /// Attach a native `follow` stream (`"mail"`, `"gap"`, `"board"`, `"articles"`,
-    /// or `"transfers"`) over `0600` `peer.sock` (`protocol.md` §6).
+    /// Follow `"mail"`, `"gap"`, `"board"` or `"articles"` over `peer.sock`,
+    /// or `"transfers"` from this identity’s local history (`protocol.md` §6).
     pub async fn follow(
         &self,
         channel: &str,
@@ -2188,21 +2188,14 @@ impl Client {
             // Subscribe before reading the watermark. The watch only signals a
             // reader; coalesced writes are recovered by position from redb.
             let rx = self.transfer_tx.subscribe();
-            let (floor, watermark) = self.db.transfer_window()?;
-            let requested = opts.after.unwrap_or(watermark);
-            let after = requested.max(floor);
-            let active = FollowActive {
-                after,
-                watermark,
-                truncated: requested < floor,
-            };
+            let active = self.db.transfer_window(opts.after, opts.lookback_ms)?;
             let heartbeat = Duration::from_millis(opts.heartbeat_ms.max(1));
             let stream = FollowStream {
                 backend: StreamBackend::Transfers {
                     db: self.db.clone(),
-                    watermark,
+                    watermark: active.watermark,
                     rx,
-                    last_scanned: after,
+                    last_scanned: active.after,
                     bounded: opts.bounded,
                     heartbeat,
                     next_deadline: tokio::time::Instant::now() + heartbeat,

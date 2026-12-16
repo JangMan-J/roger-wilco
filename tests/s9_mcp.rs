@@ -473,6 +473,46 @@ fn declared(extensions: Value, elicitation: bool) -> Value {
     })
 }
 
+async fn finished_task(mcp: &Mcp, task_id: &str) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let got = rpc(mcp, "tasks/get", json!({"taskId": task_id})).await;
+        assert_eq!(got["result"]["resultType"], "complete", "{got}");
+        if got["result"]["status"] != "working" {
+            return got["result"].clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_export_error_survives_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = LiveDaemon::start(&tmp.path().join("p")).await;
+    let client = Client::create(&daemon.data_dir, &daemon.socket)
+        .await
+        .unwrap();
+    let id = client.id().to_owned();
+    drop(client);
+    let mcp = spawn_mcp(&daemon);
+    let created = rpc(&mcp, "tools/call", json!({
+        "name": "blob",
+        "arguments": {"id": id, "root_sha256": "a".repeat(64), "path": tmp.path().join("missing")},
+        "_meta": declared(json!({"io.modelcontextprotocol/tasks": {}}), false)
+    })).await;
+    let key = created["result"]["taskId"].as_str().unwrap();
+    let failed = finished_task(&mcp, key).await;
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["error"]["data"]["code"].is_string());
+    drop(mcp);
+    let reopened = spawn_mcp(&daemon);
+    assert_eq!(finished_task(&reopened, key).await, failed);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn mcp_results_carry_result_type_and_gate_tasks_and_elicitation() {
     let tmp = tempfile::tempdir().unwrap();
@@ -524,19 +564,7 @@ async fn mcp_results_carry_result_type_and_gate_tasks_and_elicitation() {
     assert_eq!(created["structuredContent"]["id"], rid);
     assert_eq!(created["structuredContent"]["mail"], "big-2");
     let task_id = created["taskId"].as_str().unwrap().to_string();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let done = loop {
-        let got = rpc(&mcp, "tasks/get", json!({"taskId": task_id})).await;
-        assert_eq!(got["result"]["resultType"], "complete");
-        if got["result"]["status"] != "working" {
-            break got["result"].clone();
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "task did not finish"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
+    let done = finished_task(&mcp, &task_id).await;
     assert_eq!(done["status"], "completed", "{done}");
     assert_eq!(done["result"]["structuredContent"]["status"], "accepted");
     assert_eq!(done["result"]["structuredContent"]["mail"], "big-2");

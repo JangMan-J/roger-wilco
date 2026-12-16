@@ -75,6 +75,9 @@ impl TaskState {
         }
         if let Some(v) = &self.error {
             record["error"] = v["message"].clone();
+            if let Some(data) = v.get("data") {
+                record["error_data"] = data.clone();
+            }
         }
         client
             .record_transfer(key, &crate::from_json(&record).map_err(internal)?)
@@ -136,9 +139,13 @@ impl TaskTable {
             created_ms: record["created_ms"].as_i64().unwrap_or(updated),
             updated_ms: updated,
             result: record.get("result").cloned(),
-            error: record
-                .get("error")
-                .map(|message| json!({"code":INTERNAL_ERROR,"message":message})),
+            error: record.get("error").map(|message| {
+                let mut error = json!({"code":INTERNAL_ERROR,"message":message});
+                if let Some(data) = record.get("error_data") {
+                    error["data"] = data.clone();
+                }
+                error
+            }),
         };
         // The exclusive client lock is ours and no worker owns this transfer.
         // An interrupted send may already have committed. Do not execute it again.

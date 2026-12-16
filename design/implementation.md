@@ -16,7 +16,6 @@ Default data directory (`--data-dir` or `$ROGER_DATA_DIR`, falling back to `$XDG
 ├── peer.redb                       # redb 5.0 daemon store (admissions, mailboxes, groups, offers, pins, blob refs)
 ├── peer.key                        # 0600 daemon active secret key + pre-committed next secret key
 ├── owner.key                       # 0600 local owner secret key + next secret key (present on single-owner hosts)
-├── mcp.token                       # 0600 random 32-byte hex bearer secret for loopback HTTP MCP
 ├── blobs/
 │   ├── chunks/<aa>/<sha256>        # immutable content-addressed chunk files (first byte hex fanout)
 │   └── manifests/<root_sha256>     # immutable verified binary manifests (36 * chunk_count bytes, >500 chunks)
@@ -90,7 +89,8 @@ Keys use fixed-width big-endian integers (`u64`, `i64`, `[u8; 32]`) and UTF-8 st
 | `INBOX_DEDUP` | `(&str, &str)` (`from, mail`) | `u64` (`seq`) | Local recipient deduplication |
 | `GROUP_CURSORS` | `(&str, &str)` (`reader_key, group`) | `C({last_article,missed_ranges})` | Contiguous concrete-group cursors and accepted owner-signed gap ranges |
 | `STREAM_CURSORS` | `&str` (`stream_key`) | `C({after,filter,updated_ms})` | Persisted native `follow` stream scan positions (distinct from `INBOX_LOCAL` `ack` settlement) |
-| `TRANSFERS` | `&str` (`transfer_key`) | `C({bytes_done,created_ms,error,kind,result,state,total_bytes,updated_ms})` | Durable local file-transfer progress and outcome records |
+| `TRANSFERS` | `&str` (`transfer_key`) | `C({created_ms,error,error_data,kind,result,state,updated_ms})` | Latest local transfer state and outcome |
+| `TRANSFER_EVENTS` | `u64` (position) | `(transfer_key, record)` | Last 1,024 state transitions, committed with the latest state for cursor replay |
 
 ### 2.3 Commit-point proof of the three ordering rules
 
@@ -192,23 +192,27 @@ roger claim --id <client-id32> --host <peer-id32> --issuer <id32> --offer <offer
 roger close --id <client-id32> --host <peer-id32> --offer <offer-id> [--op-id <id>]
 roger op-status --id <client-id32> --host <peer-id32> --from <id32> --op-id <id>
 
-roger mcp [--http <127.0.0.1:port>] [--endpoint </mcp>] [--token-file <path>] [--allow-origin <origin>]...
+roger mcp [--data-dir <dir>] [--socket <path>] [--id <id32>] [--http <127.0.0.1:port>] [--endpoint </mcp>] [--allow-origin <origin>]...
 ```
 
 ### 4.2 `roger mcp` (`MCP 2026-07-28`) surface
 
-- **Transports:**
-  - `stdio` (default when `--http` is omitted): newline-delimited JSON-RPC 2.0 on stdin/stdout; diagnostics on stderr only.
-  - Loopback Streamable HTTP (`--http 127.0.0.1:<port>`): `HTTP/1.1` + `h2c` prior-knowledge HTTP/2 via `hyper 1.x`. Rejects non-loopback `--http` binds, enforces loopback `Host` header, rejects `Origin` headers not in `--allow-origin` (`403 Forbidden`), and checks constant-time `Authorization: Bearer <token>` against `<data-dir>/mcp.token` (`0600`, `401 Unauthorized` on mismatch). Stateless per request (`id32` passed explicitly in `arguments.id`, with no server-side HTTP session headers or cursor headers).
-- **Static `tools/list` (`SEP-2575` + `SEP-2567`):** Identical tool schema regardless of whether `owner.key` is present in `<data-dir>`. Every client-scoped tool takes `id` (`^[0-9a-f]{64}$`) and echoes `structuredContent.id`.
+**Transports.** By default Roger reads one JSON-RPC message per line on stdin and writes replies and notifications to stdout. `notifications/cancelled` targets an in-flight request on that pipe. With `--http 127.0.0.1:0`, Roger prints a local HTTP/1.1 or h2c endpoint. POST requests use JSON; streams return SSE. Closing the response detaches just that stream. Discovery documents are available at `<endpoint>/server-card` and `/.well-known/ai-catalog.json`.
+
+HTTP checks the bind and peer addresses for loopback and rejects an `Origin` outside `--allow-origin`. There is no bearer token or per-user authentication. Local callers can exercise the keys and file access of the server process. Prefer stdio on shared hosts.
+
+**Requests.** Use `server/discover` for capabilities. Modern requests carry `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in `params._meta`. HTTP routing headers `MCP-Protocol-Version`, `Mcp-Method` and, for named calls, `Mcp-Name` identify the same operation as the body. The compatibility path accepts `initialize` for `2025-11-25`. List results use `nextCursor`; catalog pages are private with `ttlMs: 0`.
+
+**Tools.** `tools/list` exposes the same input and output schemas with or without `owner.key`. Pass a 64-character lowercase hexadecimal client `id` to identity-scoped tools. Schema errors return `-32602`; domain errors return `isError: true` with a structured `error`. A join elicitation retry carries the original arguments, a single-use `requestState` valid for five minutes and `inputResponses.pass`.
 
 | MCP Tool | Key parameters | Behavior & return (`structuredContent`) |
 | --- | --- | --- |
+| `status` | optional `id` | Inspect home peer state, admissions and clients. The result’s `id` identifies the peer. |
 | `identity` | `action: "list" \| "create" \| "rotate"`, optional `id`, `nick` | Lists local enrolled client `id32`s (and whether local `owner.key` is mounted), creates a locally enrolled client on the home daemon, or rotates `<id32>.key`. |
 | `pass` | optional `ttl_ms` | Requires mounted `owner.key` (returns `unauthorized` otherwise); opens a pass on the home daemon and returns `{slot, phrase, uri, expires_ms}`. |
 | `join` | optional `id`, optional `pass` | If `pass` is omitted, triggers `SEP-2322` `elicitation/create` asking for `<slot>-<phrase>` or `rpp://` URI. Signs `rpp-join/1` with `owner.key` when mounted (required when `bound`) or `clients/<id>.key` when `free`, pairs, and returns `{peer, endpoint, state: "bound"}`. |
 | `leave` | optional `peer` | Requires mounted `owner.key` (returns `unauthorized` otherwise); signs `rpp-leave/1`, removes one or all peer admissions, and returns `{removed, state}`. |
-| `peers` | optional `id` | Returns `{self_peer, state, admitted_peers[], reachable_boards[]}` from the home daemon. |
+| `peers` | optional `id` | Returns `{self, admitted[], boards[]}` from the home daemon. |
 | `send` | `id`, `to` or `group`, `body` or `file` or `root_sha256`, optional `mail`, `headers`, `claim` | Auto-selects `body` (`<= 16,384` UTF-8 B) vs. `blob` (`> 16,384` B). Inline sends return `{id, mail, envelope_sha256, status: "accepted" \| "queued", proof}`; large `file` uploads spawn an async `SEP-2663` Task (`{id, mail, taskId, status: "working"}`) resolving to the verified `accepted` or `queued` proof. |
 | `inbox` | `id`, optional `after`, `limit` | Non-settling page from the home mailbox (`{id, messages[], next_after, high_water, has_more}`), delivering compact blob descriptors `{root_sha256, total_bytes, chunk_count}`. |
 | `ack` | `id`, `seq` or `through_seq` | Verifies the record and any required blob bytes for the covered deliveries are durable locally (either in `<id>.redb` / `blobs/` or previously written via `blob`), sends `ack` / `ack_through`, and returns `{id, settled_through}`. |
@@ -217,15 +221,29 @@ roger mcp [--http <127.0.0.1:port>] [--endpoint </mcp>] [--token-file <path>] [-
 | `group` | `id`, `action: "create" \| "list" \| "articles" \| "subscribe" \| "unsubscribe" \| "subscriptions" \| "ack_gap" \| "retain" \| "retire"`, `group` / `name` / `pattern`, optional `op_id`, `after`, `limit`, `through_article`, `keep_last`, `ttl_ms`, `max_bytes` | Executes the corresponding §4 group operation (`retain` / `retire` require mounted `owner.key`); `articles` returns verified author + `rpp-art/1` proofs and compact blob descriptors. |
 | `offer` | `id`, `action: "open" \| "claim" \| "close" \| "status"`, `host`, optional `op_id`, `issuer`, `offer`, `ttl_ms`, `body`, `file`, `root_sha256`, `group`, `publish`, `mail` | Executes `op` (`offer`, `claim`, `close`) or non-mutating `op_status`, returning verified `rpp-outcome/1` `proof` (plus `opening` on `claimed`/`closed`). On `open`, attaches optional inline body or blob (spawning a `SEP-2663` Task for large files when declared) and publishes a listing article to `group` by default, reporting `opening` and `publication` separately. |
 
-- **`SEP-3415` push events (`events/list`, `events/stream`, `events/poll`):**
-  - `events/subscribe` and `events/unsubscribe` return JSON-RPC error `-32026` (`webhooks unsupported`).
-  - Channels: `roger.mail` (cursor = decimal mailbox `seq`, deterministic `eventId = "mail:<id32>:<seq>"`), `roger.gap` (`eventId = "gap:<group>:<from>-<through>"`), `roger.board` (`eventId = "board:<peer>:<article>"`), and `tasks` (`eventId = "task:<taskId>:<seq>"`).
-  - `events/stream` is exempt from general RPC concurrency limits; every notification sets `params._meta["io.modelcontextprotocol/subscriptionId"]` to the `events/stream` request `id`.
-  - **Native history-follow seam (`wilco` -> `peer.sock` -> `crates/roger` -> `crates/roger-mcp`):** Because `MAILBOX_QUEUE`, `GAPS`, `PEER_BOARDS`, and bulk transfer progress commit inside `wilco`'s `peer.redb`, `wilco` exposes native committed-history following on `peer.sock` (carrying zero MCP concepts or JSON-RPC parameter names), `crates/roger` exposes those typed Rust streams (usable directly by native Rust consumers), and `crates/roger-mcp` alone translates them into MCP `SEP-3415` notifications:
-    1. `crates/roger-mcp` resolves MCP `cursor` / initial `maxAgeMs` lookback and calls `roger::Client::follow_*` (which registers any durable `pattern` subscription first when live, then sends native `follow(channel, filter, after, bounded, heartbeat_ms)` over `peer.sock` to `wilco`).
-    2. Inside `wilco`, `ipc_server` attaches a `tokio::sync::Notify` commit listener on `peer.redb` (when `!bounded`) *before* reading the channel's committed `watermark` from `peer.redb`, and replies `follow_active { after, watermark, truncated }` -> `crates/roger-mcp` emits `notifications/events/active`.
-    3. `wilco` immediately scans `(after, watermark]` directly from `peer.redb` and streams matching records over `peer.sock` -> `crates/roger-mcp` maps each record to `notifications/events/event` (`_meta["io.modelcontextprotocol/subscriptionId"]`).
-    4. If `bounded: true`, `wilco` sends `follow_done { position: watermark }` and `crates/roger-mcp` completes the `replayOnly:true` JSON-RPC response immediately. Otherwise `wilco` loops on `tokio::select!` between the `peer.redb` commit-signal `Notify` (draining entries strictly past the last scanned position) and the `heartbeat_ms` timer (`// no-poll: stream scanned-cursor heartbeat`), emitting native `scanned(position)` frames across quiet or non-matching traffic (`kernel.md:44`) that `crates/roger-mcp` formats as `notifications/events/heartbeat`.
+**Named events.** `events/list` describes the push and poll filters. Pass `arguments.id` or configure the event default with `--id`. An explicit ID takes precedence. The flag does not restrict access to other identities.
+
+| Event | Native channel | Selection |
+| --- | --- | --- |
+| `roger.mail` | `mail` | Optional `kind`, `from`, `pattern`. A live pattern registers a durable group subscription; use `group` with `action: "unsubscribe"` to remove it. |
+| `roger.article` | `articles` | Required full `group`. The cursor is the article number in that group. |
+| `roger.gap` | `gap` | Optional `group` or `pattern` for signed pruned ranges. |
+| `roger.board` | `board` | Optional `peer`. A fresh stream includes reachable board snapshots. |
+| `tasks` | `transfers` | Local task transitions in commit order, independent of task ID. |
+
+`events/stream` sends `notifications/events/active` with the granted `heartbeatMs`, starting `cursor`, `watermarkCursor` and `truncated` flag. Save a cursor per identity, channel and filter. Use `"0"` to request retained history. Without a cursor, mail and transfer streams start at the latest position unless `maxAgeMs` requests initial history. A saved cursor wins. Heartbeats report scanned progress; they do not settle mail. `replayOnly: true` stops at the captured watermark. `events/poll` returns up to `maxEvents` (cap 500), `hasMore` and `nextPollMs`. Webhook registration and removal return `-32026`.
+
+Roger attaches a native `Client::follow` before reading the watermark. Wilco supplies peer history over `peer.sock`. For transfers, Roger reads committed positions from the client database and uses a local change signal to resume scanning. A cursor behind retention resumes at the oldest retained transition with `truncated: true`.
+
+**Resources and subscriptions.** `resources/list` includes bundled guides and each identity’s inbox and boards. Under `roger://{id}/`, `resources/templates/list` exposes `inbox`, `boards`, `groups/{group}/articles`, `receipts/{from}/{mail}` and `blobs/{root}/{offset}/{length}`. Reads return JSON or a blob slice of up to 65,536 bytes. `review-inbox` is a non-settling prompt; `completion/complete` suggests local identity IDs.
+
+`subscriptions/listen` acknowledges the granted subset of `notifications` before sending updates. Request `resourcesListChanged` for identity creation through this adapter, `resourceSubscriptions` for inbox, boards or article URIs, and `taskIds` for task snapshots and subsequent changes. Re-read invalidated URIs for current contents. Stream notifications identify their request via `params._meta["io.modelcontextprotocol/subscriptionId"]`. The tool, event and prompt catalogs are static.
+
+**Skills.** `skills/list` and `skills/get` describe `roger-mail`, `roger-groups` and `roger-offers`. `resources/directory/read` lists bundled files; `resources/read` returns the Markdown at `skill://<name>/SKILL.md`. Clients can verify size and SHA-256 against the manifest. Neither local paths nor peer content supply guides.
+
+**File tasks.** With `io.modelcontextprotocol/tasks` declared, large file sends and offer uploads, plus blob exports, return a task handle. Otherwise the call waits. Save the handle: `tasks/get` restores its persisted outcome after restart. `tasks/list` shows tasks known to this process. A worker interrupted by restart is reported as failed on lookup, without resubmitting a possibly committed operation. `tasks/cancel` returns the actual terminal state and cannot undo a committed send. These transfers do not await input, so `tasks/update` returns `-32602`.
+
+**Interoperability check.** With the [TypeScript client](https://github.com/JangMan-J/mcp) built in `../mcp` (or `MCP_ROOT`), run `cargo build --bins --locked && node tests/mcp-interop.mjs` from the workspace root. The test starts temporary peers and exercises both transports.
 
 ---
 
@@ -280,14 +298,18 @@ roger-wilco/
 │   ├── roger-cli/                  # Human/shell command library (depends ONLY on `crates/roger`; zero MCP or raw `peer.sock` access)
 │   │   └── src/
 │   │       └── lib.rs              # Argument parsing, TTY pass prompt, human/JSON formatting, command-lifetime exit codes
-│   └── roger-mcp/                  # Agent MCP `2026-07-28` library (depends ONLY on `crates/roger` + `hyper`; zero `roger-cli` or raw `peer.sock` access)
+│   └── roger-mcp/                  # Agent MCP `2026-07-28` library (native operations via `crates/roger`; no `roger-cli` or raw `peer.sock` access)
 │       └── src/
 │           ├── lib.rs              # McpEngine over `roger::Client` pool + optional `OwnerAuthority` (`kernel.md:46` constant schema)
 │           ├── tools.rs            # Static SEP-2575 tools/list, SEP-2567 id handles, SEP-2322 pass elicitation
-│           ├── events.rs           # SEP-3415 translator mapping `roger::Client::follow_*` onto MCP cursors, maxAgeMs & notifications
+│           ├── protocol.rs         # Wire validation, pagination and elicitation state
+│           ├── events.rs           # SEP-3415 mapping of `roger::Client::follow` onto MCP notifications
+│           ├── subscriptions.rs    # Resource and task notifications
+│           ├── resources.rs        # Native read projections, templates, prompts and completion
+│           ├── skills.rs           # Bundled guides, manifests and file reads
 │           ├── tasks.rs            # SEP-2663 async file-path blob upload/download Task lifecycle over `roger` transfer handles
 │           ├── stdio.rs            # stdio JSON-RPC transport
-│           └── http.rs             # Loopback HTTP/1.1 + h2c SSE transport (Host + Origin + 0600 Bearer auth)
+│           └── http.rs             # Loopback HTTP/1.1 + h2c SSE transport (loopback bind and peer, Origin allowlist)
 └── scripts/
     ├── check                       # Top-level gate running all four checks + cargo fmt/clippy/test
     ├── check-boundaries            # Enforces design-set presence, Markdown links, and six-crate Cargo DAG firewall
@@ -319,5 +341,5 @@ Every slice cuts an isolated worktree, lands compiling seam stubs first, proves 
 | **S6. Segmented `<peer>.*` groups, exact-pattern `peer_subscribe` & replicas** | `crates/wilco/src/peer/groups.rs` (`GROUPS`, `ARTICLES`, `GAPS`, `SUBS_LOCAL`, `SUBS_DOWNSTREAM`, `REPLICA_PROGRESS`), `group_create`, wildcard matching, route-change re-subscription, owner-signed `rpp-head/1` & `rpp-gap/1`, owner `retain`/`retire`. | Concurrent `ops.msg` creations at `P` (one wins, one `conflict`) and independent `H.ops.msg`; `J` subscribes to `F.ops.*` via `Y`, `F` posts article 8 with signed headers + blob and disconnects -> `Y` serves verified `(F.ops.msg, 8)` and `blob_fetch` while `F` is offline, and rejects any non-owner `rpp-gap/1`. |
 | **S7. Indefinitely-open offers & persisted-clock post-claim `ttl_ms`** | `crates/wilco/src/peer/offers.rs` (`OPS`, `OFFERS`, `host_clock_hwm_ms`), atomic `claim`/`close`, custody-commit `[at_ms, expires_ms)` check on unseen claim-bound `send`. | Two claimants race on a days-old open offer across an immediate host crash; losing reply recovery + Carol retry both return Bob's `claimed` proof; Bob's claim-bound Mail commits before `expires_ms` (and recovers `accepted` on retry after `expires_ms`), while unseen claim-bound sends at/after `expires_ms` fail `unauthorized` and simulated clock rollback returns `unavailable`. |
 | **S8. Embeddable `roger` client library (incl. native `follow`) + `wilco` & `roger-cli`** | `crates/roger/src/{lib,ipc_client,client_db}.rs`, `crates/wilco/src/main.rs`, `crates/roger-cli/src/lib.rs`, `src/bin/roger.rs`. | End-to-end multi-daemon test running `wilco` daemons and exercising `crates/roger` (including native `follow` reconnect at `after: 12` -> `13, 14, 15` and `bounded:true` watermark stop) from Rust and through `roger status|peers|pass|join|leave|identity|send|inbox|ack|receipt|blob|group|offer|claim|close|op-status` (including upgrading/restarting `roger` while `wilco` stays live, and rejecting mismatched `ipc_version` cleanly). |
-| **S9. `roger-mcp` (`stdio` + loopback HTTP, `SEP-3415` & `SEP-2663`)** | `crates/roger-mcp/src/{lib,tools,events,tasks,stdio,http}.rs` layered strictly on `crates/roger`, static `tools/list`, `SEP-2322` `join` elicitation, `SEP-2663` file-path Tasks, `SEP-3415` `events/stream` (`watermarkCursor`, `replayOnly`, heartbeats), loopback `Host`/`Origin`/`Bearer` auth. | MCP client disconnects `events/stream` at cursor `12` while deliveries `13, 14` commit and `15` commits during reconnect -> `events/stream(cursor:"12")` emits `13, 14, 15` in order without gap or duplicate (leaving `13..=15` unsettled until `ack`), `replayOnly:true` terminates immediately at `watermarkCursor` on a quiet stream, `-32026` rejects webhooks, and unauthenticated/cross-origin HTTP calls fail `401`/`403`. |
+| **S9. `roger-mcp` (stdio + loopback HTTP)** | `crates/roger-mcp/src` translates tools, tasks, event streams, subscriptions, resources, prompts and skills onto Roger. | `tests/s9_mcp.rs` checks replay across reconnect, loopback access, origin rejection, elicitation and task recovery. `tests/mcp-interop.mjs` checks both transports against a real client. |
 | **S10. Pool crash-handoff & repository gate sweep** | Full §7 two-worker crash-recovery pool test + repository-wide `check-vocabulary`, `check-harness-free`, `check-no-poll`, and `cargo test --workspace`. | Worker 1 claims at `Y`, checkpoints through `(Y.ops.msg, 20)` via blob Mail, memoizes outbound request ID for article 21, and dies; Worker 2 restores checkpoint from replica, probes memoized ID without re-executing, completes 21, and `Y` still records Worker 1's original claim. |

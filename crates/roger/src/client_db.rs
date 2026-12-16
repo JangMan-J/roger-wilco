@@ -714,11 +714,37 @@ impl ClientDb {
         Ok(pos)
     }
 
-    pub fn transfer_window(&self) -> io::Result<(u64, u64)> {
+    /// Pin the retention floor, initial lookback and high-water mark to one snapshot.
+    pub fn transfer_window(
+        &self,
+        after: Option<u64>,
+        lookback_ms: Option<i64>,
+    ) -> io::Result<crate::FollowActive> {
         let txn = self.db.begin_read().map_err(db_err)?;
         let events = txn.open_table(TRANSFER_EVENTS).map_err(db_err)?;
-        let end = events.last().map_err(db_err)?.map_or(0, |(p, _)| p.value());
-        Ok((end.saturating_sub(TRANSFER_HISTORY), end))
+        let watermark = events.last().map_err(db_err)?.map_or(0, |(p, _)| p.value());
+        let floor = watermark.saturating_sub(TRANSFER_HISTORY);
+        let mut start = after.unwrap_or(watermark);
+        if let (None, Some(age)) = (after, lookback_ms) {
+            let cutoff = now_unix_ms()?.saturating_sub(age);
+            for row in events.iter().map_err(db_err)? {
+                let (position, event) = row.map_err(db_err)?;
+                let record = decode(event.value().1)?;
+                if record
+                    .get("updated_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|ms| ms >= cutoff)
+                {
+                    start = position.value() - 1;
+                    break;
+                }
+            }
+        }
+        Ok(crate::FollowActive {
+            after: start.max(floor),
+            watermark,
+            truncated: start < floor || (after.is_none() && floor > 0 && start == floor),
+        })
     }
 
     pub fn transfer_at(&self, pos: u64) -> io::Result<(String, Value)> {

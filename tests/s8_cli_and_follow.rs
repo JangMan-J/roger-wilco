@@ -341,6 +341,78 @@ async fn native_follow_reconnect_watermark_bounded_and_scanned_heartbeat() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn transfer_history_survives_reopen_and_reports_pruned_positions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let daemon = LiveDaemon::start(&tmp.path().join("peer")).await;
+    let client = Client::create(&daemon.data_dir, &daemon.socket)
+        .await
+        .unwrap();
+    let id = client.id().to_owned();
+    let (_, mut live) = client
+        .follow(
+            "transfers",
+            FollowFilter::default(),
+            FollowOptions::default(),
+        )
+        .await
+        .unwrap();
+    // Several writes before the reader runs can share a single signal.
+    for pos in 1..=3 {
+        assert_eq!(
+            client.record_transfer("upload", &Value::Int(pos)).unwrap(),
+            pos as u64
+        );
+    }
+    for expected in 1..=3 {
+        let next = tokio::time::timeout(Duration::from_secs(2), live.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(next, Some(FollowEvent::Transfer {position, ..}) if position == expected));
+    }
+    drop(live);
+    for pos in 4..=1026 {
+        client.record_transfer("upload", &Value::Int(pos)).unwrap();
+    }
+    drop(client);
+    let reopened = Client::open(&daemon.data_dir, &daemon.socket, &id)
+        .await
+        .unwrap();
+    let (active, mut bounded) = reopened
+        .follow(
+            "transfers",
+            FollowFilter::default(),
+            FollowOptions {
+                after: Some(1),
+                bounded: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        active,
+        FollowActive {
+            after: 2,
+            watermark: 1026,
+            truncated: true
+        }
+    );
+    assert!(matches!(
+        bounded.next().await.unwrap(),
+        Some(FollowEvent::Transfer {
+            position: 3,
+            transfer: Value::Int(3),
+            ..
+        })
+    ));
+    assert_eq!(
+        reopened.get_transfer("upload").unwrap(),
+        Some(Value::Int(1026))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn roger_cli_end_to_end_live_rotation_and_ipc_version_skew() {
     let tmp = tempfile::tempdir().unwrap();
 
