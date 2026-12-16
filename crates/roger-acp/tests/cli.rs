@@ -214,6 +214,94 @@ async fn local_agent_and_client_speak_over_wilco_quic_via_home_peers() {
     let _ = serve.kill().await;
 }
 
+// No admission, second peer, or shared client identity: just one authenticated socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_socket_routes_by_alias_and_home_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let node = start_node(dir, &socket).await;
+    let server = Client::create(dir, &socket).await.unwrap();
+    let mut service = server.serve_acp().await.unwrap();
+    server.status().await.unwrap(); // registration has crossed the socket
+    for target in [vec!["--local"], vec!["--peer", node.id32()]] {
+        let mut connect = Command::new(env!("CARGO_BIN_EXE_roger-acp"))
+            .args(["connect", "--data-dir"])
+            .arg(dir)
+            .arg("--socket")
+            .arg(&socket)
+            .args(&target)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut writer = connect.stdin.take().unwrap();
+        let mut reader = BufReader::new(connect.stdout.take().unwrap());
+        let incoming = tokio::select! {
+            status = connect.wait() => panic!("connect {target:?} exited early: {status:?}"),
+            event = tokio::time::timeout(Duration::from_secs(5), service.next_incoming()) => event.unwrap().unwrap().unwrap()
+        };
+        assert_eq!(incoming.peer, node.id32());
+        let stream = service.accept(incoming.stream).await.unwrap();
+        assert_eq!(stream.peer(), Some(node.id32()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            writer
+                .write_all(initialize_line(2).as_bytes())
+                .await
+                .unwrap();
+            let request = stream.next_line().await.unwrap().unwrap();
+            assert_eq!(request, initialize_line(2).trim());
+            stream.send_line("reply").await.unwrap();
+            let mut reply = String::new();
+            reader.read_line(&mut reply).await.unwrap();
+            assert_eq!(reply, "reply\n");
+            if target == ["--local"] {
+                // A server can exit while a client still has stdin open.
+                drop(stream);
+                assert!(connect.wait().await.unwrap().success());
+                drop(writer);
+            } else {
+                drop(writer);
+                assert_eq!(stream.next_line().await.unwrap(), None);
+                assert!(connect.wait().await.unwrap().success());
+            }
+        })
+        .await
+        .expect("local ACP routing/close deadline");
+    }
+}
+
+#[tokio::test]
+async fn local_acp_requires_a_live_server_and_leaves_other_peers_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let socket = tmp.path().join("peer.sock");
+    let node = start_node(tmp.path(), &socket).await;
+    let client = Client::create(tmp.path(), &socket).await.unwrap();
+    let missing = client.open_acp("local").await.err().unwrap();
+    assert_eq!(missing.code(), Some("unavailable"));
+    let mut serve = client.serve_acp().await.unwrap();
+    let other = client.open_acp(&"f".repeat(64)).await.err().unwrap();
+    assert_eq!(other.code(), Some("unauthorized"));
+    let caller = client.open_acp(node.id32()).await.unwrap();
+    let offer = serve.next_incoming().await.unwrap().unwrap();
+    let worker = serve.accept(offer.stream).await.unwrap();
+    let pending = client.open_acp("local").await.unwrap();
+    drop(serve);
+    // The accepted stream outlives the listener, but pending opens close with it.
+    worker.send_line("last").await.unwrap();
+    drop(worker);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert_eq!(caller.next_line().await.unwrap().as_deref(), Some("last"));
+        assert_eq!(caller.next_line().await.unwrap(), None);
+        assert_eq!(pending.next_line().await.unwrap(), None);
+    })
+    .await
+    .unwrap();
+    let missing = client.open_acp(node.id32()).await.err().unwrap();
+    assert_eq!(missing.code(), Some("unavailable"));
+}
+
 // The remote agent only speaks HTTP. The declaration and the tool request
 // cross the paired peers as ACP, without sending a loopback URL to the client.
 async fn http_tool_round_trip(

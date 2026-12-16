@@ -3,7 +3,7 @@
 //! Local ACP processes are homed Roger clients: they reach the network only
 //! through their home peer's `peer.sock`. This crate launches the local ACP
 //! agent process through the SDK conductor and bridges it over `roger::Client`
-//! ACP streams, or bridges a local stdio ACP client to a remote peer's agent.
+//! ACP streams, or bridges a local stdio ACP client to a local or remote agent.
 
 pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::{
@@ -150,7 +150,7 @@ pub async fn serve_local_agent(client: &Client, launcher: impl AcpLauncher) -> R
     Ok(())
 }
 
-/// Bridge local stdio ACP traffic to a remote agent through the home peer.
+/// Bridge stdio to a served agent. `"local"` or the home ID stays on peer.sock.
 pub async fn connect_peer_stdio(client: &Client, peer: &str) -> Result<(), String> {
     let stream = client
         .open_acp(peer)

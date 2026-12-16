@@ -18,8 +18,9 @@ usage:
   roger-acp serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
                   [--env KEY=VALUE]... [--discoverable[=1|2]] [--discover-group GROUP]
                   [-- PROGRAM [ARG]...]
-  roger-acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] --peer ID32
+  roger-acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
 
+--local routes to roger-acp serve on this peer.sock without pairing.
 agent and serve default to the local peer and `ROGER_ACP_AGENT` (or `agy acp`).
 --discoverable advertises ACP1/ACP2 in lfg.acp1/lfg.acp2 with a 5m TTL, negotiating the
 version with the agent unless 1 or 2 is given.";
@@ -209,11 +210,15 @@ fn parse_connect(args: &[String]) -> Result<(HomeOptions, String), String> {
             }
             "--socket" => home.socket = Some(PathBuf::from(next_value(&mut it, "--socket")?)),
             "--id" => home.id = Some(next_value(&mut it, "--id")?),
+            "--local" | "--peer" if peer.is_some() => {
+                return Err("choose exactly one of --local or --peer ID32".into());
+            }
+            "--local" => peer = Some("local".to_owned()),
             "--peer" => peer = Some(next_value(&mut it, "--peer")?),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
-    let peer = peer.ok_or_else(|| format!("missing --peer\n{USAGE}"))?;
+    let peer = peer.ok_or_else(|| format!("missing --local or --peer\n{USAGE}"))?;
     Ok((home, peer))
 }
 
@@ -228,15 +233,18 @@ async fn open_home_client(home: HomeOptions) -> Result<Client, String> {
     let identities = roger::list_identities(&data_dir, None)
         .await
         .map_err(|e| e.to_string())?;
-    if let Some(first) = identities.first() {
-        Client::open(&data_dir, &socket, &first.id)
-            .await
-            .map_err(|e| e.to_string())
-    } else {
-        Client::create(&data_dir, &socket)
-            .await
-            .map_err(|e| e.to_string())
+    // Each client holds its mailbox lock. A local server and its callers
+    // share the home directory, but need independent identities.
+    for identity in identities {
+        match Client::open(&data_dir, &socket, &identity.id).await {
+            Ok(client) => return Ok(client),
+            Err(roger::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e.to_string()),
+        }
     }
+    Client::create(&data_dir, &socket)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn run_agent(args: &[String]) -> Result<(), String> {
@@ -473,8 +481,14 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let connecting = args.first().is_some_and(|arg| arg == "connect");
     if let Err(e) = rt.block_on(run(args)) {
         eprintln!("{e}");
         std::process::exit(2);
+    }
+    // A server disconnect ends the bridge even if the caller still holds stdin
+    // open. Tokio's blocking stdin read cannot be cancelled by dropping it.
+    if connecting {
+        rt.shutdown_background();
     }
 }
