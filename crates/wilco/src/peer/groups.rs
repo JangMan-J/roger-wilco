@@ -678,8 +678,20 @@ impl Node {
                 ),
                 ("group", Value::str(group.clone())),
                 ("high_water", Value::Int(int("high_water"))),
+                (
+                    "keep_last",
+                    rec.get("keep_last").cloned().unwrap_or(Value::Null),
+                ),
+                (
+                    "max_bytes",
+                    rec.get("max_bytes").cloned().unwrap_or(Value::Null),
+                ),
                 ("pruned_through", Value::Int(int("pruned_through"))),
                 ("retired", Value::Bool(retired)),
+                (
+                    "ttl_ms",
+                    rec.get("ttl_ms").cloned().unwrap_or(Value::Null),
+                ),
             ];
             if group_owner(&group)? == self.id32() && int("head_seq") > 0 {
                 let input = head_signing_input(
@@ -870,9 +882,7 @@ impl Node {
                 let Value::Obj(mut pairs) = current.clone() else {
                     return Err(std::io::Error::other("group record is not an object"));
                 };
-                if retire {
-                    put_field(&mut pairs, "retired", Value::Bool(true));
-                }
+                put_field(&mut pairs, "retired", Value::Bool(retire));
                 if let Some(keep) = &keep_last {
                     put_field(&mut pairs, "keep_last", keep.clone());
                 }

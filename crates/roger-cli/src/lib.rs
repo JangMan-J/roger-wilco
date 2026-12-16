@@ -1018,10 +1018,24 @@ async fn cmd_group(
                         "creator_nick",
                         nick.map(|n| Value::str(n.as_str())),
                     ));
-                    match nick {
-                        Some(n) => lines.push(format!("{name} high_water={hw} nick={n}")),
-                        None => lines.push(format!("{name} high_water={hw}")),
+                    let retired = gr.get("retired").and_then(Value::as_bool) == Some(true);
+                    let mut line = format!("{name} high_water={hw}");
+                    if retired {
+                        line.push_str(" retired=true");
                     }
+                    for field in ["keep_last", "ttl_ms", "max_bytes"] {
+                        if let Some(v) = gr.get(field).filter(|v| !v.is_null()) {
+                            let shown = match v {
+                                Value::Int(n) => n.to_string(),
+                                _ => "?".to_string(),
+                            };
+                            line.push_str(&format!(" {field}={shown}"));
+                        }
+                    }
+                    if let Some(n) = nick {
+                        line.push_str(&format!(" nick={n}"));
+                    }
+                    lines.push(line);
                 }
             }
             let val = add_opt_field(
