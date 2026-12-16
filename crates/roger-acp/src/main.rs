@@ -1,11 +1,15 @@
 //! `roger-acp`: local ACP agent/client face over the home Roger peer.
 
-use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms};
+use roger::{
+    Client, OfferOptions, Payload, Value, canon_string, now_unix_ms, parse_json_value,
+};
 use roger_acp::{
     AcpAgentConfig, ProcessLauncher, connect_peer_stdio, serve_agent_stdio, serve_local_agent,
 };
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const USAGE: &str = "\
 usage:
@@ -17,7 +21,8 @@ usage:
   roger-acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] --peer ID32
 
 agent and serve default to the local peer and `ROGER_ACP_AGENT` (or `agy acp`).
---discoverable advertises ACP1 or ACP2 in lfg.acp1 or lfg.acp2 with a 5m TTL.";
+--discoverable advertises ACP1/ACP2 in lfg.acp1/lfg.acp2 with a 5m TTL, negotiating the
+version with the agent unless 1 or 2 is given.";
 
 struct HomeOptions {
     data_dir: Option<PathBuf>,
@@ -107,7 +112,12 @@ const DISCOVERY_TTL_MS: i64 = 300_000;
 struct ServeArgs {
     home: HomeOptions,
     config: AcpAgentConfig,
-    discover: Option<Discovery>,
+    discover: Option<DiscoveryArg>,
+}
+
+struct DiscoveryArg {
+    acp_version: Option<i64>,
+    group: Option<String>,
 }
 
 struct Discovery {
@@ -127,7 +137,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
     let mut home = HomeOptions::new();
     let mut agent_args = Vec::new();
     let mut discover = false;
-    let mut acp_version = 1i64;
+    let mut acp_version: Option<i64> = None;
     let mut explicit_group: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -142,20 +152,24 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
                 if let Some(next) = it.clone().next()
                     && let Some(v) = parse_acp_version(next)
                 {
-                    acp_version = v;
+                    acp_version = Some(v);
                     it.next();
                 }
             }
             arg if arg.starts_with("--discoverable=") => {
                 discover = true;
                 let raw = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
-                acp_version = parse_acp_version(raw)
-                    .ok_or_else(|| format!("--discoverable expects 1 or 2, got {raw:?}"))?;
+                acp_version = Some(
+                    parse_acp_version(raw)
+                        .ok_or_else(|| format!("--discoverable expects 1 or 2, got {raw:?}"))?,
+                );
             }
             "--acp-version" => {
                 let raw = next_value(&mut it, "--acp-version")?;
-                acp_version = parse_acp_version(&raw)
-                    .ok_or_else(|| format!("--acp-version expects 1 or 2, got {raw:?}"))?;
+                acp_version = Some(
+                    parse_acp_version(&raw)
+                        .ok_or_else(|| format!("--acp-version expects 1 or 2, got {raw:?}"))?,
+                );
             }
             "--discover-group" => {
                 explicit_group = Some(next_value(&mut it, "--discover-group")?);
@@ -174,17 +188,13 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
         }
     }
     let config = parse_agent(&agent_args)?;
-    let group = explicit_group
-        .or_else(|| {
-            std::env::var("ROGER_ACP_DISCOVERY_GROUP")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| format!("lfg.acp{acp_version}"));
     Ok(ServeArgs {
         home,
         config,
-        discover: discover.then_some(Discovery { acp_version, group }),
+        discover: discover.then_some(DiscoveryArg {
+            acp_version,
+            group: explicit_group,
+        }),
     })
 }
 
@@ -234,6 +244,63 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
     serve_agent_stdio(config)
         .await
         .map_err(|e| format!("stdio ACP agent: {e}"))
+}
+
+async fn negotiate_acp_version(config: &AcpAgentConfig) -> Option<i64> {
+    for probe_version in [1i64, 2] {
+        let params = if probe_version == 1 {
+            r#"{"protocolVersion":1,"clientInfo":{"name":"roger-acp","version":"0"},"clientCapabilities":{}}"#
+        } else {
+            r#"{"protocolVersion":2,"info":{"name":"roger-acp","version":"0"},"capabilities":{}}"#
+        };
+        let message = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{params}}}\n"
+        );
+        let mut command = tokio::process::Command::new(config.command());
+        command
+            .args(config.arguments())
+            .envs(config.environment())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let Ok(mut child) = command.spawn() else {
+            continue;
+        };
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.start_kill();
+            continue;
+        };
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            stdin.write_all(message.as_bytes()).await.ok()?;
+            stdin.flush().await.ok()?;
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.ok()?;
+            Some(line)
+        })
+        .await
+        .ok()
+        .flatten();
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let Some(line) = reply else {
+            continue;
+        };
+        let Some(version) = parse_json_value(line.trim())
+            .ok()
+            .and_then(|v| {
+                v.get("result")
+                    .and_then(|r| r.get("protocolVersion"))
+                    .and_then(Value::as_i64)
+            })
+            .filter(|v| *v == 1 || *v == 2)
+        else {
+            continue;
+        };
+        return Some(version);
+    }
+    None
 }
 
 async fn local_nick(client: &Client) -> Option<String> {
@@ -307,10 +374,32 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         discover,
     } = parse_serve(args)?;
     let client = open_home_client(home).await?;
-    let Some(discovery) = discover else {
+    let Some(discovery_arg) = discover else {
         return serve_local_agent(&client, ProcessLauncher::new(config))
             .await
             .map_err(|e| format!("ACP serve through home peer: {e}"));
+    };
+    let acp_version = match discovery_arg.acp_version {
+        Some(version) => version,
+        None => {
+            let detected = negotiate_acp_version(&config).await;
+            if detected.is_none() {
+                eprintln!("roger-acp: could not negotiate ACP version; assuming ACP1");
+            }
+            detected.unwrap_or(1)
+        }
+    };
+    let group = discovery_arg
+        .group
+        .or_else(|| {
+            std::env::var("ROGER_ACP_DISCOVERY_GROUP")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_else(|| format!("lfg.acp{acp_version}"));
+    let discovery = Discovery {
+        acp_version,
+        group,
     };
     let host = client.home_peer().to_string();
     let qualified = qualify_group(&discovery.group, &host);

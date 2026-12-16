@@ -11,7 +11,7 @@ agent-client-protocol = { version = "5.9.0", features = ["process", "stdio", "un
 agent-client-protocol-conductor = { version = "5.9.0", features = ["unstable_protocol_v2"] }
 agent-client-protocol-polyfill = { version = "5.9.0", features = ["unstable_protocol_v2"] }
 roger = { package = "roger-client", version = "0.1.10", path = "../roger" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "signal", "process"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
 [dev-dependencies]
