@@ -136,7 +136,6 @@ struct Mcp {
     child: Child,
     addr: SocketAddr,
     path: String,
-    token: String,
 }
 
 impl Drop for Mcp {
@@ -163,12 +162,10 @@ fn spawn_mcp(d: &LiveDaemon) -> Mcp {
     .unwrap();
     let url = line.trim().strip_prefix("http://").expect("listening URL");
     let (addr, path) = url.split_at(url.find('/').unwrap());
-    let token = std::fs::read_to_string(d.data_dir.join("mcp.token")).unwrap();
     Mcp {
         child,
         addr: addr.parse().unwrap(),
         path: path.to_string(),
-        token: token.trim().to_string(),
     }
 }
 
@@ -177,11 +174,10 @@ async fn post(mcp: &Mcp, body: &Json) -> (u16, Vec<(String, String)>, BufReader<
     let body = body.to_string();
     let req = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
-         Accept: application/json, text/event-stream\r\nAuthorization: Bearer {}\r\n\
+         Accept: application/json, text/event-stream\r\n\
          Content-Length: {}\r\n\r\n{}",
         mcp.path,
         mcp.addr,
-        mcp.token,
         body.len(),
         body
     );

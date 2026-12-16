@@ -3,8 +3,8 @@
 //! 13, 14 (committed while detached) and 15 (committed during reconnect) in order
 //! without gap or duplicate and without settling them; `replayOnly:true` ends at
 //! `watermarkCursor` on a quiet stream; webhooks answer `-32026`; `tools/list` is
-//! identical with or without `owner.key`; unauthenticated and cross-origin calls
-//! fail `401` / `403`. Raw HTTP/1.1 keeps the check free of client libraries.
+//! identical with or without `owner.key`; loopback calls need no bearer token and
+//! cross-origin calls fail `403`. Raw HTTP/1.1 keeps the check free of client libraries.
 
 use roger::Client;
 use serde_json::{Value, json};
@@ -58,7 +58,6 @@ struct Mcp {
     child: Child,
     addr: SocketAddr,
     path: String,
-    token: String,
 }
 
 impl Drop for Mcp {
@@ -85,12 +84,10 @@ fn spawn_mcp(d: &LiveDaemon) -> Mcp {
     .unwrap();
     let url = line.trim().strip_prefix("http://").expect("listening URL");
     let (addr, path) = url.split_at(url.find('/').unwrap());
-    let token = std::fs::read_to_string(d.data_dir.join("mcp.token")).unwrap();
     Mcp {
         child,
         addr: addr.parse().unwrap(),
         path: path.to_string(),
-        token: token.trim().to_string(),
     }
 }
 
@@ -99,7 +96,6 @@ async fn post(
     mcp: &Mcp,
     body: &Value,
     extra: &[(&str, &str)],
-    auth: bool,
 ) -> (u16, Vec<(String, String)>, BufReader<TcpStream>) {
     let mut stream = TcpStream::connect(mcp.addr).await.unwrap();
     let body = body.to_string();
@@ -110,9 +106,6 @@ async fn post(
         mcp.addr,
         body.len()
     );
-    if auth {
-        req.push_str(&format!("Authorization: Bearer {}\r\n", mcp.token));
-    }
     for (k, v) in extra {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -164,7 +157,7 @@ async fn chunk(reader: &mut BufReader<TcpStream>) -> Option<Vec<u8>> {
 
 async fn rpc(mcp: &Mcp, method: &str, params: Value) -> Value {
     let msg = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-    let (status, headers, mut reader) = post(mcp, &msg, &[], true).await;
+    let (status, headers, mut reader) = post(mcp, &msg, &[]).await;
     assert_eq!(status, 200);
     let mut body = Vec::new();
     if let Some(len) = header(&headers, "content-length") {
@@ -187,7 +180,7 @@ struct Sse {
 impl Sse {
     async fn open(mcp: &Mcp, id: i64, params: Value) -> Self {
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": "events/stream", "params": params});
-        let (status, headers, reader) = post(mcp, &msg, &[], true).await;
+        let (status, headers, reader) = post(mcp, &msg, &[]).await;
         assert_eq!(status, 200);
         assert_eq!(header(&headers, "content-type"), Some("text/event-stream"));
         Self {
@@ -291,17 +284,11 @@ async fn mcp_stream_resume_replay_only_webhooks_and_loopback_auth() {
         .unwrap();
     let mcp = spawn_mcp(&daemon);
 
-    // Loopback caller checks: no bearer -> 401, foreign Origin -> 403, foreign Host -> 403.
+    // Loopback caller checks: no bearer is fine, foreign Origin -> 403.
     let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
-    assert_eq!(post(&mcp, &ping, &[], false).await.0, 401);
+    assert_eq!(post(&mcp, &ping, &[]).await.0, 200);
     assert_eq!(
-        post(&mcp, &ping, &[("Origin", "https://evil.example")], true)
-            .await
-            .0,
-        403
-    );
-    assert_eq!(
-        post(&mcp, &ping, &[("Origin", "https://evil.example")], false)
+        post(&mcp, &ping, &[("Origin", "https://evil.example")])
             .await
             .0,
         403
