@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-agent-client-protocol = { version = "5.9.0" }
+agent-client-protocol = { version = "5.9.0", features = ["unstable_protocol_v2"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 wilco = { version = "0.1.7", path = "../wilco" }
 
