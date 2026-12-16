@@ -42,9 +42,8 @@ commands:
   close [--host <peer-id32>] --offer <offer-id> [--op-id <id>]
   op-status [--host <peer-id32>] [--from <id32>] --op-id <id>
 
-local defaults: the enrolled client identity is assumed; --host, --peer, --authority,
---issuer, and --from default to the local peer/client where applicable; unqualified group
-names default to the home peer.";
+local defaults: your enrolled client identity and connected peer are assumed when omitted;
+--host, --peer, and --authority override them to target another peer.";
 
 struct Global {
     data_dir: PathBuf,
@@ -375,11 +374,7 @@ async fn cmd_join(
     } else {
         let ids = list_identities(&g.data_dir, None).await?;
         let Some(first) = ids.first() else {
-            return Err(Error::local(
-                "unauthorized",
-                "mount owner.key to join", 
-            )
-            .into());
+            return Err(Error::local("unauthorized", "mount owner.key to join").into());
         };
         let client = Client::open(&g.data_dir, &g.socket, &first.id).await?;
         client.join(&pass).await?
