@@ -1,0 +1,182 @@
+use roger::{Client, OwnerAuthority, Value};
+use roger_wire::wire::DEFAULT_OFFER_TTL_MS;
+use serde_json::json;
+use std::net::SocketAddr;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use wilco::peer::{Config, Node};
+
+const PYTHON_ACP_AGENT: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        version = msg["params"]["protocolVersion"]
+        info = {"name": "python-acp-agent", "version": "0.1.0"}
+        if version == 2:
+            result = {"protocolVersion": version, "info": info, "capabilities": {}}
+        else:
+            result = {"protocolVersion": version, "agentCapabilities": {}, "agentInfo": info}
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+async fn start_node(root: &std::path::Path, socket: &std::path::Path) -> Arc<Node> {
+    let node = Node::start(Config {
+        data_dir: root.to_path_buf(),
+        bind: SocketAddr::from(([127, 0, 0, 1], 0)),
+        discovery: false,
+        default_offer_ttl_ms: DEFAULT_OFFER_TTL_MS,
+    })
+    .await
+    .unwrap();
+    let listener = wilco::ipc_server::bind(socket).unwrap();
+    tokio::spawn(wilco::ipc_server::accept_loop(node.clone(), listener));
+    node
+}
+
+fn initialize_line(version: u8) -> String {
+    let params = if version == 2 {
+        json!({
+            "protocolVersion": version,
+            "info": {"name": "roger-acp-test-client", "version": "0.1.0"}
+        })
+    } else {
+        json!({"protocolVersion": version})
+    };
+    format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": params
+        })
+    )
+}
+
+async fn read_initialize_response(
+    stdin: &mut tokio::process::ChildStdin,
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+    version: u8,
+) -> serde_json::Value {
+    stdin
+        .write_all(initialize_line(version).as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .expect("initialize response deadline")
+        .unwrap();
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_serves_acp_over_stdio() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger-acp"))
+        .arg("agent")
+        .arg("--")
+        .arg("python3")
+        .arg("-u")
+        .arg("-c")
+        .arg(PYTHON_ACP_AGENT)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let response = read_initialize_response(&mut stdin, &mut stdout, 1).await;
+    assert_eq!(
+        response["result"]["agentInfo"]["name"],
+        json!("python-acp-agent")
+    );
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_agent_and_client_speak_over_wilco_quic_via_home_peers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a_dir = tmp.path().join("a");
+    let b_dir = tmp.path().join("b");
+    let a_socket = a_dir.join("peer.sock");
+    let b_socket = b_dir.join("peer.sock");
+    let a = start_node(&a_dir, &a_socket).await;
+    let _b = start_node(&b_dir, &b_socket).await;
+
+    // Pair B to A through A's owner pass and a client enrolled at B.
+    let owner = OwnerAuthority::open(&a_dir, &a_socket).await.unwrap();
+    let pass = owner.open_pass(None).await.unwrap();
+    let uri = pass
+        .get("uri")
+        .and_then(Value::as_str)
+        .expect("pass URI")
+        .to_string();
+    let pair_client = Client::create(&tmp.path().join("pair-client"), &b_socket)
+        .await
+        .unwrap();
+    pair_client.join(&uri).await.unwrap();
+    drop(pair_client);
+
+    // Home peer A serves a local agent process; home peer B bridges local stdio to it.
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_roger-acp"))
+        .arg("serve")
+        .arg("--data-dir")
+        .arg(&a_dir)
+        .arg("--socket")
+        .arg(&a_socket)
+        .arg("--")
+        .arg("python3")
+        .arg("-u")
+        .arg("-c")
+        .arg(PYTHON_ACP_AGENT)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    for version in [1u8, 2u8] {
+        let mut connect = Command::new(env!("CARGO_BIN_EXE_roger-acp"))
+            .arg("connect")
+            .arg("--data-dir")
+            .arg(&b_dir)
+            .arg("--socket")
+            .arg(&b_socket)
+            .arg("--peer")
+            .arg(a.id32())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let mut connect_in = connect.stdin.take().unwrap();
+        let mut connect_out = BufReader::new(connect.stdout.take().unwrap());
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            read_initialize_response(&mut connect_in, &mut connect_out, version),
+        )
+        .await
+        .expect("ACP over home peers deadline");
+        let name = if version == 2 {
+            &response["result"]["info"]["name"]
+        } else {
+            &response["result"]["agentInfo"]["name"]
+        };
+        assert_eq!(name, &json!("python-acp-agent"), "{response}");
+
+        drop(connect_in);
+        let _ = connect.kill().await;
+    }
+    let _ = serve.kill().await;
+}

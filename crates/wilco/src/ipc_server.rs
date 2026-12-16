@@ -10,7 +10,7 @@ use crate::link::{
     Code, FrameReader, Reject, frame_req, frame_type, invalid_frame, obj, req_field, req_str,
     req_u64, unauthorized, unavailable, write_frame,
 };
-use crate::peer::Node;
+use crate::peer::{AcpStream, Node};
 use roger_crypto::ed25519_strict::{b64_decode_fixed, b64_encode, fill_os_random};
 use roger_crypto::keychain::KeyChain;
 use roger_crypto::sig::local_auth_signing_input;
@@ -24,6 +24,7 @@ use std::collections::HashMap;
 use std::io;
 #[cfg(unix)]
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 #[cfg(windows)]
@@ -34,6 +35,7 @@ use tokio::net::{UnixListener, UnixStream as Transport};
 mod pipe;
 #[cfg(windows)]
 pub use pipe::{accept_loop, bind};
+use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 
@@ -81,20 +83,100 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+struct AcpBroker {
+    listeners: Mutex<Vec<(i64, mpsc::UnboundedSender<Value>)>>,
+    pending: Mutex<HashMap<u64, AcpStream>>,
+    next_stream: AtomicU64,
+    inbound_started: Mutex<bool>,
+}
+
+impl AcpBroker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            listeners: Mutex::new(Vec::new()),
+            pending: Mutex::new(HashMap::new()),
+            next_stream: AtomicU64::new(1),
+            inbound_started: Mutex::new(false),
+        })
+    }
+
+    fn subscribe(
+        self: &Arc<Self>,
+        node: &Arc<Node>,
+        req: i64,
+        tx: mpsc::UnboundedSender<Value>,
+    ) -> Result<(), Reject> {
+        let incoming = {
+            let mut started = self.inbound_started.lock().unwrap();
+            if *started {
+                None
+            } else {
+                let incoming = node
+                    .take_acp_streams()
+                    .ok_or_else(|| unavailable("ACP stream receiver already taken"))?;
+                *started = true;
+                Some(incoming)
+            }
+        };
+        self.listeners.lock().unwrap().push((req, tx.clone()));
+        if tx
+            .send(obj(vec![
+                ("req", Value::Int(req)),
+                ("type", Value::str("acp_serving")),
+            ]))
+            .is_err()
+        {
+            self.unsubscribe(req);
+            return Ok(());
+        }
+        if let Some(mut incoming) = incoming {
+            let broker = self.clone();
+            tokio::spawn(async move {
+                while let Some(stream) = incoming.recv().await {
+                    let peer = stream.peer().to_string();
+                    let id = broker.next_stream.fetch_add(1, Ordering::SeqCst);
+                    broker.pending.lock().unwrap().insert(id, stream);
+                    let listeners = broker.listeners.lock().unwrap().clone();
+                    let mut alive = Vec::new();
+                    for (serve_req, tx) in listeners {
+                        let frame = obj(vec![
+                            ("peer", Value::str(peer.clone())),
+                            ("req", Value::Int(serve_req)),
+                            ("stream", Value::Int(id as i64)),
+                            ("type", Value::str("acp_incoming")),
+                        ]);
+                        if tx.send(frame).is_ok() {
+                            alive.push((serve_req, tx));
+                        }
+                    }
+                    *broker.listeners.lock().unwrap() = alive;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn unsubscribe(&self, req: i64) {
+        self.listeners.lock().unwrap().retain(|(r, _)| *r != req);
+    }
+}
+
 #[cfg(unix)]
 pub async fn accept_loop(node: Arc<Node>, listener: UnixListener) {
+    let broker = AcpBroker::new();
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
                 let node = node.clone();
-                tokio::spawn(async move { serve(node, stream).await });
+                let broker = broker.clone();
+                tokio::spawn(async move { serve(node, stream, broker).await });
             }
             Err(e) => eprintln!("wilco: peer.sock accept: {e}"),
         }
     }
 }
 
-async fn serve(node: Arc<Node>, stream: Transport) {
+async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read);
     let session = match tokio::time::timeout(
@@ -141,6 +223,8 @@ async fn serve(node: Arc<Node>, stream: Transport) {
     });
 
     let follows: Arc<Mutex<HashMap<i64, AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
+    let acp_inputs: Arc<Mutex<HashMap<i64, mpsc::UnboundedSender<Value>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut tasks = JoinSet::new();
 
     loop {
@@ -162,6 +246,7 @@ async fn serve(node: Arc<Node>, stream: Transport) {
             if let Some(handle) = follows.lock().unwrap().remove(&target) {
                 handle.abort();
             }
+            broker.unsubscribe(target);
             let _ = tx.send(obj(vec![
                 ("req", Value::Int(req)),
                 ("target_req", Value::Int(target)),
@@ -177,6 +262,62 @@ async fn serve(node: Arc<Node>, stream: Transport) {
             let abort = tasks.spawn(async move {
                 if let Err(rej) = run_follow(&node2, &session2, &frame, req, &tx2).await {
                     let _ = tx2.send(rej.frame(Some(req)));
+                }
+                follows2.lock().unwrap().remove(&req);
+            });
+            follows.lock().unwrap().insert(req, abort);
+            continue;
+        }
+        if frame_type(&frame) == "acp_serve" {
+            if let Err(rej) = broker.subscribe(&node, req, tx.clone()) {
+                let _ = tx.send(rej.frame(Some(req)));
+            }
+            continue;
+        }
+        if matches!(frame_type(&frame), "acp_data" | "acp_close") {
+            let target = frame_req(&frame).unwrap_or(0);
+            let input = acp_inputs.lock().unwrap().get(&target).cloned();
+            if let Some(input) = input {
+                let _ = input.send(frame);
+            }
+            continue;
+        }
+        if frame_type(&frame) == "acp_accept" {
+            let stream_id = frame.get("stream").and_then(Value::as_u64);
+            let stream = stream_id.and_then(|id| broker.pending.lock().unwrap().remove(&id));
+            let Some(stream) = stream else {
+                let _ = tx.send(unavailable("unknown ACP stream").frame(Some(req)));
+                continue;
+            };
+            let tx2 = tx.clone();
+            let inputs2 = acp_inputs.clone();
+            let follows2 = follows.clone();
+            let abort = tasks.spawn(async move {
+                relay_acp_stream(stream, req, tx2, inputs2).await;
+                follows2.lock().unwrap().remove(&req);
+            });
+            follows.lock().unwrap().insert(req, abort);
+            continue;
+        }
+        if frame_type(&frame) == "acp_open" {
+            let frame2 = frame.clone();
+            let node2 = node.clone();
+            let tx2 = tx.clone();
+            let inputs2 = acp_inputs.clone();
+            let follows2 = follows.clone();
+            let abort = tasks.spawn(async move {
+                let peer = match req_str(&frame2, "peer") {
+                    Ok(peer) => peer,
+                    Err(rej) => {
+                        let _ = tx2.send(rej.frame(Some(req)));
+                        return;
+                    }
+                };
+                match node2.open_acp(peer).await {
+                    Ok(stream) => relay_acp_stream(stream, req, tx2, inputs2).await,
+                    Err(rej) => {
+                        let _ = tx2.send(rej.frame(Some(req)));
+                    }
                 }
                 follows2.lock().unwrap().remove(&req);
             });
@@ -232,6 +373,68 @@ async fn serve(node: Arc<Node>, stream: Transport) {
             });
         }
     }
+}
+
+async fn relay_acp_stream(
+    stream: AcpStream,
+    req: i64,
+    tx: mpsc::UnboundedSender<Value>,
+    inputs: Arc<Mutex<HashMap<i64, mpsc::UnboundedSender<Value>>>>,
+) {
+    let peer = stream.peer().to_string();
+    let (mut send, recv) = stream.into_parts();
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Value>();
+    inputs.lock().unwrap().insert(req, in_tx);
+    let _ = tx.send(obj(vec![
+        ("peer", Value::str(peer)),
+        ("req", Value::Int(req)),
+        ("type", Value::str("acp_opened")),
+    ]));
+    let mut reader = tokio::io::BufReader::new(recv);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        tokio::select! {
+            read = reader.read_until(b'\n', &mut buf) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    while buf.last() == Some(&b'\n') || buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let frame = obj(vec![
+                        ("data", Value::str(text)),
+                        ("req", Value::Int(req)),
+                        ("type", Value::str("acp_data")),
+                    ]);
+                    if tx.send(frame).is_err() {
+                        break;
+                    }
+                }
+            },
+            frame = in_rx.recv() => match frame {
+                Some(frame) => {
+                    if frame_type(&frame) == "acp_close" {
+                        let _ = send.finish();
+                        break;
+                    }
+                    if let Some(data) = frame.get("data").and_then(Value::as_str)
+                        && (send.write_all(data.as_bytes()).await.is_err()
+                            || send.write_all(b"\n").await.is_err())
+                    {
+                        break;
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+    inputs.lock().unwrap().remove(&req);
+    let _ = send.finish();
+    let _ = tx.send(obj(vec![
+        ("req", Value::Int(req)),
+        ("type", Value::str("acp_closed")),
+    ]));
 }
 
 async fn authenticate(

@@ -99,15 +99,29 @@ impl Drop for Ipc {
 
 pub(crate) struct RawStream {
     req: i64,
-    rx: mpsc::UnboundedReceiver<Result<Value>>,
+    rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<Result<Value>>>,
     pending: Arc<PendingMap>,
     writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
     next_req: Arc<AtomicI64>,
 }
 
 impl RawStream {
-    pub async fn next(&mut self) -> Option<Result<Value>> {
-        self.rx.recv().await
+    pub async fn next(&self) -> Option<Result<Value>> {
+        self.rx.lock().await.recv().await
+    }
+
+    /// Write one frame on this stream's request id (e.g. ACP tunnel data).
+    pub async fn send(&self, frame: Value) -> Result<()> {
+        let Value::Obj(mut pairs) = frame else {
+            return Err(invalid_frame("stream frame must be an object"));
+        };
+        pairs.retain(|(k, _)| k != "req");
+        pairs.push(("req".to_string(), Value::Int(self.req)));
+        let line = encode_control_line(&Value::Obj(pairs))?;
+        let mut w = self.writer.lock().await;
+        w.write_all(&line).await?;
+        w.flush().await?;
+        Ok(())
     }
 }
 
@@ -395,7 +409,7 @@ impl Ipc {
         }
         Ok(RawStream {
             req,
-            rx,
+            rx: tokio::sync::Mutex::new(rx),
             pending: self.pending.clone(),
             writer: self.writer.clone(),
             next_req: self.next_req.clone(),

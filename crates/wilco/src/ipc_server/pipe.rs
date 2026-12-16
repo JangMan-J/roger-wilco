@@ -57,6 +57,7 @@ pub fn bind(path: &Path) -> io::Result<Listener> {
 }
 
 pub async fn accept_loop(node: Arc<Node>, mut listener: Listener) {
+    let broker = super::AcpBroker::new();
     loop {
         let connected = listener.server.connect().await;
         let next = match instance(&listener.path, false) {
@@ -69,7 +70,7 @@ pub async fn accept_loop(node: Arc<Node>, mut listener: Listener) {
         let stream = std::mem::replace(&mut listener.server, next);
         match connected {
             Ok(()) => {
-                tokio::spawn(serve(node.clone(), stream));
+                tokio::spawn(serve(node.clone(), stream, broker.clone()));
             }
             Err(e) => eprintln!("wilco: pipe connect: {e}"),
         }

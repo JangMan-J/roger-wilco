@@ -1,14 +1,16 @@
-//! ACP face over authenticated Wilco peer QUIC streams.
+//! ACP face at the Wilco peer boundary.
 //!
 //! Wilco's peer link already authenticates the remote daemon (KeyChain, owner
 //! signature, TLS key binding) and checks `peer.redb` admission. This crate
 //! adapts an [`AcpStream`] as an ACP transport for the official
-//! `agent-client-protocol` SDK and exposes a [`AcpFace`] that accepts peer
-//! streams and launches a local ACP agent process through an [`AcpLauncher`].
+//! `agent-client-protocol` SDK and exposes [`AcpFace`] at the peer daemon
+//! boundary. Local ACP processes are homed Roger clients and live in
+//! `roger-acp`.
 
-pub use agent_client_protocol::AcpAgentConfig;
-use agent_client_protocol::{AcpAgent, BoxFuture, ByteStreams, ConnectTo, Error, Role, Stdio};
-use agent_client_protocol_conductor::{AgentOnly, ConductorImpl};
+use agent_client_protocol::{ByteStreams, ConnectTo, Error, Role};
+pub use roger_acp::{
+    AcpAgentConfig, AcpLauncher, ProcessLauncher, serve_agent_stdio, serve_agent_with_transport,
+};
 use std::sync::Arc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use wilco::link::Reject;
@@ -34,36 +36,6 @@ impl WilcoAcpTransport {
     pub fn peer(&self) -> &str {
         self.stream.peer()
     }
-
-    /// Bridge stdio bytes directly to this ACP stream.
-    pub async fn bridge_stdio(self) -> std::io::Result<()> {
-        let (mut send, mut recv) = self.stream.into_parts();
-        let mut to_peer = tokio::spawn(async move {
-            let mut stdin = tokio::io::stdin();
-            let result = tokio::io::copy(&mut stdin, &mut send).await;
-            let _ = send.finish();
-            result
-        });
-        let mut stdout = tokio::io::stdout();
-        let mut from_peer = Box::pin(tokio::io::copy(&mut recv, &mut stdout));
-        tokio::select! {
-            result = &mut from_peer => {
-                result?;
-                to_peer.abort();
-            }
-            result = &mut to_peer => {
-                match result {
-                    Ok(result) => {
-                        result?;
-                    }
-                    Err(e) if e.is_cancelled() => {}
-                    Err(e) => return Err(std::io::Error::other(e)),
-                }
-                from_peer.await?;
-            }
-        }
-        Ok(())
-    }
 }
 
 impl<Counterpart: Role> ConnectTo<Counterpart> for WilcoAcpTransport {
@@ -77,59 +49,12 @@ impl<Counterpart: Role> ConnectTo<Counterpart> for WilcoAcpTransport {
     }
 }
 
-/// Launcher boundary for a local ACP agent process.
-///
-/// Implement this to stage a sandbox, credentials, or a command wrapper; return
-/// the process the SDK should spawn for a stream from `peer`.
-pub trait AcpLauncher: Send + Sync + 'static {
-    fn launch(&self, peer: &str) -> BoxFuture<'_, Result<AcpAgentConfig, Error>>;
-}
-
-/// Direct process launcher: runs the same command for every peer.
-#[derive(Clone, Debug)]
-pub struct ProcessLauncher {
-    config: AcpAgentConfig,
-}
-
-impl ProcessLauncher {
-    pub fn new(config: AcpAgentConfig) -> Self {
-        Self { config }
-    }
-}
-
-impl AcpLauncher for ProcessLauncher {
-    fn launch(&self, _peer: &str) -> BoxFuture<'_, Result<AcpAgentConfig, Error>> {
-        let config = self.config.clone();
-        Box::pin(async move { Ok(config) })
-    }
-}
-
 /// Serve one accepted peer ACP stream as a local agent process.
-///
-/// The conductor exposes the child process as the ACP agent to the authenticated
-/// remote peer. The process is spawned per stream and torn down with the stream.
 pub async fn serve_agent(stream: AcpStream, config: AcpAgentConfig) -> Result<(), Error> {
-    run_conductor(WilcoAcpTransport::new(stream), config).await
-}
-
-/// Serve a local ACP agent process over stdio through the same conductor.
-pub async fn serve_agent_stdio(config: AcpAgentConfig) -> Result<(), Error> {
-    run_conductor(Stdio::new(), config).await
-}
-
-async fn run_conductor<T: ConnectTo<agent_client_protocol::Agent>>(
-    transport: T,
-    config: AcpAgentConfig,
-) -> Result<(), Error> {
-    let agent = AcpAgent::new(config);
-    let conductor = ConductorImpl::new_agent("wilco-acp", AgentOnly(agent));
-    conductor.run(transport).await
+    serve_agent_with_transport(WilcoAcpTransport::new(stream), config).await
 }
 
 /// The ACP face attached to a Wilco node.
-///
-/// [`AcpFace::serve`] takes the node's inbound ACP stream receiver and runs one
-/// agent process per accepted authenticated peer stream.
 pub struct AcpFace {
     node: Arc<Node>,
     launcher: Arc<dyn AcpLauncher>,

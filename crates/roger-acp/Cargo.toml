@@ -1,0 +1,22 @@
+[package]
+name = "roger-acp"
+description = "Local ACP agent and client face over the home Roger peer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+agent-client-protocol = { version = "5.9.0", features = ["process", "stdio", "unstable_protocol_v2"] }
+agent-client-protocol-conductor = { version = "5.9.0", features = ["unstable_protocol_v2"] }
+roger = { package = "roger-client", version = "0.1.8", path = "../roger" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[dev-dependencies]
+roger-crypto = { version = "0.1.8", path = "../roger-crypto" }
+roger-wire.workspace = true
+serde_json = "1"
+tempfile.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "time", "process"] }
+wilco = { version = "0.1.8", path = "../wilco" }

@@ -2257,7 +2257,7 @@ impl Client {
             pairs.push(("lookback_ms", Value::Int(lookback)));
         }
 
-        let mut raw = self.ipc.open_stream(obj(pairs)).await?;
+        let raw = self.ipc.open_stream(obj(pairs)).await?;
         let first = raw.next().await.ok_or_else(|| {
             Error::Io(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -2561,5 +2561,173 @@ impl Client {
         }
         self.verify_custody(&reply, authority, from, mail)?;
         Ok(reply.without_keys(&["req"])?)
+    }
+}
+
+/// One line-oriented ACP stream tunneled through the home peer's `peer.sock`.
+pub struct AcpStream {
+    raw: RawStream,
+    peer: Option<String>,
+}
+
+impl AcpStream {
+    /// The authenticated remote peer daemon id, when known.
+    pub fn peer(&self) -> Option<&str> {
+        self.peer.as_deref()
+    }
+
+    /// Receive the next ACP line (without its trailing newline), or `None` at close.
+    pub async fn next_line(&self) -> Result<Option<String>> {
+        loop {
+            let Some(frame) = self.raw.next().await else {
+                return Ok(None);
+            };
+            let frame = frame_to_result(frame?)?;
+            match frame.get("type").and_then(Value::as_str) {
+                Some("acp_data") => {
+                    let data = frame
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| Error::local("invalid_frame", "acp_data lacks data"))?;
+                    return Ok(Some(data.to_string()));
+                }
+                Some("acp_closed") | Some("acp_close") => return Ok(None),
+                Some("acp_opened") | Some("acp_serving") => continue,
+                _ => {
+                    return Err(Error::local(
+                        "invalid_frame",
+                        "unexpected frame on ACP stream",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Send one ACP line to the peer; the home peer appends the newline.
+    pub async fn send_line(&self, line: &str) -> Result<()> {
+        self.raw
+            .send(obj(vec![
+                ("data", Value::str(line)),
+                ("type", Value::str("acp_data")),
+            ]))
+            .await
+    }
+
+    /// Half-close the outbound side of this ACP stream.
+    pub async fn close(&self) -> Result<()> {
+        self.raw
+            .send(obj(vec![("type", Value::str("acp_close"))]))
+            .await
+    }
+}
+
+/// One inbound ACP stream offered by the home peer.
+#[derive(Debug, Clone)]
+pub struct IncomingAcp {
+    pub peer: String,
+    pub stream: u64,
+}
+
+/// Subscription to inbound ACP streams routed to this home client.
+pub struct AcpServe {
+    raw: RawStream,
+    ipc: Arc<Ipc>,
+}
+
+impl AcpServe {
+    /// Wait for the next inbound ACP stream from an admitted remote peer.
+    pub async fn next_incoming(&mut self) -> Result<Option<IncomingAcp>> {
+        loop {
+            let Some(frame) = self.raw.next().await else {
+                return Ok(None);
+            };
+            let frame = frame_to_result(frame?)?;
+            match frame.get("type").and_then(Value::as_str) {
+                Some("acp_incoming") => {
+                    let peer = frame
+                        .get("peer")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| Error::local("invalid_frame", "acp_incoming lacks peer"))?
+                        .to_string();
+                    let stream = frame.get("stream").and_then(Value::as_u64).ok_or_else(|| {
+                        Error::local("invalid_frame", "acp_incoming lacks stream")
+                    })?;
+                    return Ok(Some(IncomingAcp { peer, stream }));
+                }
+                Some("acp_serving") | Some("acp_closed") => continue,
+                _ => {
+                    return Err(Error::local(
+                        "invalid_frame",
+                        "unexpected frame on ACP serve subscription",
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Accept one inbound stream offered by [`Self::next_incoming`].
+    pub async fn accept(&self, stream: u64) -> Result<AcpStream> {
+        let raw = self
+            .ipc
+            .open_stream(obj(vec![
+                ("stream", Value::Int(stream as i64)),
+                ("type", Value::str("acp_accept")),
+            ]))
+            .await?;
+        let first = raw.next().await.ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer.sock closed before acp_opened",
+            ))
+        })??;
+        let first = frame_to_result(first)?;
+        if first.get("type").and_then(Value::as_str) != Some("acp_opened") {
+            return Err(Error::local("invalid_frame", "expected acp_opened"));
+        }
+        let peer = first
+            .get("peer")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(AcpStream { raw, peer })
+    }
+}
+
+impl Client {
+    /// Open an ACP stream through the home peer to an admitted remote peer.
+    pub async fn open_acp(&self, peer: &str) -> Result<AcpStream> {
+        let raw = self
+            .ipc
+            .open_stream(obj(vec![
+                ("peer", Value::str(peer)),
+                ("type", Value::str("acp_open")),
+            ]))
+            .await?;
+        let first = raw.next().await.ok_or_else(|| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "peer.sock closed before acp_opened",
+            ))
+        })??;
+        let first = frame_to_result(first)?;
+        if first.get("type").and_then(Value::as_str) != Some("acp_opened") {
+            return Err(Error::local("invalid_frame", "expected acp_opened"));
+        }
+        let peer = first
+            .get("peer")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(AcpStream { raw, peer })
+    }
+
+    /// Subscribe to inbound ACP streams routed through the home peer.
+    pub async fn serve_acp(&self) -> Result<AcpServe> {
+        let raw = self
+            .ipc
+            .open_stream(obj(vec![("type", Value::str("acp_serve"))]))
+            .await?;
+        Ok(AcpServe {
+            raw,
+            ipc: self.ipc.clone(),
+        })
     }
 }
