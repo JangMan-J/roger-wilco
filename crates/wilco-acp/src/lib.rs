@@ -7,10 +7,11 @@
 //! streams and launches a local ACP agent process through an [`AcpLauncher`].
 
 pub use agent_client_protocol::AcpAgentConfig;
-use agent_client_protocol::{AcpAgent, BoxFuture, ByteStreams, ConnectTo, Error, Role};
+use agent_client_protocol::{AcpAgent, BoxFuture, ByteStreams, ConnectTo, Error, Role, Stdio};
 use agent_client_protocol_conductor::{AgentOnly, ConductorImpl};
 use std::sync::Arc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use wilco::link::Reject;
 pub use wilco::peer::AcpStream;
 use wilco::peer::Node;
 
@@ -24,9 +25,44 @@ impl WilcoAcpTransport {
         Self { stream }
     }
 
+    /// Open an ACP stream to an admitted peer over its live Wilco link.
+    pub async fn open(node: &Node, peer: &str) -> Result<Self, Reject> {
+        Ok(Self::new(node.open_acp(peer).await?))
+    }
+
     /// The authenticated remote peer daemon id carried by the Wilco link.
     pub fn peer(&self) -> &str {
         self.stream.peer()
+    }
+
+    /// Bridge stdio bytes directly to this ACP stream.
+    pub async fn bridge_stdio(self) -> std::io::Result<()> {
+        let (mut send, mut recv) = self.stream.into_parts();
+        let mut to_peer = tokio::spawn(async move {
+            let mut stdin = tokio::io::stdin();
+            let result = tokio::io::copy(&mut stdin, &mut send).await;
+            let _ = send.finish();
+            result
+        });
+        let mut stdout = tokio::io::stdout();
+        let mut from_peer = Box::pin(tokio::io::copy(&mut recv, &mut stdout));
+        tokio::select! {
+            result = &mut from_peer => {
+                result?;
+                to_peer.abort();
+            }
+            result = &mut to_peer => {
+                match result {
+                    Ok(result) => {
+                        result?;
+                    }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => return Err(std::io::Error::other(e)),
+                }
+                from_peer.await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -73,9 +109,21 @@ impl AcpLauncher for ProcessLauncher {
 /// The conductor exposes the child process as the ACP agent to the authenticated
 /// remote peer. The process is spawned per stream and torn down with the stream.
 pub async fn serve_agent(stream: AcpStream, config: AcpAgentConfig) -> Result<(), Error> {
+    run_conductor(WilcoAcpTransport::new(stream), config).await
+}
+
+/// Serve a local ACP agent process over stdio through the same conductor.
+pub async fn serve_agent_stdio(config: AcpAgentConfig) -> Result<(), Error> {
+    run_conductor(Stdio::new(), config).await
+}
+
+async fn run_conductor<T: ConnectTo<agent_client_protocol::Agent>>(
+    transport: T,
+    config: AcpAgentConfig,
+) -> Result<(), Error> {
     let agent = AcpAgent::new(config);
     let conductor = ConductorImpl::new_agent("wilco-acp", AgentOnly(agent));
-    conductor.run(WilcoAcpTransport::new(stream)).await
+    conductor.run(transport).await
 }
 
 /// The ACP face attached to a Wilco node.

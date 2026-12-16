@@ -171,11 +171,12 @@ import json, sys
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("method") == "initialize":
-        result = {
-            "protocolVersion": msg["params"]["protocolVersion"],
-            "agentCapabilities": {},
-            "agentInfo": {"name": "python-acp-agent", "version": "0.1.0"},
-        }
+        version = msg["params"]["protocolVersion"]
+        info = {"name": "python-acp-agent", "version": "0.1.0"}
+        if version == 2:
+            result = {"protocolVersion": version, "info": info, "capabilities": {}}
+        else:
+            result = {"protocolVersion": version, "agentCapabilities": {}, "agentInfo": info}
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#;
 
@@ -227,6 +228,26 @@ async fn peer_agent_process_serves_acp_over_wilco_quic() {
                     response.agent_info.as_ref().map(|i| i.name.as_str()),
                     Some("python-acp-agent")
                 );
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+    let stream = a.open_acp(b.id32()).await.unwrap();
+    Client
+        .v2()
+        .connect_with(
+            WilcoAcpTransport::new(stream),
+            |connection: V2ConnectionTo<Agent>| async move {
+                let response = connection
+                    .send_request(v2::InitializeRequest::new(
+                        ProtocolVersion::V2,
+                        v2::Implementation::new("wilco-acp-test-client-v2", "0.1.0"),
+                    ))
+                    .block_task()
+                    .await?;
+                assert_eq!(response.info.name, "python-acp-agent");
                 Ok(())
             },
         )

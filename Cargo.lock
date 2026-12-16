@@ -2583,8 +2583,10 @@ version = "0.1.8"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-conductor",
+ "roger-client",
  "roger-crypto",
  "roger-wire",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
