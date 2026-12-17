@@ -13,10 +13,12 @@ use quinn::{RecvStream, SendStream};
 /// First bytes on every ACP bidirectional stream. Versioned so later framing
 /// changes can coexist with this initial format.
 pub(crate) const ACP_STREAM_MAGIC: &[u8; 8] = b"ACP1\0\0\0\0";
+pub(crate) const ACP_TARGET_MAGIC: &[u8; 8] = b"ACP1\0\0\0\x01";
 
 /// One authenticated bidirectional QUIC stream carrying an ACP connection.
 pub struct AcpStream {
     peer: String,
+    pub(crate) target: Option<String>,
     send: SendStream,
     recv: RecvStream,
 }
@@ -44,15 +46,24 @@ impl Node {
     /// Open an ACP bidirectional stream to an admitted peer over its live QUIC link.
     /// The peer must be admitted in `peer.redb`; the link is already mutually authenticated.
     pub async fn open_acp(&self, peer: &str) -> Result<AcpStream, Reject> {
+        self.open_acp_to(peer, None).await
+    }
+
+    pub(crate) async fn open_acp_to(
+        &self,
+        peer: &str,
+        target: Option<&str>,
+    ) -> Result<AcpStream, Reject> {
         if self.db.admission(peer).map_err(Reject::from)?.is_none() {
             return Err(unauthorized("peer is not admitted"));
         }
         let link = self
             .link_to(peer)
             .ok_or_else(|| unavailable("no live link to peer"))?;
-        let (send, recv) = link.open_acp_stream().await?;
+        let (send, recv) = link.open_acp_stream(target).await?;
         Ok(AcpStream {
             peer: peer.to_string(),
+            target: None,
             send,
             recv,
         })
@@ -62,10 +73,18 @@ impl Node {
     pub(crate) fn deliver_acp_stream(
         &self,
         peer: String,
+        target: Option<String>,
         send: SendStream,
         recv: RecvStream,
     ) -> bool {
-        self.acp_tx.send(AcpStream { peer, send, recv }).is_ok()
+        self.acp_tx
+            .send(AcpStream {
+                peer,
+                target,
+                send,
+                recv,
+            })
+            .is_ok()
     }
 }
 

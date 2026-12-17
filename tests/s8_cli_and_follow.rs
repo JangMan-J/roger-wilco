@@ -736,17 +736,6 @@ async fn roger_cli_end_to_end_live_rotation_and_ipc_version_skew() {
             ],
         );
     }
-    roger_json(
-        &f,
-        &[
-            "group",
-            "retain",
-            "--group",
-            &group_name,
-            "--keep-last",
-            "1",
-        ],
-    );
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let arts = roger_json(
@@ -766,23 +755,9 @@ async fn roger_cli_end_to_end_live_rotation_and_ipc_version_skew() {
     .await
     .unwrap();
     roger_json(
-        &f,
-        &[
-            "group",
-            "ack-gap",
-            "--id",
-            &alice,
-            "--group",
-            &group_name,
-            "--through",
-            "2",
-        ],
-    );
-    roger_json(
         &y,
         &["group", "unsubscribe", "--id", &bob, "--pattern", &pat],
     );
-    roger_json(&f, &["group", "retire", "--group", &group_name]);
 
     // Offer / claim / close / op-status + leave.
     roger_json(

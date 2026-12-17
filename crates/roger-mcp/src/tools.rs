@@ -287,23 +287,19 @@ fn definitions() -> Vec<Value> {
         ),
         tool(
             "group",
-            "Create, list, read, subscribe to, acknowledge gaps in, retain or retire groups.",
+            "Create, list, read, subscribe to, or acknowledge gaps in groups.",
             json!({
                 "id": id_prop(),
-                "action": {"type": "string", "enum": ["create", "list", "articles", "subscribe", "unsubscribe", "subscriptions", "ack_gap", "retain", "retire"]},
+                "action": {"type": "string", "enum": ["create", "list", "articles", "subscribe", "unsubscribe", "subscriptions", "ack_gap"]},
                 "group": s("Concrete group."),
                 "name": s("Local name for create."),
                 "pattern": s("Subscription pattern <peer>.<seg|*>..."),
                 "op_id": s("Operation ID for create."),
                 "peer": s("List groups at this peer."),
                 "prefix": s("List filter."),
-                "include_retired": {"type": "boolean"},
                 "after": n("Articles after."),
                 "limit": n("1-500 articles."),
                 "through_article": n("Gap acknowledged through."),
-                "keep_last": n("Retention count."),
-                "ttl_ms": n("Retention age."),
-                "max_bytes": n("Retention byte budget."),
             }),
             &["id", "action"],
         ),
@@ -849,24 +845,6 @@ pub(crate) fn article_json(a: &roger::Article) -> Value {
 
 async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     let action = need(args, "action")?;
-    if matches!(action, "retain" | "retire") {
-        let owner = owner(engine).await?;
-        let group = need(args, "group")?;
-        let v = if action == "retire" {
-            owner.retire_group(group).await?
-        } else {
-            let ttl = arg_u64(args, "ttl_ms")?.map(|n| n as i64);
-            owner
-                .retain_group(
-                    group,
-                    arg_u64(args, "keep_last")?,
-                    ttl,
-                    arg_u64(args, "max_bytes")?,
-                )
-                .await?
-        };
-        return Ok(with_id(need(args, "id")?, to_json(&v)));
-    }
     let (id, client) = client_for(engine, args).await?;
     let v = match action {
         "create" => to_json(
@@ -875,9 +853,8 @@ async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
                 .await?,
         ),
         "list" => {
-            let include = args.get("include_retired").and_then(Value::as_bool) == Some(true);
             let listed = client
-                .groups_for_peer(arg_str(args, "peer"), arg_str(args, "prefix"), include)
+                .groups_for_peer(arg_str(args, "peer"), arg_str(args, "prefix"))
                 .await?;
             to_json(&listed)
         }

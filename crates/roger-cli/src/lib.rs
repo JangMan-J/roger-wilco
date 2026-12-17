@@ -5,45 +5,61 @@ use roger::{
     Client, Destination, Error, FollowEvent, FollowFilter, FollowOptions, MAX_BLOB_SLICE_BYTES,
     MailClaimRef, OfferOptions, OwnerAuthority, Payload, Value, b64_encode, canon_string,
     compact_mail_record, daemon_peers, daemon_status, has_owner_key, is_id32, list_identities,
-    resolve_data_dir, resolve_socket_path,
+    parse_offer_listing, resolve_data_dir, resolve_socket_path, verify_offer_listing,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "\
-usage: roger [--data-dir <dir>] [--socket <peer.sock>] [--json] <command> ...
+roger — operate your local Wilco peer
 
-commands:
-  status
-  peers
-  pass [--ttl-ms <ms>]
-  join [<pass-or-uri>]
-  leave [<peer-id32> | --all]
-  identity create [--nick <name>]
-  identity list
-  identity rotate [--owner | --peer]
-  send (--to <id32> | --group <peer.local>) (--body <text> | --file <path> | --blob <root>) [--mail <id>] [--header <k=v>]... [--claim <host>/<issuer>/<offer>]
-  inbox [--after <seq>] [--limit <1..200>] [--listen]
-  ack (--seq <n> | --through <n>)
-  receipt [--from <id32>] --mail <mail-id> [--authority <peer-id32>] [--after-recipient <id32>]
-  blob --root <root_sha256> (--out <path> | --offset <u64> --len <1..65536>) [--authority <peer-id32>]
-  group create --name <local-name> [--op-id <id>]
-  group list [--peer <peer-id32>] [--prefix <seg-prefix>] [--include-retired]
-  group articles --group <peer.local> [--after <n>] [--limit <1..500>] [--follow]
-  group subscribe --pattern <peer.pattern>
-  group unsubscribe --pattern <peer.pattern>
-  group subscriptions
-  group ack-gap --group <peer.local> --through <article>
-  group retain --group <peer.local> [--keep-last <n|none>] [--ttl-ms <ms|none>] [--max-bytes <n|none>]
-  group retire --group <peer.local>
-  offer [--host <peer-id32>] [--op-id <id>] [--ttl-ms <ms>] [--body <text> | --file <path> | --blob <root>] [--group <peer.local>] [--no-publish] [--mail <mail-id>]
-  claim [--host <peer-id32>] [--issuer <id32>] --offer <offer-id> [--op-id <id>]
-  close [--host <peer-id32>] --offer <offer-id> [--op-id <id>]
-  op-status [--host <peer-id32>] [--from <id32>] --op-id <id>
+Usage: roger [options] <command>
 
-local defaults: your enrolled client identity and connected peer are assumed when omitted;
---host, --peer, and --authority override them to target another peer.";
+Peers
+  status              Show your local peer and owner
+  peers               Inspect peers in your network
+  pass                Create a one-time pairing invitation
+  join [URI]          Join a peer using its invitation
+  leave <peer>        Remove a peer from your local admissions
+
+Identity and mail
+  identity create     Create a client identity with its own mailbox
+  identity list       List local client identities and nicknames
+  identity rotate     Rotate a client, owner, or peer signing key
+  send                Send a message or file to a client or group
+  inbox               Read or follow incoming mail
+  ack                 Acknowledge mailbox deliveries
+  receipt             Check whether another peer accepted a message
+  blob                Read or export an attachment
+
+Groups
+  group create        Reserve a group on your peer
+  group list          Browse groups across connected peers
+  group articles      Read or follow a group's history
+  group subscribe     Deliver matching group posts to your mailbox
+  group unsubscribe   Stop a group subscription
+  group subscriptions List your group subscriptions
+  group ack-gap       Acknowledge a recorded gap in group history
+
+Offers
+  offers              Browse open offers published to groups
+  offer               Open a work offer and optionally post it to a group
+  claim               Claim an open offer
+  close               Withdraw an unclaimed offer
+  op-status           Look up the result of an operation
+
+Other
+  mcp                 Run the Roger MCP server
+  --json              Print machine-readable output
+  --data-dir DIR      Use a different directory for Roger state
+  --socket PATH       Connect to a different Wilco socket
+
+Examples:
+  roger join 'rpp://HOST:9420/SLOT-PHRASE'
+  roger group list --peer PEER_ID
+  roger group create --name lfg.acp1
+  roger offer --group lfg.acp1 --body 'Ready to help'";
 
 struct Global {
     data_dir: PathBuf,
@@ -305,6 +321,7 @@ async fn dispatch(raw_args: Vec<String>) -> std::result::Result<(), CliError> {
         "receipt" => cmd_receipt(&g, it).await,
         "blob" => cmd_blob(&g, it).await,
         "group" => cmd_group(&g, it).await,
+        "offers" => cmd_offers(&g, it).await,
         "offer" => cmd_offer(&g, it).await,
         "claim" => cmd_claim(&g, it).await,
         "close" => cmd_close(&g, it).await,
@@ -531,14 +548,10 @@ async fn cmd_identity(
                 }
             }
             if owner_mode && peer_mode {
-                return Err(CliError::Usage(
-                    "specify at most one rotation mode".into(),
-                ));
+                return Err(CliError::Usage("specify at most one rotation mode".into()));
             }
             if client_id.is_some() && (owner_mode || peer_mode) {
-                return Err(CliError::Usage(
-                    "specify at most one rotation mode".into(),
-                ));
+                return Err(CliError::Usage("specify at most one rotation mode".into()));
             }
             if owner_mode {
                 let mut owner = OwnerAuthority::open(&g.data_dir, &g.socket).await?;
@@ -884,9 +897,7 @@ async fn cmd_blob(
             export_blob_cmd(g, &client, &id, &root, Some(&authority), path).await
         }
         (None, Some(off), Some(n)) => {
-            let bytes = client
-                .read_blob_at(&root, Some(&authority), off, n)
-                .await?;
+            let bytes = client.read_blob_at(&root, Some(&authority), off, n).await?;
             if g.json {
                 let val = obj(vec![
                     ("data_base64", Value::str(b64_encode(&bytes))),
@@ -971,13 +982,11 @@ async fn cmd_group(
             let mut id: Option<String> = None;
             let mut peer: Option<String> = None;
             let mut prefix: Option<String> = None;
-            let mut include_retired = false;
             while let Some(arg) = it.next() {
                 match arg.as_str() {
                     "--id" => id = Some(take_val(&mut it, "--id")?),
                     "--peer" => peer = Some(take_val(&mut it, "--peer")?),
                     "--prefix" => prefix = Some(take_val(&mut it, "--prefix")?),
-                    "--include-retired" => include_retired = true,
                     other => {
                         return Err(CliError::Usage(format!(
                             "unexpected group list flag {other:?}"
@@ -986,72 +995,42 @@ async fn cmd_group(
                 }
             }
             let (client, _) = open_client(g, id).await?;
-            let peer = match peer {
-                Some(p) => Some(p),
-                None => {
-                    let qualified_prefix = prefix.as_deref().is_some_and(|p| {
-                        p.split_once('.').is_some_and(|(h, _)| is_id32(h))
-                    });
-                    if qualified_prefix {
-                        None
-                    } else {
-                        Some(client.home_peer().to_string())
-                    }
-                }
-            };
-            let res = client
-                .groups_for_peer(peer.as_deref(), prefix.as_deref(), include_retired)
-                .await?;
+            let items = browse_groups(&client, peer.as_deref(), prefix.as_deref()).await?;
             let nicks = client_nicks(&client).await;
-            let mut out_groups = Vec::new();
+            let mut groups = Vec::new();
             let mut lines = Vec::new();
-            if let Some(items) = res.get("groups").and_then(Value::as_arr) {
-                for gr in items {
-                    let name = gr.get("group").and_then(Value::as_str).unwrap_or("?");
-                    let hw = gr.get("high_water").and_then(Value::as_u64).unwrap_or(0);
-                    let nick = gr
-                        .get("creator")
-                        .and_then(Value::as_str)
-                        .and_then(|creator| nicks.get(creator));
-                    out_groups.push(add_opt_field(
-                        gr,
-                        "creator_nick",
-                        nick.map(|n| Value::str(n.as_str())),
-                    ));
-                    let retired = gr.get("retired").and_then(Value::as_bool) == Some(true);
-                    let mut line = format!("{name} high_water={hw}");
-                    if retired {
-                        line.push_str(" retired=true");
-                    }
-                    for field in ["keep_last", "ttl_ms", "max_bytes"] {
-                        if let Some(v) = gr.get(field).filter(|v| !v.is_null()) {
-                            let shown = match v {
-                                Value::Int(n) => n.to_string(),
-                                _ => "?".to_string(),
-                            };
-                            line.push_str(&format!(" {field}={shown}"));
-                        }
-                    }
-                    if let Some(n) = nick {
-                        line.push_str(&format!(" nick={n}"));
-                    }
-                    lines.push(line);
+            for gr in items {
+                let name = gr.get("group").and_then(Value::as_str).unwrap_or("?");
+                if roger::is_peer_board_group(name) {
+                    continue;
                 }
+                let hw = gr.get("high_water").and_then(Value::as_u64).unwrap_or(0);
+                let nick = gr
+                    .get("creator")
+                    .and_then(Value::as_str)
+                    .and_then(|id| nicks.get(id));
+                let name = short_group(name);
+                let mut line = format!("{name:<42} {hw:>6} articles");
+                if let Some(nick) = nick {
+                    line.push_str(&format!("  {nick:?}"));
+                }
+                lines.push(line);
+                groups.push(add_opt_field(&gr, "creator_nick", nick.map(Value::str)));
             }
-            let val = add_opt_field(
-                &res,
-                "groups",
-                res.get("groups")
-                    .and_then(Value::as_arr)
-                    .map(|_| Value::Arr(out_groups)),
-            );
-            emit(g, &val, || {
-                if lines.is_empty() {
-                    "(0 groups)".to_string()
-                } else {
-                    lines.join("\n")
-                }
-            })
+            emit(
+                g,
+                &obj(vec![
+                    ("type", Value::str("group_list")),
+                    ("groups", Value::Arr(groups)),
+                ]),
+                || {
+                    if lines.is_empty() {
+                        "(0 groups)".into()
+                    } else {
+                        lines.join("\n")
+                    }
+                },
+            )
         }
         "articles" => {
             let mut id: Option<String> = None;
@@ -1203,69 +1182,6 @@ async fn cmd_group(
             let res = client.ack_gap(&gr, th).await?;
             emit(g, &res, || format!("acked gap group={gr} through={th}"))
         }
-        "retain" => {
-            let mut group: Option<String> = None;
-            let mut keep_last: Option<u64> = None;
-            let mut ttl_ms: Option<i64> = None;
-            let mut max_bytes: Option<u64> = None;
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--group" => group = Some(take_val(&mut it, "--group")?),
-                    "--keep-last" => {
-                        let raw = take_val(&mut it, "--keep-last")?;
-                        keep_last = if raw == "none" {
-                            None
-                        } else {
-                            Some(parse_u64(&raw, "--keep-last")?)
-                        };
-                    }
-                    "--ttl-ms" => {
-                        let raw = take_val(&mut it, "--ttl-ms")?;
-                        ttl_ms = if raw == "none" {
-                            None
-                        } else {
-                            Some(parse_i64(&raw, "--ttl-ms")?)
-                        };
-                    }
-                    "--max-bytes" => {
-                        let raw = take_val(&mut it, "--max-bytes")?;
-                        max_bytes = if raw == "none" {
-                            None
-                        } else {
-                            Some(parse_u64(&raw, "--max-bytes")?)
-                        };
-                    }
-                    other => {
-                        return Err(CliError::Usage(format!(
-                            "unexpected group retain flag {other:?}"
-                        )));
-                    }
-                }
-            }
-            let owner = OwnerAuthority::open(&g.data_dir, &g.socket).await?;
-            let gr = qualify_group(&req_opt(group, "--group")?, owner.peer_id());
-            let res = owner
-                .retain_group(&gr, keep_last, ttl_ms, max_bytes)
-                .await?;
-            emit(g, &res, || format!("retained group={gr}"))
-        }
-        "retire" => {
-            let mut group: Option<String> = None;
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--group" => group = Some(take_val(&mut it, "--group")?),
-                    other => {
-                        return Err(CliError::Usage(format!(
-                            "unexpected group retire flag {other:?}"
-                        )));
-                    }
-                }
-            }
-            let owner = OwnerAuthority::open(&g.data_dir, &g.socket).await?;
-            let gr = qualify_group(&req_opt(group, "--group")?, owner.peer_id());
-            let res = owner.retire_group(&gr).await?;
-            emit(g, &res, || format!("retired group={gr}"))
-        }
         other => Err(CliError::Usage(format!(
             "unknown group subcommand {other:?}"
         ))),
@@ -1281,6 +1197,193 @@ fn article_to_json(a: &roger::Article) -> Value {
         ("mail", Value::str(&a.mail)),
         ("record", compact_mail_record(&a.record)),
     ])
+}
+
+fn short_id(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
+}
+
+fn short_group(group: &str) -> String {
+    match group.split_once('.') {
+        Some((peer, name)) if is_id32(peer) => format!("{}.{name}", short_id(peer)),
+        _ => group.to_owned(),
+    }
+}
+
+/// Walk live edges in the peer boards. Admission alone also includes peers
+/// whose links are down. A qualified filter can still read a cached replica.
+async fn browse_groups(
+    client: &Client,
+    peer: Option<&str>,
+    prefix: Option<&str>,
+) -> Result<Vec<Value>, CliError> {
+    let qualified = prefix
+        .and_then(|s| s.split_once('.'))
+        .filter(|(peer, _)| is_id32(peer));
+    let peers = if let Some(peer) = peer.or(qualified.map(|(peer, _)| peer)) {
+        BTreeSet::from([peer.to_owned()])
+    } else {
+        let response = client.peers().await?;
+        let boards = response
+            .get("boards")
+            .and_then(Value::as_arr)
+            .unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![client.home_peer().to_owned()];
+        while let Some(peer) = pending.pop() {
+            if !seen.insert(peer.clone()) {
+                continue;
+            }
+            let neighbors = boards
+                .iter()
+                .find(|b| b.get("peer").and_then(Value::as_str) == Some(&peer))
+                .and_then(|b| b.get("board"))
+                .and_then(|b| b.get("peers"))
+                .and_then(Value::as_arr);
+            pending.extend(
+                neighbors
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| n.get("connected").and_then(Value::as_bool) == Some(true))
+                    .filter_map(|n| n.get("peer").and_then(Value::as_str))
+                    .filter(|id| is_id32(id))
+                    .map(str::to_owned),
+            );
+        }
+        seen
+    };
+    let mut groups = Vec::new();
+    for peer in peers {
+        let result = client.groups_for_peer(Some(&peer), prefix).await?;
+        groups.extend(
+            result
+                .get("groups")
+                .and_then(Value::as_arr)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+    }
+    groups.sort_by(|a, b| {
+        a.get("group")
+            .and_then(Value::as_str)
+            .cmp(&b.get("group").and_then(Value::as_str))
+    });
+    Ok(groups)
+}
+
+async fn cmd_offers(g: &Global, mut it: std::vec::IntoIter<String>) -> Result<(), CliError> {
+    let (mut id, mut peer, mut group) = (None, None, None);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--id" => id = Some(take_val(&mut it, "--id")?),
+            "--peer" => peer = Some(take_val(&mut it, "--peer")?),
+            "--group" => group = Some(take_val(&mut it, "--group")?),
+            other => return Err(CliError::Usage(format!("unexpected offers flag {other:?}"))),
+        }
+    }
+
+    let (client, _) = open_client(g, id).await?;
+    let groups = browse_groups(&client, peer.as_deref(), group.as_deref()).await?;
+    let nicks = client_nicks(&client).await;
+    let mut offers = Vec::new();
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    for item in groups {
+        let Some(name) = item.get("group").and_then(Value::as_str) else {
+            continue;
+        };
+        if roger::is_peer_board_group(name) {
+            continue;
+        }
+        let suffix = name.split_once('.').map(|(_, suffix)| suffix);
+        if group
+            .as_deref()
+            .is_some_and(|filter| filter != name && Some(filter) != suffix)
+        {
+            continue;
+        }
+        let high = item.get("high_water").and_then(Value::as_u64).unwrap_or(0);
+        let mut after = item
+            .get("pruned_through")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        while after < high {
+            let articles = client.articles(name, after, 100).await?;
+            let Some(last) = articles.last() else { break };
+            after = last.article;
+            for article in articles {
+                let Some(listing) = article.body().and_then(|s| parse_offer_listing(s).ok()) else {
+                    continue;
+                };
+                if article.from != listing.issuer {
+                    continue;
+                }
+                let key = (
+                    listing.host.clone(),
+                    listing.issuer.clone(),
+                    listing.offer.clone(),
+                );
+                if seen.contains(&key) {
+                    continue;
+                }
+                let status = match client
+                    .op_status(&listing.host, &listing.issuer, &listing.offer)
+                    .await
+                {
+                    Ok(status) => status,
+                    Err(e) if matches!(e.code(), Some("not_found" | "unavailable")) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                if status
+                    .get("proof")
+                    .and_then(|p| p.get("body"))
+                    .and_then(|b| b.get("status"))
+                    .and_then(Value::as_str)
+                    != Some("opened")
+                {
+                    continue;
+                }
+                let Ok(opening) = verify_offer_listing(&article.from, name, &listing, &status)
+                else {
+                    continue;
+                };
+                seen.insert(key);
+                let body = opening
+                    .get("request")
+                    .and_then(|r| r.get("body"))
+                    .and_then(|b| b.get("body"))
+                    .and_then(Value::as_str);
+                let nick = nicks.get(&listing.issuer);
+                let label = nick.map_or_else(
+                    || short_id(&listing.issuer).to_owned(),
+                    |n| format!("{n:?}"),
+                );
+                let mut line = format!("{}  {}  {}", short_group(name), listing.offer, label);
+                if let Some(body) = body {
+                    let preview: String =
+                        body.lines().next().unwrap_or("").chars().take(64).collect();
+                    line.push_str(&format!("  {preview:?}"));
+                }
+                lines.push(line);
+                offers.push(obj(vec![
+                    ("group", Value::str(name)),
+                    ("host", Value::str(&listing.host)),
+                    ("issuer", Value::str(&listing.issuer)),
+                    ("issuer_nick", nick.map_or(Value::Null, Value::str)),
+                    ("offer", Value::str(&listing.offer)),
+                    ("body", body.map_or(Value::Null, Value::str)),
+                ]));
+            }
+        }
+    }
+    emit(g, &obj(vec![("offers", Value::Arr(offers))]), || {
+        if lines.is_empty() {
+            "(0 published open offers)".into()
+        } else {
+            lines.join("\n")
+        }
+    })
 }
 
 async fn cmd_offer(

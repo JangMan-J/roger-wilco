@@ -420,43 +420,6 @@ impl OwnerAuthority {
         Ok(reply.without_keys(&["req"])?)
     }
 
-    pub async fn retain_group(
-        &self,
-        group: &str,
-        keep_last: Option<u64>,
-        ttl_ms: Option<i64>,
-        max_bytes: Option<u64>,
-    ) -> Result<Value> {
-        let reply = self
-            .ipc
-            .request(obj(vec![
-                ("group", Value::str(group)),
-                (
-                    "keep_last",
-                    keep_last.map_or(Value::Null, |n| Value::Int(n as i64)),
-                ),
-                (
-                    "max_bytes",
-                    max_bytes.map_or(Value::Null, |n| Value::Int(n as i64)),
-                ),
-                ("ttl_ms", ttl_ms.map_or(Value::Null, Value::Int)),
-                ("type", Value::str("retain")),
-            ]))
-            .await?;
-        Ok(reply.without_keys(&["req"])?)
-    }
-
-    pub async fn retire_group(&self, group: &str) -> Result<Value> {
-        let reply = self
-            .ipc
-            .request(obj(vec![
-                ("group", Value::str(group)),
-                ("type", Value::str("retire")),
-            ]))
-            .await?;
-        Ok(reply.without_keys(&["req"])?)
-    }
-
     /// Rotate `<data-dir>/owner.key` (`0600`) and push the extended chain to the
     /// home daemon over a fresh authenticated `peer.sock` greeting.
     pub async fn rotate_owner(&mut self) -> Result<u64> {
@@ -2101,11 +2064,8 @@ impl Client {
     }
 
     /// Groups (reservations and replicas) held at the home peer.
-    pub async fn groups(&self, prefix: Option<&str>, include_retired: bool) -> Result<Value> {
-        let mut pairs = vec![
-            ("include_retired", Value::Bool(include_retired)),
-            ("type", Value::str("groups")),
-        ];
+    pub async fn groups(&self, prefix: Option<&str>) -> Result<Value> {
+        let mut pairs = vec![("type", Value::str("groups"))];
         if let Some(prefix) = prefix {
             pairs.push(("prefix", Value::str(prefix)));
         }
@@ -2117,7 +2077,6 @@ impl Client {
         &self,
         peer: Option<&str>,
         seg_prefix: Option<&str>,
-        include_retired: bool,
     ) -> Result<Value> {
         if let Some(p) = peer {
             check_id32(p, "peer")?;
@@ -2145,7 +2104,7 @@ impl Client {
             }
             (None, None) => None,
         };
-        self.groups(combined.as_deref(), include_retired).await
+        self.groups(combined.as_deref()).await
     }
 
     /// Read retained articles of `group` after `after` at the home peer (or its

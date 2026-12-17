@@ -6,8 +6,8 @@
 mod mcp_wire;
 
 use roger::{
-    Client, Descriptor, OfferOptions, OwnerAuthority, Payload, Value, parse_json_value,
-    parse_offer_listing, verify_offer_listing,
+    Client, OfferOptions, OwnerAuthority, Payload, Value, parse_json_value, parse_offer_listing,
+    verify_offer_listing,
 };
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
@@ -25,7 +25,8 @@ struct LiveDaemon {
     data_dir: PathBuf,
     socket: PathBuf,
     id: String,
-    node: Arc<Node>,
+    // Keeps the peer alive for the daemon's lifetime.
+    _node: Arc<Node>,
     ipc_task: JoinHandle<()>,
 }
 
@@ -48,7 +49,7 @@ impl LiveDaemon {
             data_dir,
             socket,
             id,
-            node,
+            _node: node,
             ipc_task,
         }
     }
@@ -925,7 +926,7 @@ async fn offer_group_discovery_peek_watch_decide_cli_and_mcp() {
     .unwrap();
     assert_eq!(got_bytes, &weights_bytes[..64]);
 
-    // 7. Pruning the listing does NOT withdraw the offer; claiming posts no automatic group broadcast.
+    // 7. Claiming posts no automatic group broadcast and leaves history readable.
     let post2 = rpc(
         &mcp_p,
         "tools/call",
@@ -933,14 +934,6 @@ async fn offer_group_discovery_peek_watch_decide_cli_and_mcp() {
     )
     .await;
     assert_eq!(post2["result"]["isError"], false);
-    let pruned = rpc(
-        &mcp_p,
-        "tools/call",
-        json!({"name": "group", "arguments": {"id": alice_id, "action": "retain", "group": gguf_group, "keep_last": 1}}),
-    )
-    .await;
-    assert_eq!(pruned["result"]["structuredContent"]["pruned_through"], 1);
-
     let claimed = rpc(
         &mcp_j,
         "tools/call",
@@ -972,7 +965,7 @@ async fn offer_group_discovery_peek_watch_decide_cli_and_mcp() {
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
 
     // 8. MCP `offer(action: "open")` large file runs as a SEP-2663 Task when declared.
@@ -1070,280 +1063,4 @@ async fn offer_group_discovery_peek_watch_decide_cli_and_mcp() {
         ],
     );
     assert!(cli_nopub.get("publication").unwrap().is_null());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn max_bytes_retention_independent_custody_and_chunk_sharing() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = LiveDaemon::start(&tmp.path().join("p"), "127.0.0.1:0").await;
-    let j = LiveDaemon::start(&tmp.path().join("j"), "127.0.0.1:0").await;
-    pair_daemons(&p, &j).await;
-
-    let writer = Client::create(&tmp.path().join("writer"), &p.socket)
-        .await
-        .unwrap();
-    let sub_p = Client::create(&tmp.path().join("sub_p"), &p.socket)
-        .await
-        .unwrap();
-    let sub_j = Client::create(&tmp.path().join("sub_j"), &j.socket)
-        .await
-        .unwrap();
-    let owner_p = OwnerAuthority::open(&p.data_dir, &p.socket).await.unwrap();
-
-    wait_for(
-        || async { sub_j.resolve(writer.id()).await.ok().as_deref() == Some(p.id.as_str()) },
-        "J to see P's roster",
-    )
-    .await;
-
-    // Group suffix `.512` is purely conventional; only owner retention sets a budget.
-    writer.create_group("ops.claims.512", None).await.unwrap();
-    let group = format!("{}.ops.claims.512", p.id);
-    sub_p.subscribe(&group).await.unwrap();
-    sub_j.subscribe(&group).await.unwrap();
-
-    // `.peer` board rejects max_bytes, and max_bytes = 0 is rejected.
-    let board = roger::peer_board_group(&p.id);
-    assert_eq!(
-        owner_p
-            .retain_group(&board, Some(1), None, Some(1024))
-            .await
-            .unwrap_err()
-            .code(),
-        Some("invalid_frame")
-    );
-    assert_eq!(
-        owner_p
-            .retain_group(&group, None, None, Some(0))
-            .await
-            .unwrap_err()
-            .code(),
-        Some("invalid_frame")
-    );
-
-    // Configure a 3.2 MiB byte budget alone (no keep_last, no ttl_ms / no clock).
-    let budget = 3_200 * 1024u64;
-    let ret = owner_p
-        .retain_group(&group, None, None, Some(budget))
-        .await
-        .unwrap();
-    assert_eq!(ret.get("max_bytes").and_then(Value::as_u64), Some(budget));
-
-    // Build two ~2.2 MiB blobs sharing a common FastCDC prefix (2 MiB, target chunk size 1 MiB)
-    // with distinct 200 KiB tails, plus an oversized 3.4 MiB blob (> budget).
-    let shared_prefix = pattern_bytes(11, 2_000_000);
-    let mut bytes_a = shared_prefix.clone();
-    bytes_a.extend_from_slice(&pattern_bytes(22, 200_000));
-    let mut bytes_b = shared_prefix;
-    bytes_b.extend_from_slice(&pattern_bytes(33, 200_000));
-    let oversized = pattern_bytes(44, 3_400_000);
-
-    let file_a = tmp.path().join("a.bin");
-    let file_b = tmp.path().join("b.bin");
-    let file_over = tmp.path().join("over.bin");
-    std::fs::write(&file_a, &bytes_a).unwrap();
-    std::fs::write(&file_b, &bytes_b).unwrap();
-    std::fs::write(&file_over, &oversized).unwrap();
-
-    // Post article 1 (450 KiB <= 600 KiB).
-    let acc1 = writer
-        .post_file(&group, Some("art-1"), &[], &file_a)
-        .await
-        .unwrap();
-    assert_eq!(acc1.get("article").and_then(Value::as_u64), Some(1));
-
-    // Oversized article (> budget) is rejected BEFORE pruning anything; article 1 stays intact.
-    let err = writer
-        .post_file(&group, Some("art-over"), &[], &file_over)
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Some("invalid_frame"));
-    let arts_after_reject = writer.articles(&group, 0, 10).await.unwrap();
-    assert_eq!(arts_after_reject.len(), 1);
-    assert_eq!(arts_after_reject[0].article, 1);
-
-    let desc_a = arts_after_reject[0].record.get("blob").unwrap().clone();
-    let root_a = s(&desc_a, "root_sha256").to_string();
-    let chunks_a: HashSet<String> = chunk_hashes(&desc_a).into_iter().collect();
-
-    // Wait for replica J to receive article 1 before article 2 displaces it at P.
-    wait_for(
-        || async {
-            sub_j
-                .pull(0, 10)
-                .await
-                .map(|p| !p.messages.is_empty())
-                .unwrap_or(false)
-        },
-        "J to replicate article 1",
-    )
-    .await;
-
-    // Post article 2 (450 KiB): logical sum ~900 KiB > 600 KiB even though chunks are shared.
-    // Atomically displaces article 1 at P and signs gap 1..=1.
-    let acc2 = writer
-        .post_file(&group, Some("art-2"), &[], &file_b)
-        .await
-        .unwrap();
-    assert_eq!(acc2.get("article").and_then(Value::as_u64), Some(2));
-
-    let arts_p = writer.articles(&group, 0, 10).await.unwrap();
-    assert_eq!(arts_p.len(), 1);
-    assert_eq!(arts_p[0].article, 2);
-    let desc_b = arts_p[0].record.get("blob").unwrap().clone();
-    let root_b = s(&desc_b, "root_sha256").to_string();
-    let chunks_b: HashSet<String> = chunk_hashes(&desc_b).into_iter().collect();
-
-    // Confirm A and B actually share FastCDC chunks and each has a unique tail chunk.
-    let shared_chunks: Vec<String> = chunks_a.intersection(&chunks_b).cloned().collect();
-    let only_a: Vec<String> = chunks_a.difference(&chunks_b).cloned().collect();
-    let only_b: Vec<String> = chunks_b.difference(&chunks_a).cloned().collect();
-    assert!(
-        !shared_chunks.is_empty() && !only_a.is_empty() && !only_b.is_empty(),
-        "expected shared prefix chunks and distinct tails: shared={} only_a={} only_b={}",
-        shared_chunks.len(),
-        only_a.len(),
-        only_b.len()
-    );
-
-    // 1. Unsettled mailbox at P STILL holds its own reference to article 1's blob A!
-    for ch in &chunks_a {
-        assert!(chunk_path(&p.data_dir, ch).exists());
-    }
-    let page_p = sub_p.pull(0, 10).await.unwrap();
-    assert_eq!(page_p.messages.len(), 2);
-    let out_a = tmp.path().join("sub_p_a.bin");
-    sub_p.export_blob(&root_a, &out_a).await.unwrap();
-    assert_eq!(std::fs::read(&out_a).unwrap(), bytes_a);
-
-    // 2. Settling delivery 1 releases only A's unique chunks; shared chunks survive for retained article 2!
-    sub_p.store(&page_p.messages[0]).unwrap();
-    sub_p.ack(1).await.unwrap();
-    for ch in &only_a {
-        assert!(
-            !chunk_path(&p.data_dir, ch).exists(),
-            "unique chunk {ch} of pruned+acked A should be reclaimed"
-        );
-    }
-    for ch in &shared_chunks {
-        assert!(
-            chunk_path(&p.data_dir, ch).exists(),
-            "shared chunk {ch} must survive for retained article 2"
-        );
-    }
-
-    // 3. Conversely, acking delivery 2 settles the mailbox WITHOUT deleting retained history B!
-    sub_p.store(&page_p.messages[1]).unwrap();
-    sub_p.ack(2).await.unwrap();
-    for ch in &chunks_b {
-        assert!(
-            chunk_path(&p.data_dir, ch).exists(),
-            "retained article 2 chunk {ch} must survive mailbox ack"
-        );
-    }
-    let fresh_reader = Client::create(&tmp.path().join("fresh"), &p.socket)
-        .await
-        .unwrap();
-    let out_b = tmp.path().join("fresh_b.bin");
-    fresh_reader.export_blob(&root_b, &out_b).await.unwrap();
-    assert_eq!(std::fs::read(&out_b).unwrap(), bytes_b);
-
-    // 4. Replica J records the owner's signed gap 1..=1 while keeping its own retained archive (G-39).
-    wait_for(
-        || async { sub_j.ack_gap(&group, 1).await.is_ok() },
-        "replica J to record owner-signed gap 1..=1",
-    )
-    .await;
-    wait_for(
-        || async {
-            sub_j
-                .articles(&group, 0, 10)
-                .await
-                .map(|a| a.len())
-                .unwrap_or(0)
-                == 2
-        },
-        "replica J to retain both replicated articles",
-    )
-    .await;
-
-    // 5. Budget reduction via CLI `roger group retain --max-bytes` prunes article 2 and reclaims
-    //    shared chunks once the last obligation ends.
-    drop(owner_p);
-    let reduced = roger_json(
-        &p,
-        &["group", "retain", "--group", &group, "--max-bytes", "100"],
-    );
-    assert_eq!(
-        reduced.get("pruned_through").and_then(Value::as_u64),
-        Some(2)
-    );
-    assert_eq!(reduced.get("max_bytes").and_then(Value::as_u64), Some(100));
-    assert!(writer.articles(&group, 0, 10).await.unwrap().is_empty());
-    for ch in &chunks_b {
-        assert!(
-            !chunk_path(&p.data_dir, ch).exists(),
-            "chunk {ch} should be reclaimed once last obligation ends"
-        );
-    }
-
-    // 6. Combined limits (`keep_last` + `max_bytes`): exact canonical record charging,
-    //    pruning the shortest oldest-first prefix satisfying both.
-    writer.create_group("ops.combo", None).await.unwrap();
-    let combo = format!("{}.ops.combo", p.id);
-    for i in 1..=4u64 {
-        writer
-            .post_body(&combo, Some(&format!("c-{i}")), &[], &"z".repeat(400))
-            .await
-            .unwrap();
-    }
-    let combo_arts = writer.articles(&combo, 0, 10).await.unwrap();
-    assert_eq!(combo_arts.len(), 4);
-    let exact_two: u64 = combo_arts[2..4]
-        .iter()
-        .map(|a| roger::canon_bytes(&a.record).unwrap().len() as u64)
-        .sum();
-    let owner_p = OwnerAuthority::open(&p.data_dir, &p.socket).await.unwrap();
-    // Exact sum of articles 3 and 4 fits; keeping 3 articles exceeds budget -> prune 1..=2.
-    let combo_ret = owner_p
-        .retain_group(&combo, Some(3), None, Some(exact_two))
-        .await
-        .unwrap();
-    assert_eq!(
-        combo_ret.get("pruned_through").and_then(Value::as_u64),
-        Some(2)
-    );
-    let kept: Vec<u64> = writer
-        .articles(&combo, 0, 10)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|a| a.article)
-        .collect();
-    assert_eq!(kept, vec![3, 4]);
-
-    // Reducing by 1 byte below the exact sum of articles 3 and 4 prunes article 3.
-    let one_less = exact_two - 1;
-    let combo_ret2 = owner_p
-        .retain_group(&combo, Some(3), None, Some(one_less))
-        .await
-        .unwrap();
-    assert_eq!(
-        combo_ret2.get("pruned_through").and_then(Value::as_u64),
-        Some(3)
-    );
-    let kept2: Vec<u64> = writer
-        .articles(&combo, 0, 10)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|a| a.article)
-        .collect();
-    assert_eq!(kept2, vec![4]);
-
-    // Verify P's persisted DB recorded the committed history boundary and budget.
-    let rec = p.node.db().group(&combo).unwrap().unwrap();
-    assert_eq!(rec.get("pruned_through").and_then(Value::as_u64), Some(3));
-    assert_eq!(rec.get("max_bytes").and_then(Value::as_u64), Some(one_less));
-    let _ = Descriptor::parse(&desc_b).unwrap();
 }

@@ -159,7 +159,7 @@ All `roger` commands support `--data-dir <dir>`, `--socket <peer.sock>`, and `--
 # Peer daemon executable (`wilco` — runs the peer; not an admin subcommand tool)
 wilco [--data-dir <dir>] [--socket <peer.sock>] [--bind <ip:port>] [--no-discovery] [--default-offer-ttl-ms <ms>]
 
-# Client & MCP executable (`roger` — owner.key when present authorizes pass / bound join / leave / retain / retire)
+# Client & MCP executable (`roger` — owner.key when present authorizes pass / bound join / leave)
 roger status
 roger peers                                                 # lists admitted peers + reachable .peer cell graph
 roger pass [--ttl-ms <ms>]                                  # owner.key required; prints <slot>-<phrase> and rpp:// URI
@@ -178,14 +178,12 @@ roger receipt --id <client-id32> --from <id32> --mail <mail-id> [--authority <pe
 roger blob --id <client-id32> --root <root_sha256> (--out <path> | --offset <u64> --len <1..65536>) [--authority <peer-id32>]
 
 roger group create --id <client-id32> --name <local-name> [--op-id <id>]
-roger group list --id <client-id32> [--peer <peer-id32>] [--prefix <seg-prefix>] [--include-retired]
+roger group list --id <client-id32> [--peer <peer-id32>] [--prefix <seg-prefix>]
 roger group articles --id <client-id32> --group <peer.local> [--after <n>] [--limit <1..500>] [--follow]
 roger group subscribe --id <client-id32> --pattern <peer.pattern>
 roger group unsubscribe --id <client-id32> --pattern <peer.pattern>
 roger group subscriptions --id <client-id32>
 roger group ack-gap --id <client-id32> --group <peer.local> --through <article>
-roger group retain --group <peer.local> [--keep-last <n|none>] [--ttl-ms <ms|none>] [--max-bytes <n|none>]   # owner.key required
-roger group retire --group <peer.local>                                                                      # owner.key required
 
 roger offer --id <client-id32> --host <peer-id32> [--op-id <id>] [--ttl-ms <ms>] [--body <text> | --file <path> | --blob <root_sha256>] [--group <peer.local>] [--no-publish] [--mail <mail-id>]
 roger claim --id <client-id32> --host <peer-id32> --issuer <id32> --offer <offer-id> [--op-id <id>]
@@ -218,7 +216,7 @@ HTTP checks the bind and peer addresses for loopback and rejects an `Origin` out
 | `ack` | `id`, `seq` or `through_seq` | Verifies the record and any required blob bytes for the covered deliveries are durable locally (either in `<id>.redb` / `blobs/` or previously written via `blob`), sends `ack` / `ack_through`, and returns `{id, settled_through}`. |
 | `receipt` | `id`, `from`, `mail`, optional `authority`, `after_recipient` | Queries signed `receipt` at `authority` (`{id, from, mail, envelope_sha256, accepted_hlc, settlements[], has_more, authority_sig}`). |
 | `blob` | `id`, `root_sha256`, (`path` \| `offset` + `length <= 65536`), optional `authority` | With `path`, runs a `SEP-2663` Task streaming verified chunks directly to `path` (`sync_data` + atomic rename) up to 4 TiB (`{id, root_sha256, taskId}` or completed `{path, total_bytes}`). With `offset` + `length`, returns bounded slice `{id, offset, length, data_base64}` (`<= 65,536` B). |
-| `group` | `id`, `action: "create" \| "list" \| "articles" \| "subscribe" \| "unsubscribe" \| "subscriptions" \| "ack_gap" \| "retain" \| "retire"`, `group` / `name` / `pattern`, optional `op_id`, `after`, `limit`, `through_article`, `keep_last`, `ttl_ms`, `max_bytes` | Executes the corresponding §4 group operation (`retain` / `retire` require mounted `owner.key`); `articles` returns verified author + `rpp-art/1` proofs and compact blob descriptors. |
+| `group` | `id`, `action: "create" \| "list" \| "articles" \| "subscribe" \| "unsubscribe" \| "subscriptions" \| "ack_gap"`, `group` / `name` / `pattern`, optional `op_id`, `after`, `limit`, `through_article` | Executes the corresponding §4 group operation; `articles` returns verified author + `rpp-art/1` proofs and compact blob descriptors. |
 | `offer` | `id`, `action: "open" \| "claim" \| "close" \| "status"`, `host`, optional `op_id`, `issuer`, `offer`, `ttl_ms`, `body`, `file`, `root_sha256`, `group`, `publish`, `mail` | Executes `op` (`offer`, `claim`, `close`) or non-mutating `op_status`, returning verified `rpp-outcome/1` `proof` (plus `opening` on `claimed`/`closed`). On `open`, attaches optional inline body or blob (spawning a `SEP-2663` Task for large files when declared) and publishes a listing article to `group` by default, reporting `opening` and `publication` separately. |
 
 **Named events.** `events/list` describes the push and poll filters. Pass `arguments.id` or configure the event default with `--id`. An explicit ID takes precedence. The flag does not restrict access to other identities.

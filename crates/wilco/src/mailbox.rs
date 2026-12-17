@@ -115,22 +115,11 @@ pub(crate) async fn send(
             }
         }
         Some(group) => {
-            let Some(rec) = node.db().group(group)? else {
+            if node.db().group(group)?.is_none() {
                 return Err(Reject::new(
                     crate::link::Code::NotFound,
                     "group is not reserved",
                 ));
-            };
-            if rec.get("retired").and_then(Value::as_bool) == Some(true) {
-                return Err(unauthorized("group is retired"));
-            }
-            if let Some(max_bytes) = rec.get("max_bytes").and_then(Value::as_u64) {
-                let charged = crate::peer_db::article_charged_bytes(&record)?;
-                if charged > max_bytes {
-                    return Err(invalid_frame(format!(
-                        "article size {charged} exceeds group max_bytes {max_bytes}"
-                    )));
-                }
             }
         }
     }

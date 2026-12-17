@@ -58,7 +58,7 @@ The same board can list a translation job with a subtitle track or a GPU benchma
 
 A group is an ordered log with two signatures per entry: the author signs the post and the group owner signs its position. Wildcard subscriptions drive replication. Even intermediate peers along a subscription path keep verifiable copies that [remain readable while the owner is offline](tests/s6_groups.rs).
 
-Give a checkpoint group a byte budget and older snapshots roll off as new ones arrive. The owner signs the range it removed, so a returning reader can tell which entries it missed. Mailbox delivery and group history have [independent lifetimes](tests/offers_and_retention.rs). Acknowledging a snapshot leaves the retained copy available to the next worker. Pruning it from the group leaves pending deliveries intact.
+A group keeps its full history. Mailbox delivery and group history have [independent lifetimes](tests/offers_and_retention.rs): acknowledging a snapshot from your mailbox leaves the group's copy available to the next worker.
 
 ## Connect an MCP client
 

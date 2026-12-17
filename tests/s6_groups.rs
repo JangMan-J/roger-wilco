@@ -230,28 +230,9 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
     assert_eq!(std::fs::read(&at_j).unwrap(), bytes);
     assert!(rj.ack_gap(&group, 2).await.is_err());
 
-    // The owner prunes past keep_last=6 and signs the gap.
-    let mut f_owner_ipc = Ipc::connect(&f, &f.owner()).await;
-    let retained = f_owner_ipc
-        .request(vec![
-            ("group", Value::str(group.clone())),
-            ("keep_last", Value::Int(6)),
-            ("type", Value::str("retain")),
-        ])
-        .await;
-    assert_eq!(
-        retained.get("pruned_through").and_then(Value::as_u64),
-        Some(2),
-        "{retained:?}"
-    );
     let at_f = winner.articles(&group, 0, 10).await.unwrap();
-    assert_eq!(at_f.first().map(|a| a.article), Some(3));
+    assert_eq!(at_f.len(), 8);
 
-    wait_for(
-        || async { rj.ack_gap(&group, 2).await.is_ok() },
-        "signed gap through article two",
-    )
-    .await;
     assert!(
         rj.pull(0, 8)
             .await
@@ -263,7 +244,6 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
     rj.ack_through(8).await.unwrap();
 
     // F goes offline: Y serves the verified article 8 and its blob.
-    drop(f_owner_ipc);
     f.kill();
     let at_y = cy.articles(&group, 7, 10).await.unwrap();
     assert_eq!(at_y.len(), 1);

@@ -6,7 +6,7 @@
 mod common;
 
 use common::Daemon;
-use roger::{Client, OfferOptions, OwnerAuthority, Payload};
+use roger::{Client, OfferOptions, Payload};
 use roger_wire::canon::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -86,7 +86,7 @@ fn peers_report_connected(peers: &Value, relay: &str, target: &str) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn spooled_blob_offer_wildcards_and_max_bytes_survive_restart() {
+async fn spooled_blob_offer_wildcards_survive_restart() {
     const F_BIND: &str = "127.0.0.1:19460";
     const Y_BIND: &str = "127.0.0.1:19461";
     const H_BIND: &str = "127.0.0.1:19462";
@@ -166,13 +166,6 @@ async fn spooled_blob_offer_wildcards_and_max_bytes_survive_restart() {
         .await
         .unwrap();
     let gguf = format!("{h_id}.openweights.compute.gguf");
-    let owner_h = OwnerAuthority::open(&h_root.join("data"), &h.socket())
-        .await
-        .unwrap();
-    owner_h
-        .retain_group(&gguf, None, None, Some(2000))
-        .await
-        .unwrap();
     let pub_out = bob_h
         .open_offer(
             &h_id,
@@ -203,7 +196,7 @@ async fn spooled_blob_offer_wildcards_and_max_bytes_survive_restart() {
     }
 
     // 2. H goes offline; Alice on F opens a blob-bearing offer at H -> receives `queued` and exits.
-    drop((bob_h, owner_h));
+    drop(bob_h);
     let h_root = h.kill();
     wait_for(
         || async {
@@ -233,7 +226,7 @@ async fn spooled_blob_offer_wildcards_and_max_bytes_survive_restart() {
     assert_eq!(s(&queued.opening, "kind"), "op");
     drop(alice);
 
-    // 3. H restarts: persisted `max_bytes` survives restart AND F dispatches the spooled blob offer via Y!
+    // 3. H restarts and F dispatches the spooled blob offer via Y.
     let h = Daemon::spawn_with_bind(&h_root, H_BIND);
     let reader = Client::create(&dir.path().join("reader"), &f.socket())
         .await
@@ -284,13 +277,11 @@ async fn spooled_blob_offer_wildcards_and_max_bytes_survive_restart() {
         .unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), blob_bytes);
 
-    // Verify `max_bytes = 2000` survived H's restart by rejecting an oversized post before pruning.
-    let err = reader_h
-        .post_body(&gguf, Some("too-big"), &[], &"x".repeat(2500))
+    reader_h
+        .post_body(&gguf, Some("after-restart"), &[], &"x".repeat(2500))
         .await
-        .unwrap_err();
-    assert_eq!(err.code(), Some("invalid_frame"));
-    assert_eq!(reader_h.articles(&gguf, 0, 10).await.unwrap().len(), 1);
+        .unwrap();
+    assert_eq!(reader_h.articles(&gguf, 0, 10).await.unwrap().len(), 2);
 
     drop((reader, reader_h, watch_f, watch_j2));
     let _ = (f.kill(), y.kill(), h.kill(), j2.kill());
@@ -301,7 +292,4 @@ async fn spooled_blob_offer_wildcards_and_max_bytes_survive_restart() {
             .unwrap()
             .is_some()
     );
-    let h_db = PeerDb::open(&h_root.join("data/peer.redb")).unwrap();
-    let rec = h_db.group(&gguf).unwrap().unwrap();
-    assert_eq!(rec.get("max_bytes").and_then(Value::as_u64), Some(2000));
 }

@@ -6,7 +6,7 @@
 //! inbound bulk streams by `transfer_id` (holding an early stream briefly pending
 //! `blob_ready`). Stream 0 keeps priority over bulk (`implementation.md` §3).
 use super::Node;
-use super::acp::ACP_STREAM_MAGIC;
+use super::acp::{ACP_STREAM_MAGIC, ACP_TARGET_MAGIC};
 use crate::blob_store::TransferLease;
 use crate::link::{
     FrameReader, Reject, frame_req, frame_type, invalid_frame, obj, req_str, unauthorized,
@@ -213,14 +213,34 @@ impl Link {
                     let mut magic = [0u8; ACP_STREAM_MAGIC.len()];
                     let read =
                         tokio::time::timeout(STREAM_DEADLINE, recv.read_exact(&mut magic)).await;
-                    if !matches!(read, Ok(Ok(()))) || magic != *ACP_STREAM_MAGIC {
+                    if !matches!(read, Ok(Ok(()))) {
                         return;
                     }
                     let _ = send.set_priority(50);
                     if node.db.admission(&link.peer).ok().flatten().is_none() {
                         return;
                     }
-                    let _ = node.deliver_acp_stream(link.peer.clone(), send, recv);
+                    let target = if magic == *ACP_TARGET_MAGIC {
+                        let mut raw = [0; 64];
+                        if !matches!(
+                            tokio::time::timeout(STREAM_DEADLINE, recv.read_exact(&mut raw)).await,
+                            Ok(Ok(()))
+                        ) {
+                            return;
+                        }
+                        let Ok(id) = String::from_utf8(raw.to_vec()) else {
+                            return;
+                        };
+                        if !roger_wire::wire::is_id32(&id) {
+                            return;
+                        }
+                        Some(id)
+                    } else if magic == *ACP_STREAM_MAGIC {
+                        None
+                    } else {
+                        return;
+                    };
+                    let _ = node.deliver_acp_stream(link.peer.clone(), target, send, recv);
                 });
             }
         };
@@ -257,10 +277,18 @@ impl Link {
 
     /// Open an authenticated ACP data stream over this peer link. The peer must have been
     /// admitted when the link was registered; the receiver rechecks admission before delivery.
-    pub(crate) async fn open_acp_stream(&self) -> Result<(SendStream, RecvStream), Reject> {
+    pub(crate) async fn open_acp_stream(
+        &self,
+        target: Option<&str>,
+    ) -> Result<(SendStream, RecvStream), Reject> {
         let (mut send, recv) = self.conn.open_bi().await.map_err(transport)?;
         let _ = send.set_priority(50);
-        send.write_all(ACP_STREAM_MAGIC).await.map_err(transport)?;
+        if let Some(id) = target {
+            send.write_all(ACP_TARGET_MAGIC).await.map_err(transport)?;
+            send.write_all(id.as_bytes()).await.map_err(transport)?;
+        } else {
+            send.write_all(ACP_STREAM_MAGIC).await.map_err(transport)?;
+        }
         Ok((send, recv))
     }
 

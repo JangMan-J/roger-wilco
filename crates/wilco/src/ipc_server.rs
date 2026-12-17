@@ -107,6 +107,7 @@ impl AcpRoute {
 }
 
 struct AcpListener {
+    client: String,
     req: i64,
     tx: FrameTx,
     pending: HashMap<u64, AcpRoute>,
@@ -130,8 +131,9 @@ impl AcpBroker {
     fn subscribe(
         self: &Arc<Self>,
         node: &Arc<Node>,
+        client: &str,
         req: i64,
-        tx: mpsc::UnboundedSender<Value>,
+        tx: FrameTx,
     ) -> Result<(), Reject> {
         let incoming = {
             let mut started = self.inbound_started.lock().unwrap();
@@ -147,6 +149,7 @@ impl AcpBroker {
         };
         let mut listeners = self.listeners.lock().unwrap();
         listeners.push(AcpListener {
+            client: client.to_owned(),
             req,
             tx: tx.clone(),
             pending: HashMap::new(),
@@ -158,8 +161,9 @@ impl AcpBroker {
         if let Some(mut incoming) = incoming {
             let broker = self.clone();
             tokio::spawn(async move {
-                while let Some(stream) = incoming.recv().await {
-                    let _ = broker.offer(AcpRoute::Remote(stream));
+                while let Some(mut stream) = incoming.recv().await {
+                    let target = stream.target.take();
+                    let _ = broker.offer(AcpRoute::Remote(stream), target.as_deref());
                 }
             });
         }
@@ -168,10 +172,13 @@ impl AcpBroker {
 
     // A stream has one acceptor. Keep the offer on that socket until accepted
     // so disconnecting a server also closes its outstanding offers.
-    fn offer(&self, route: AcpRoute) -> Result<(), Reject> {
+    fn offer(&self, route: AcpRoute, target: Option<&str>) -> Result<(), Reject> {
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
         let mut listeners = self.listeners.lock().unwrap();
-        for listener in listeners.iter_mut() {
+        for listener in listeners
+            .iter_mut()
+            .filter(|l| target.is_none_or(|id| id == l.client))
+        {
             let frame = obj(vec![
                 ("peer", Value::str(route.peer())),
                 ("req", Value::Int(listener.req)),
@@ -189,8 +196,13 @@ impl AcpBroker {
     }
 
     async fn open(&self, node: &Node, peer: &str) -> Result<AcpRoute, Reject> {
+        let (peer, target) = match peer.split_once('/') {
+            Some((peer, id)) if roger_wire::wire::is_id32(id) => (peer, Some(id)),
+            Some(_) => return Err(invalid_frame("expected ACP target client ID32")),
+            None => (peer, None),
+        };
         if peer != "local" && peer != node.id32() {
-            return node.open_acp(peer).await.map(AcpRoute::Remote);
+            return node.open_acp_to(peer, target).await.map(AcpRoute::Remote);
         }
         let (a, from_a) = mpsc::unbounded_channel();
         let (b, from_b) = mpsc::unbounded_channel();
@@ -199,7 +211,7 @@ impl AcpBroker {
             send,
             recv,
         };
-        self.offer(local(b, from_a))?;
+        self.offer(local(b, from_a), target)?;
         Ok(local(a, from_b))
     }
 
@@ -329,7 +341,11 @@ async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
             continue;
         }
         if frame_type(&frame) == "acp_serve" {
-            if let Err(rej) = broker.subscribe(&node, req, tx.clone()) {
+            let result = client_id
+                .as_deref()
+                .ok_or_else(|| unauthorized("ACP serve requires a client identity"))
+                .and_then(|id| broker.subscribe(&node, id, req, tx.clone()));
+            if let Err(rej) = result {
                 let _ = tx.send(rej.frame(Some(req)));
             }
             continue;
@@ -854,13 +870,6 @@ async fn dispatch(
         "articles" => node.articles(frame, req).await,
         "groups" => node.groups_list(frame, req).await,
         "gap" => node.ingest_gap(None, frame, req).await,
-        "retain" | "retire" => {
-            if !matches!(session, Session::Owner(_)) {
-                return Err(unauthorized("only the owner changes retention"));
-            }
-            node.owner_retention(frame, req, frame_type(frame) == "retire")
-                .await
-        }
         other => Err(invalid_frame(format!("unsupported request type {other:?}"))),
     }
 }

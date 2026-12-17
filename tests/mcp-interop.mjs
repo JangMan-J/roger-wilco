@@ -146,16 +146,11 @@ for (const transport of ["http", "stdio"]) {
           name: "roger.article", arguments: { id, group }, cursor: "0",
         });
         assert.deepEqual(poll.value.events.map(e => e.data), articles);
-        await call("send", { id, group, mail: "new", body: "retained" });
-        await call("group", { id, action: "retain", group, keep_last: 1 });
-        const afterPrune = name => conn.client.request("events/poll", {
-          name, arguments: { id, group }, cursor: "0",
+        await call("send", { id, group, mail: "new", body: "second article" });
+        const later = await conn.client.request("events/poll", {
+          name: "roger.article", arguments: { id, group }, cursor: "0",
         });
-        const retained = (await afterPrune("roger.article")).value;
-        assert.equal(retained.truncated, true);
-        assert.deepEqual(retained.events.map(e => e.data.mail), ["new"]);
-        const gaps = (await afterPrune("roger.gap")).value;
-        assert.equal(gaps.events[0].data.through_article, 1);
+        assert.deepEqual(later.value.events.map(e => e.data.mail), ["post", "new"]);
       } finally { s.close(); }
     });
 

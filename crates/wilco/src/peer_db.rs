@@ -26,7 +26,7 @@ const MAILBOX_DEDUP: TableDefinition<(&str, &str, &str), u64> =
     TableDefinition::new("MAILBOX_DEDUP");
 /// `(from, mail, recipient)` -> `settled_hlc`.
 const SETTLEMENTS: TableDefinition<(&str, &str, &str), i64> = TableDefinition::new("SETTLEMENTS");
-/// `group` -> `C({high_water,head_seq,keep_last,ttl_ms,retired,pruned_through})`.
+/// `group` -> `C({high_water,head_seq,pruned_through,...})`.
 const GROUPS: TableDefinition<&str, &[u8]> = TableDefinition::new("GROUPS");
 /// `(group, article)` -> `C({envelope,envelope_sha256,owner_sig,owner_signer_key_seq})`.
 const ARTICLES: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("ARTICLES");
@@ -1094,10 +1094,6 @@ impl PeerDb {
                 None => Value::obj(vec![
                     ("high_water".into(), Value::Int(0)),
                     ("head_seq".into(), Value::Int(0)),
-                    ("keep_last".into(), Value::Int(1)),
-                    ("max_bytes".into(), Value::Null),
-                    ("ttl_ms".into(), Value::Null),
-                    ("retired".into(), Value::Bool(false)),
                     ("pruned_through".into(), Value::Int(0)),
                 ]),
             };
@@ -1151,22 +1147,6 @@ pub struct Placement {
     pub owner_signer_key_seq: u64,
 }
 
-/// Charged history bytes for one article: canonical Mail record size plus
-/// any blob's `total_bytes`, regardless of chunk sharing.
-pub(crate) fn article_charged_bytes(envelope: &Value) -> io::Result<u64> {
-    let record_bytes = canon_bytes(envelope)?.len() as u64;
-    let blob_bytes = match envelope.get("blob") {
-        Some(blob) => blob
-            .get("total_bytes")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| db_err("blob descriptor lacks total_bytes"))?,
-        None => 0,
-    };
-    record_bytes
-        .checked_add(blob_bytes)
-        .ok_or_else(|| db_err("article byte charge overflow"))
-}
-
 fn new_group_record(creator: Option<(&str, &str)>, high_water: u64) -> Value {
     let (creator, create_id) = match creator {
         Some((c, id)) => (Value::str(c), Value::str(id)),
@@ -1178,11 +1158,7 @@ fn new_group_record(creator: Option<(&str, &str)>, high_water: u64) -> Value {
         ("head_hlc".into(), Value::Int(0)),
         ("head_seq".into(), Value::Int(1)),
         ("high_water".into(), Value::Int(high_water as i64)),
-        ("keep_last".into(), Value::Null),
-        ("max_bytes".into(), Value::Null),
         ("pruned_through".into(), Value::Int(0)),
-        ("retired".into(), Value::Bool(false)),
-        ("ttl_ms".into(), Value::Null),
     ])
 }
 
@@ -1255,11 +1231,7 @@ impl PeerDb {
         Ok(Ok(proof))
     }
 
-    /// Commit an owner-side group post: check `max_bytes` before pruning anything,
-    /// assign the next article, store the envelope, placement and signed `accepted`,
-    /// enqueue matching home subscribers, and atomically prune the shortest oldest-first
-    /// prefix satisfying all configured limits (releasing pruned history references and
-    /// recording the owner-signed `rpp-gap/1`) in one write transaction.
+    /// Assign an article and commit its placement and home deliveries atomically.
     pub fn accept_group(
         &self,
         envelope: &Value,
@@ -1267,14 +1239,12 @@ impl PeerDb {
         author: &KeyChain,
         lease: Option<&crate::blob_store::TransferLease>,
         sign: impl FnOnce(u64) -> io::Result<(i64, Value, String, u64)>,
-        sign_gap: impl FnOnce(u64, u64, i64) -> io::Result<Value>,
-    ) -> io::Result<(Committed, Option<u64>, Option<Value>)> {
+    ) -> io::Result<(Committed, Option<u64>)> {
         let from = str_field(envelope, "from")?;
         let mail = str_field(envelope, "mail")?;
         let group = str_field(envelope, "group")?;
-        let charged = article_charged_bytes(envelope)?;
         let txn = self.db.begin_write().map_err(db_err)?;
-        let (accepted, article, gap) = {
+        let (accepted, article) = {
             match committed_in(
                 &txn.open_table(ENVELOPES).map_err(db_err)?,
                 from,
@@ -1282,7 +1252,7 @@ impl PeerDb {
                 envelope_sha256,
             )? {
                 Committed::Unseen => {}
-                other => return Ok((other, None, None)),
+                other => return Ok((other, None)),
             }
             let record = match txn
                 .open_table(GROUPS)
@@ -1298,20 +1268,6 @@ impl PeerDb {
                     ));
                 }
             };
-            if record.get("retired").and_then(Value::as_bool) == Some(true) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "group is retired",
-                ));
-            }
-            if let Some(max_bytes) = record.get("max_bytes").and_then(Value::as_u64)
-                && charged > max_bytes
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("article size {charged} exceeds group max_bytes {max_bytes}"),
-                ));
-            }
             if !crate::offers::check_claim(&txn, envelope)? {
                 txn.commit().map_err(db_err)?;
                 return Err(io::Error::new(
@@ -1322,11 +1278,7 @@ impl PeerDb {
             let article = u64::try_from(int_field(&record, "high_water")? + 1).map_err(db_err)?;
             merge_pin(&mut txn.open_table(PINS).map_err(db_err)?, author)?;
             let (hlc, accepted, owner_sig, key_seq) = sign(article)?;
-            let committed_ms = roger_wire::wire::now_unix_ms()
-                .unwrap_or_else(|_| roger_wire::hlc::hlc_wall_ms(hlc));
             let placement = Value::obj(vec![
-                ("charged_bytes".into(), Value::Int(charged as i64)),
-                ("committed_ms".into(), Value::Int(committed_ms)),
                 ("envelope_sha256".into(), Value::str(envelope_sha256)),
                 ("from".into(), Value::str(from)),
                 ("mail".into(), Value::str(mail)),
@@ -1353,10 +1305,6 @@ impl PeerDb {
                 .map_err(db_err)?;
             self.place_locally(&txn, group, article, from, mail, lease)?;
             let record = set_field(&record, "high_water", Value::Int(article as i64))?;
-            let (record, gap) =
-                Self::apply_retention_in_txn(&txn, group, record, |from_a, to_a| {
-                    sign_gap(from_a, to_a, hlc)
-                })?;
             let record = bump_head(&record, hlc)?;
             txn.open_table(GROUPS)
                 .map_err(db_err)?
@@ -1366,10 +1314,10 @@ impl PeerDb {
                 .map_err(db_err)?
                 .insert(META_HLC_LAST, i64_bytes(hlc).as_slice())
                 .map_err(db_err)?;
-            (accepted, article, gap)
+            (accepted, article)
         };
         txn.commit().map_err(db_err)?;
-        Ok((Committed::Same(accepted), Some(article), gap))
+        Ok((Committed::Same(accepted), Some(article)))
     }
 
     /// One blob reference for the retained article plus one per newly enqueued
@@ -1564,11 +1512,7 @@ impl PeerDb {
     }
 
     /// Reservations and replicas held here, filtered by prefix.
-    pub fn groups(
-        &self,
-        prefix: Option<&str>,
-        include_retired: bool,
-    ) -> io::Result<Vec<(String, Value)>> {
+    pub fn groups(&self, prefix: Option<&str>) -> io::Result<Vec<(String, Value)>> {
         let txn = self.db.begin_read().map_err(db_err)?;
         let table = txn.open_table(GROUPS).map_err(db_err)?;
         let mut out = Vec::new();
@@ -1579,184 +1523,9 @@ impl PeerDb {
                 continue;
             }
             let rec = decode(value.value())?;
-            if !include_retired && rec.get("retired").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
             out.push((name.to_string(), rec));
         }
         Ok(out)
-    }
-
-    /// Update owner retention or retirement, atomically pruning the shortest
-    /// oldest-first prefix that satisfies all configured limits, releasing
-    /// pruned history references, recording any owner-signed `rpp-gap/1`, and
-    /// advancing the head revision in one write transaction.
-    pub fn update_retention(
-        &self,
-        group: &str,
-        hlc: i64,
-        prune: bool,
-        edit: impl FnOnce(&Value) -> io::Result<Value>,
-        sign_gap: impl FnOnce(u64, u64) -> io::Result<Value>,
-    ) -> io::Result<(Value, Option<Value>)> {
-        let txn = self.db.begin_write().map_err(db_err)?;
-        let (record, gap) = {
-            let current = match txn
-                .open_table(GROUPS)
-                .map_err(db_err)?
-                .get(group)
-                .map_err(db_err)?
-            {
-                Some(v) => decode(v.value())?,
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "group is not reserved",
-                    ));
-                }
-            };
-            let edited = edit(&current)?;
-            let (record, gap) = if prune {
-                Self::apply_retention_in_txn(&txn, group, edited, sign_gap)?
-            } else {
-                (edited, None)
-            };
-            let record = bump_head(&record, hlc)?;
-            txn.open_table(GROUPS)
-                .map_err(db_err)?
-                .insert(group, canon_bytes(&record)?.as_slice())
-                .map_err(db_err)?;
-            txn.open_table(META)
-                .map_err(db_err)?
-                .insert(META_HLC_LAST, i64_bytes(hlc).as_slice())
-                .map_err(db_err)?;
-            (record, gap)
-        };
-        txn.commit().map_err(db_err)?;
-        Ok((record, gap))
-    }
-
-    /// Prune the shortest oldest-first prefix of `group`'s retained articles
-    /// satisfying `keep_last`, `ttl_ms`, and `max_bytes` inside `txn`, releasing
-    /// pruned article blob references and recording the owner-signed `rpp-gap/1`.
-    /// Only reads the wall clock when `ttl_ms` is configured.
-    fn apply_retention_in_txn(
-        txn: &WriteTransaction,
-        group: &str,
-        mut record: Value,
-        sign_gap: impl FnOnce(u64, u64) -> io::Result<Value>,
-    ) -> io::Result<(Value, Option<Value>)> {
-        if roger_wire::wire::is_peer_board_group(group) {
-            return Ok((record, None));
-        }
-        let high = int_field(&record, "high_water")? as u64;
-        let pruned = int_field(&record, "pruned_through")? as u64;
-        let keep_last = record.get("keep_last").and_then(Value::as_u64);
-        let ttl_ms = record.get("ttl_ms").and_then(Value::as_i64);
-        let max_bytes = record.get("max_bytes").and_then(Value::as_u64);
-
-        let mut through = pruned;
-        if let Some(keep) = keep_last {
-            through = through.max(high.saturating_sub(keep));
-        }
-        if ttl_ms.is_some() || max_bytes.is_some() {
-            let now_ms = match ttl_ms {
-                Some(_) => Some(roger_wire::wire::now_unix_ms()?),
-                None => None,
-            };
-            let articles = txn.open_table(ARTICLES).map_err(db_err)?;
-            let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
-            let mut entries: Vec<(u64, Option<i64>, u64)> = Vec::new();
-            for row in articles
-                .range((group, through.saturating_add(1))..=(group, high))
-                .map_err(db_err)?
-            {
-                let (key, value) = row.map_err(db_err)?;
-                let art_no = key.value().1;
-                let rec = decode(value.value())?;
-                let committed = rec.get("committed_ms").and_then(Value::as_i64);
-                let charged = if let Some(b) = rec.get("charged_bytes").and_then(Value::as_u64) {
-                    b
-                } else if max_bytes.is_some() {
-                    let from = str_field(&rec, "from")?;
-                    let mail = str_field(&rec, "mail")?;
-                    let env_stored = envelopes
-                        .get((from, mail))
-                        .map_err(db_err)?
-                        .ok_or_else(|| db_err("article lacks its envelope"))?;
-                    let env = decode(env_stored.value())?
-                        .get("envelope")
-                        .cloned()
-                        .ok_or_else(|| db_err("stored envelope missing"))?;
-                    article_charged_bytes(&env)?
-                } else {
-                    0
-                };
-                entries.push((art_no, committed, charged));
-            }
-            if let (Some(ttl), Some(now)) = (ttl_ms, now_ms) {
-                for &(art_no, committed, _) in &entries {
-                    if committed.is_some_and(|c| c.saturating_add(ttl) <= now) {
-                        through = through.max(art_no);
-                    }
-                }
-            }
-            if let Some(budget) = max_bytes {
-                let budget = u128::from(budget);
-                let mut total: u128 = entries
-                    .iter()
-                    .filter(|&&(art_no, _, _)| art_no > through)
-                    .map(|&(_, _, b)| u128::from(b))
-                    .sum();
-                for &(art_no, _, b) in &entries {
-                    if art_no <= through {
-                        continue;
-                    }
-                    if total <= budget {
-                        break;
-                    }
-                    through = art_no;
-                    total = total.saturating_sub(u128::from(b));
-                }
-            }
-        }
-        if through <= pruned {
-            return Ok((record, None));
-        }
-
-        let from_article = pruned + 1;
-        let mut released = Vec::new();
-        {
-            let mut articles = txn.open_table(ARTICLES).map_err(db_err)?;
-            let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
-            for row in articles
-                .extract_if((group, from_article)..=(group, through), |_, _| true)
-                .map_err(db_err)?
-            {
-                let (_, value) = row.map_err(db_err)?;
-                let rec = decode(value.value())?;
-                if let (Ok(from), Ok(mail)) = (str_field(&rec, "from"), str_field(&rec, "mail"))
-                    && let Some(stored) = envelopes.get((from, mail)).map_err(db_err)?
-                    && let Some(blob) = decode(stored.value())?
-                        .get("envelope")
-                        .and_then(|e| e.get("blob"))
-                {
-                    released.push(blob.clone());
-                }
-            }
-        }
-        for blob in released {
-            crate::blob_store::release(txn, &blob)?;
-        }
-        let gap = sign_gap(from_article, through)?;
-        Self::insert_gap_in(txn, group, through, &gap)?;
-        record = set_field(&record, "pruned_through", Value::Int(through as i64))?;
-        let full_gap = set_field(
-            &set_field(&gap, "through_article", Value::Int(through as i64))?,
-            "group",
-            Value::str(group),
-        )?;
-        Ok((record, Some(full_gap)))
     }
 
     /// Record a verified owner-signed gap notice for a replica.
