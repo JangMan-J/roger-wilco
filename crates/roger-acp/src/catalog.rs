@@ -436,6 +436,15 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Vec<CatalogM
 /// List all catalog models across configured/default targets, probing uncached local targets
 /// once on demand (or all local targets when `refresh` is set).
 pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, String> {
+    list(options, false).await
+}
+
+/// Include ACP2 faces for local targets when the caller provides v1 synthesis.
+pub async fn list_with_synthesis(options: &ListOptions) -> Result<CatalogListing, String> {
+    list(options, true).await
+}
+
+async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing, String> {
     let targets = load_targets(options.config_path.as_deref())?;
     let cache_path = options.cache_path.clone().or_else(default_cache_path);
     let mut cache = cache_path
@@ -515,25 +524,37 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         }
     }
 
+    // A configured native route owns the entire target, even when its
+    // model list is empty, filtered or the probe failed.
+    let native_v2: HashSet<_> = targets
+        .iter()
+        .filter(|t| t.acp_version == 2)
+        .map(|t| t.id.as_str())
+        .collect();
     let mut rows = Vec::new();
-    for (target, models) in targets.into_iter().zip(resolved_models) {
+    for (target, models) in targets.iter().zip(resolved_models) {
         let Some(models) = models else {
             continue;
         };
+        let extra = synthesize
+            && target.acp_version == 1
+            && matches!(target.route, TargetRoute::Local { .. })
+            && !native_v2.contains(target.id.as_str());
         let transport = target.transport_name().to_owned();
         let harness = target.harness_name().to_owned();
         for model in models.into_iter().filter(|m| target.lists_model(&m.id)) {
-            let key = format!("acp{}/{}/{}", target.acp_version, target.id, model.id);
-            rows.push(CatalogRow {
-                key,
-                target: target.id.clone(),
-                harness: harness.clone(),
-                harness_label: target.harness_label.clone(),
-                acp_version: target.acp_version,
-                model_id: model.id,
-                display_name: model.name,
-                transport: transport.clone(),
-            });
+            for acp_version in std::iter::once(target.acp_version).chain(extra.then_some(2)) {
+                rows.push(CatalogRow {
+                    key: format!("acp{acp_version}/{}/{}", target.id, model.id),
+                    target: target.id.clone(),
+                    harness: harness.clone(),
+                    harness_label: target.harness_label.clone(),
+                    acp_version,
+                    model_id: model.id.clone(),
+                    display_name: model.name.clone(),
+                    transport: transport.clone(),
+                });
+            }
         }
     }
 
