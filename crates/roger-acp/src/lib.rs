@@ -174,6 +174,7 @@ impl Ingress {
         let pending = self.pending.remove(reply.id())?;
         match (pending, reply) {
             (Pending::Initialize(offer), RawJsonRpcResponse::Result { result, .. }) => {
+                drop_snake_case_twins(result);
                 self.version = result["protocolVersion"].as_u64();
                 if self.pending.is_empty()
                     && let Some(request) = offer
@@ -228,6 +229,47 @@ impl Pending {
 
 // The session id is opaque to the ACP client. Recognize the backend's lookup
 // diagnostics only when they identify this particular requested id.
+// ACP reserves every root name of a specification type for future versions;
+// custom data belongs in `_meta`. Some agents repeat capability keys in
+// snake_case next to the camelCase original. Drop only such exact twins, so a
+// newer camelCase field Roger does not know yet still passes through, and a
+// snake_case key without a twin, which carries data, is left as sent.
+fn drop_snake_case_twins(value: &mut serde_json::Value) {
+    let serde_json::Value::Object(map) = value else {
+        return;
+    };
+    let twins: Vec<String> = map
+        .keys()
+        .filter(|key| !key.starts_with('_') && key.contains('_'))
+        .filter(|key| map.contains_key(&snake_to_camel(key)))
+        .cloned()
+        .collect();
+    for key in twins {
+        map.remove(&key);
+    }
+    for (key, child) in map.iter_mut() {
+        if key != "_meta" {
+            drop_snake_case_twins(child);
+        }
+    }
+}
+
+fn snake_to_camel(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut upper = false;
+    for ch in key.chars() {
+        if ch == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn missing_session(details: &str, id: &str) -> bool {
     if details.strip_prefix("no rollout found for thread id ") == Some(id) {
         return true;

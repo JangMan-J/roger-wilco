@@ -131,6 +131,58 @@ fn catalog_flags_and_versioned_keys_reach_the_acp_dispatcher() {
     assert!(String::from_utf8_lossy(&open.stderr).contains("no ACP2 target"));
 }
 
+const SNAKE_TWIN_AGENT: &str = r#"
+import json, sys
+msg = json.loads(sys.stdin.readline())
+caps = {
+    "loadSession": True, "load_session": True,
+    "mcpCapabilities": {"http": True}, "mcp_capabilities": {"http": True},
+    "promptCapabilities": {"embeddedContext": True, "embedded_context": True},
+    "vendor_only": 1,
+    "_meta": {"vendor/a_b": 1, "aB": 2, "a_b": 3},
+}
+result = {"protocolVersion": 1, "agentInfo": {"name": "twins", "version": "1"}, "agentCapabilities": caps}
+print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+sys.stdin.read()
+"#;
+
+// ACP extensibility: no custom fields at the root of a specification type.
+#[tokio::test(flavor = "multi_thread")]
+async fn initialize_drops_snake_case_twins_only() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args([
+            "acp",
+            "agent",
+            "--",
+            "python3",
+            "-u",
+            "-c",
+            SNAKE_TWIN_AGENT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let response = read_initialize_response(&mut stdin, &mut stdout, 1).await;
+    let caps = &response["result"]["agentCapabilities"];
+    assert_eq!(
+        caps,
+        &json!({
+            "loadSession": true,
+            "mcpCapabilities": {"http": true},
+            "promptCapabilities": {"embeddedContext": true},
+            "vendor_only": 1,
+            "_meta": {"vendor/a_b": 1, "aB": 2, "a_b": 3},
+        }),
+        "{response}"
+    );
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_serves_acp_over_stdio() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
