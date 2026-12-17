@@ -1,0 +1,1 @@
+When changing ACP support, update the affected rows (behavior, file:line, revision and date) in [Pi-ACP’s coverage table](https://github.com/JangKLabs/pi-acp/blob/main/docs/acp-coverage.md) in the same change. Link the companion Pi-ACP commit.
