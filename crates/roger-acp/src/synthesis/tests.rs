@@ -1,0 +1,630 @@
+use super::*;
+
+const S: &str = "s1";
+
+fn synth() -> Synth {
+    Synth::with_nonce("t")
+}
+
+fn prompt(id: i64, text: &str, key: Option<&str>) -> Value {
+    let mut p = json!({"sessionId": S, "prompt": [{"type": "text", "text": text}]});
+    if let Some(k) = key {
+        p["idempotencyKey"] = json!(k);
+    }
+    request(json!(id), "session/prompt", p)
+}
+
+fn agent_update(u: Value) -> Value {
+    update(S, u)
+}
+
+fn v1_id(outs: &[Out]) -> Value {
+    outs.iter()
+        .find_map(|o| match o {
+            Out::Agent(v) if v["method"] == "session/prompt" => Some(v["id"].clone()),
+            _ => None,
+        })
+        .expect("a v1 session/prompt was dispatched")
+}
+
+fn client(outs: &[Out]) -> Vec<Value> {
+    outs.iter()
+        .filter_map(|o| match o {
+            Out::Client(v) => Some(v.clone()),
+            Out::Agent(_) => None,
+        })
+        .collect()
+}
+
+fn agent(outs: &[Out]) -> Vec<Value> {
+    outs.iter()
+        .filter_map(|o| match o {
+            Out::Agent(v) => Some(v.clone()),
+            Out::Client(_) => None,
+        })
+        .collect()
+}
+
+/// The wire state, with the stop state shown as `stopped`.
+fn state_label(u: &Value) -> &str {
+    match u["state"].as_str().unwrap() {
+        // vocab-allow: ACP state_update wire value
+        "idle" => "stopped",
+        other => other,
+    }
+}
+
+/// Compact label for one client frame: update kind / state, or response.
+fn label(v: &Value) -> String {
+    if let Some(u) = v.pointer("/params/update") {
+        let kind = u["sessionUpdate"].as_str().unwrap_or("?");
+        if kind == "state_update" {
+            let stop = u
+                .get("stopReason")
+                .and_then(Value::as_str)
+                .map(|s| format!("({s})"));
+            return format!("state:{}{}", state_label(u), stop.unwrap_or_default());
+        }
+        return kind.to_owned();
+    }
+    if let Some(m) = v.get("method").and_then(Value::as_str) {
+        return format!("req:{m}");
+    }
+    if v.get("error").is_some() {
+        return format!("err{}:{}", v["id"], v["error"]["code"]);
+    }
+    format!("ok{}", v["id"])
+}
+
+fn labels(outs: &[Out]) -> Vec<String> {
+    client(outs).iter().map(label).collect()
+}
+
+fn ok(id: Value, r: Value) -> Value {
+    result(id, r)
+}
+
+#[test]
+fn initialize_maps_both_directions() {
+    let mut s = synth();
+    let out = s.on_client(request(
+        json!(0),
+        "initialize",
+        json!({"protocolVersion": 2, "info": {"name": "client", "version": "1"},
+               "capabilities": {"elicitation": {"form": {}}}}),
+    ));
+    let sent = &agent(&out)[0];
+    assert_eq!(sent["params"]["protocolVersion"], 1);
+    assert_eq!(sent["params"]["clientInfo"]["name"], "client");
+    assert_eq!(
+        sent["params"]["clientCapabilities"],
+        json!({"elicitation": {"form": {}}})
+    );
+
+    let out = s.on_agent(ok(
+        json!(0),
+        json!({"protocolVersion": 1,
+               "agentInfo": {"name": "v1-agent", "version": "1.5.32"},"agentCapabilities": {"loadSession": true,
+                   "promptCapabilities": {"image": true, "audio": false},
+                   "mcpCapabilities": {"http": true, "acp": true},
+                   "sessionCapabilities": {"resume": {}, "close": {}, "list": {}, "fork": {}}},
+               "authMethods": [{"id": "google", "name": "Google"}]}),
+    ));
+    let r = &client(&out)[0]["result"];
+    assert_eq!(r["protocolVersion"], 2);
+    assert_eq!(r["info"]["version"], "1.5.32");
+    let session = &r["capabilities"]["session"];
+    assert_eq!(session["prompt"], json!({"image": {}}));
+    assert_eq!(session["mcp"], json!({"stdio": {}, "http": {}, "acp": {}}));
+    assert_eq!(session["fork"], json!({}));
+    assert!(session.get("resume").is_none() && session.get("loadSession").is_none());
+    assert_eq!(
+        r["capabilities"]["_meta"]["roger.synthesis"]["idempotency"],
+        "connection"
+    );
+    assert_eq!(
+        r["authMethods"][0],
+        json!({"methodId": "google", "name": "Google", "type": "agent"})
+    );
+}
+
+fn init_with(s: &mut Synth, caps: Value) -> Value {
+    s.on_client(request(
+        json!(0),
+        "initialize",
+        json!({"protocolVersion": 2, "info": {"name": "c", "version": "1"}, "capabilities": {}}),
+    ));
+    let out = s.on_agent(ok(
+        json!(0),
+        json!({"protocolVersion": 1, "agentCapabilities": caps}),
+    ));
+    client(&out)[0]["result"].clone()
+}
+
+#[test]
+fn missing_baseline_methods_are_synthesized_per_primitive() {
+    let mut s = synth();
+    let r = init_with(
+        &mut s,
+        json!({"loadSession": true, "sessionCapabilities": {}}),
+    );
+    assert!(
+        r["capabilities"]["session"].is_object(),
+        "session stays advertised"
+    );
+    assert_eq!(
+        r["capabilities"]["_meta"]["roger.synthesis"]["synthesized"],
+        json!([
+            "session/resume via session/load",
+            "session/close",
+            "session/list (this connection)"
+        ])
+    );
+
+    s.on_client(request(json!(1), "session/new", json!({"cwd": "/w"})));
+    s.on_agent(ok(json!(1), json!({"sessionId": S})));
+    let out = s.on_client(request(json!(2), "session/list", json!({})));
+    assert!(agent(&out).is_empty());
+    assert_eq!(
+        client(&out)[0]["result"]["sessions"],
+        json!([{"sessionId": S, "cwd": "/w"}])
+    );
+
+    // Resume without replay through load: the replayed history is dropped.
+    let out = s.on_client(request(
+        json!(3),
+        "session/resume",
+        json!({"sessionId": S, "cwd": "/w"}),
+    ));
+    assert_eq!(agent(&out)[0]["method"], "session/load");
+    let out = s.on_agent(agent_update(json!({"sessionUpdate": "user_message_chunk",
+        "content": {"type": "text", "text": "old"}})));
+    assert!(out.is_empty(), "replay suppressed when not requested");
+    let out = s.on_agent(ok(json!(3), json!({})));
+    assert_eq!(labels(&out), ["state:stopped", "ok3"]);
+
+    let out = s.on_client(request(json!(4), "session/close", json!({"sessionId": S})));
+    assert!(agent(&out).is_empty());
+    assert_eq!(labels(&out), ["ok4"]);
+}
+
+#[test]
+fn resume_without_any_v1_restore_is_not_found() {
+    let mut s = synth();
+    init_with(
+        &mut s,
+        json!({"sessionCapabilities": {"close": {}, "list": {}}}),
+    );
+    let out = s.on_client(request(
+        json!(1),
+        "session/resume",
+        json!({"sessionId": "gone", "cwd": "/w"}),
+    ));
+    let c = client(&out);
+    assert_eq!(c[0]["error"]["code"], -32002);
+    assert_eq!(c[0]["error"]["data"]["sessionId"], "gone");
+}
+
+#[test]
+fn session_snapshots_are_not_insertion_evidence() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "x", None)));
+    for u in [
+        json!({"sessionUpdate": "usage_update", "used": 1}),
+        json!({"sessionUpdate": "session_info_update", "title": "t"}),
+        json!({"sessionUpdate": "config_option_update", "configOptions": []}),
+        json!({"sessionUpdate": "available_commands_update", "availableCommands": []}),
+    ] {
+        let out = s.on_agent(agent_update(u));
+        assert_eq!(
+            labels(&out).len(),
+            1,
+            "forwarded alone, no echo/running/receipt"
+        );
+    }
+    let out = s.on_agent(json!({"jsonrpc": "2.0", "id": v1,
+        "error": {"code": -32602, "message": "Invalid params"}}));
+    assert_eq!(labels(&out), ["err1:-32602"]);
+}
+
+#[test]
+fn first_update_is_insertion_evidence() {
+    let mut s = synth();
+    let out = s.on_client(prompt(7, "hi", None));
+    assert!(client(&out).is_empty(), "no receipt before insertion");
+    let v1 = v1_id(&out);
+    assert!(agent(&out)[0]["params"].get("idempotencyKey").is_none());
+
+    let out = s.on_agent(agent_update(
+        json!({"sessionUpdate": "session_info_update", "title": "t"}),
+    ));
+    assert_eq!(
+        labels(&out),
+        ["session_info_update"],
+        "a snapshot is not evidence"
+    );
+    let out = s.on_agent(agent_update(json!({"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "x"}})));
+    assert_eq!(
+        labels(&out),
+        [
+            "user_message",
+            "state:running",
+            "ok7",
+            "agent_message_chunk"
+        ]
+    );
+    let c = client(&out);
+    let echo = &c[0]["params"]["update"];
+    assert_eq!(echo["content"], json!([{"type": "text", "text": "hi"}]));
+    assert_eq!(c[2]["result"]["messageId"], echo["messageId"]);
+
+    let out = s.on_agent(ok(v1, json!({"stopReason": "end_turn"})));
+    assert_eq!(labels(&out), ["state:stopped(end_turn)"]);
+}
+
+#[test]
+fn silent_success_still_inserts_then_idles() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "x", None)));
+    let out = s.on_agent(ok(v1, json!({"stopReason": "max_tokens"})));
+    assert_eq!(
+        labels(&out),
+        [
+            "user_message",
+            "state:running",
+            "ok1",
+            "state:stopped(max_tokens)"
+        ]
+    );
+}
+
+#[test]
+fn error_before_insertion_is_an_rpc_error_and_leaves_the_key_unused() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "x", Some("k"))));
+    let out = s.on_agent(json!({"jsonrpc": "2.0", "id": v1,
+        "error": {"code": -32000, "message": "Authentication required"}}));
+    assert_eq!(labels(&out), ["err1:-32000"]);
+    // Same key again is a new submission, dispatched to the agent.
+    let out = s.on_client(prompt(2, "x", Some("k")));
+    assert_eq!(agent(&out).len(), 1);
+}
+
+#[test]
+fn error_after_insertion_ends_work_with_idle_error() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "x", None)));
+    s.on_agent(agent_update(
+        json!({"sessionUpdate": "tool_call", "toolCallId": "t"}),
+    ));
+    let out = s.on_agent(json!({"jsonrpc": "2.0", "id": v1,
+        "error": {"code": -32603, "message": "Internal error"}}));
+    assert_eq!(labels(&out), ["state:stopped(error)"]);
+    assert_eq!(client(&out)[0]["params"]["update"]["error"]["code"], -32603);
+}
+
+#[test]
+fn recorded_key_returns_the_same_receipt_without_another_prompt() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "x", Some("k"))));
+    let first =
+        client(&s.on_agent(ok(v1, json!({"stopReason": "end_turn"}))))[2]["result"]["messageId"]
+            .clone();
+    let out = s.on_client(prompt(2, "x", Some("k")));
+    assert!(agent(&out).is_empty());
+    assert_eq!(labels(&out), ["ok2"]);
+    assert_eq!(client(&out)[0]["result"]["messageId"], first);
+}
+
+#[test]
+fn pending_duplicate_shares_the_first_outcome() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "x", Some("k"))));
+    let out = s.on_client(prompt(2, "x", Some("k")));
+    assert!(out.is_empty(), "no second dispatch, no early answer");
+    let out = s.on_agent(ok(v1, json!({"stopReason": "end_turn"})));
+    assert_eq!(
+        labels(&out),
+        [
+            "user_message",
+            "state:running",
+            "ok1",
+            "ok2",
+            "state:stopped(end_turn)"
+        ]
+    );
+    let c = client(&out);
+    assert_eq!(c[2]["result"], c[3]["result"]);
+}
+
+#[test]
+fn keyed_message_ids_are_one_way_and_distinct_per_submission() {
+    let mut s = synth();
+    let a = s.message_id(S, Some("k1"));
+    assert_eq!(a, s.message_id(S, Some("k1")));
+    assert_ne!(a, s.message_id(S, Some("k2")));
+    assert_ne!(a, s.message_id("other", Some("k1")));
+    assert_ne!(s.message_id(S, None), s.message_id(S, None));
+}
+
+#[test]
+fn invalid_key_is_rejected_without_insertion() {
+    let mut s = synth();
+    for bad in [json!(""), json!(7), json!("x".repeat(256))] {
+        let mut p = prompt(1, "x", None);
+        p["params"]["idempotencyKey"] = bad;
+        let out = s.on_client(p);
+        assert_eq!(labels(&out), ["err1:-32602"]);
+        assert!(agent(&out).is_empty());
+    }
+}
+
+#[test]
+fn prompt_during_a_turn_is_held_then_dispatched_after_idle() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "a", None)));
+    let out = s.on_client(prompt(2, "b", None));
+    assert!(out.is_empty(), "held, not rejected or dispatched");
+    let out = s.on_agent(ok(v1, json!({"stopReason": "end_turn"})));
+    let next = agent(&out);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0]["params"]["prompt"][0]["text"], "b");
+    assert_eq!(
+        labels(&out),
+        [
+            "user_message",
+            "state:running",
+            "ok1",
+            "state:stopped(end_turn)"
+        ]
+    );
+}
+
+#[test]
+fn cancel_answers_held_prompts_and_maps_cancelled_to_idle() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "a", None)));
+    s.on_agent(agent_update(json!({"sessionUpdate": "agent_thought_chunk",
+        "content": {"type": "text", "text": "."}})));
+    s.on_client(prompt(2, "b", Some("k")));
+    let out = s.on_client(notification("session/cancel", json!({"sessionId": S})));
+    assert_eq!(labels(&out), ["err2:-32800"]);
+    assert_eq!(agent(&out)[0]["method"], "session/cancel");
+    let out = s.on_agent(ok(v1, json!({"stopReason": "cancelled"})));
+    assert_eq!(labels(&out), ["state:stopped(cancelled)"]);
+    assert!(
+        agent(&out).is_empty(),
+        "held prompt was dropped, not dispatched"
+    );
+    // The session stays usable and the dropped key is free again.
+    assert_eq!(agent(&s.on_client(prompt(3, "b", Some("k")))).len(), 1);
+}
+
+#[test]
+fn cancel_request_withdraws_a_held_prompt() {
+    let mut s = synth();
+    s.on_client(prompt(1, "a", None));
+    s.on_client(prompt(2, "b", None));
+    let out = s.on_client(notification("$/cancel_request", json!({"requestId": 2})));
+    assert_eq!(labels(&out), ["err2:-32800"]);
+    assert!(agent(&out).is_empty());
+}
+
+#[test]
+fn close_mid_turn_cancels_reports_idle_then_closes() {
+    let mut s = synth();
+    let v1 = v1_id(&s.on_client(prompt(1, "a", None)));
+    s.on_agent(agent_update(
+        json!({"sessionUpdate": "plan", "entries": []}),
+    ));
+    let out = s.on_client(request(json!(9), "session/close", json!({"sessionId": S})));
+    assert!(client(&out).is_empty());
+    assert_eq!(agent(&out)[0]["method"], "session/cancel");
+    let out = s.on_agent(ok(v1, json!({"stopReason": "cancelled"})));
+    assert_eq!(labels(&out), ["state:stopped(cancelled)"]);
+    let close = &agent(&out)[0];
+    assert_eq!(
+        (close["method"].as_str(), &close["id"]),
+        (Some("session/close"), &json!(9))
+    );
+    let out = s.on_agent(ok(json!(9), json!({})));
+    assert_eq!(labels(&out), ["ok9"]);
+}
+
+#[test]
+fn blocking_reverse_request_reports_requires_action_then_running() {
+    let mut s = synth();
+    v1_id(&s.on_client(prompt(1, "a", None)));
+    let out = s.on_agent(request(
+        json!("e1"),
+        "elicitation/create",
+        json!({"sessionId": S, "mode": "form", "message": "Seat?",
+               "requestedSchema": {"type": "object",
+                   "properties": {"seat": {"type": "string", "pattern": "^a"}}}}),
+    ));
+    assert_eq!(
+        labels(&out),
+        [
+            "user_message",
+            "state:running",
+            "ok1",
+            "req:elicitation/create",
+            "state:requires_action"
+        ]
+    );
+    let req = &client(&out)[3];
+    assert!(
+        req["params"]["requestedSchema"]["properties"]["seat"]
+            .get("pattern")
+            .is_none()
+    );
+    let out = s.on_client(ok(
+        json!("e1"),
+        json!({"action": "accept", "content": {"seat": "a"}}),
+    ));
+    assert_eq!(agent(&out)[0]["id"], "e1");
+    assert_eq!(labels(&out), ["state:running"]);
+}
+
+#[test]
+fn permission_is_reshaped_and_client_fs_requests_are_refused() {
+    let mut s = synth();
+    v1_id(&s.on_client(prompt(1, "a", None)));
+    let out = s.on_agent(request(
+        json!(5),
+        "session/request_permission",
+        json!({"sessionId": S, "toolCall": {"toolCallId": "t", "title": "Run ls"},
+               "options": [{"optionId": "y", "name": "Allow", "kind": "allow_once"}]}),
+    ));
+    let p = &client(&out)
+        .into_iter()
+        .find(|v| v["method"] == "session/request_permission")
+        .unwrap()["params"];
+    assert_eq!(p["title"], "Run ls");
+    assert_eq!(p["subject"]["type"], "tool_call");
+    assert_eq!(p["subject"]["toolCall"]["toolCallId"], "t");
+    assert!(p.get("toolCall").is_none());
+
+    let out = s.on_agent(request(
+        json!(6),
+        "fs/read_text_file",
+        json!({"sessionId": S, "path": "/x"}),
+    ));
+    assert!(client(&out).is_empty());
+    assert_eq!(agent(&out)[0]["error"]["code"], -32601);
+}
+
+#[test]
+fn updates_translate_to_v2_shapes_with_message_ids() {
+    let mut s = synth();
+    v1_id(&s.on_client(prompt(1, "a", None)));
+    let text = |t: &str| json!({"type": "text", "text": t});
+    let mut ids = Vec::new();
+    for u in [
+        json!({"sessionUpdate": "agent_message_chunk", "content": text("a")}),
+        json!({"sessionUpdate": "agent_message_chunk", "content": text("b")}),
+        json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "ls", "status": "pending"}),
+        json!({"sessionUpdate": "agent_message_chunk", "content": text("c")}),
+        json!({"sessionUpdate": "agent_thought_chunk", "content": text("d")}),
+        json!({"sessionUpdate": "agent_message_chunk", "messageId": "native", "content": text("e")}),
+    ] {
+        let last = client(&s.on_agent(agent_update(u))).pop().unwrap();
+        ids.push(last["params"]["update"].clone());
+    }
+    assert_eq!(
+        ids[0]["messageId"], ids[1]["messageId"],
+        "one message per run"
+    );
+    assert_eq!(ids[2]["sessionUpdate"], "tool_call_update");
+    assert_ne!(
+        ids[3]["messageId"], ids[0]["messageId"],
+        "new message after a tool call"
+    );
+    assert_ne!(ids[4]["messageId"], ids[3]["messageId"]);
+    assert_eq!(ids[5]["messageId"], "native");
+
+    let plan = client(&s.on_agent(agent_update(json!({"sessionUpdate": "plan",
+        "entries": [{"content": "x", "priority": "high", "status": "pending"}]}))))
+    .pop()
+    .unwrap();
+    assert_eq!(plan["params"]["update"]["sessionUpdate"], "plan_update");
+    assert_eq!(plan["params"]["update"]["plan"]["type"], "items");
+    assert_eq!(
+        plan["params"]["update"]["plan"]["entries"][0]["content"],
+        "x"
+    );
+
+    let out = s.on_agent(agent_update(json!({"sessionUpdate": "current_mode_update",
+        "currentModeId": "plan"})));
+    assert!(client(&out).is_empty(), "modes are config options in v2");
+
+    let cfg = client(&s.on_agent(agent_update(
+        json!({"sessionUpdate": "config_option_update",
+        "configOptions": [{"id": "model", "type": "select", "currentValue": "a",
+            "options": [{"group": "g", "name": "G", "options": [{"value": "a", "name": "A"}]}]}]}),
+    )))
+    .pop()
+    .unwrap();
+    let o = &cfg["params"]["update"]["configOptions"][0];
+    assert_eq!(o["configId"], "model");
+    assert_eq!(o["options"][0]["groupId"], "g");
+
+    let cmds = client(&s.on_agent(agent_update(
+        json!({"sessionUpdate": "available_commands_update",
+        "availableCommands": [{"name": "plan", "description": "d", "input": {"hint": "h"}}]}),
+    )))
+    .pop()
+    .unwrap();
+    let c = &cmds["params"]["update"]["availableCommands"][0];
+    assert_eq!(
+        (c["type"].as_str(), c["input"]["type"].as_str()),
+        (Some("command"), Some("text"))
+    );
+}
+
+#[test]
+fn resume_sends_a_state_snapshot_before_the_response() {
+    let mut s = synth();
+    let out = s.on_client(request(
+        json!(3),
+        "session/resume",
+        json!({"sessionId": S, "cwd": "/w", "mcpServers": [
+            {"type": "stdio", "name": "fs", "command": "/bin/fs"}]}),
+    ));
+    let sent = &agent(&out)[0];
+    assert_eq!(sent["method"], "session/resume");
+    assert_eq!(
+        sent["params"]["mcpServers"][0],
+        json!({"name": "fs", "command": "/bin/fs", "args": [], "env": []})
+    );
+    let out = s.on_agent(ok(
+        json!(3),
+        json!({"configOptions": [], "models": {}, "modes": {}}),
+    ));
+    assert_eq!(labels(&out), ["state:stopped", "ok3"]);
+    let r = &client(&out)[1]["result"];
+    assert!(r.get("models").is_none() && r.get("modes").is_none());
+
+    let out = s.on_client(request(
+        json!(4),
+        "session/resume",
+        json!({"sessionId": S, "cwd": "/w", "replayFrom": {"type": "start"}}),
+    ));
+    assert_eq!(agent(&out)[0]["method"], "session/load");
+    let out = s.on_agent(ok(json!(4), json!({})));
+    assert_eq!(labels(&out), ["replay_complete", "state:stopped", "ok4"]);
+
+    let out = s.on_client(request(
+        json!(5),
+        "session/resume",
+        json!({"sessionId": S, "cwd": "/w", "replayFrom": {"type": "_later"}}),
+    ));
+    assert_eq!(labels(&out), ["err5:-32602"]);
+}
+
+#[test]
+fn auth_and_config_methods_are_renamed() {
+    let mut s = synth();
+    assert_eq!(
+        agent(&s.on_client(request(json!(1), "auth/login", json!({"methodId": "g"}))))[0]["method"],
+        "authenticate"
+    );
+    let out = s.on_client(request(
+        json!(2),
+        "session/set_config_option",
+        json!({"sessionId": S, "configId": "model", "type": "id", "value": "m"}),
+    ));
+    assert!(agent(&out)[0]["params"].get("type").is_none());
+    let out = s.on_agent(ok(json!(2), json!({"configOptions": [{"id": "model"}]})));
+    assert_eq!(
+        client(&out)[0]["result"]["configOptions"][0]["configId"],
+        "model"
+    );
+    let out = s.on_client(request(
+        json!(3),
+        "tool_call/cancel",
+        json!({"sessionId": S}),
+    ));
+    assert_eq!(labels(&out), ["err3:-32601"]);
+}

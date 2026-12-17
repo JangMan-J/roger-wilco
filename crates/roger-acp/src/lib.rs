@@ -9,6 +9,7 @@ pub mod catalog;
 mod cli;
 mod http_mcp;
 mod probe;
+mod synthesis;
 
 pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::{
@@ -63,6 +64,7 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
         transport,
         config,
         &[ProtocolVersion::V1, ProtocolVersion::V2],
+        false,
     )
     .await
 }
@@ -74,23 +76,40 @@ pub async fn serve_catalog_stdio(config: AcpAgentConfig, version: u8) -> Result<
         2 => &[ProtocolVersion::V2],
         _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
     };
-    serve_endpoint(Stdio::new(), config, versions).await
+    serve_endpoint(Stdio::new(), config, versions, false).await
+}
+
+/// Present a v1 catalog target to a v2 client: `synthesis` sits on the client
+/// side of `negotiate()`, which keeps the agent side, including the MCP
+/// bridge, on v1.
+pub async fn serve_synthesized_stdio(config: AcpAgentConfig) -> Result<(), Error> {
+    serve_endpoint(Stdio::new(), config, &[ProtocolVersion::V1], true).await
 }
 
 async fn serve_endpoint(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
     versions: &[ProtocolVersion],
+    synthesize: bool,
 ) -> Result<(), Error> {
     let endpoint = AcpAgent::new(config.clone());
     let versions = (versions.len() == 1).then_some(versions);
     let (client, driver) = transport.into_channel_and_future();
     let (agent, ingress) = Channel::duplex();
     let serve = async move {
-        tokio::try_join!(
-            ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
-            negotiate(client, agent, versions, &config)
-        )?;
+        if synthesize {
+            let (outer, inner) = Channel::duplex();
+            tokio::try_join!(
+                ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
+                synthesis::run(client, outer),
+                negotiate(inner, agent, versions, &config)
+            )?;
+        } else {
+            tokio::try_join!(
+                ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
+                negotiate(client, agent, versions, &config)
+            )?;
+        }
         Ok::<(), Error>(())
     };
     let Some(mut driver) = driver else {
