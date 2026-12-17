@@ -15,7 +15,7 @@ async fn synthesized_faces_follow_filters_and_do_not_shadow_native_routes() {
     std::fs::write(
         &config,
         json!({"targets":[
-            local("kimi",1,"family/a"),
+            local("worker",1,"family/a"),
             local("both",1,"old"),
             local("both",2,"native"),
             local("empty",1,"fallback"),
@@ -36,7 +36,7 @@ async fn synthesized_faces_follow_filters_and_do_not_shadow_native_routes() {
     let faces = list_with_synthesis(&options).await.unwrap();
     let mut expected = native.models;
     let mut extra = expected[0].clone();
-    extra.key = "acp2/kimi/family/a".into();
+    extra.key = "acp2/worker/family/a".into();
     extra.acp_version = 2;
     expected.insert(1, extra);
     assert_eq!(faces.models, expected);
