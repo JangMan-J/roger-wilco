@@ -12,6 +12,8 @@ agent-client-protocol-conductor = { version = "5.9.0", features = ["unstable_pro
 agent-client-protocol-polyfill = { version = "5.9.0", features = ["unstable_protocol_v2"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 futures = { version = "0.3", default-features = false, features = ["std"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 roger = { package = "roger-client", version = "0.1.10", path = "../roger" }
 serde = { version = "1", features = ["derive"] }
 # ACP usage_update.cost.amount must survive an f64 -> JSON -> f64 round trip.

@@ -1,4 +1,6 @@
-//! Attach the SDK's authenticated HTTP adapter only to a verified ACP1 handshake.
+//! Adapt HTTP-only MCP on a resumable ACP1 handshake, independently of the catalog alias.
+
+mod legacy;
 
 use crate::acp_error;
 use agent_client_protocol::{
@@ -22,7 +24,14 @@ impl Handshake {
         let Some(RawJsonRpcParams::Object(params)) = &request.params else {
             return None;
         };
-        if params.get("protocolVersion")?.as_u64()? != 1 || !eligible(result) {
+        let caps = &result["agentCapabilities"];
+        let mcp = &caps["mcpCapabilities"];
+        if params.get("protocolVersion")?.as_u64()? != 1
+            || result["protocolVersion"] != 1
+            || mcp["http"] != true
+            || !mcp["acp"].is_null()
+            || !caps["sessionCapabilities"]["resume"].is_object()
+        {
             return None;
         }
         Some(Self {
@@ -35,32 +44,50 @@ impl Handshake {
         self,
         agent: Channel,
         service: &mut JoinSet<Result<(), Error>>,
-    ) -> Result<Channel, Error> {
+    ) -> Result<(Channel, Option<String>), Error> {
         let (next, endpoint) = Channel::duplex();
         let params = self.request.params.clone();
         next.tx
             .unbounded_send(TransportFrame::Single(self.request.into()))
             .map_err(acp_error)?;
-        service.spawn(serve(endpoint, agent, params, self.result));
-        Ok(next)
+        // The verified stateless release can speak to the SDK directly.
+        let info = &self.result["agentInfo"];
+        let tag = if info["name"] == "Antigravity ACP Server" && info["version"] == "1.5.32" {
+            None
+        } else {
+            let mut bytes = [0; 32];
+            roger::fill_os_random(&mut bytes).map_err(acp_error)?;
+            Some(roger::hex_encode(&bytes))
+        };
+        service.spawn(serve(endpoint, agent, params, self.result, tag.clone()));
+        Ok((next, tag))
     }
 }
 
-// Only releases verified with real stateless HTTP tool calls on both new
-// and resumed sessions. Accepting an HTTP declaration is insufficient.
-const QUALIFIED_ACP1_HTTP: &[(&str, &str)] = &[("Antigravity ACP Server", "1.5.32")];
+fn servers(frame: &mut TransportFrame) -> Option<&mut Vec<Value>> {
+    let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = frame else {
+        return None;
+    };
+    if !matches!(
+        request.method.as_ref(),
+        "session/new" | "session/load" | "session/resume" | "session/fork"
+    ) {
+        return None;
+    }
+    let Some(RawJsonRpcParams::Object(params)) = &mut request.params else {
+        return None;
+    };
+    params.get_mut("mcpServers")?.as_array_mut()
+}
 
-fn eligible(init: &Value) -> bool {
-    let info = &init["agentInfo"];
-    let caps = &init["agentCapabilities"];
-    let mcp = &caps["mcpCapabilities"];
-    init["protocolVersion"] == 1
-        && QUALIFIED_ACP1_HTTP
-            .iter()
-            .any(|&(name, version)| info["name"] == name && info["version"] == version)
-        && caps["sessionCapabilities"]["resume"].is_object()
-        && mcp["http"] == true
-        && mcp["acp"].is_null()
+// The SDK retains extra declaration fields. A per-connection private key
+// distinguishes its loopback URLs from arbitrary client-supplied HTTP URLs.
+pub(super) fn mark_declarations(tag: &str, frame: &mut TransportFrame) {
+    for server in servers(frame).into_iter().flatten() {
+        if server["type"] == "acp" {
+            server[tag] = Value::Bool(true);
+        }
+    }
 }
 
 // The adapter is selected by the real reply, not a program name or a
@@ -71,6 +98,7 @@ async fn serve(
     agent: Channel,
     params: Option<RawJsonRpcParams>,
     result: Value,
+    tag: Option<String>,
 ) -> Result<(), Error> {
     let (endpoint, mut downstream) = Channel::duplex();
     let chain = ProxiesAndAgent::new(endpoint).proxy(McpOverAcpPolyfill::http());
@@ -92,15 +120,29 @@ async fn serve(
             .tx
             .unbounded_send(TransportFrame::Single(response.into()))
             .map_err(acp_error)?;
-        forward(downstream, agent).await
+        forward(downstream, agent, tag).await
     };
     tokio::try_join!(proxy.run(ingress), connect)?;
     Ok(())
 }
 
-async fn forward(mut downstream: Channel, mut agent: Channel) -> Result<(), Error> {
+async fn forward(
+    mut downstream: Channel,
+    mut agent: Channel,
+    tag: Option<String>,
+) -> Result<(), Error> {
     let requests = async move {
-        while let Some(frame) = downstream.rx.next().await {
+        let mut adapter = legacy::Adapter::default();
+        while let Some(mut frame) = downstream.rx.next().await {
+            if let Some(tag) = tag.as_deref() {
+                for server in servers(&mut frame).into_iter().flatten() {
+                    if server.as_object_mut().and_then(|s| s.remove(tag)).is_some()
+                        && server["type"] == "http"
+                    {
+                        adapter.wrap(server).await?;
+                    }
+                }
+            }
             agent.tx.unbounded_send(frame).map_err(acp_error)?;
         }
         Ok::<(), Error>(())

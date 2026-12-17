@@ -167,11 +167,28 @@ impl Ingress {
         &mut self,
         frame: &mut TransportFrame,
         config: &AcpAgentConfig,
+        versions: Option<&[ProtocolVersion]>,
     ) -> Option<http_mcp::Handshake> {
         let TransportFrame::Single(RawJsonRpcMessage::Response(reply)) = frame else {
             return None;
         };
         let pending = self.pending.remove(reply.id())?;
+        // A successful lower-version reply is legal on an open negotiation, but
+        // not on a native catalog key. A v1 prompt result isn't a v2 receipt.
+        if let (Pending::Initialize(_), Some([pinned]), RawJsonRpcResponse::Result { result, id }) =
+            (&pending, versions, &*reply)
+            && let supported = probe::negotiated(result)
+            && supported != Some(*pinned)
+        {
+            let error: Error = match supported {
+                Some(version) => {
+                    v2::schema::Error::unsupported_protocol_version(*pinned, &[version]).into()
+                }
+                None => Error::invalid_request().data("Missing or invalid protocolVersion"),
+            };
+            *reply = RawJsonRpcResponse::new(id.clone(), Err(Box::new(error.into())));
+            return None;
+        }
         match (pending, reply) {
             (Pending::Initialize(offer), RawJsonRpcResponse::Result { result, .. }) => {
                 drop_snake_case_twins(result);
@@ -302,13 +319,14 @@ async fn negotiate(
 ) -> Result<(), Error> {
     let mut ingress = Ingress::default();
     let mut service = tokio::task::JoinSet::new();
+    let mut bridge_tag: Option<String> = None;
     loop {
         tokio::select! {
             frame = client.rx.next() => {
                 let Some(mut frame) = frame else {
                     drop(agent.tx);
                     while let Some(mut reply) = agent.rx.next().await {
-                        ingress.response(&mut reply, config).await;
+                        ingress.response(&mut reply, config, versions).await;
                         client.tx.unbounded_send(reply).map_err(acp_error)?;
                     }
                     break;
@@ -320,6 +338,9 @@ async fn negotiate(
                     client.tx.unbounded_send(TransportFrame::Single(reply.into())).map_err(acp_error)?;
                     continue;
                 }
+                if let Some(tag) = &bridge_tag {
+                    http_mcp::mark_declarations(tag, &mut frame);
+                }
                 agent.tx.unbounded_send(frame).map_err(acp_error)?;
             }
             frame = agent.rx.next() => {
@@ -327,8 +348,10 @@ async fn negotiate(
                     drop(agent.tx);
                     break;
                 };
-                if let Some(bridge) = ingress.response(&mut frame, config).await {
-                    agent = bridge.attach(agent, &mut service)?;
+                if let Some(bridge) = ingress.response(&mut frame, config, versions).await {
+                    let (channel, tag) = bridge.attach(agent, &mut service)?;
+                    agent = channel;
+                    bridge_tag = tag;
                 } else {
                     client.tx.unbounded_send(frame).map_err(acp_error)?;
                 }
