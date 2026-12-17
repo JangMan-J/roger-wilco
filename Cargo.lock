@@ -2082,14 +2082,14 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-conductor",
  "agent-client-protocol-polyfill",
+ "axum",
+ "futures",
  "roger-client",
- "roger-crypto",
- "roger-wire",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
- "wilco",
 ]
 
 [[package]]
@@ -2138,6 +2138,7 @@ version = "0.1.10"
 dependencies = [
  "quinn",
  "redb",
+ "roger-acp",
  "roger-client",
  "roger-crypto",
  "roger-mcp",

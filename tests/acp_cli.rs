@@ -17,27 +17,19 @@ for line in sys.stdin:
         version = msg["params"]["protocolVersion"]
         info = {"name": "python-acp-agent", "version": "0.1.0"}
         if version == 2:
-            result = {"protocolVersion": version, "info": info, "capabilities": {}}
+            result = {"protocolVersion": version, "info": info, "capabilities": {"session": {"mcp": {"acp": {}}}}}
         else:
             result = {"protocolVersion": version, "agentCapabilities": {"mcpCapabilities": {"http": True}}, "agentInfo": info}
     elif msg.get("method") == "session/new":
-        import http.client, urllib.parse
         server, = msg["params"]["mcpServers"]
-        assert server["type"] == "http"
-        url = urllib.parse.urlsplit(server["url"])
-        assert url.hostname == "127.0.0.1"
-        version = "2026-07-28"
-        headers = {h["name"]: h["value"] for h in server["headers"]}
-        headers.update({"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                        "MCP-Protocol-Version": version, "MCP-Method": "tools/list"})
-        body = {"jsonrpc": "2.0", "id": "local", "method": "tools/list", "params": {"_meta": {
-            "io.modelcontextprotocol/protocolVersion": version,
-            "io.modelcontextprotocol/clientCapabilities": {}
-        }}}
-        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
-        conn.request("POST", url.path, json.dumps(body), headers)
-        response = json.load(conn.getresponse())
-        assert response["id"] == "local"
+        assert server == {"type": "acp", "name": "workspace", "serverId": "remote-tools"}
+        params = {"serverId": server["serverId"], "method": "tools/list", "requestId": "local",
+                  "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                                      "io.modelcontextprotocol/clientCapabilities": {}}}}
+        print(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "mcp/message", "params": params}), flush=True)
+        response = json.loads(next(sys.stdin))
+        assert response["id"] == 2
+        response = response["result"]
         result = {"sessionId": "ready", "_meta": {"tools": response["result"]["tools"]}}
     else:
         continue
@@ -96,9 +88,53 @@ async fn read_initialize_response(
     serde_json::from_str(line.trim()).unwrap()
 }
 
+#[test]
+fn catalog_flags_and_versioned_keys_reach_the_acp_dispatcher() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("targets.json");
+    let catalog = json!({"include_defaults":false,"targets":[{
+        "id":"home","harness_label":"Home","transport":"remote","peer":"local",
+        "acp_version":1,"exclude_models":["family/preset*"],
+        "models":[{"id":"family/model","name":"Model"},{"id":"family/preset-a","name":"Preset"}]
+    }]});
+    std::fs::write(&config, catalog.to_string()).unwrap();
+    let mut roger = std::process::Command::new(env!("CARGO_BIN_EXE_roger"));
+    roger
+        .arg("acp")
+        .env("ROGER_ACP_CACHE", tmp.path().join("cache.json"));
+    let list = roger
+        .args(["list", "--json", "--no-probe", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(result["version"], 1);
+    // An old `include_defaults` key is ignored; the user's exclusion hides the preset.
+    let keys: Vec<_> = result["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["key"].clone())
+        .collect();
+    assert_eq!(keys, [json!("acp1/home/family/model")]);
+
+    // A different protocol for the same target must fail before any peer connection.
+    let open = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acp", "open", "--config"])
+        .arg(config)
+        .arg("acp2/home/family/model")
+        .output()
+        .unwrap();
+    assert_eq!(open.status.code(), Some(2));
+    assert!(open.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&open.stderr).contains("no ACP2 target"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_serves_acp_over_stdio() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_roger-acp"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("acp")
         .arg("agent")
         .arg("--")
         .arg("python3")
@@ -147,7 +183,8 @@ async fn local_agent_and_client_speak_over_wilco_quic_via_home_peers() {
     drop(pair_client);
 
     // Home peer A serves a local agent process; home peer B bridges local stdio to it.
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_roger-acp"))
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("acp")
         .arg("serve")
         .arg("--data-dir")
         .arg(&a_dir)
@@ -166,7 +203,8 @@ async fn local_agent_and_client_speak_over_wilco_quic_via_home_peers() {
         .unwrap();
 
     for version in [1u8, 2u8] {
-        let mut connect = Command::new(env!("CARGO_BIN_EXE_roger-acp"))
+        let mut connect = Command::new(env!("CARGO_BIN_EXE_roger"))
+            .arg("acp")
             .arg("connect")
             .arg("--data-dir")
             .arg(&b_dir)
@@ -198,12 +236,18 @@ async fn local_agent_and_client_speak_over_wilco_quic_via_home_peers() {
 
         if version == 1 {
             assert_eq!(
-                response["result"]["agentCapabilities"]["mcpCapabilities"]["acp"], true,
+                response["result"]["agentCapabilities"]["mcpCapabilities"],
+                json!({"http": true}),
                 "{response}"
+            );
+        } else {
+            assert_eq!(
+                response["result"]["capabilities"]["session"]["mcp"],
+                json!({"acp": {}})
             );
             tokio::time::timeout(
                 Duration::from_secs(10),
-                http_tool_round_trip(&mut connect_in, &mut connect_out),
+                native_tool_round_trip(&mut connect_in, &mut connect_out),
             )
             .await
             .expect("MCP over ACP deadline");
@@ -225,7 +269,8 @@ async fn local_socket_routes_by_alias_and_home_id() {
     let mut service = server.serve_acp().await.unwrap();
     server.status().await.unwrap(); // registration has crossed the socket
     for target in [vec!["--local"], vec!["--peer", node.id32()]] {
-        let mut connect = Command::new(env!("CARGO_BIN_EXE_roger-acp"))
+        let mut connect = Command::new(env!("CARGO_BIN_EXE_roger"))
+            .arg("acp")
             .args(["connect", "--data-dir"])
             .arg(dir)
             .arg("--socket")
@@ -302,9 +347,8 @@ async fn local_acp_requires_a_live_server_and_leaves_other_peers_remote() {
     assert_eq!(missing.code(), Some("unavailable"));
 }
 
-// The remote agent only speaks HTTP. The declaration and the tool request
-// cross the paired peers as ACP, without sending a loopback URL to the client.
-async fn http_tool_round_trip(
+// Two outstanding RPCs have the same id in opposite directions.
+async fn native_tool_round_trip(
     stdin: &mut tokio::process::ChildStdin,
     stdout: &mut BufReader<tokio::process::ChildStdout>,
 ) {
@@ -321,6 +365,7 @@ async fn http_tool_round_trip(
     let request: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(request["method"], "mcp/message");
     assert_eq!(request["params"]["method"], "tools/list");
+    assert_eq!(request["params"]["requestId"], "local");
     assert_eq!(request["params"]["serverId"], "remote-tools");
     assert!(request["params"].get("sessionId").is_none());
     let tools = json!([{"name":"read","inputSchema":{"type":"object"}}]);

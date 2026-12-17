@@ -1,11 +1,11 @@
-//! `roger-acp`: local ACP agent/client face over the home Roger peer.
+//! `roger acp`: local ACP agent/client face over the home Roger peer.
 
-use roger::{
-    Client, OfferOptions, Payload, Value, canon_string, now_unix_ms, parse_json_value,
+use crate::{
+    AcpAgentConfig, ProcessLauncher,
+    catalog::{self, ListOptions, LocalAdapter, TargetRoute},
+    connect_peer_stdio, serve_agent_stdio, serve_catalog_stdio, serve_local_agent,
 };
-use roger_acp::{
-    AcpAgentConfig, ProcessLauncher, connect_peer_stdio, serve_agent_stdio, serve_local_agent,
-};
+use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms, parse_json_value};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -13,14 +13,18 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const USAGE: &str = "\
 usage:
-  roger-acp agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
+  roger acp list [--json] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
+  roger acp open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] <KEY>
+  roger acp agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [-- PROGRAM [ARG]...]
-  roger-acp serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
+  roger acp serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
                   [--env KEY=VALUE]... [--discoverable[=1|2]] [--discover-group GROUP]
                   [-- PROGRAM [ARG]...]
-  roger-acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
+  roger acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
 
---local routes to roger-acp serve on this peer.sock without pairing.
+list/open work directly against local harnesses without wilco; remote entries
+in targets.json use peer/target routes on demand.
+--local routes to roger acp serve on this peer.sock without pairing.
 agent and serve default to the local peer and `ROGER_ACP_AGENT` (or `agy acp`).
 --discoverable advertises ACP1/ACP2 in lfg.acp1/lfg.acp2 with a 5m TTL, negotiating the
 version with the agent unless 1 or 2 is given.";
@@ -127,7 +131,12 @@ struct Discovery {
 }
 
 fn parse_acp_version(raw: &str) -> Option<i64> {
-    match raw.trim().trim_start_matches('=').to_ascii_lowercase().as_str() {
+    match raw
+        .trim()
+        .trim_start_matches('=')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "1" | "v1" | "acp1" => Some(1),
         "2" | "v2" | "acp2" => Some(2),
         _ => None,
@@ -330,10 +339,7 @@ fn qualify_group(group: &str, home: &str) -> String {
     }
 }
 
-async fn open_discovery_offer(
-    client: &Client,
-    discovery: &Discovery,
-) -> Result<String, String> {
+async fn open_discovery_offer(client: &Client, discovery: &Discovery) -> Result<String, String> {
     let host = client.home_peer().to_string();
     let expires_ms = now_unix_ms().map_err(|e| e.to_string())? + DISCOVERY_TTL_MS;
     let nick = local_nick(client).await;
@@ -362,7 +368,7 @@ async fn open_discovery_offer(
     if let Some(pub_res) = &outcome.publication
         && let Err((code, reason)) = &pub_res.result
     {
-        eprintln!("roger-acp: discovery publication failed: {code}: {reason}");
+        eprintln!("roger acp: discovery publication failed: {code}: {reason}");
     }
     outcome
         .opening
@@ -392,7 +398,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         None => {
             let detected = negotiate_acp_version(&config).await;
             if detected.is_none() {
-                eprintln!("roger-acp: could not negotiate ACP version; assuming ACP1");
+                eprintln!("roger acp: could not negotiate ACP version; assuming ACP1");
             }
             detected.unwrap_or(1)
         }
@@ -405,10 +411,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| format!("lfg.acp{acp_version}"));
-    let discovery = Discovery {
-        acp_version,
-        group,
-    };
+    let discovery = Discovery { acp_version, group };
     let host = client.home_peer().to_string();
     let qualified = qualify_group(&discovery.group, &host);
     let local = qualified
@@ -417,13 +420,12 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
     if let Err(e) = client.create_group(local, None).await
         && e.code() != Some("conflict")
     {
-        eprintln!("roger-acp: discovery group: {e}");
+        eprintln!("roger acp: discovery group: {e}");
     }
     let serve = serve_local_agent(&client, ProcessLauncher::new(config));
     tokio::pin!(serve);
-    let mut refresh = tokio::time::interval(Duration::from_millis(
-        (DISCOVERY_TTL_MS / 2) as u64,
-    ));
+    // no-poll: renew the expiring discovery offer, not a check for peer activity.
+    let mut refresh = tokio::time::interval(Duration::from_millis((DISCOVERY_TTL_MS / 2) as u64));
     let mut offer: Option<String> = None;
     let result = loop {
         tokio::select! {
@@ -436,7 +438,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
                             let _ = client.close(&host, &old, None).await;
                         }
                     }
-                    Err(e) => eprintln!("roger-acp: discovery: {e}"),
+                    Err(e) => eprintln!("roger acp: discovery: {e}"),
                 }
             }
         }
@@ -453,7 +455,97 @@ async fn run_connect(args: &[String]) -> Result<(), String> {
     connect_peer_stdio(&client, &peer).await
 }
 
-async fn run(args: Vec<String>) -> Result<(), String> {
+async fn run_list(args: &[String]) -> Result<(), String> {
+    let mut json_out = false;
+    let mut opts = ListOptions::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--json" => json_out = true,
+            "--refresh" => opts.refresh = true,
+            "--no-probe" => opts.no_probe = true,
+            "--config" => opts.config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
+            "--cache" => opts.cache_path = Some(PathBuf::from(next_value(&mut it, "--cache")?)),
+            other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+        }
+    }
+    let listing = catalog::list_catalog(&opts).await?;
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string(&listing).map_err(|e| e.to_string())?
+        );
+    } else {
+        for row in &listing.models {
+            println!(
+                "{}\tACP{}\t{}\t{}\t{}",
+                row.key, row.acp_version, row.harness_label, row.display_name, row.transport
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_open(args: &[String]) -> Result<(), String> {
+    let mut config_path = None;
+    let mut home = HomeOptions::new();
+    let mut key: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
+            "--data-dir" => {
+                home.data_dir = Some(PathBuf::from(next_value(&mut it, "--data-dir")?));
+            }
+            "--socket" => home.socket = Some(PathBuf::from(next_value(&mut it, "--socket")?)),
+            "--id" => home.id = Some(next_value(&mut it, "--id")?),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown argument {other:?}\n{USAGE}"));
+            }
+            other => {
+                if key.is_some() {
+                    return Err(format!("unexpected extra argument {other:?}\n{USAGE}"));
+                }
+                key = Some(other.to_owned());
+            }
+        }
+    }
+    let key = key.ok_or_else(|| format!("missing <KEY> for open\n{USAGE}"))?;
+    let plan = catalog::resolve_open(&key, config_path.as_deref())?;
+    match &plan.target.route {
+        TargetRoute::Local { .. } => {
+            let (adapter, config) = plan
+                .target
+                .local_config()
+                .ok_or_else(|| format!("target {:?} has no local command", plan.target.id))?;
+            match adapter {
+                LocalAdapter::Acp => serve_catalog_stdio(config, plan.target.acp_version)
+                    .await
+                    .map_err(|e| format!("open {key}: {e}")),
+            }
+        }
+        TargetRoute::Remote {
+            peer,
+            target,
+            data_dir,
+            socket,
+        } => {
+            if home.data_dir.is_none() {
+                home.data_dir = data_dir.clone();
+            }
+            if home.socket.is_none() {
+                home.socket = socket.clone();
+            }
+            let route = target
+                .as_ref()
+                .map_or_else(|| peer.clone(), |t| format!("{peer}/{t}"));
+            let client = open_home_client(home).await?;
+            connect_peer_stdio(&client, &route).await
+        }
+    }
+}
+
+async fn dispatch(args: &[String]) -> Result<(), String> {
     let Some((command, rest)) = args.split_first() else {
         return Err(format!("missing command\n{USAGE}"));
     };
@@ -462,6 +554,8 @@ async fn run(args: Vec<String>) -> Result<(), String> {
             println!("{USAGE}");
             Ok(())
         }
+        "list" => run_list(rest).await,
+        "open" => run_open(rest).await,
         "agent" => run_agent(rest).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
@@ -469,26 +563,32 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+/// Run `roger acp` with the arguments after the subcommand and return its exit status.
+pub fn run(args: &[String]) -> i32 {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("roger-acp: runtime: {e}");
-            std::process::exit(1);
+            eprintln!("roger acp: runtime: {e}");
+            return 1;
         }
     };
-    let connecting = args.first().is_some_and(|arg| arg == "connect");
-    if let Err(e) = rt.block_on(run(args)) {
-        eprintln!("{e}");
-        std::process::exit(2);
-    }
+    let connecting = args
+        .first()
+        .is_some_and(|arg| matches!(arg.as_str(), "connect" | "open"));
+    let result = rt.block_on(dispatch(args));
     // A server disconnect ends the bridge even if the caller still holds stdin
     // open. Tokio's blocking stdin read cannot be cancelled by dropping it.
-    if connecting {
+    if connecting || result.is_err() {
         rt.shutdown_background();
+    }
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            2
+        }
     }
 }

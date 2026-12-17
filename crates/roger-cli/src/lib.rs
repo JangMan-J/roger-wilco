@@ -50,6 +50,7 @@ Offers
   op-status           Look up the result of an operation
 
 Other
+  acp                 Run, serve or connect ACP agents (roger acp --help)
   mcp                 Run the Roger MCP server
   --json              Print machine-readable output
   --data-dir DIR      Use a different directory for Roger state

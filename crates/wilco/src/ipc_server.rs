@@ -191,7 +191,7 @@ impl AcpBroker {
             }
         }
         Err(unavailable(
-            "no ACP server on this peer.sock; start roger-acp serve",
+            "no ACP server on this peer.sock; start roger acp serve",
         ))
     }
 

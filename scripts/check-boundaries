@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Enforces design-document integrity (required design files and valid relative
-# Markdown links) and, once Cargo.toml exists, enforces the six-crate
+# Markdown links) and, once Cargo.toml exists, enforces the workspace
 # dependency firewall from design/implementation.md §5:
 #
 #   roger-wire   -> no workspace crates; no tokio/quinn/rustls/hyper/http/redb
@@ -8,7 +8,9 @@
 #   wilco        -> no hyper/http; no roger/roger-cli/roger-mcp
 #   roger        -> no quinn/rustls/hyper/http; no wilco/roger-cli/roger-mcp
 #   roger-cli    -> no quinn/rustls/hyper/http; no wilco/roger-mcp
-#   roger-mcp    -> no quinn/rustls; no wilco/roger-cli
+#   roger-mcp    -> no quinn/rustls; no wilco/roger-cli/roger-acp
+#   roger-acp    -> may use roger-mcp, not the reverse; owns the ACP SDK
+#   roger-wilco  -> composes the adapters in the roger executable
 #
 # Usage: scripts/check-boundaries
 set -euo pipefail
@@ -61,7 +63,7 @@ if design.is_dir():
             if not resolved.exists():
                 errors.append(f"broken relative link in {md.relative_to(root)}: {target}")
 
-# 3. Verify six-crate Cargo dependency firewall when Cargo.toml exists
+# 3. Verify the Cargo dependency firewall when Cargo.toml exists
 cargo_toml = root / "Cargo.toml"
 if cargo_toml.is_file():
     res = subprocess.run(
@@ -101,9 +103,15 @@ if cargo_toml.is_file():
         }
         for pkg in meta.get("packages", []):
             name = pkg["name"]
-            banned = forbidden.get(name)
-            if not banned:
-                continue
+            banned = forbidden.get(name, set())
+            if name != "roger-wilco":
+                banned.add("roger-acp")
+            if name != "roger-acp":
+                banned.update({
+                    "agent-client-protocol",
+                    "agent-client-protocol-conductor",
+                    "agent-client-protocol-polyfill",
+                })
             for dep in pkg.get("dependencies", []):
                 if dep.get("kind") == "dev":
                     continue

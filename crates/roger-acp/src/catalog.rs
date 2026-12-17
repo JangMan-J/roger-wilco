@@ -1,0 +1,544 @@
+//! Explicit target catalog, on-demand bounded probing, and direct `list`/`open` resolution.
+//!
+//! Local targets work with `wilco` stopped: no peer socket, no timers, no offers.
+//! Remote targets remain explicitly configured `peer`/`target` routes.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as Json, json};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::{AcpAgentConfig, probe};
+
+/// One selectable model advertised by a target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogModel {
+    pub id: String,
+    pub name: String,
+}
+
+/// Wire adapter used when launching a local target.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAdapter {
+    #[default]
+    Acp,
+}
+
+/// Explicit launch route for a catalog target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "transport", rename_all = "snake_case")]
+pub enum TargetRoute {
+    Local {
+        #[serde(default)]
+        adapter: LocalAdapter,
+        command: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    Remote {
+        peer: String,
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        data_dir: Option<PathBuf>,
+        #[serde(default)]
+        socket: Option<PathBuf>,
+    },
+}
+
+/// One explicit target entry in the catalog configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetSpec {
+    pub id: String,
+    #[serde(default)]
+    pub harness: Option<String>,
+    pub harness_label: String,
+    pub acp_version: u8,
+    #[serde(flatten)]
+    pub route: TargetRoute,
+    #[serde(default)]
+    pub models: Option<Vec<CatalogModel>>,
+    /// Only these model ids are listed. Omitted lists every advertised model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_models: Option<Vec<String>>,
+    /// Model ids to hide. An entry ending in `*` matches a prefix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_models: Vec<String>,
+}
+
+impl TargetSpec {
+    pub fn harness_name(&self) -> &str {
+        self.harness.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Whether the user's model filters for this target keep `id`.
+    pub fn lists_model(&self, id: &str) -> bool {
+        let excluded = self
+            .exclude_models
+            .iter()
+            .any(|rule| match rule.strip_suffix('*') {
+                Some(prefix) => id.starts_with(prefix),
+                None => id == rule,
+            });
+        !excluded
+            && self
+                .allow_models
+                .as_ref()
+                .is_none_or(|allowed| allowed.iter().any(|m| m == id))
+    }
+
+    pub fn transport_name(&self) -> &'static str {
+        match &self.route {
+            TargetRoute::Local { .. } => "local",
+            TargetRoute::Remote { .. } => "remote",
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.is_empty()
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!("invalid target id {:?}", self.id));
+        }
+        if !matches!(self.acp_version, 1 | 2) {
+            return Err(format!(
+                "target {:?}: acp_version must be 1 or 2, got {}",
+                self.id, self.acp_version
+            ));
+        }
+        if self.harness_label.trim().is_empty() {
+            return Err(format!(
+                "target {:?}: harness_label cannot be empty",
+                self.id
+            ));
+        }
+        match &self.route {
+            TargetRoute::Local { command, .. } => {
+                if command.is_empty() || command[0].trim().is_empty() {
+                    return Err(format!(
+                        "target {:?}: local command cannot be empty",
+                        self.id
+                    ));
+                }
+            }
+            TargetRoute::Remote { peer, target, .. } => {
+                if peer != "local" && !roger::is_id32(peer) {
+                    return Err(format!(
+                        "target {:?}: remote peer must be 'local' or an ID32",
+                        self.id
+                    ));
+                }
+                if let Some(t) = target
+                    && !roger::is_id32(t)
+                {
+                    return Err(format!(
+                        "target {:?}: remote target must be an ID32",
+                        self.id
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn local_config(&self) -> Option<(LocalAdapter, AcpAgentConfig)> {
+        match &self.route {
+            TargetRoute::Local {
+                adapter,
+                command,
+                env,
+            } => {
+                let program = command.first()?;
+                let args: Vec<String> = command.iter().skip(1).cloned().collect();
+                let envs: Vec<(String, String)> =
+                    env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                Some((*adapter, AcpAgentConfig::new(program).args(args).envs(envs)))
+            }
+            TargetRoute::Remote { .. } => None,
+        }
+    }
+
+    fn fingerprint(&self) -> String {
+        let resolved_bin = match &self.route {
+            TargetRoute::Local { command, .. } => command
+                .first()
+                .and_then(|p| find_executable(p))
+                .map(|p| p.to_string_lossy().to_string()),
+            TargetRoute::Remote { .. } => None,
+        };
+        let payload = json!({
+            "id": self.id,
+            "acp_version": self.acp_version,
+            "route": self.route,
+            "resolved_bin": resolved_bin,
+        });
+        roger::sha256_hex(payload.to_string().as_bytes())
+    }
+}
+
+/// User-owned catalog file (`~/.config/roger-acp/targets.json` or `$ROGER_ACP_CONFIG`).
+/// It is the only source of targets: Roger ships no built-in agent list.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TargetsConfig {
+    #[serde(default)]
+    pub targets: Vec<TargetSpec>,
+}
+
+/// One picker row returned by `roger acp list --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogRow {
+    pub key: String,
+    pub target: String,
+    pub harness: String,
+    pub harness_label: String,
+    pub acp_version: u8,
+    pub model_id: String,
+    pub display_name: String,
+    pub transport: String,
+}
+
+/// Top-level JSON output of `roger acp list --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogListing {
+    pub version: u32,
+    pub models: Vec<CatalogRow>,
+}
+
+/// Options controlling catalog listing.
+#[derive(Clone, Debug, Default)]
+pub struct ListOptions {
+    pub config_path: Option<PathBuf>,
+    pub cache_path: Option<PathBuf>,
+    pub refresh: bool,
+    pub no_probe: bool,
+}
+
+/// Resolved target plan for `roger acp open <key>`.
+#[derive(Clone, Debug)]
+pub struct OpenPlan {
+    pub target: TargetSpec,
+    pub model_id: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CatalogCache {
+    version: u32,
+    entries: BTreeMap<String, CachedTarget>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedTarget {
+    fingerprint: String,
+    probed_at_ms: u64,
+    models: Vec<CatalogModel>,
+}
+
+fn find_executable(program: &str) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(program);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+pub fn default_config_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ROGER_ACP_CONFIG").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("roger-acp/targets.json"));
+    }
+    home_dir().map(|h| h.join(".config/roger-acp/targets.json"))
+}
+
+pub fn default_cache_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("ROGER_ACP_CACHE").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("roger-acp/catalog.json"));
+    }
+    home_dir().map(|h| h.join(".cache/roger-acp/catalog.json"))
+}
+
+/// Load the user's target definitions. A later entry replaces an earlier one with the same key.
+pub fn load_targets(config_path: Option<&Path>) -> Result<Vec<TargetSpec>, String> {
+    let path = config_path
+        .map(Path::to_path_buf)
+        .or_else(default_config_path);
+    let user_cfg = match path {
+        Some(ref p) if p.is_file() => {
+            let text =
+                std::fs::read_to_string(p).map_err(|e| format!("read {}: {e}", p.display()))?;
+            serde_json::from_str::<TargetsConfig>(&text)
+                .map_err(|e| format!("parse {}: {e}", p.display()))?
+        }
+        Some(ref p) if config_path.is_some() => {
+            return Err(format!("config file not found: {}", p.display()));
+        }
+        _ => TargetsConfig::default(),
+    };
+
+    for target in &user_cfg.targets {
+        target.validate()?;
+    }
+
+    let mut merged: Vec<TargetSpec> = Vec::new();
+
+    for custom in user_cfg.targets {
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|t| t.acp_version == custom.acp_version && t.id == custom.id)
+        {
+            *existing = custom;
+        } else {
+            merged.push(custom);
+        }
+    }
+
+    Ok(merged)
+}
+
+/// Parse a picker key of the form `acp<1|2>/<target_id>/<model_id>`.
+pub fn parse_key(key: &str) -> Result<(u8, String, String), String> {
+    let mut parts = key.splitn(3, '/');
+    let proto = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    let model = parts.next().unwrap_or("");
+    let acp_version = match proto {
+        "acp1" => 1,
+        "acp2" => 2,
+        _ => {
+            return Err(format!(
+                "invalid key {key:?}: expected acp1/<target>/<model> or acp2/<target>/<model>"
+            ));
+        }
+    };
+    if target.is_empty() || model.is_empty() {
+        return Err(format!(
+            "invalid key {key:?}: expected acp{acp_version}/<target>/<model>"
+        ));
+    }
+    Ok((acp_version, target.to_owned(), model.to_owned()))
+}
+
+/// Resolve an exact `open <key>` route without probing or silently substituting protocols.
+pub fn resolve_open(key: &str, config_path: Option<&Path>) -> Result<OpenPlan, String> {
+    let (acp_version, target_id, model_id) = parse_key(key)?;
+    let targets = load_targets(config_path)?;
+    let target = targets
+        .into_iter()
+        .find(|t| t.acp_version == acp_version && t.id == target_id)
+        .ok_or_else(|| {
+            format!("no ACP{acp_version} target named {target_id:?} in catalog (key {key:?})")
+        })?;
+    Ok(OpenPlan { target, model_id })
+}
+
+fn read_cache(path: &Path) -> CatalogCache {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CatalogCache>(&s).ok())
+        .filter(|c| c.version == 1)
+        .unwrap_or_else(|| CatalogCache {
+            version: 1,
+            entries: BTreeMap::new(),
+        })
+}
+
+fn write_cache(path: &Path, cache: &CatalogCache) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create cache dir {}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let body = serde_json::to_string_pretty(cache).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename cache {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Extract base model choices from an ACP `session/new` response, unfiltered.
+/// When a `category: model` select exists, that list is the catalog. Legacy
+/// `models.availableModels` (which can list model and effort pairs) is not consulted.
+pub fn extract_session_models(session: &Json, version: u8) -> Vec<CatalogModel> {
+    let key = if version == 1 { "id" } else { "configId" };
+    let selector = session["configOptions"].as_array().and_then(|options| {
+        options.iter().find(|option| {
+            option["type"] == "select"
+                && option["category"].as_str().or_else(|| option[key].as_str()) == Some("model")
+        })
+    });
+    let mut models = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |choice: &Json, field: &str| {
+        let Some(id) = choice[field].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if !seen.insert(id.to_owned()) {
+            return;
+        }
+        let name = choice["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+            .to_owned();
+        models.push(CatalogModel {
+            id: id.to_owned(),
+            name,
+        });
+    };
+    if let Some(options) = selector.and_then(|s| s["options"].as_array()) {
+        for option in options {
+            if let Some(group) = option["options"].as_array() {
+                for member in group {
+                    add(member, "value");
+                }
+            } else {
+                add(option, "value");
+            }
+        }
+    } else if version == 1
+        && let Some(legacy) = session["models"]["availableModels"].as_array()
+    {
+        for model in legacy {
+            add(model, "modelId");
+        }
+    }
+    models
+}
+
+async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Vec<CatalogModel>, String> {
+    let Some((LocalAdapter::Acp, config)) = target.local_config() else {
+        return Ok(Vec::new());
+    };
+    let version = target.acp_version;
+    let result = probe::catalog(&config, version, &target.id, refresh).await?;
+    Ok(extract_session_models(&result.session, version))
+}
+
+/// List all catalog models across configured/default targets, probing uncached local targets
+/// once on demand (or all local targets when `refresh` is set).
+pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, String> {
+    let targets = load_targets(options.config_path.as_deref())?;
+    let cache_path = options.cache_path.clone().or_else(default_cache_path);
+    let mut cache = cache_path
+        .as_deref()
+        .map(read_cache)
+        .unwrap_or_else(|| CatalogCache {
+            version: 1,
+            entries: BTreeMap::new(),
+        });
+
+    let mut to_probe: Vec<(usize, String, TargetSpec)> = Vec::new();
+    let mut resolved_models: Vec<Option<Vec<CatalogModel>>> = vec![None; targets.len()];
+
+    for (idx, target) in targets.iter().enumerate() {
+        if let Some(pinned) = &target.models {
+            resolved_models[idx] = Some(pinned.clone());
+            continue;
+        }
+        let cache_key = format!("acp{}/{}", target.acp_version, target.id);
+        let fp = target.fingerprint();
+        if !options.refresh
+            && let Some(entry) = cache.entries.get(&cache_key)
+            && entry.fingerprint == fp
+        {
+            resolved_models[idx] = Some(entry.models.clone());
+            continue;
+        }
+        if !options.no_probe && matches!(target.route, TargetRoute::Local { .. }) {
+            to_probe.push((idx, fp, target.clone()));
+        }
+    }
+
+    if !to_probe.is_empty() {
+        let mut handles = Vec::with_capacity(to_probe.len());
+        let refresh = options.refresh;
+        for (idx, fp, target) in to_probe {
+            handles.push(tokio::spawn(async move {
+                let res = probe_target(&target, refresh).await;
+                (idx, fp, target, res)
+            }));
+        }
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut cache_dirty = false;
+        for handle in handles {
+            let Ok((idx, fp, target, res)) = handle.await else {
+                continue;
+            };
+            match res {
+                Ok(models) => {
+                    let cache_key = format!("acp{}/{}", target.acp_version, target.id);
+                    if !models.is_empty() {
+                        cache.entries.insert(
+                            cache_key,
+                            CachedTarget {
+                                fingerprint: fp,
+                                probed_at_ms: now_ms,
+                                models: models.clone(),
+                            },
+                        );
+                        cache_dirty = true;
+                    }
+                    resolved_models[idx] = Some(models);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "roger acp: probe acp{}/{} failed: {err}",
+                        target.acp_version, target.id
+                    );
+                }
+            }
+        }
+        if cache_dirty && let Some(path) = cache_path.as_deref() {
+            let _ = write_cache(path, &cache);
+        }
+    }
+
+    let mut rows = Vec::new();
+    for (target, models) in targets.into_iter().zip(resolved_models) {
+        let Some(models) = models else {
+            continue;
+        };
+        let transport = target.transport_name().to_owned();
+        let harness = target.harness_name().to_owned();
+        for model in models.into_iter().filter(|m| target.lists_model(&m.id)) {
+            let key = format!("acp{}/{}/{}", target.acp_version, target.id, model.id);
+            rows.push(CatalogRow {
+                key,
+                target: target.id.clone(),
+                harness: harness.clone(),
+                harness_label: target.harness_label.clone(),
+                acp_version: target.acp_version,
+                model_id: model.id,
+                display_name: model.name,
+                transport: transport.clone(),
+            });
+        }
+    }
+
+    Ok(CatalogListing {
+        version: 1,
+        models: rows,
+    })
+}

@@ -60,6 +60,12 @@ A group is an ordered log with two signatures per entry: the author signs the po
 
 A group keeps its full history. Mailbox delivery and group history have [independent lifetimes](tests/offers_and_retention.rs): acknowledging a snapshot from your mailbox leaves the group's copy available to the next worker.
 
+## Connect an ACP client
+
+Run `roger acp list --json` to get model keys. Launch `roger acp open <key>` as the client's stdio process, then select the model in the ACP session. Local targets work without `wilco`. The catalog still uses `~/.config/roger-acp/targets.json` or `ROGER_ACP_CONFIG`.
+
+To run an agent directly, use `roger acp agent -- PROGRAM [ARG]...`. With `wilco` running, `roger acp serve -- PROGRAM [ARG]...` makes it available to `roger acp connect --local` or `roger acp connect --peer ID32`.
+
 ## Connect an MCP client
 
 With `wilco` running, start `roger mcp` over stdio. Use the `identity` tool with `action: "list"` to find a local ID. For clients that support event subscriptions in `mcp.json`, this configuration follows new mail:

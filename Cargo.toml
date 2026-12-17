@@ -27,6 +27,7 @@ name = "wilco"
 path = "src/bin/wilco.rs"
 
 [dependencies]
+roger-acp = { version = "0.1.10", path = "crates/roger-acp" }
 roger-mcp = { version = "0.1.10", path = "crates/roger-mcp" }
 roger-wilco-cli = { version = "0.1.10", path = "crates/roger-cli" }
 wilco = { version = "0.1.10", path = "crates/wilco" }
@@ -39,7 +40,7 @@ roger-crypto = { version = "0.1.10", path = "crates/roger-crypto" }
 roger-wire.workspace = true
 serde_json = "1"
 tempfile.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "process"] }
 
 [workspace]
 resolver = "2"
