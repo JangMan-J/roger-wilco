@@ -2,10 +2,8 @@
 //!
 //! A v1 agent answers `session/prompt` when the foreground work it started ends; a v2 client expects
 //! an insertion receipt, a `user_message` echo and `state_update`s. [`Synth`]
-//! owns that work state and translates frames in both directions. It is a pure
-//! translator: each call takes one JSON-RPC message and returns the messages to
-//! send, so the rules can be tested without processes. [`run`] drives it
-//! between two channels.
+//! owns that work state and translates frames in both directions. [`run`]
+//! drives it between two channels and enables the local receipt journal.
 //!
 //! Spec: ACP v2 prompt lifecycle and migration guide.
 //!
@@ -24,7 +22,10 @@ use agent_client_protocol::{Channel, Error, RawJsonRpcMessage, TransportFrame};
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
 
 /// One frame to send, tagged with its destination.
 #[derive(Debug, Clone, PartialEq)]
@@ -54,19 +55,124 @@ struct Work {
     message_id: Option<String>,
 }
 
-#[derive(Debug)]
-enum Key {
-    Pending,
-    Inserted(String),
+/// Record insertion evidence, not prompt text, credentials, or raw keys.
+/// A key tag identifies a retry; the receipt itself is fresh per insertion.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct Receipt {
+    key: Option<String>,
+    id: String,
+    content: String,
+}
+
+fn digest(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(value.to_string()))
+}
+
+// v1 can split one text block into several replay chunks. Ignore those
+// boundaries and display metadata, but keep non-text blocks in order.
+fn content_digest(content: &Value) -> String {
+    let mut hash = Sha256::new();
+    for block in content.as_array().into_iter().flatten() {
+        if block["type"] == "text"
+            && let Some(text) = block["text"].as_str()
+        {
+            hash.update(text);
+        } else {
+            // 0xff cannot occur in UTF-8 text.
+            hash.update([0xff]);
+            hash.update(block.to_string());
+            hash.update([0xff]);
+        }
+    }
+    format!("{:x}", hash.finalize())
+}
+
+// The same local state root and v1 agent name scope a session across
+// restarts. Closing releases the writer lock, not the insertion records.
+fn state_dir() -> Result<PathBuf, Error> {
+    let env = |name| {
+        std::env::var_os(name)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+    };
+    let root = env("XDG_STATE_HOME")
+        .or_else(|| env("HOME").map(|p| p.join(".local/state")))
+        .ok_or_else(|| Error::internal_error().data("Missing ACP state directory"))?;
+    let dir = root.join("roger-acp/receipts");
+    std::fs::create_dir_all(&dir).map_err(crate::acp_error)?;
+    Ok(dir)
+}
+
+#[derive(Debug, Default)]
+struct History {
+    file: Option<File>,
+    receipts: Vec<Receipt>,
+}
+
+impl History {
+    fn open(path: PathBuf, fresh: bool) -> io::Result<Self> {
+        let mut options = File::options();
+        options.read(true).append(true).create(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(path)?;
+        // Don't let two local adapters both miss a retry and dispatch it.
+        file.try_lock()?;
+        let mut receipts = Vec::new();
+        if fresh {
+            file.set_len(0)?;
+        } else {
+            for line in BufReader::new(&file).lines() {
+                receipts.push(serde_json::from_str(&line?)?);
+            }
+        }
+        Ok(Self {
+            file: Some(file),
+            receipts,
+        })
+    }
+
+    fn record(&mut self, receipt: Receipt) -> io::Result<()> {
+        if let Some(file) = &mut self.file {
+            writeln!(file, "{}", serde_json::to_string(&receipt)?)?;
+            file.sync_data()?;
+        }
+        self.receipts.push(receipt);
+        Ok(())
+    }
+}
+
+/// Match in insertion order, not by text alone: submitting the same text
+/// twice yields two receipts. A foreign message must not consume either.
+#[derive(Debug, Default)]
+struct Replay {
+    next: usize,
+    user: Option<Value>,
+}
+
+impl Replay {
+    fn push_chunk(&mut self, mut params: Value) {
+        let block = params["update"]["content"].take();
+        let user = self.user.get_or_insert_with(|| {
+            params["update"]["sessionUpdate"] = json!("user_message");
+            params["update"]["content"] = json!([]);
+            params
+        });
+        user["update"]["content"]
+            .as_array_mut()
+            .expect("chunk array")
+            .push(block);
+    }
 }
 
 #[derive(Debug, Default)]
 struct Session {
+    active: bool,
+    replay: Option<Replay>,
     work: Option<Work>,
     held: VecDeque<Submission>,
-    keys: HashMap<String, Key>,
+    history: History,
     state: Option<State>,
-    blocking: HashSet<String>,
     closing: Option<(Value, Value)>,
     chunk: Option<(&'static str, String)>,
     commands: Option<Value>,
@@ -93,14 +199,25 @@ enum Pending {
     Other,
 }
 
+enum Reverse {
+    Action {
+        session: String,
+        foreground: bool,
+        permission: bool,
+    },
+    Other,
+}
+
 pub(crate) struct Synth {
     sessions: HashMap<String, Session>,
     /// Client request id (as JSON text) -> what its v1 response means.
     pending: HashMap<String, Pending>,
     /// v1 prompt id -> session.
     prompts: HashMap<String, String>,
-    /// Reverse request id (as JSON text) -> session.
-    reverse: HashMap<String, String>,
+    /// Keep numeric and string request IDs distinct, including on withdrawal.
+    reverse: HashMap<Value, Reverse>,
+    state_dir: Option<PathBuf>,
+    agent_name: String,
     native: Native,
     nonce: String,
     counter: u64,
@@ -199,6 +316,8 @@ impl Synth {
             pending: HashMap::new(),
             prompts: HashMap::new(),
             reverse: HashMap::new(),
+            state_dir: None,
+            agent_name: String::new(),
             native: Native::default(),
             nonce: nonce.to_owned(),
             counter: 0,
@@ -210,20 +329,23 @@ impl Synth {
         format!("{prefix}-{}-{}", self.nonce, self.counter)
     }
 
-    /// One-way from (session, key) when keyed, so a retry maps to one ID.
+    /// The session-scoped tag is not the externally visible receipt.
     fn message_id(&mut self, session: &str, key: Option<&str>) -> String {
         match key {
-            Some(key) => {
-                let mut hash = Sha256::new();
-                hash.update(session.as_bytes());
-                hash.update([0]);
-                hash.update(key.as_bytes());
-                let digest = hash.finalize();
-                let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
-                format!("msg-{hex}")
-            }
+            Some(key) => digest(&json!([session, key])),
             None => self.next("msg"),
         }
+    }
+
+    fn attach(&mut self, session: &str, fresh: bool) -> io::Result<&mut Session> {
+        let s = self.sessions.entry(session.to_owned()).or_default();
+        if let Some(dir) = &self.state_dir
+            && s.history.file.is_none()
+        {
+            let path = dir.join(digest(&json!([self.agent_name, session])));
+            s.history = History::open(path, fresh)?;
+        }
+        Ok(s)
     }
 
     // ---- client -> agent -------------------------------------------------
@@ -259,12 +381,12 @@ impl Synth {
                 let cwd = params.get("cwd").cloned();
                 forward(self, Pending::New { cwd }, method, environment(&params))
             }
-            "session/resume" => {
+            "session/resume" | "session/load" => {
                 let Some(session) = session_of(&params) else {
                     return vec![Out::Client(error(id, -32602, "Invalid params"))];
                 };
                 let replay = match params.get("replayFrom") {
-                    None | Some(Value::Null) => false,
+                    None | Some(Value::Null) => method == "session/load",
                     Some(cursor) if cursor.get("type") == Some(&json!("start")) => true,
                     Some(_) => {
                         return vec![Out::Client(error(
@@ -285,9 +407,16 @@ impl Synth {
                         return vec![Out::Client(e)];
                     }
                 };
-                if !replay && v1_method == "session/load" {
-                    self.sessions.entry(session.clone()).or_default().suppress = true;
-                }
+                let Ok(s) = self.attach(&session, false) else {
+                    return vec![Out::Client(error(
+                        id,
+                        -32603,
+                        "Cannot open session receipts",
+                    ))];
+                };
+                s.suppress = !replay && v1_method == "session/load";
+                s.replay = replay.then(Replay::default);
+                s.chunk = None;
                 let cwd = params.get("cwd").cloned();
                 forward(
                     self,
@@ -316,21 +445,24 @@ impl Synth {
                     .sessions
                     .get(&session)
                     .is_some_and(|s| s.work.is_some());
-                if !active {
-                    if !self.native.close {
-                        self.sessions.remove(&session);
-                        return vec![Out::Client(result(id, json!({})))];
-                    }
-                    return forward(self, Pending::Close { session }, method, params);
-                }
-                // Cancel first; the close goes out after the stop update.
                 let mut out = self.drop_held(&session);
-                let s = self.sessions.entry(session.clone()).or_default();
-                s.closing = Some((id, params));
-                out.push(Out::Agent(notification(
-                    "session/cancel",
-                    json!({"sessionId": session}),
-                )));
+                if active {
+                    // Cancel first; the close goes out after the stop update.
+                    self.sessions.get_mut(&session).unwrap().closing = Some((id, params));
+                    out.push(Out::Agent(notification(
+                        "session/cancel",
+                        json!({"sessionId": session}),
+                    )));
+                    out.extend(self.withdraw(&session, true));
+                } else {
+                    out.extend(self.withdraw(&session, true));
+                    if self.native.close {
+                        out.extend(forward(self, Pending::Close { session }, method, params));
+                    } else {
+                        self.sessions.remove(&session);
+                        out.push(Out::Client(result(id, json!({}))));
+                    }
+                }
                 out
             }
             "session/list" if !self.native.list => {
@@ -365,6 +497,7 @@ impl Synth {
                 };
                 let mut out = self.drop_held(&session);
                 out.push(Out::Agent(message));
+                out.extend(self.withdraw(&session, false));
                 out
             }
             "$/cancel_request" => {
@@ -379,9 +512,6 @@ impl Synth {
                         .position(|h| h.client_ids.iter().any(|c| c == target))
                     {
                         let sub = session.held.remove(at).expect("position is in range");
-                        if let Some(key) = &sub.key {
-                            session.keys.remove(key);
-                        }
                         return sub
                             .client_ids
                             .into_iter()
@@ -396,18 +526,59 @@ impl Synth {
     }
 
     fn client_response(&mut self, id: Value, message: Value) -> Vec<Out> {
-        let mut out = vec![Out::Agent(message)];
-        let Some(session) = self.reverse.remove(&id_key(&id)) else {
-            return out;
+        let Some(pending) = self.reverse.remove(&id) else {
+            // Already settled locally. A late grant must not reach the agent.
+            return Vec::new();
         };
-        let s = self.sessions.entry(session.clone()).or_default();
-        if s.blocking.remove(&id_key(&id))
-            && s.blocking.is_empty()
-            && s.work.is_some()
-            && s.state == Some(State::RequiresAction)
+        let mut out = vec![Out::Agent(message)];
+        if let Reverse::Action {
+            session,
+            foreground: true,
+            ..
+        } = pending
+            && self
+                .sessions
+                .get(&session)
+                .is_some_and(|s| s.state == Some(State::RequiresAction))
+            && !self.reverse.values().any(|r| {
+                matches!(r, Reverse::Action {
+                session: other, foreground: true, ..
+            } if *other == session)
+            })
         {
             out.extend(self.set_state(&session, State::Running, None));
         }
+        out
+    }
+
+    /// A v1 peer may wait for an answer even after receiving session/cancel.
+    /// Settle its request once, independently of the client's UI dismissal.
+    fn withdraw(&mut self, session: &str, closing: bool) -> Vec<Out> {
+        let mut out = Vec::new();
+        self.reverse.retain(|id, pending| {
+            let Reverse::Action {
+                session: target,
+                foreground,
+                permission,
+            } = pending
+            else {
+                return true;
+            };
+            if target != session || !(*foreground || closing) {
+                return true;
+            }
+            out.push(Out::Client(notification(
+                "$/cancel_request",
+                json!({"requestId": id}),
+            )));
+            let answer = if *permission {
+                json!({"outcome":{"outcome":"cancelled"}})
+            } else {
+                json!({"action":"cancel"})
+            };
+            out.push(Out::Agent(result(id.clone(), answer)));
+            false
+        });
         out
     }
 
@@ -418,9 +589,6 @@ impl Synth {
         };
         let mut out = Vec::new();
         for sub in s.held.drain(..) {
-            if let Some(key) = &sub.key {
-                s.keys.remove(key);
-            }
             for c in sub.client_ids {
                 out.push(Out::Client(error(c, -32800, "Request cancelled")));
             }
@@ -434,31 +602,29 @@ impl Synth {
         };
         let key = match params.get("idempotencyKey") {
             None | Some(Value::Null) => None,
-            Some(Value::String(k)) if (1..=255).contains(&k.chars().count()) => Some(k.clone()),
+            Some(Value::String(k)) if (1..=255).contains(&k.chars().count()) => {
+                Some(self.message_id(&session, Some(k)))
+            }
             Some(_) => return vec![Out::Client(error(id, -32602, "Invalid idempotencyKey"))],
         };
         let s = self.sessions.entry(session.clone()).or_default();
-        if let Some(key) = &key {
-            match s.keys.get(key) {
-                Some(Key::Inserted(message_id)) => {
-                    return vec![Out::Client(result(id, json!({"messageId": message_id})))];
-                }
-                Some(Key::Pending) => {
-                    let waiting = s
-                        .work
-                        .as_mut()
-                        .map(|t| &mut t.sub)
-                        .into_iter()
-                        .chain(s.held.iter_mut())
-                        .find(|sub| sub.key.as_deref() == Some(key));
-                    if let Some(sub) = waiting {
-                        sub.client_ids.push(id);
-                        return Vec::new();
-                    }
-                }
-                None => {}
+        if self.state_dir.is_some() && !s.active {
+            return vec![Out::Client(error(id, -32002, "Session not active"))];
+        }
+        if key.is_some() {
+            if let Some(receipt) = s.history.receipts.iter().find(|r| r.key == key) {
+                return vec![Out::Client(result(id, json!({"messageId": receipt.id})))];
             }
-            s.keys.insert(key.clone(), Key::Pending);
+            if let Some(sub) = s
+                .work
+                .iter_mut()
+                .map(|w| &mut w.sub)
+                .chain(s.held.iter_mut())
+                .find(|sub| sub.key == key)
+            {
+                sub.client_ids.push(id);
+                return Vec::new();
+            }
         }
         let mut v1 = Map::new();
         for field in RECEIPT_FIELDS {
@@ -513,23 +679,23 @@ impl Synth {
     }
 
     /// Insert the active work's submission if it is not inserted yet.
-    fn insert(&mut self, session: &str) -> Vec<Out> {
+    fn insert(&mut self, session: &str) -> io::Result<Vec<Out>> {
         let Some(work) = self.sessions.get(session).and_then(|s| s.work.as_ref()) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         if work.message_id.is_some() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let key = work.sub.key.clone();
-        let message_id = self.message_id(session, key.as_deref());
+        let message_id = self.message_id(session, None);
         let s = self.sessions.get_mut(session).expect("session exists");
         let work = s.work.as_mut().expect("work exists");
-        work.message_id = Some(message_id.clone());
-        if let Some(key) = &key {
-            s.keys
-                .insert(key.clone(), Key::Inserted(message_id.clone()));
-        }
         let content = work.sub.prompt.get("prompt").cloned().unwrap_or(json!([]));
+        s.history.record(Receipt {
+            key: work.sub.key.clone(),
+            id: message_id.clone(),
+            content: content_digest(&content),
+        })?;
+        work.message_id = Some(message_id.clone());
         let receipts = std::mem::take(&mut work.sub.client_ids);
         let mut out = vec![Out::Client(update(
             session,
@@ -539,11 +705,16 @@ impl Synth {
         for c in receipts {
             out.push(Out::Client(result(c, json!({"messageId": message_id}))));
         }
-        out
+        Ok(out)
     }
 
-    fn finish_work(&mut self, session: &str, reply: Result<Value, Value>) -> Vec<Out> {
-        let mut out = Vec::new();
+    fn finish_work(&mut self, session: &str, reply: Result<Value, Value>) -> io::Result<Vec<Out>> {
+        // Catch requests that crossed a cancellation on the wire.
+        let closing = self
+            .sessions
+            .get(session)
+            .is_some_and(|s| s.closing.is_some());
+        let mut out = self.withdraw(session, closing);
         let inserted = self
             .sessions
             .get(session)
@@ -551,7 +722,7 @@ impl Synth {
             .is_some_and(|t| t.message_id.is_some());
         match reply {
             Ok(result) => {
-                out.extend(self.insert(session));
+                out.extend(self.insert(session)?);
                 let stop = result
                     .get("stopReason")
                     .cloned()
@@ -572,9 +743,6 @@ impl Synth {
             Err(err) => {
                 let s = self.sessions.get_mut(session).expect("session exists");
                 let work = s.work.as_mut().expect("work exists");
-                if let Some(key) = &work.sub.key {
-                    s.keys.remove(key);
-                }
                 for c in work.sub.client_ids.drain(..) {
                     out.push(Out::Client(
                         json!({"jsonrpc": "2.0", "id": c, "error": err.clone()}),
@@ -584,7 +752,6 @@ impl Synth {
         }
         let s = self.sessions.get_mut(session).expect("session exists");
         s.work = None;
-        s.blocking.clear();
         s.chunk = None;
         if let Some((id, params)) = s.closing.take() {
             if self.native.close {
@@ -602,12 +769,17 @@ impl Synth {
         } else if let Some(next) = s.held.pop_front() {
             out.extend(self.dispatch(session, next));
         }
-        out
+        Ok(out)
     }
 
     // ---- agent -> client -------------------------------------------------
 
-    pub(crate) fn on_agent(&mut self, message: Value) -> Vec<Out> {
+    #[cfg(test)]
+    fn on_agent(&mut self, message: Value) -> Vec<Out> {
+        self.try_on_agent(message).unwrap()
+    }
+
+    fn try_on_agent(&mut self, message: Value) -> io::Result<Vec<Out>> {
         let method = message
             .get("method")
             .and_then(Value::as_str)
@@ -617,21 +789,36 @@ impl Synth {
         match (method.as_deref(), id) {
             (Some(method), Some(id)) => self.agent_request(id, method, params),
             (Some("session/update"), None) => self.agent_update(params),
-            (Some(_), None) => vec![Out::Client(message)],
+            (Some("$/cancel_request"), None) => {
+                let Some(pending) = params
+                    .get("requestId")
+                    .and_then(|id| self.reverse.get_mut(id))
+                else {
+                    return Ok(Vec::new()); // already withdrawn
+                };
+                *pending = Reverse::Other;
+                Ok(vec![Out::Client(message)])
+            }
+            (Some(_), None) => Ok(vec![Out::Client(message)]),
             (None, Some(id)) => self.agent_response(id, message),
-            (None, None) => vec![Out::Client(message)],
+            (None, None) => Ok(vec![Out::Client(message)]),
         }
     }
 
-    fn agent_request(&mut self, id: Value, method: &str, mut params: Value) -> Vec<Out> {
+    fn agent_request(
+        &mut self,
+        id: Value,
+        method: &str,
+        mut params: Value,
+    ) -> io::Result<Vec<Out>> {
         if method.starts_with("fs/") || method.starts_with("terminal/") {
-            return vec![Out::Agent(error(id, -32601, "Method not found"))];
+            return Ok(vec![Out::Agent(error(id, -32601, "Method not found"))]);
         }
         let reverse = matches!(method, "session/request_permission" | "elicitation/create");
         let session = session_of(&params);
         let mut out = Vec::new();
         if reverse && let Some(session) = &session {
-            out.extend(self.insert(session));
+            out.extend(self.insert(session)?);
         }
         match method {
             "elicitation/create" => strip_patterns(&mut params),
@@ -639,41 +826,104 @@ impl Synth {
             _ => {}
         }
         out.push(Out::Client(request(id.clone(), method, params)));
-        if reverse && let Some(session) = session {
-            self.reverse.insert(id_key(&id), session.clone());
-            let s = self.sessions.entry(session.clone()).or_default();
-            if s.work.is_some() && s.blocking.insert(id_key(&id)) && s.blocking.len() == 1 {
+        let pending = if reverse && let Some(session) = session {
+            let foreground = self
+                .sessions
+                .get(&session)
+                .is_some_and(|s| s.work.is_some());
+            if foreground {
                 out.extend(self.set_state(&session, State::RequiresAction, None));
             }
-        }
-        out
+            Reverse::Action {
+                session,
+                foreground,
+                permission: method == "session/request_permission",
+            }
+        } else {
+            Reverse::Other
+        };
+        self.reverse.insert(id, pending);
+        Ok(out)
     }
 
-    fn agent_update(&mut self, params: Value) -> Vec<Out> {
+    fn agent_update(&mut self, params: Value) -> io::Result<Vec<Out>> {
         let Some(session) = session_of(&params) else {
-            return vec![Out::Client(notification("session/update", params))];
+            return Ok(vec![Out::Client(notification("session/update", params))]);
         };
         if self.sessions.get(&session).is_some_and(|s| s.suppress) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let kind = params
             .pointer("/update/sessionUpdate")
             .and_then(Value::as_str);
-        let mut out = if kind.is_some_and(|k| EVIDENCE.contains(&k)) {
-            self.insert(&session)
-        } else {
-            Vec::new()
-        };
+        let mut out = Vec::new();
+        if let Some(replay) = self.sessions.get(&session).and_then(|s| s.replay.as_ref()) {
+            let chunk = kind == Some("user_message_chunk");
+            if !chunk
+                || replay
+                    .user
+                    .as_ref()
+                    .is_some_and(|u| u["update"]["messageId"] != params["update"]["messageId"])
+            {
+                out.extend(self.flush_user(&session, true));
+            }
+            if chunk || kind == Some("user_message") {
+                let replay = self
+                    .sessions
+                    .get_mut(&session)
+                    .and_then(|s| s.replay.as_mut())
+                    .expect("replay in progress");
+                if chunk {
+                    replay.push_chunk(params);
+                } else {
+                    replay.user = Some(params);
+                }
+                out.extend(self.flush_user(&session, !chunk));
+                return Ok(out);
+            }
+        } else if kind.is_some_and(|k| EVIDENCE.contains(&k)) {
+            out.extend(self.insert(&session)?);
+        }
         let Some(mut u) = params.get("update").cloned() else {
             out.push(Out::Client(notification("session/update", params)));
-            return out;
+            return Ok(out);
         };
         if self.translate_update(&session, &mut u) {
             let mut p = params;
             p["update"] = u;
             out.push(Out::Client(notification("session/update", p)));
         }
-        out
+        Ok(out)
+    }
+
+    /// Replay one whole user message (an upsert, not an append to the
+    /// client's previous echo). Wait for more chunks if no receipt matches.
+    fn flush_user(&mut self, session: &str, boundary: bool) -> Option<Out> {
+        let s = self.sessions.get_mut(session)?;
+        let replay = s.replay.as_mut()?;
+        let user = replay.user.as_ref()?;
+        let digest = content_digest(&user["update"]["content"]);
+        let found = s
+            .history
+            .receipts
+            .iter()
+            .enumerate()
+            .skip(replay.next)
+            // Don't mistake a partial chunk for a later, shorter message.
+            .take(if boundary { usize::MAX } else { 1 })
+            .find(|(_, r)| r.content == digest);
+        let id = match found {
+            Some((index, receipt)) => {
+                replay.next = index + 1;
+                Some(receipt.id.clone())
+            }
+            None if !boundary => return None,
+            None => user["update"]["messageId"].as_str().map(str::to_owned),
+        };
+        let mut params = replay.user.take()?;
+        s.chunk = None;
+        params["update"]["messageId"] = json!(id.unwrap_or_else(|| self.next("user")));
+        Some(Out::Client(notification("session/update", params)))
     }
 
     /// Translate one v1 update in place. Returns false to drop it.
@@ -739,7 +989,7 @@ impl Synth {
         true
     }
 
-    fn agent_response(&mut self, id: Value, message: Value) -> Vec<Out> {
+    fn agent_response(&mut self, id: Value, message: Value) -> io::Result<Vec<Out>> {
         if let Some(session) = id.as_str().and_then(|v1| self.prompts.remove(v1)) {
             let reply = match (message.get("result"), message.get("error")) {
                 (_, Some(err)) => Err(err.clone()),
@@ -749,14 +999,28 @@ impl Synth {
             return self.finish_work(&session, reply);
         }
         let Some(pending) = self.pending.remove(&id_key(&id)) else {
-            return vec![Out::Client(message)];
+            return Ok(vec![Out::Client(message)]);
         };
         let Some(res) = message.get("result").cloned() else {
-            return vec![Out::Client(message)];
+            if let Pending::Resume { session, .. } = pending
+                && let Some(s) = self.sessions.get_mut(&session)
+            {
+                s.suppress = false;
+                s.replay = None;
+                if !s.active {
+                    self.sessions.remove(&session);
+                }
+            }
+            return Ok(vec![Out::Client(message)]);
         };
-        match pending {
+        Ok(match pending {
             Pending::Initialize => {
-                let (v2, native) = initialize_result(&res);
+                let (mut v2, native) = initialize_result(&res);
+                self.agent_name = v2["info"]["name"].as_str().unwrap_or_default().to_owned();
+                if self.state_dir.is_some() {
+                    v2["capabilities"]["_meta"]["roger.synthesis"]["idempotency"] =
+                        json!("session");
+                }
                 self.native = native;
                 vec![Out::Client(result(id, v2))]
             }
@@ -770,7 +1034,15 @@ impl Synth {
                     .and_then(|s| self.sessions.get(s))
                     .and_then(|s| s.commands.clone());
                 if let Some(session) = session {
-                    self.sessions.entry(session).or_default().cwd = cwd;
+                    let Ok(s) = self.attach(&session, true) else {
+                        return Ok(vec![Out::Client(error(
+                            id,
+                            -32603,
+                            "Cannot create session receipts",
+                        ))]);
+                    };
+                    s.active = true;
+                    s.cwd = cwd;
                 }
                 vec![Out::Client(result(id, session_result(&res, commands)))]
             }
@@ -779,23 +1051,20 @@ impl Synth {
                 replay,
                 cwd,
             } => {
+                let mut out = Vec::new();
+                out.extend(self.flush_user(&session, true));
                 let s = self.sessions.entry(session.clone()).or_default();
+                s.active = true;
+                s.replay = None;
                 s.suppress = false;
                 s.cwd = cwd;
-                let mut out = Vec::new();
                 if replay {
                     out.push(Out::Client(update(
                         &session,
                         json!({"sessionUpdate": "replay_complete"}),
                     )));
                 }
-                let state = self
-                    .sessions
-                    .get(&session)
-                    .and_then(|s| s.state)
-                    .unwrap_or(State::Stopped);
-                let s = self.sessions.entry(session.clone()).or_default();
-                s.state = None;
+                let state = s.state.take().unwrap_or(State::Stopped);
                 out.extend(self.set_state(&session, state, None));
                 let commands = self.sessions.get(&session).and_then(|s| s.commands.clone());
                 out.push(Out::Client(result(id, session_result(&res, commands))));
@@ -809,11 +1078,13 @@ impl Synth {
                 vec![Out::Client(result(id, r))]
             }
             Pending::Close { session } => {
+                let mut out = self.withdraw(&session, true);
                 self.sessions.remove(&session);
-                vec![Out::Client(result(id, res))]
+                out.push(Out::Client(result(id, res)));
+                out
             }
             Pending::Other => vec![Out::Client(message)],
-        }
+        })
     }
 }
 
@@ -1056,7 +1327,10 @@ fn to_frame(value: Value) -> Result<TransportFrame, Error> {
 
 /// Run the synthesis between a v2 `client` and a v1 `agent` channel.
 pub(crate) async fn run(mut client: Channel, mut agent: Channel) -> Result<(), Error> {
-    let mut synth = Synth::default();
+    let mut synth = Synth {
+        state_dir: Some(state_dir()?),
+        ..Synth::default()
+    };
     let send = |client: &Channel, agent: &Channel, outs: Vec<Out>| -> Result<(), Error> {
         for out in outs {
             let (tx, value) = match out {
@@ -1080,7 +1354,7 @@ pub(crate) async fn run(mut client: Channel, mut agent: Channel) -> Result<(), E
             frame = agent.rx.next() => {
                 let Some(frame) = frame else { break };
                 match to_value(&frame) {
-                    Some(v) => send(&client, &agent, synth.on_agent(v))?,
+                    Some(v) => send(&client, &agent, synth.try_on_agent(v).map_err(crate::acp_error)?)?,
                     None => { let _ = client.tx.unbounded_send(frame); }
                 }
             }
@@ -1090,7 +1364,7 @@ pub(crate) async fn run(mut client: Channel, mut agent: Channel) -> Result<(), E
     drop(agent.tx);
     while let Some(frame) = agent.rx.next().await {
         if let Some(v) = to_value(&frame) {
-            for out in synth.on_agent(v) {
+            for out in synth.try_on_agent(v).map_err(crate::acp_error)? {
                 if let Out::Client(v) = out
                     && let Ok(f) = to_frame(v)
                 {

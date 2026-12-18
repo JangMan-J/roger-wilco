@@ -10,7 +10,8 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 /// Controlled ACP1 agent. Prompt text selects the behaviour; every agent
 /// message carries a running count of v1 prompts the agent received.
 const V1_AGENT: &str = r#"
-import json, sys
+import json, sys, pathlib
+history = pathlib.Path(sys.argv[1])
 count = 0
 def send(msg):
     print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
@@ -31,12 +32,35 @@ for line in lines:
                                       elicitation=p["clientCapabilities"].get("elicitation"))))
     elif method == "session/new":
         send(dict(id=mid, result=dict(sessionId="s1", modes=dict(currentModeId="d", availableModes=[]))))
+    elif method == "session/load":
+        for i, line in enumerate(history.read_text().splitlines()):
+            for block in json.loads(line):
+                if block.get("text") == "split":
+                    for part in ("sp", "lit"):
+                        update(p["sessionId"], dict(sessionUpdate="user_message_chunk",
+                               messageId="local", content=dict(type="text", text=part)))
+                else:
+                    update(p["sessionId"], dict(sessionUpdate="user_message_chunk", content=block))
+            say(p["sessionId"], "reply%d" % i)
+        send(dict(id=mid, result={}))
     elif method == "session/prompt":
         count += 1
         assert "idempotencyKey" not in p, p
         sid, text = p["sessionId"], p["prompt"][0]["text"]
         if text == "fail":
             send(dict(id=mid, error=dict(code=-32000, message="Authentication required")))
+            continue
+        with history.open("a") as f:
+            print(json.dumps(p["prompt"]), file=f)
+        if text == "pending":
+            send(dict(id=41, method="session/request_permission",
+                      params=dict(sessionId=sid, toolCall=dict(toolCallId="t", title="Run?"), options=[])))
+            send(dict(id="ask-2", method="elicitation/create",
+                      params=dict(sessionId=sid, mode="form", message="Seat?",
+                                  requestedSchema=dict(type="object", properties={}))))
+            note = json.loads(next(lines))
+            assert note["method"] == "session/cancel", note
+            send(dict(id=mid, result=dict(stopReason="cancelled")))
             continue
         if text == "ask":
             send(dict(id="ask-1", method="elicitation/create",
@@ -54,11 +78,15 @@ for line in lines:
         else:
             say(sid, "%s#%d" % (text, count))
         send(dict(id=mid, result=dict(stopReason="end_turn")))
+    elif method is None:
+        assert (mid == 41 and msg["result"] == {"outcome":{"outcome":"cancelled"}} or
+                mid == "ask-2" and msg["result"] == {"action":"cancel"}), msg
     elif mid is not None:
         send(dict(id=mid, result={}))
 "#;
 
 struct Peer {
+    _child: tokio::process::Child,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     seen: Vec<Value>,
@@ -142,14 +170,68 @@ fn text_of(frames: &[Value]) -> String {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn v2_client_drives_a_v1_agent_through_synthesis() {
-    let tmp = tempfile::tempdir().unwrap();
+fn catalog(tmp: &tempfile::TempDir) -> Value {
     let config = tmp.path().join("targets.json");
     let catalog = json!({"include_defaults": false, "targets": [{
         "id": "py", "harness_label": "Py", "transport": "local", "acp_version": 1,
-        "command": ["python3", "-u", "-c", V1_AGENT]}]});
+        "command": ["python3", "-u", "-c", V1_AGENT, tmp.path().join("history")]}]});
     std::fs::write(&config, catalog.to_string()).unwrap();
+
+    catalog
+}
+
+async fn connect(tmp: &tempfile::TempDir) -> Peer {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acp", "open", "--config"])
+        .arg(tmp.path().join("targets.json"))
+        .env("XDG_STATE_HOME", tmp.path())
+        .arg("acp2/py/m")
+        .env("ROGER_ACP_CACHE", tmp.path().join("cache.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut peer = Peer {
+        stdin: child.stdin.take().unwrap(),
+        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+        seen: Vec::new(),
+        _child: child,
+    };
+
+    // Handshake: v2 in, v2 out, v1 behind.
+    peer.send(
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+        "protocolVersion": 2, "info": {"name": "test", "version": "1"},
+        "capabilities": {"elicitation": {"form": {}}}}}),
+    )
+    .await;
+    let init = peer.until(|v| v["id"] == 0).await.pop().unwrap();
+    let r = &init["result"];
+    assert_eq!(r["protocolVersion"], 2, "{init}");
+    assert_eq!(r["info"]["name"], "v1-peer");
+    assert_eq!(r["capabilities"]["session"]["prompt"]["image"], json!({}));
+    assert_eq!(r["capabilities"]["_meta"]["roger.synthesis"]["from"], 1);
+
+    peer
+}
+
+async fn new_session(tmp: &tempfile::TempDir) -> Peer {
+    let mut peer = connect(tmp).await;
+    peer.send(json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+        "params": {"cwd": "/tmp"}}))
+        .await;
+    let new = peer.until(|v| v["id"] == 1).await.pop().unwrap();
+    assert_eq!(new["result"]["sessionId"], "s1");
+    assert!(new["result"].get("modes").is_none(), "{new}");
+
+    peer
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_client_drives_a_v1_agent_through_synthesis() {
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog = catalog(&tmp);
 
     // The listing offers the synthesized face beside the native v1 key.
     let pinned = tmp.path().join("pinned.json");
@@ -172,42 +254,7 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
         .collect();
     assert_eq!(keys, ["acp1/py/m", "acp2/py/m"]);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
-        .args(["acp", "open", "--config"])
-        .arg(&config)
-        .arg("acp2/py/m")
-        .env("ROGER_ACP_CACHE", tmp.path().join("cache.json"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut peer = Peer {
-        stdin: child.stdin.take().unwrap(),
-        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
-        seen: Vec::new(),
-    };
-
-    // Handshake: v2 in, v2 out, v1 behind.
-    peer.send(
-        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
-        "protocolVersion": 2, "info": {"name": "test", "version": "1"},
-        "capabilities": {"elicitation": {"form": {}}}}}),
-    )
-    .await;
-    let init = peer.until(|v| v["id"] == 0).await.pop().unwrap();
-    let r = &init["result"];
-    assert_eq!(r["protocolVersion"], 2, "{init}");
-    assert_eq!(r["info"]["name"], "v1-peer");
-    assert_eq!(r["capabilities"]["session"]["prompt"]["image"], json!({}));
-    assert_eq!(r["capabilities"]["_meta"]["roger.synthesis"]["from"], 1);
-
-    peer.send(json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
-        "params": {"cwd": "/tmp"}}))
-        .await;
-    let new = peer.until(|v| v["id"] == 1).await.pop().unwrap();
-    assert_eq!(new["result"]["sessionId"], "s1");
-    assert!(new["result"].get("modes").is_none(), "{new}");
+    let mut peer = new_session(&tmp).await;
 
     // Insertion: echo + running + receipt before output, the stop update after.
     peer.send(prompt(2, "hello", "k1")).await;
@@ -296,6 +343,161 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
             .iter()
             .any(|v| v.to_string().contains("idempotencyKey"))
     );
+}
+
+async fn close(peer: &mut Peer) -> Vec<Value> {
+    peer.send(json!({"jsonrpc":"2.0","id":9,"method":"session/close","params":{"sessionId":"s1"}}))
+        .await;
+    let frames = peer.until(|v| v["id"] == 9).await;
+    assert!(frames.last().unwrap()["result"].is_object());
+    frames
+}
+
+async fn resume(peer: &mut Peer, replay: bool) -> Vec<Value> {
+    let mut params = json!({"sessionId":"s1","cwd":"/tmp"});
+    if replay {
+        params["replayFrom"] = json!({"type":"start"});
+    }
+    peer.send(json!({"jsonrpc":"2.0","id":10,"method":"session/resume","params":params}))
+        .await;
+    let frames = peer.until(|v| v["id"] == 10).await;
+    assert!(frames.last().unwrap()["result"].is_object());
+    frames
+}
+
+#[tokio::test]
+async fn replay_restores_receipts_for_distinct_insertions_of_the_same_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    catalog(&tmp);
+    let mut peer = new_session(&tmp).await;
+    let mut receipts = Vec::new();
+    for id in 2..=3 {
+        let mut request = prompt(id, "repeat", "key");
+        if id == 3 {
+            request["params"]
+                .as_object_mut()
+                .unwrap()
+                .remove("idempotencyKey");
+        }
+        peer.send(request).await;
+        receipts.push(peer.stopped().await[2]["result"]["messageId"].clone());
+    }
+    assert_ne!(receipts[0], receipts[1]);
+    close(&mut peer).await;
     drop(peer);
-    let _ = child.kill().await;
+
+    let mut peer = connect(&tmp).await;
+    let frames = resume(&mut peer, true).await;
+    let replayed: Vec<_> = frames
+        .iter()
+        .map(|v| &v["params"]["update"])
+        .filter(|u| {
+            u["sessionUpdate"] == "user_message_chunk"
+                || (u["sessionUpdate"] == "user_message" && u["content"] != json!([]))
+        })
+        .map(|u| u["messageId"].clone())
+        .collect();
+    assert_eq!(replayed, receipts);
+    assert_eq!(
+        &kinds(&frames)[frames.len() - 3..],
+        ["replay_complete", "state:stopped", "ok:10"]
+    );
+}
+
+#[tokio::test]
+async fn load_on_the_same_connection_reassembles_split_text_under_the_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    catalog(&tmp);
+    let mut peer = new_session(&tmp).await;
+    peer.send(prompt(2, "split", "key")).await;
+    let receipt = peer.stopped().await[2]["result"]["messageId"].clone();
+    close(&mut peer).await;
+    peer.send(json!({"jsonrpc":"2.0","id":10,"method":"session/load",
+                     "params":{"sessionId":"s1","cwd":"/tmp"}}))
+        .await;
+    let frames = peer.until(|v| v["id"] == 10).await;
+    let user = &frames[0]["params"]["update"];
+    assert_eq!(user["messageId"], receipt);
+    assert_eq!(user["sessionUpdate"], "user_message");
+    assert_eq!(
+        user["content"],
+        json!([{"type":"text","text":"sp"},{"type":"text","text":"lit"}])
+    );
+}
+
+#[tokio::test]
+async fn reconnect_retries_do_not_repeat_native_prompts_with_or_without_replay() {
+    let tmp = tempfile::tempdir().unwrap();
+    catalog(&tmp);
+    let mut peer = new_session(&tmp).await;
+    peer.send(prompt(2, "repeat", "key")).await;
+    let receipt = peer.stopped().await[2]["result"].clone();
+    for replay in [true, false] {
+        close(&mut peer).await;
+        drop(peer);
+        peer = connect(&tmp).await;
+        resume(&mut peer, replay).await;
+        peer.send(prompt(3, "repeat", "key")).await;
+        let retry = peer.until(|v| v["id"] == 3).await;
+        assert_eq!(retry.last().unwrap()["result"], receipt);
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("history"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "duplicate native dispatch behind identical receipts"
+        );
+        assert_eq!(kinds(&retry), ["ok:3"]);
+    }
+}
+
+async fn pending_session(tmp: &tempfile::TempDir) -> Peer {
+    catalog(tmp);
+    let mut peer = new_session(tmp).await;
+    peer.send(prompt(2, "pending", "key")).await;
+    let requests = peer.until(|v| v["id"] == "ask-2").await;
+    assert!(
+        requests
+            .iter()
+            .any(|v| v["method"] == "session/request_permission" && v["id"] == 41)
+    );
+    assert!(kinds(&requests).contains(&"state:requires_action".to_owned()));
+    peer
+}
+
+fn assert_withdrawn(frames: &[Value]) {
+    let ids: Vec<_> = frames
+        .iter()
+        .filter(|v| v["method"] == "$/cancel_request" && v.get("id").is_none())
+        .map(|v| v["params"]["requestId"].clone())
+        .collect();
+    assert_eq!(ids.len(), 2, "{frames:?}");
+    assert!(ids.contains(&json!(41)) && ids.contains(&json!("ask-2")));
+}
+
+#[tokio::test]
+async fn cancel_withdraws_pending_permission_and_elicitation_before_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut peer = pending_session(&tmp).await;
+    peer.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}))
+        .await;
+    let frames = peer.stopped().await;
+    assert_eq!(
+        frames.last().unwrap()["params"]["update"]["stopReason"],
+        "cancelled"
+    );
+    assert_withdrawn(&frames);
+    // A late grant cannot reverse the cancellation, nor interrupt new work.
+    peer.send(json!({"jsonrpc":"2.0","id":41,"result":{"outcome":{"outcome":"selected","optionId":"yes"}}})).await;
+    peer.send(prompt(3, "again", "next")).await;
+    assert_eq!(text_of(&peer.stopped().await), "again#2");
+}
+
+#[tokio::test]
+async fn close_withdraws_pending_permission_and_elicitation_before_reply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut peer = pending_session(&tmp).await;
+    let frames = close(&mut peer).await;
+    assert_withdrawn(&frames);
 }
