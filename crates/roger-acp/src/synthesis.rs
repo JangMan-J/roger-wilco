@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One frame to send, tagged with its destination.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,19 +98,47 @@ fn state_dir() -> Result<PathBuf, Error> {
     let root = env("XDG_STATE_HOME")
         .or_else(|| env("HOME").map(|p| p.join(".local/state")))
         .ok_or_else(|| Error::internal_error().data("Missing ACP state directory"))?;
-    let dir = root.join("roger-acp/receipts");
-    std::fs::create_dir_all(&dir).map_err(crate::acp_error)?;
-    Ok(dir)
+    Ok(root.join("roger-acp"))
+}
+
+fn session_key(session: &str) -> String {
+    if !session.is_empty()
+        && !session.contains("..")
+        && session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        session.to_owned()
+    } else {
+        digest(&json!(session))
+    }
+}
+
+#[derive(Debug)]
+struct Journal {
+    file: File,
+    index: PathBuf,
+    agent_name: String,
+    session_id: String,
+    receipt_file: String,
 }
 
 #[derive(Debug, Default)]
 struct History {
-    file: Option<File>,
+    journal: Option<Journal>,
     receipts: Vec<Receipt>,
+    cwd: Option<Value>,
 }
 
 impl History {
-    fn open(path: PathBuf, fresh: bool) -> io::Result<Self> {
+    fn open(dir: &Path, agent: &str, session: &str, fresh: bool) -> io::Result<Self> {
+        let receipt_file = digest(&json!([agent, session]));
+        let path = dir.join("receipts").join(&receipt_file);
+        let index = dir
+            .join("sessions")
+            .join(format!("{}.json", session_key(session)));
+        std::fs::create_dir_all(dir.join("receipts"))?;
+        std::fs::create_dir_all(dir.join("sessions"))?;
         let mut options = File::options();
         options.read(true).append(true).create(true);
         #[cfg(unix)]
@@ -126,19 +154,57 @@ impl History {
                 receipts.push(serde_json::from_str(&line?)?);
             }
         }
+        // The journal determines the count. Only the directory is recovered
+        // from a previous snapshot, and only for this agent's own journal.
+        let cwd = if fresh {
+            None
+        } else {
+            File::open(&index)
+                .ok()
+                .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
+                .filter(|old| old["receipt_file"] == receipt_file)
+                .and_then(|old| old["cwd"].as_str().map(|path| json!(path)))
+        };
         Ok(Self {
-            file: Some(file),
+            journal: Some(Journal {
+                file,
+                index,
+                agent_name: agent.to_owned(),
+                session_id: session.to_owned(),
+                receipt_file,
+            }),
             receipts,
+            cwd,
         })
     }
 
+    fn publish(&self) -> io::Result<()> {
+        let Some(j) = &self.journal else {
+            return Ok(());
+        };
+        let mut temp =
+            tempfile::NamedTempFile::new_in(j.index.parent().expect("sessions directory"))?;
+        serde_json::to_writer(
+            &mut temp,
+            &json!({
+                "agent_name": j.agent_name,
+                "session_id": j.session_id,
+                "cwd": self.cwd,
+                "receipt_file": j.receipt_file,
+                "receipt_count": self.receipts.len(),
+            }),
+        )?;
+        temp.persist(&j.index)?;
+        Ok(())
+    }
+
     fn record(&mut self, receipt: Receipt) -> io::Result<()> {
-        if let Some(file) = &mut self.file {
-            writeln!(file, "{}", serde_json::to_string(&receipt)?)?;
-            file.sync_data()?;
+        if let Some(j) = &mut self.journal {
+            writeln!(j.file, "{}", serde_json::to_string(&receipt)?)?;
+            j.file.sync_data()?;
         }
         self.receipts.push(receipt);
-        Ok(())
+        self.publish()
     }
 }
 
@@ -176,9 +242,20 @@ struct Session {
     closing: Option<(Value, Value)>,
     chunk: Option<(&'static str, String)>,
     commands: Option<Value>,
-    cwd: Option<Value>,
     /// Drop replayed updates of a resume served by v1 `session/load`.
     suppress: bool,
+}
+
+impl Session {
+    // Publish only after the native peer accepts the new session or resume.
+    fn activate(&mut self, cwd: Option<Value>) -> io::Result<()> {
+        if let Some(path) = cwd.filter(Value::is_string) {
+            self.history.cwd = Some(path);
+        }
+        self.history.publish()?;
+        self.active = true;
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -340,10 +417,9 @@ impl Synth {
     fn attach(&mut self, session: &str, fresh: bool) -> io::Result<&mut Session> {
         let s = self.sessions.entry(session.to_owned()).or_default();
         if let Some(dir) = &self.state_dir
-            && s.history.file.is_none()
+            && s.history.journal.is_none()
         {
-            let path = dir.join(digest(&json!([self.agent_name, session])));
-            s.history = History::open(path, fresh)?;
+            s.history = History::open(dir, &self.agent_name, session, fresh)?;
         }
         Ok(s)
     }
@@ -471,7 +547,7 @@ impl Synth {
                     .iter()
                     .map(|(id, s)| {
                         let mut info = json!({"sessionId": id});
-                        if let Some(cwd) = &s.cwd {
+                        if let Some(cwd) = &s.history.cwd {
                             info["cwd"] = cwd.clone();
                         }
                         info
@@ -1041,8 +1117,7 @@ impl Synth {
                             "Cannot create session receipts",
                         ))]);
                     };
-                    s.active = true;
-                    s.cwd = cwd;
+                    s.activate(cwd)?;
                 }
                 vec![Out::Client(result(id, session_result(&res, commands)))]
             }
@@ -1054,10 +1129,9 @@ impl Synth {
                 let mut out = Vec::new();
                 out.extend(self.flush_user(&session, true));
                 let s = self.sessions.entry(session.clone()).or_default();
-                s.active = true;
+                s.activate(cwd)?;
                 s.replay = None;
                 s.suppress = false;
-                s.cwd = cwd;
                 if replay {
                     out.push(Out::Client(update(
                         &session,

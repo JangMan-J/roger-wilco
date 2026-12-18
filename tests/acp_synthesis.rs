@@ -366,6 +366,62 @@ async fn resume(peer: &mut Peer, replay: bool) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn session_index_tracks_insertions_across_reconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    catalog(&tmp);
+    let root = tmp.path().join("roger-acp");
+    let path = root.join("sessions/s1.json");
+    let check = |count: usize| {
+        let file = std::fs::File::open(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let index: Value = serde_json::from_reader(file).unwrap();
+        let receipt = "a3ffd9aeee6d4bf18dfce192ae00318ddda99e6f96458391e650f4ea083935db";
+        assert_eq!(
+            index,
+            json!({
+                "agent_name": "v1-peer", "session_id": "s1", "cwd": "/tmp",
+                "receipt_file": receipt, "receipt_count": count,
+            })
+        );
+        let journal = std::fs::read_to_string(root.join("receipts").join(receipt)).unwrap();
+        assert_eq!(journal.lines().count(), count);
+    };
+    let mut peer = new_session(&tmp).await;
+    check(0);
+    let initial = std::fs::File::open(&path).unwrap();
+    peer.send(prompt(2, "one", "k1")).await;
+    peer.stopped().await;
+    check(1);
+    // An already open descriptor still sees the complete prior snapshot.
+    assert_eq!(
+        serde_json::from_reader::<_, Value>(initial).unwrap()["receipt_count"],
+        0
+    );
+    close(&mut peer).await;
+    drop(peer);
+
+    let mut peer = connect(&tmp).await;
+    peer.send(json!({"jsonrpc":"2.0","id":3,"method":"session/resume",
+                     "params":{"sessionId":"s1"}}))
+        .await;
+    let frames = peer.until(|v| v["id"] == 3).await;
+    assert!(frames.last().unwrap()["result"].is_object());
+    check(1);
+    peer.send(prompt(4, "one", "k1")).await;
+    peer.until(|v| v["id"] == 4).await;
+    check(1);
+    peer.send(prompt(5, "two", "k2")).await;
+    peer.stopped().await;
+    check(2);
+    close(&mut peer).await;
+    check(2);
+}
+
+#[tokio::test]
 async fn replay_restores_receipts_for_distinct_insertions_of_the_same_content() {
     let tmp = tempfile::tempdir().unwrap();
     catalog(&tmp);

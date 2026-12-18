@@ -26,7 +26,7 @@ usage:
 list/open work directly against local harnesses without wilco; remote entries
 in targets.json use peer/target routes on demand.
 --local routes to roger acp serve on this peer.sock without pairing.
-agent and serve default to the local peer and `ROGER_ACP_AGENT` (or `agy acp`).
+agent and serve default to the local peer and `ROGER_ACP_AGENT` (or `agy acp --process-per-session`).
 --discoverable advertises ACP1/ACP2 in lfg.acp1/lfg.acp2 with a 5m TTL, negotiating the
 version with the agent unless 1 or 2 is given.";
 
@@ -72,7 +72,27 @@ fn default_agent() -> (String, Vec<String>) {
             );
         }
     }
-    ("agy".to_string(), vec!["acp".to_string()])
+    (
+        "agy".to_string(),
+        vec!["acp".to_string(), "--process-per-session".to_string()],
+    )
+}
+
+#[test]
+fn default_agent_isolates_sessions() {
+    if std::env::var_os("ROGER_ACP_AGENT").is_some() {
+        // Isolate the override without mutating the other tests' environment.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("ROGER_ACP_AGENT")
+            .arg("default_agent_isolates_sessions")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    } else {
+        let (program, args) = default_agent();
+        assert_eq!(program, "agy");
+        assert_eq!(args, ["acp", "--process-per-session"]);
+    }
 }
 
 fn parse_agent(args: &[String]) -> Result<AcpAgentConfig, String> {

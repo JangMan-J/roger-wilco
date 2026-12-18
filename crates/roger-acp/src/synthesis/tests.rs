@@ -85,6 +85,57 @@ fn ok(id: Value, r: Value) -> Value {
 }
 
 #[test]
+fn session_index_uses_safe_names_and_scopes_receipts_to_the_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = synth();
+    s.state_dir = Some(tmp.path().into());
+    s.agent_name = "peer".into();
+    for sid in ["", "../escape", "x/y", "a..b", "a\\b", "é", "A0.b_-"] {
+        s.on_client(request(json!(1), "session/new", json!({})));
+        let out = s.on_agent(ok(json!(1), json!({"sessionId": sid})));
+        assert_eq!(labels(&out), ["ok1"]);
+        let key = if sid == "A0.b_-" {
+            sid.to_owned()
+        } else {
+            digest(&json!(sid))
+        };
+        let path = tmp.path().join("sessions").join(format!("{key}.json"));
+        let index: Value = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+        assert_eq!(
+            index,
+            json!({
+                "agent_name": "peer", "session_id": sid, "cwd": null,
+                "receipt_file": digest(&json!(["peer", sid])), "receipt_count": 0,
+            })
+        );
+    }
+    assert!(!tmp.path().join("escape.json").exists());
+}
+
+#[test]
+fn session_index_is_only_published_after_successful_resume() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut s = synth();
+    s.state_dir = Some(tmp.path().into());
+    let path = tmp.path().join("sessions/s1.json");
+    for (id, cwd) in [(1, "/missing"), (2, "/here")] {
+        s.on_client(request(
+            json!(id),
+            "session/resume",
+            json!({"sessionId": S, "cwd": cwd}),
+        ));
+        assert!(!path.exists());
+        if id == 1 {
+            s.on_agent(error(json!(id), -32002, "missing"));
+        } else {
+            s.on_agent(ok(json!(id), json!({})));
+        }
+    }
+    let index: Value = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+    assert_eq!(index["cwd"], "/here");
+}
+
+#[test]
 fn initialize_maps_both_directions() {
     let mut s = synth();
     let out = s.on_client(request(
