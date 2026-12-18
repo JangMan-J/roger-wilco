@@ -10,7 +10,7 @@ const P = (m) => ({ sessionId: sid, ...(m === "elicitation/create" ? { mode: "fo
 const finish = () => {
   const text = JSON.stringify({ got, replies });
   if (v === "v1") send({ id: promptId, result: { stopReason: "end_turn", _meta: { report: text } } });
-  else { send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "r", content: { type: "text", text } } } }); send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } } }); }
+  else { send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", messageId: "r", content: { type: "text", text } } } }); send({ method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "state_update", state: process.env.ACP_STOP_STATE, stopReason: "end_turn" } } }); }
 };
 for await (const line of createInterface({ input: process.stdin })) {
   const m = JSON.parse(line);

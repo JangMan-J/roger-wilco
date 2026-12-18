@@ -5,12 +5,12 @@ const i = process.argv.indexOf("--"); const [cmd, ...args] = process.argv.slice(
 const c = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
 const send = (o) => c.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\n");
 const obs = {}; const note = (k, s) => { obs[k] = obs[k] ? obs[k] + "; " + s : s; };
-const pend = new Map(); let n = 0; let buf = ""; let report; let idle; const done = new Promise((r) => (idle = r)); const heldAgent = new Map();
+const pend = new Map(); let n = 0; let buf = ""; let report; let finish; const done = new Promise((r) => (finish = r)); const heldAgent = new Map();
 const ANSWER = { "session/request_permission": { outcome: { outcome: "cancelled" } }, "elicitation/create": { action: "decline" }, "fs/read_text_file": { content: "" }, "terminal/create": { terminalId: "t1" }, "terminal/output": { output: "", truncated: false }, "terminal/wait_for_exit": { exitCode: 0 } };
 c.stdout.on("data", (b) => { buf += b; let k; while ((k = buf.indexOf("\n")) >= 0) { const m = JSON.parse(buf.slice(0, k)); buf = buf.slice(k + 1);
   if (m.method && m.id !== undefined) { if (m.method === "_x/agenthold") { heldAgent.set(JSON.stringify(m.id), m.id); continue; } note(`${v} A>C req ${m.method.startsWith("_") ? "_*" : m.method}`, "delivered"); send({ id: m.id, result: ANSWER[m.method] ?? {} }); continue; }
   if (m.method === "$/cancel_request") { const id = heldAgent.get(JSON.stringify(m.params.requestId)); note(`${v} A>C ntf $/cancel_request`, id !== undefined ? "delivered (id matches held request)" : `delivered (unknown id ${JSON.stringify(m.params.requestId)})`); if (id !== undefined) send({ id, error: { code: -32800, message: "Request cancelled" } }); continue; }
-  if (m.method === "session/update") { const u = m.params.update; if (u.sessionUpdate === "agent_message_chunk" && u.messageId === "r") report = u.content.text; if (u.sessionUpdate === "state_update" && u.state === "idle") idle();
+  if (m.method === "session/update") { const u = m.params.update; if (u.sessionUpdate === "agent_message_chunk" && u.messageId === "r") report = u.content.text; if (u.sessionUpdate === "state_update" && u.state === process.env.ACP_STOP_STATE) finish();
     if (u.sessionUpdate === "zz_invalid_kind") note("INVALID-UPD", "delivered"); else note(`${v} A>C upd ${u.sessionUpdate}`, "delivered"); note(`${v} A>C ntf session/update`, "delivered"); continue; }
   if (m.method) { note(`${v} A>C ntf ${m.method.startsWith("_") ? "_*" : m.method}`, "delivered"); continue; }
   const r = pend.get(m.id); if (r) { pend.delete(m.id); r(m); } } });
