@@ -94,6 +94,12 @@ async fn read_initialize_response(
 
 #[test]
 fn catalog_flags_and_normalized_keys_reach_the_acp_dispatcher() {
+    for command in ["acp", "acpx"] {
+        check_catalog_command(command);
+    }
+}
+
+fn check_catalog_command(command: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("targets.json");
     let catalog = json!({"include_defaults":false,"targets":[{
@@ -104,7 +110,7 @@ fn catalog_flags_and_normalized_keys_reach_the_acp_dispatcher() {
     std::fs::write(&config, catalog.to_string()).unwrap();
     let mut roger = std::process::Command::new(env!("CARGO_BIN_EXE_roger"));
     roger
-        .arg("acp")
+        .arg(command)
         .env("ROGER_ACP_CACHE", tmp.path().join("cache.json"));
     let list = roger
         .args(["list", "--json", "--no-probe", "--config"])
@@ -126,7 +132,7 @@ fn catalog_flags_and_normalized_keys_reach_the_acp_dispatcher() {
 
     // An unknown target fails before any peer connection.
     let open = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
-        .args(["acp", "open", "--config"])
+        .args([command, "open", "--config"])
         .arg(config)
         .arg("missing/family/model")
         .output()
@@ -545,6 +551,7 @@ async fn spawn_serve(
         .arg(socket)
         // Concurrent peers reuse the same agent name and session id.
         .env("XDG_STATE_HOME", dir.join("state"))
+        .env_remove("ROGER_ACP_DISCOVERY_GROUP")
         .args(extra)
         .arg("--")
         .arg("python3")
@@ -591,17 +598,10 @@ async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
     check_v1_discovery("--discoverable=2", 2).await;
 }
 
-async fn check_v1_discovery(flag: &str, version: u8) {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let socket = dir.join("peer.sock");
-    let node = start_node(dir, &socket).await;
-    let client = Client::create(dir, &socket).await.unwrap();
-    let mut serve = spawn_serve(dir, &socket, &[flag], NOTIFY_FIRST_V1_AGENT).await;
-    let group = format!("{}.lfg.acp{version}", node.id32());
-    let body = tokio::time::timeout(Duration::from_secs(20), async {
+async fn signed_body(client: &Client, group: &str) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if let Ok(articles) = client.articles(&group, 0, 10).await {
+            if let Ok(articles) = client.articles(group, 0, 10).await {
                 for article in articles {
                     let Some(listing) = article.body().and_then(|s| parse_offer_listing(s).ok())
                     else {
@@ -622,8 +622,7 @@ async fn check_v1_discovery(flag: &str, version: u8) {
                     {
                         continue;
                     }
-                    let Ok(opening) =
-                        verify_offer_listing(&article.from, &group, &listing, &status)
+                    let Ok(opening) = verify_offer_listing(&article.from, group, &listing, &status)
                     else {
                         continue;
                     };
@@ -642,8 +641,24 @@ async fn check_v1_discovery(flag: &str, version: u8) {
         }
     })
     .await
-    .expect("discovery offer deadline");
+    .expect("discovery offer deadline")
+}
+
+async fn check_v1_discovery(flag: &str, version: u8) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let node = start_node(dir, &socket).await;
+    let client = Client::create(dir, &socket).await.unwrap();
+    let mut serve = spawn_serve(dir, &socket, &[flag], NOTIFY_FIRST_V1_AGENT).await;
+    let group = format!("{}.lfg.acp{version}", node.id32());
+    let body = signed_body(&client, &group).await;
     assert_eq!(body["acp"], version, "{body}");
+    if version == 2 {
+        let other = signed_body(&client, &format!("{}.lfg.acpx", node.id32())).await;
+        assert_eq!(other["acp"], 2);
+        assert_eq!(other["models"], body["models"]);
+    }
     let models: Vec<_> = body["models"]
         .as_array()
         .expect("models advertised")

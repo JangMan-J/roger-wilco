@@ -38,7 +38,12 @@ impl Handshake {
         } else {
             mcp["http"].is_object()
         };
-        if !http || !mcp["acp"].is_null() {
+        let acp = if version == 1 {
+            mcp["acp"] == true
+        } else {
+            mcp["acp"].is_object()
+        };
+        if !http || acp {
             return None;
         }
         Some(Self {

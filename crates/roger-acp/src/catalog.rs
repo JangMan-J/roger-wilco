@@ -148,7 +148,7 @@ pub struct TargetSpec {
     /// after initialize and before session/new. Vendor-neutral id only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
-    /// Optional metadata sent only with the configured probe auth request.
+    /// Optional metadata sent only with the configured auth request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_meta: Option<serde_json::Map<String, Json>>,
 }
@@ -158,6 +158,16 @@ fn minimum_version() -> u8 {
 }
 
 impl TargetSpec {
+    /// Parameters shared by catalog inspection and the live connection.
+    pub fn auth_request(&self) -> Option<Json> {
+        let id = self.auth_method.as_ref()?;
+        let mut params = json!({"methodId": id});
+        if let Some(meta) = &self.auth_meta {
+            params["_meta"] = Json::Object(meta.clone());
+        }
+        Some(params)
+    }
+
     pub fn harness_name(&self) -> &str {
         self.harness.as_deref().unwrap_or(&self.id)
     }
@@ -187,7 +197,10 @@ impl TargetSpec {
 
     pub fn validate(&self) -> Result<(), String> {
         // A target named after an alias would produce ambiguous picker keys.
-        if self.id.eq_ignore_ascii_case("acp1") || self.id.eq_ignore_ascii_case("acp2") {
+        if ["acp1", "acp2", "acpx"]
+            .iter()
+            .any(|alias| self.id.eq_ignore_ascii_case(alias))
+        {
             return Err(format!(
                 "target id {:?} is reserved for route aliases",
                 self.id
@@ -294,7 +307,7 @@ pub struct TargetsConfig {
     pub targets: Vec<TargetSpec>,
 }
 
-/// One picker row returned by `roger acp list --json`.
+/// One picker row returned by `roger acpx list --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogRow {
     pub key: String,
@@ -310,7 +323,7 @@ pub struct CatalogRow {
     pub capabilities: ModelCapabilities,
 }
 
-/// Top-level JSON output of `roger acp list --json`.
+/// Top-level JSON output of `roger acpx list --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogListing {
     pub version: u32,
@@ -333,7 +346,7 @@ pub enum RequestedFace {
     LegacyV1,
 }
 
-/// Resolved target plan for `roger acp open <key>`.
+/// Resolved target plan for `roger acpx open <key>`.
 #[derive(Clone, Debug)]
 pub struct OpenPlan {
     pub face: RequestedFace,
@@ -457,7 +470,12 @@ pub fn load_targets(config_path: Option<&Path>) -> Result<Vec<TargetSpec>, Strin
 pub fn parse_key(key: &str) -> Result<(u8, String, String), String> {
     let (version, route) = match key.strip_prefix("acp1/") {
         Some(route) => (1, route),
-        None => (2, key.strip_prefix("acp2/").unwrap_or(key)),
+        None => (
+            2,
+            key.strip_prefix("acpx/")
+                .or_else(|| key.strip_prefix("acp2/"))
+                .unwrap_or(key),
+        ),
     };
     let (target, model) = route
         .split_once('/')
@@ -580,13 +598,7 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<ResolvedTarg
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
         return Err("catalog probe requires a local target".into());
     };
-    let auth = target.auth_method.as_ref().map(|id| {
-        let mut params = json!({"methodId": id});
-        if let Some(meta) = &target.auth_meta {
-            params["_meta"] = Json::Object(meta.clone());
-        }
-        params
-    });
+    let auth = target.auth_request();
     let result = probe::catalog(&config, target.acp_version, &target.id, refresh, auth).await?;
     let models = extract_catalog_models(&result.init, &result.session, result.version);
     let (agent_caps, model_caps, current_model) =

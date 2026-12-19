@@ -300,24 +300,7 @@ impl Probe {
             observed: Vec::new(),
         };
         if let Some(params) = auth {
-            let (method, key) = if version == 1 {
-                ("authenticate", "id")
-            } else {
-                ("auth/login", "methodId")
-            };
-            let advertised = result.init["authMethods"]
-                .as_array()
-                .is_some_and(|methods| {
-                    methods.iter().any(|m| {
-                        m[key] == params["methodId"]
-                            && (m["type"] == "agent" || (version == 1 && m.get("type").is_none()))
-                    })
-                });
-            if !advertised {
-                return Err(format!(
-                    "{method}: configured method not advertised for agent auth"
-                ));
-            }
+            let method = crate::headless_method(version, &result.init, &params)?;
             self.request(method, params)
                 .await
                 .map_err(|why| format!("{method}: {why}"))?;

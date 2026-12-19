@@ -1,10 +1,10 @@
-//! `roger acp`: local ACP agent/client face over the home Roger peer.
+//! `roger acpx`: local ACP agent/client face over the home Roger peer.
 
 use crate::{
     AcpAgentConfig, ProcessLauncher, ServeMode,
     catalog::{self, ListOptions, LocalAdapter, RequestedFace, TargetRoute},
-    connect_peer_stdio, serve_adaptive_v2_stdio, serve_agent_stdio, serve_catalog_stdio,
-    serve_local_agent_with_mode, serve_synthesized_stdio,
+    connect_peer_stdio, serve_adaptive_v2_stdio_with_auth, serve_agent_stdio,
+    serve_catalog_stdio_with_auth, serve_local_agent_with_mode, serve_synthesized_stdio,
 };
 use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms};
 use std::path::PathBuf;
@@ -12,24 +12,25 @@ use std::time::Duration;
 
 const USAGE: &str = "\
 usage:
-  roger acp list [--json] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
-  roger acp open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] <KEY>
-  roger acp agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
+  roger acpx list [--json] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
+  roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] <KEY>
+  roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [--synthesize] [-- PROGRAM [ARG]...]
-  roger acp serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
-                  [--env KEY=VALUE]... [--discoverable[=1|2]] [--discover-group GROUP]
+  roger acpx serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
+                  [--env KEY=VALUE]... [--discoverable[=x|1|2]] [--discover-group GROUP]
                   [--synthesize] [-- PROGRAM [ARG]...]
-  roger acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
+  roger acpx connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
 
-list/open work directly against local harnesses without wilco; remote entries
+roger acp remains accepted as an alias for roger acpx.
+list/open work directly against local agents without wilco; remote entries
 in targets.json use peer/target routes on demand.
-Use <target>/<model> for open. The acp2/<target>/<model> alias opens the same
-normalized route. The deprecated acp1/<target>/<model> alias requires a v1 entry.
---local routes to roger acp serve on this peer.sock without pairing.
-agent and serve default to the local peer and `ROGER_ACP_AGENT` (or `agy acp --process-per-session`).
---discoverable (or --discoverable=2) advertises ACP2 in lfg.acp2 with a 5m TTL,
+Use <target>/<model> for open. Both acpx/<target>/<model> and acp2/<target>/<model>
+open the same normalized route. The deprecated acp1/<target>/<model> alias requires a v1 entry.
+--local routes to roger acpx serve on this peer.sock without pairing.
+agent and serve default to the local peer and `ROGER_ACP_AGENT`.
+--discoverable (x, acpx or 2) advertises ACP2 in lfg.acpx and lfg.acp2 for 5m,
 using native v2 or adapting a v1 agent. --discoverable=1 advertises legacy ACP1
-in lfg.acp1. --discover-group overrides the group.";
+in lfg.acp1. --discover-group or ROGER_ACP_DISCOVERY_GROUP selects one group.";
 
 struct HomeOptions {
     data_dir: Option<PathBuf>,
@@ -155,7 +156,6 @@ struct DiscoveryArg {
 
 struct Discovery {
     acp_version: i64,
-    group: String,
     models: Vec<(String, String, catalog::ModelCapabilities)>,
 }
 
@@ -167,7 +167,7 @@ fn parse_acp_version(raw: &str) -> Option<i64> {
         .as_str()
     {
         "1" | "v1" | "acp1" => Some(1),
-        "2" | "v2" | "acp2" => Some(2),
+        "2" | "v2" | "acp2" | "x" | "acpx" => Some(2),
         _ => None,
     }
 }
@@ -201,14 +201,14 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
                 let raw = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
                 acp_version = Some(
                     parse_acp_version(raw)
-                        .ok_or_else(|| format!("--discoverable expects 1 or 2, got {raw:?}"))?,
+                        .ok_or_else(|| format!("--discoverable expects x, 1 or 2, got {raw:?}"))?,
                 );
             }
             "--acp-version" => {
                 let raw = next_value(&mut it, "--acp-version")?;
                 acp_version = Some(
                     parse_acp_version(&raw)
-                        .ok_or_else(|| format!("--acp-version expects 1 or 2, got {raw:?}"))?,
+                        .ok_or_else(|| format!("--acp-version expects x, 1 or 2, got {raw:?}"))?,
                 );
             }
             "--discover-group" => {
@@ -422,19 +422,15 @@ fn discovery_body(
     canon_string(&Value::Obj(pairs)).map_err(|e| e.to_string())
 }
 
-async fn open_discovery_offer(client: &Client, discovery: &Discovery) -> Result<String, String> {
+async fn open_discovery_offer(client: &Client, group: &str, body: &str) -> Result<String, String> {
     let host = client.home_peer().to_string();
-    let expires_ms = now_unix_ms().map_err(|e| e.to_string())? + DISCOVERY_TTL_MS;
-    let nick = local_nick(client).await;
-    let body = discovery_body(discovery, &host, client.id(), nick.as_deref(), expires_ms)?;
-    let group = qualify_group(&discovery.group, &host);
     let outcome = client
         .open_offer(
             &host,
             OfferOptions {
                 ttl_ms: Some(DISCOVERY_TTL_MS),
-                payload: Some(Payload::Body(&body)),
-                group: Some(&group),
+                payload: Some(Payload::Body(body)),
+                group: Some(group),
                 publish: Some(true),
                 ..OfferOptions::default()
             },
@@ -470,52 +466,69 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
             .await
             .map_err(|e| format!("ACP serve through home peer: {e}"));
     };
-    let models = probe_offer_models(&config).await;
-    let group = group
-        .or_else(|| {
-            std::env::var("ROGER_ACP_DISCOVERY_GROUP")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        })
-        .unwrap_or_else(|| format!("lfg.acp{acp_version}"));
     let discovery = Discovery {
         acp_version,
-        group,
-        models,
+        models: probe_offer_models(&config).await,
+    };
+    let group = group.or_else(|| {
+        std::env::var("ROGER_ACP_DISCOVERY_GROUP")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    });
+    let groups: &[&str] = match group.as_deref() {
+        Some(name) => &[name],
+        None if acp_version == 2 => &["lfg.acpx", "lfg.acp2"],
+        None => &["lfg.acp1"],
     };
     let host = client.home_peer().to_string();
-    let qualified = qualify_group(&discovery.group, &host);
-    let local = qualified
-        .strip_prefix(&format!("{host}."))
-        .unwrap_or(&qualified);
-    if let Err(e) = client.create_group(local, None).await
-        && e.code() != Some("conflict")
-    {
-        eprintln!("roger acp: discovery group: {e}");
+    let mut offers = Vec::new();
+    for group in groups {
+        let qualified = qualify_group(group, &host);
+        let local = qualified
+            .strip_prefix(&format!("{host}."))
+            .unwrap_or(&qualified);
+        if let Err(e) = client.create_group(local, None).await
+            && e.code() != Some("conflict")
+        {
+            eprintln!("roger acp: discovery group: {e}");
+        }
+        offers.push((qualified, None));
     }
     let serve = serve_local_agent_with_mode(&client, ProcessLauncher::new(config), mode);
     tokio::pin!(serve);
     // no-poll: renew the expiring discovery offer, not a check for peer activity.
     let mut refresh = tokio::time::interval(Duration::from_millis((DISCOVERY_TTL_MS / 2) as u64));
-    let mut offer: Option<String> = None;
     let result = loop {
         tokio::select! {
             res = &mut serve => break res.map_err(|e| format!("ACP serve through home peer: {e}")),
             _ = tokio::signal::ctrl_c() => break Ok(()),
             _ = refresh.tick() => {
-                match open_discovery_offer(&client, &discovery).await {
-                    Ok(id) => {
-                        if let Some(old) = offer.replace(id) {
-                            let _ = client.close(&host, &old, None).await;
+                let expires = match now_unix_ms() {
+                    Ok(now) => now + DISCOVERY_TTL_MS,
+                    Err(e) => break Err(e.to_string()),
+                };
+                let nick = local_nick(&client).await;
+                let body = match discovery_body(&discovery, &host, client.id(), nick.as_deref(), expires) {
+                    Ok(body) => body,
+                    Err(e) => break Err(e),
+                };
+                for (group, offer) in &mut offers {
+                    match open_discovery_offer(&client, group, &body).await {
+                        Ok(id) => {
+                            if let Some(old) = offer.replace(id) {
+                                let _ = client.close(&host, &old, None).await;
+                            }
                         }
+                        Err(e) => eprintln!("roger acp: discovery {group}: {e}"),
                     }
-                    Err(e) => eprintln!("roger acp: discovery: {e}"),
                 }
             }
         }
     };
-    if let Some(old) = offer {
-        let _ = client.close(&host, &old, None).await;
+    for (_, offer) in offers {
+        if let Some(old) = offer {
+            let _ = client.close(&host, &old, None).await;
+        }
     }
     result
 }
@@ -593,13 +606,17 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 LocalAdapter::Acp
                     if plan.face == RequestedFace::NormalizedV2 && plan.target.acp_version == 1 =>
                 {
-                    serve_adaptive_v2_stdio(config)
+                    serve_adaptive_v2_stdio_with_auth(config, plan.target.auth_request())
                         .await
                         .map_err(|e| format!("open {key}: {e}"))
                 }
-                LocalAdapter::Acp => serve_catalog_stdio(config, plan.target.acp_version)
-                    .await
-                    .map_err(|e| format!("open {key}: {e}")),
+                LocalAdapter::Acp => serve_catalog_stdio_with_auth(
+                    config,
+                    plan.target.acp_version,
+                    plan.target.auth_request(),
+                )
+                .await
+                .map_err(|e| format!("open {key}: {e}")),
             }
         }
         TargetRoute::Remote {
@@ -641,7 +658,7 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// Run `roger acp` with the arguments after the subcommand and return its exit status.
+/// Run `roger acpx` with the arguments after the subcommand and return its exit status.
 pub fn run(args: &[String]) -> i32 {
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -683,6 +700,8 @@ mod tests {
             (vec![], ServeMode::Auto, None),
             (vec!["--acp-version", "2"], ServeMode::AdaptiveV2, None),
             (vec!["--discoverable"], ServeMode::AdaptiveV2, Some(2)),
+            (vec!["--discoverable=x"], ServeMode::AdaptiveV2, Some(2)),
+            (vec!["--discoverable=acpx"], ServeMode::AdaptiveV2, Some(2)),
             (
                 vec!["--discover-group", "custom"],
                 ServeMode::AdaptiveV2,
@@ -710,7 +729,6 @@ mod tests {
     fn discovery_body_renders_models_only_when_probed() {
         let mut discovery = Discovery {
             acp_version: 2,
-            group: "lfg.acp2".to_string(),
             models: Vec::new(),
         };
         let empty =

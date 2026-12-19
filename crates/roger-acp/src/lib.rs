@@ -67,25 +67,34 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
         config,
         &[ProtocolVersion::V1, ProtocolVersion::V2],
         false,
+        None,
     )
     .await
 }
 
 /// Keep the catalog key's protocol on repeated initialization as well as the first offer.
 pub async fn serve_catalog_stdio(config: AcpAgentConfig, version: u8) -> Result<(), Error> {
+    serve_catalog_stdio_with_auth(config, version, None).await
+}
+
+pub async fn serve_catalog_stdio_with_auth(
+    config: AcpAgentConfig,
+    version: u8,
+    auth: Option<Value>,
+) -> Result<(), Error> {
     let versions: &[ProtocolVersion] = match version {
         1 => &[ProtocolVersion::V1],
         2 => &[ProtocolVersion::V2],
         _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
     };
-    serve_endpoint(Stdio::new(), config, versions, false).await
+    serve_endpoint(Stdio::new(), config, versions, false, auth).await
 }
 
 /// Present a v1 catalog target to a v2 client: `synthesis` sits on the client
 /// side of `negotiate()`, which keeps the agent side, including the MCP
 /// bridge, on v1.
 pub async fn serve_synthesized_stdio(config: AcpAgentConfig) -> Result<(), Error> {
-    serve_endpoint(Stdio::new(), config, &[ProtocolVersion::V1], true).await
+    serve_endpoint(Stdio::new(), config, &[ProtocolVersion::V1], true, None).await
 }
 
 /// Present a v1 agent to a v2 client over any transport, not only stdio.
@@ -93,7 +102,7 @@ pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_endpoint(transport, config, &[ProtocolVersion::V1], true).await
+    serve_endpoint(transport, config, &[ProtocolVersion::V1], true, None).await
 }
 
 /// How inbound peer streams are served: native negotiation, one pinned
@@ -112,48 +121,56 @@ pub async fn serve_adaptive_v2_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_adaptive_endpoint(transport, config).await
+    serve_adaptive_endpoint(transport, config, None).await
 }
 
 /// Stdio face of the adaptive v2-first handshake.
 pub async fn serve_adaptive_v2_stdio(config: AcpAgentConfig) -> Result<(), Error> {
-    serve_adaptive_endpoint(Stdio::new(), config).await
+    serve_adaptive_v2_stdio_with_auth(config, None).await
+}
+
+pub async fn serve_adaptive_v2_stdio_with_auth(
+    config: AcpAgentConfig,
+    auth: Option<Value>,
+) -> Result<(), Error> {
+    serve_adaptive_endpoint(Stdio::new(), config, auth).await
+}
+
+fn replay(channel: Channel, frames: Vec<TransportFrame>) -> Channel {
+    if frames.is_empty() {
+        return channel;
+    }
+    let (wrap, peer) = Channel::duplex();
+    tokio::spawn(replay_pump(channel, peer, frames));
+    wrap
 }
 
 /// Replay buffered frames into a wrapped channel, then pump both directions.
-async fn replay_pump(mut real: Channel, mut peer: Channel, injected: Vec<TransportFrame>) {
+async fn replay_pump(real: Channel, peer: Channel, injected: Vec<TransportFrame>) {
     for frame in injected {
         if peer.tx.unbounded_send(frame).is_err() {
             return;
         }
     }
-    loop {
-        tokio::select! {
-            frame = real.rx.next() => {
-                let Some(frame) = frame else {
-                    drop(peer.tx);
-                    while let Some(reply) = peer.rx.next().await {
-                        if real.tx.unbounded_send(reply).is_err() { break; }
-                    }
-                    break;
-                };
-                if peer.tx.unbounded_send(frame).is_err() {
-                    break;
-                }
-            }
-            frame = peer.rx.next() => {
-                let Some(frame) = frame else { break };
-                if real.tx.unbounded_send(frame).is_err() {
-                    break;
-                }
+    // Half-close each direction independently: EOF on stdin can arrive
+    // before the agent flushes replies to requests queued during login.
+    async fn forward(mut pipe: Channel) {
+        while let Some(frame) = pipe.rx.next().await {
+            if pipe.tx.unbounded_send(frame).is_err() {
+                break;
             }
         }
     }
+    tokio::join!(
+        forward(Channel::new(real.rx, peer.tx)),
+        forward(Channel::new(peer.rx, real.tx))
+    );
 }
 
 async fn serve_adaptive_endpoint(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
+    auth: Option<Value>,
 ) -> Result<(), Error> {
     let endpoint = AcpAgent::new(config.clone());
     let (host, driver) = transport.into_channel_and_future();
@@ -174,11 +191,10 @@ async fn serve_adaptive_endpoint(
                 request.clone()
             }
             _ => {
-                let (wrap, peer) = Channel::duplex();
-                tokio::spawn(replay_pump(client, peer, vec![first]));
+                let wrap = replay(client, vec![first]);
                 tokio::try_join!(
                     async { connect.await.map_err(acp_error)? },
-                    negotiate(wrap, agent, None, &config, Ingress::native())
+                    negotiate(wrap, agent, None, &config, Ingress::native(), auth)
                 )?;
                 return Ok(());
             }
@@ -197,7 +213,8 @@ async fn serve_adaptive_endpoint(
                     }
                     agent_buffer.push(frame);
                 }
-                frame = client.rx.next() => {
+                // With configured auth, keep even a half-close behind login.
+                frame = client.rx.next(), if auth.is_none() => {
                     let Some(frame) = frame else { return Ok(()) };
                     client_buffer.push(frame);
                 }
@@ -221,12 +238,11 @@ async fn serve_adaptive_endpoint(
             );
             let mut injected = vec![reply];
             injected.extend(agent_buffer);
-            injected.extend(client_buffer);
-            let (wrap, peer) = Channel::duplex();
-            tokio::spawn(replay_pump(agent, peer, injected));
+            let wrap = replay(agent, injected);
+            let client = replay(client, client_buffer);
             tokio::try_join!(
                 async { connect.await.map_err(acp_error)? },
-                negotiate(client, wrap, None, &config, seeded)
+                negotiate(client, wrap, None, &config, seeded, auth)
             )?;
             Ok(())
         } else {
@@ -238,8 +254,7 @@ async fn serve_adaptive_endpoint(
                 init_request,
             ))];
             injected.extend(client_buffer);
-            let (client_wrap, client_peer) = Channel::duplex();
-            tokio::spawn(replay_pump(client, client_peer, injected));
+            let client_wrap = replay(client, injected);
             let (outer, inner) = Channel::duplex();
             let already_initialized = matches!(
                 &reply,
@@ -247,38 +262,25 @@ async fn serve_adaptive_endpoint(
                     RawJsonRpcResponse::Result { .. }
                 ))
             );
-            if already_initialized {
-                let (agent_wrap, agent_peer) = Channel::duplex();
-                tokio::spawn(swallow_initialize_pump(
-                    agent,
-                    agent_peer,
-                    reply,
-                    agent_buffer,
-                ));
-                tokio::try_join!(
-                    async { connect.await.map_err(acp_error)? },
-                    synthesis::run(client_wrap, outer),
-                    negotiate(
-                        inner,
-                        agent_wrap,
-                        Some(&[ProtocolVersion::V1]),
-                        &config,
-                        Ingress::default()
-                    )
-                )?;
+            let agent = if already_initialized {
+                let (wrap, peer) = Channel::duplex();
+                tokio::spawn(swallow_initialize_pump(agent, peer, reply, agent_buffer));
+                wrap
             } else {
-                tokio::try_join!(
-                    async { connect.await.map_err(acp_error)? },
-                    synthesis::run(client_wrap, outer),
-                    negotiate(
-                        inner,
-                        agent,
-                        Some(&[ProtocolVersion::V1]),
-                        &config,
-                        Ingress::default()
-                    )
-                )?;
-            }
+                replay(agent, agent_buffer)
+            };
+            tokio::try_join!(
+                async { connect.await.map_err(acp_error)? },
+                synthesis::run(client_wrap, outer),
+                negotiate(
+                    inner,
+                    agent,
+                    Some(&[ProtocolVersion::V1]),
+                    &config,
+                    Ingress::default(),
+                    auth
+                )
+            )?;
             Ok(())
         }
     };
@@ -315,7 +317,7 @@ fn offer_notices(request: &mut RawJsonRpcRequest) {
 /// lowered initialize synthesis emits, answer it with the tap reply re-anchored
 /// to the lowered id, then pump the live connection bidirectionally.
 async fn swallow_initialize_pump(
-    mut real: Channel,
+    real: Channel,
     mut peer: Channel,
     reply: TransportFrame,
     buffer: Vec<TransportFrame>,
@@ -345,27 +347,7 @@ async fn swallow_initialize_pump(
             }
         }
         let _ = peer.tx.unbounded_send(rewritten);
-        for frame in buffer {
-            if peer.tx.unbounded_send(frame).is_err() {
-                return;
-            }
-        }
-    }
-    loop {
-        tokio::select! {
-            frame = real.rx.next() => {
-                let Some(frame) = frame else { break };
-                if peer.tx.unbounded_send(frame).is_err() {
-                    break;
-                }
-            }
-            frame = peer.rx.next() => {
-                let Some(frame) = frame else { break };
-                if real.tx.unbounded_send(frame).is_err() {
-                    break;
-                }
-            }
-        }
+        replay_pump(real, peer, buffer).await;
     }
 }
 
@@ -374,6 +356,7 @@ async fn serve_endpoint(
     config: AcpAgentConfig,
     versions: &[ProtocolVersion],
     synthesize: bool,
+    auth: Option<Value>,
 ) -> Result<(), Error> {
     let endpoint = AcpAgent::new(config.clone());
     let versions = (versions.len() == 1).then_some(versions);
@@ -386,12 +369,12 @@ async fn serve_endpoint(
             tokio::try_join!(
                 ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
                 synthesis::run(client, outer),
-                negotiate(inner, agent, versions, &config, Ingress::default())
+                negotiate(inner, agent, versions, &config, Ingress::default(), auth)
             )?;
         } else {
             tokio::try_join!(
                 ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
-                negotiate(client, agent, versions, &config, Ingress::native())
+                negotiate(client, agent, versions, &config, Ingress::native(), auth)
             )?;
         }
         Ok::<(), Error>(())
@@ -680,18 +663,96 @@ fn missing_session(details: &str, id: &str) -> bool {
             )
 }
 
+fn headless_method(version: u8, init: &Value, params: &Value) -> Result<&'static str, String> {
+    let (method, key) = if version == 1 {
+        ("authenticate", "id")
+    } else {
+        ("auth/login", "methodId")
+    };
+    let advertised = init["authMethods"].as_array().is_some_and(|methods| {
+        methods.iter().any(|m| {
+            m[key] == params["methodId"]
+                && (m["type"] == "agent" || (version == 1 && m.get("type").is_none()))
+        })
+    });
+    if !advertised {
+        return Err(format!(
+            "{method}: configured method not advertised for agent auth"
+        ));
+    }
+    Ok(method)
+}
+
+async fn matching_response(
+    agent: &mut Channel,
+    id: &RawJsonRpcId,
+    buffered: &mut Vec<TransportFrame>,
+) -> Option<RawJsonRpcResponse> {
+    while let Some(frame) = agent.rx.next().await {
+        match frame {
+            TransportFrame::Single(RawJsonRpcMessage::Response(response))
+                if response.id() == id =>
+            {
+                return Some(response);
+            }
+            other => buffered.push(other),
+        }
+    }
+    None
+}
+
+async fn perform_headless_auth(
+    agent: &mut Channel,
+    version: u8,
+    init: &Value,
+    params: Value,
+    buffered: &mut Vec<TransportFrame>,
+) -> Result<(), Box<RawJsonRpcError>> {
+    let internal = |why: String| Box::new(RawJsonRpcError::from(acp_error(why)));
+    let method = headless_method(version, init, &params).map_err(internal)?;
+    let id = RawJsonRpcId::from("roger-headless-auth".to_owned());
+    let request = RawJsonRpcRequest {
+        id: id.clone(),
+        method: method.into(),
+        params: RawJsonRpcParams::from_value(params).map_err(|e| Box::new(e.into()))?,
+    };
+    let closed = || internal(format!("{method}: agent closed during authentication"));
+    agent
+        .tx
+        .unbounded_send(TransportFrame::Single(request.into()))
+        .map_err(|_| closed())?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        matching_response(agent, &id, buffered),
+    )
+    .await
+    .map_err(|_| internal(format!("{method}: authentication timed out")))?
+    .ok_or_else(closed)?;
+    match response {
+        RawJsonRpcResponse::Result { .. } => Ok(()),
+        RawJsonRpcResponse::Error { error, .. } => Err(error),
+    }
+}
+
 async fn negotiate(
     mut client: Channel,
     mut agent: Channel,
     versions: Option<&[ProtocolVersion]>,
     config: &AcpAgentConfig,
     mut ingress: Ingress,
+    mut auth: Option<Value>,
 ) -> Result<(), Error> {
     let mut service = tokio::task::JoinSet::new();
     let mut bridge_tag: Option<String> = None;
     loop {
+        // Leave pipelined requests in the client FIFO until login completes.
+        let waiting = auth.is_some()
+            && ingress
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::Initialize(_)));
         tokio::select! {
-            frame = client.rx.next() => {
+            frame = client.rx.next(), if !waiting => {
                 let Some(mut frame) = frame else {
                     drop(agent.tx);
                     while let Some(mut reply) = agent.rx.next().await {
@@ -719,11 +780,40 @@ async fn negotiate(
                     drop(agent.tx);
                     break;
                 };
-                if let Some(bridge) = ingress.response(&mut frame, config, versions).await {
+                let bridge = ingress.response(&mut frame, config, versions).await;
+                // Both adaptive replay paths and direct negotiation pass the first
+                // successful initialize through here, before the HTTP proxy attaches.
+                let mut buffered = Vec::new();
+                let login_id = if let Some(version) = ingress.version
+                    && let Some(params) = auth.take()
+                    && let TransportFrame::Single(RawJsonRpcMessage::Response(
+                        RawJsonRpcResponse::Result { id, result }
+                    )) = &frame
+                {
+                    if let Err(error) = perform_headless_auth(&mut agent, version as u8, result, params, &mut buffered).await {
+                        let reply = RawJsonRpcResponse::Error { id: id.clone(), error };
+                        ingress.tools.deliver(&client, TransportFrame::Single(reply.into()))?;
+                        for frame in buffered {
+                            ingress.tools.deliver(&client, frame)?;
+                        }
+                        break;
+                    }
+                    Some(id.clone())
+                } else {
+                    None
+                };
+                if let Some(bridge) = bridge {
                     let (channel, tag) = bridge.attach(agent, &mut service)?;
                     agent = channel;
                     bridge_tag = tag;
-                } else {
+                    let Some(id) = login_id else { continue };
+                    // The bridge replays initialize internally. Do not let login
+                    // notifications overtake its rewritten response.
+                    let Some(reply) = matching_response(&mut agent, &id, &mut buffered).await else { break };
+                    frame = TransportFrame::Single(reply.into());
+                }
+                ingress.tools.deliver(&client, frame)?;
+                for frame in buffered {
                     ingress.tools.deliver(&client, frame)?;
                 }
             }
@@ -865,6 +955,7 @@ pub async fn serve_local_agent_with_mode(
                         config,
                         &[ProtocolVersion::V1],
                         false,
+                        None,
                     )
                     .await
                 }
@@ -874,6 +965,7 @@ pub async fn serve_local_agent_with_mode(
                         config,
                         &[ProtocolVersion::V2],
                         false,
+                        None,
                     )
                     .await
                 }

@@ -199,25 +199,235 @@ fn catalog_with(tmp: &tempfile::TempDir, script: &str) -> Value {
     catalog
 }
 
-async fn connect(tmp: &tempfile::TempDir) -> Peer {
+fn spawn_peer(tmp: &tempfile::TempDir, command: &str, key: &str) -> Peer {
     let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
-        .args(["acp", "open", "--config"])
+        .args([command, "open", "--config"])
         .arg(tmp.path().join("targets.json"))
         .env("XDG_STATE_HOME", tmp.path())
-        .arg("acp2/py/m")
+        .arg(key)
         .env("ROGER_ACP_CACHE", tmp.path().join("cache.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let mut peer = Peer {
+    Peer {
         stdin: child.stdin.take().unwrap(),
         lines: BufReader::new(child.stdout.take().unwrap()).lines(),
         seen: Vec::new(),
         _child: child,
-    };
+    }
+}
 
+const AUTH_PEER: &str = r#"
+import json, sys
+version, mode = int(sys.argv[1]), sys.argv[2]
+calls = []
+def emit(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+for line in sys.stdin:
+    q = json.loads(line)
+    m, i, p = q["method"], q.get("id"), q["params"]
+    calls.append(m)
+    if m == "initialize":
+        if mode.startswith("-") and p["protocolVersion"] == 2:
+            emit(id=i, error=dict(code=int(mode), message="unsupported"))
+            continue
+        info = dict(name="peer", version="1")
+        if version == 1:
+            r = dict(protocolVersion=1, agentInfo=info,
+                     agentCapabilities=dict(mcpCapabilities=dict(http=True, acp=False)))
+            method = dict(id="local", name="Local")
+        else:
+            r = dict(protocolVersion=2, info=info, capabilities=dict(session={}))
+            method = dict(methodId="local", name="Local", type="agent")
+        if mode == "wrong-type":
+            method["type"] = "terminal"
+        r["authMethods"] = [] if mode == "missing" else [method]
+        emit(id=i, result=r)
+    elif m in ("authenticate", "auth/login"):
+        assert i == "roger-headless-auth" and p == {"methodId":"local","_meta":{"hint":42}}, q
+        if mode == "close":
+            break
+        if mode == "error":
+            emit(id=i, error=dict(code=-32000, message="denied", data=dict(reason="expired")))
+            continue
+        for n in [1,2]:
+            emit(method="_notice", params=dict(n=n))
+        emit(id=i, result={})
+    elif m == "session/new":
+        server = p["mcpServers"][0]
+        loopback = server["type"] == "http" and server["url"].startswith("http://127.0.0.1:")
+        emit(id=i, result=dict(sessionId="s", _meta=dict(calls=calls, loopback=loopback)))
+"#;
+
+fn auth_peer(tmp: &tempfile::TempDir, pin: u8, version: u8, mode: &str) -> Peer {
+    let mut target = json!({
+        "id":"py", "harness_label":"Py", "transport":"local", "acp_version":pin,
+        "command":["python3","-u","-c",AUTH_PEER,version.to_string(),mode]
+    });
+    if mode != "no-auth" {
+        target["auth_method"] = json!("local");
+        target["auth_meta"] = json!({"hint":42});
+    }
+    let config = json!({"targets":[target]});
+    std::fs::write(tmp.path().join("targets.json"), config.to_string()).unwrap();
+    spawn_peer(tmp, "acp", "py/m")
+}
+
+fn init_request() -> Value {
+    json!({"jsonrpc":"2.0","id":7,"method":"initialize","params":{
+        "protocolVersion":2,"info":{"name":"client","version":"1"},"capabilities":{}}})
+}
+
+fn setup_request() -> Value {
+    json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/tmp",
+        "mcpServers":[{"type":"acp","serverId":"one","name":"tools"}]}})
+}
+
+#[tokio::test]
+async fn headless_v1_authenticates_after_success_before_http_setup() {
+    for mode in ["direct", "-32022", "-32602", "no-auth"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = auth_peer(&tmp, 1, 1, mode);
+        peer.send(init_request()).await;
+        let frames = peer.until(|v| v["id"] == 7).await;
+        assert_eq!(frames.len(), 1, "{mode}: {frames:?}");
+        assert_eq!(
+            frames[0]["result"]["protocolVersion"], 2,
+            "{mode}: {frames:?}"
+        );
+        peer.send(setup_request()).await;
+        let new = peer.until(|v| v["id"] == 8).await.pop().unwrap();
+        let mut expected = vec!["initialize"];
+        if mode.starts_with('-') {
+            expected.push("initialize");
+        }
+        if mode != "no-auth" {
+            expected.push("authenticate");
+            let notices: Vec<_> = peer
+                .seen
+                .iter()
+                .filter(|v| v["method"] == "_notice")
+                .map(|v| v["params"]["n"].clone())
+                .collect();
+            assert_eq!(notices, [1, 2], "{mode}");
+        }
+        expected.push("session/new");
+        assert_eq!(
+            new["result"]["_meta"]["calls"],
+            json!(expected),
+            "{mode}: {new}"
+        );
+        assert_eq!(new["result"]["_meta"]["loopback"], true, "{mode}: {new}");
+    }
+}
+
+#[tokio::test]
+async fn headless_native_login_preserves_both_directions_in_order() {
+    for pin in [1, 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = auth_peer(&tmp, pin, 2, "direct");
+        peer.send(init_request()).await;
+        for method in ["_first", "_second"] {
+            peer.send(json!({"jsonrpc":"2.0","method":method,"params":{}}))
+                .await;
+        }
+        peer.send(setup_request()).await;
+        drop(peer.stdin);
+        let mut frames = Vec::<Value>::new();
+        while let Some(line) = tokio::time::timeout(Duration::from_secs(5), peer.lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            frames.push(serde_json::from_str(&line).unwrap());
+        }
+        assert_eq!(frames.len(), 4, "{frames:?}");
+        let meta = &frames[3]["result"]["_meta"];
+        assert_eq!(
+            meta["calls"],
+            json!([
+                "initialize",
+                "auth/login",
+                "_first",
+                "_second",
+                "session/new"
+            ]),
+            "{frames:?}"
+        );
+        assert_eq!(frames[0]["result"]["protocolVersion"], 2);
+        assert_eq!(frames[1]["params"]["n"], 1);
+        assert_eq!(frames[2]["params"]["n"], 2);
+    }
+}
+
+#[tokio::test]
+async fn headless_login_runs_once_across_repeated_initialize() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut peer = auth_peer(&tmp, 2, 2, "direct");
+    for _ in 0..2 {
+        peer.send(init_request()).await;
+        let reply = peer.until(|v| v["id"] == 7).await.pop().unwrap();
+        assert_eq!(reply["result"]["protocolVersion"], 2);
+    }
+    peer.send(setup_request()).await;
+    let new = peer.until(|v| v["id"] == 8).await.pop().unwrap();
+    assert_eq!(
+        new["result"]["_meta"]["calls"],
+        json!(["initialize", "auth/login", "initialize", "session/new"])
+    );
+}
+
+#[tokio::test]
+async fn headless_failure_replaces_initialize_not_its_id() {
+    for (pin, version, mode) in [
+        (1, 1, "missing"),
+        (1, 1, "error"),
+        (1, 2, "wrong-type"),
+        (2, 2, "close"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = auth_peer(&tmp, pin, version, mode);
+        peer.send(init_request()).await;
+        let reply = peer.until(|v| v["id"] == 7).await.pop().unwrap();
+        assert!(reply.get("result").is_none(), "{mode}: {reply}");
+        let error = &reply["error"];
+        if mode == "error" {
+            assert_eq!(
+                error,
+                &json!({"code":-32000,"message":"denied","data":{"reason":"expired"}})
+            );
+        } else {
+            assert_eq!(error["code"], -32603, "{mode}: {reply}");
+            if mode != "close" {
+                let method = if version == 1 {
+                    "authenticate"
+                } else {
+                    "auth/login"
+                };
+                assert_eq!(
+                    error["data"],
+                    format!("{method}: configured method not advertised for agent auth")
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn acpx_opens_the_normalized_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    catalog(&tmp);
+    let mut peer = spawn_peer(&tmp, "acpx", "acpx/py/m");
+    peer.send(init_request()).await;
+    let reply = peer.until(|v| v["id"] == 7).await.pop().unwrap();
+    assert_eq!(reply["result"]["protocolVersion"], 2, "{reply}");
+    assert_eq!(reply["result"]["info"]["name"], "v1-peer");
+}
+
+async fn connect(tmp: &tempfile::TempDir) -> Peer {
+    let mut peer = spawn_peer(tmp, "acp", "acp2/py/m");
     // Handshake: v2 in, v2 out, v1 behind.
     peer.send(
         json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {

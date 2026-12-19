@@ -50,7 +50,7 @@ Offers
   op-status           Look up the result of an operation
 
 Other
-  acp                 Run, serve or connect ACP agents (roger acp --help)
+  acpx (alias: acp)   Run, serve or connect ACP agents (roger acpx --help)
   mcp                 Run the Roger MCP server
   --json              Print machine-readable output
   --data-dir DIR      Use a different directory for Roger state
@@ -59,8 +59,8 @@ Other
 Examples:
   roger join 'rpp://HOST:9420/SLOT-PHRASE'
   roger group list --peer PEER_ID
-  roger group create --name lfg.acp1
-  roger offer --group lfg.acp1 --body 'Ready to help'";
+  roger group create --name lfg.acpx
+  roger offer --group lfg.acpx --body 'Ready to help'";
 
 struct Global {
     data_dir: PathBuf,

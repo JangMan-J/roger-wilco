@@ -52,7 +52,11 @@ async fn normalized_listing_preserves_filters_and_native_target_ownership() {
 fn route_aliases_preserve_model_suffix_and_select_the_configured_pin() {
     let peer = Peer::new("session");
     let config = peer.options.config_path.as_deref();
-    for key in ["local/family/a", "acp2/local/family/a"] {
+    for key in [
+        "local/family/a",
+        "acp2/local/family/a",
+        "acpx/local/family/a",
+    ] {
         let plan = resolve_open(key, config).unwrap();
         assert_eq!(plan.face, RequestedFace::NormalizedV2);
         assert_eq!(plan.target.acp_version, 1);
@@ -66,6 +70,7 @@ fn route_aliases_preserve_model_suffix_and_select_the_configured_pin() {
     for (key, face, pin) in [
         ("local/family/a", RequestedFace::NormalizedV2, 2),
         ("acp2/local/family/a", RequestedFace::NormalizedV2, 2),
+        ("acpx/local/family/a", RequestedFace::NormalizedV2, 2),
         ("acp1/local/family/a", RequestedFace::LegacyV1, 1),
     ] {
         let plan = resolve_open(key, config).unwrap();
@@ -84,7 +89,7 @@ fn route_aliases_preserve_model_suffix_and_select_the_configured_pin() {
 #[tokio::test]
 async fn target_ids_cannot_shadow_transition_aliases() {
     let peer = Peer::new("session");
-    for id in ["acp1", "acp2", "ACP1", "Acp2"] {
+    for id in ["acp1", "acp2", "ACP1", "Acp2", "acpx", "AcPX"] {
         peer.configure(|c| c["targets"][0]["id"] = json!(id));
         let err = list_catalog(&peer.options).await.unwrap_err();
         assert!(err.contains(id), "{err}");
@@ -103,6 +108,10 @@ fn picker_keys_require_a_target_and_model() {
         "acp1//m",
         "acp2/local",
         "acp2/local/",
+        "acpx/",
+        "acpx/local",
+        "acpx/local/",
+        "acpx//m",
     ] {
         assert!(parse_key(key).is_err(), "{key:?}");
     }
