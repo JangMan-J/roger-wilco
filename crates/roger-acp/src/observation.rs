@@ -369,21 +369,34 @@ impl Tools {
         }
         let tool = text(&params["name"])?;
         let call = linked_id(p, &params["_meta"])?;
-        let bound = self
-            .pending_hooks
-            .as_ref()
-            .filter(|_| params["_meta"]["roger/toolCallId"] == call)
-            .and_then(|hooks| hooks.take_session(call, tool, &params["arguments"]));
+        let was_stamped = params["_meta"]["roger/toolCallId"] == call;
+        let args = &params["arguments"];
+        let bound = self.pending_hooks.as_ref().and_then(|hooks| {
+            if was_stamped {
+                hooks.take_session(call, tool, args)
+            } else {
+                hooks.take_unstamped_session(call, tool, args)
+            }
+        });
         if let (Some(sid), Some(bound)) = (sid, bound.as_deref())
             && sid != bound
         {
             return None;
         }
-        let sid = sid.or(bound.as_deref())?;
-        if self.restoring(sid) {
+        // Like tools/list, a sessionless request needs a unique server owner
+        // when neither the envelope nor a matching hook identifies a session.
+        let sid = sid.map(str::to_owned).or(bound).or_else(|| {
+            let mut owners = self
+                .sessions
+                .iter()
+                .filter(|(_, session)| session.servers.iter().any(|s| s.id == server));
+            let (owner, _) = owners.next()?;
+            owners.next().is_none().then(|| owner.clone())
+        })?;
+        if self.restoring(&sid) {
             return None;
         }
-        let session = self.sessions.get_mut(sid)?;
+        let session = self.sessions.get_mut(&sid)?;
         let mut matches = session
             .servers
             .iter()
@@ -395,6 +408,13 @@ impl Tools {
         }
         let original_id = call;
         let canonical = session.resolve_call(original_id)?;
+        if !was_stamped
+            && canonical != original_id
+            && let Some(hooks) = &self.pending_hooks
+            && !hooks.retire_matching(&sid, &[&canonical, original_id], tool, args)
+        {
+            return None;
+        }
         let call = canonical.as_str();
         // A first link can arrive after the last patch. Only a different
         // request for an already linked terminal call proves reuse here.
@@ -421,7 +441,6 @@ impl Tools {
         );
         // The provider reads the envelope, not the bridge's private metadata.
         // Publish the verified pair even when the report has not arrived yet.
-        let sid = sid.to_owned();
         let replace_id = call != original_id || p.get("toolCallId").is_none_or(Value::is_null);
         if p.get("sessionId").is_none_or(Value::is_null) {
             p.insert("sessionId".into(), Value::String(sid.clone()));
@@ -1443,6 +1462,72 @@ mod tests {
                 assert!(!tools.sessions["s"].servers[0].links.contains_key("part1"));
             }
         }
+    }
+
+    fn native_call(server: &str) -> Value {
+        json!({"serverId":server,"method":"tools/call","requestId":"r",
+            "params":{"name":"check","arguments":{"n":7},"_meta":{"callId":"part1","taskId":"item"}}})
+    }
+
+    #[test]
+    fn native_call_uses_the_unique_server_owner_in_both_orders() {
+        for first in [true, false] {
+            let mut tools = registered();
+            let mut params = native_call("one");
+            let mut report = json!({"sessionUpdate":"tool_call","toolCallId":"item",
+                "_meta":{"ns":{"providerToolCallId":"part1"}}});
+            if first {
+                tools.sessions.get_mut("s").unwrap().report(&mut report);
+            }
+            let late = tools.reverse(&Id::from(9), params.as_object_mut().unwrap());
+            assert_eq!(params["sessionId"], "s");
+            assert_eq!(
+                params["params"]["_meta"],
+                json!({"callId":"part1","taskId":"item"})
+            );
+            if first {
+                assert_eq!(params["toolCallId"], "item");
+                let Some(Single(message)) = late else {
+                    panic!("expected linked snapshot")
+                };
+                report = serde_json::to_value(message).unwrap()["params"]["update"].clone();
+                assert_eq!(report["sessionUpdate"], "tool_call_update");
+            } else {
+                assert_eq!(params["toolCallId"], "part1");
+                assert!(late.is_none());
+                tools.sessions.get_mut("s").unwrap().report(&mut report);
+            }
+            assert_eq!(report["toolCallId"], "item");
+            assert_eq!(report["_meta"][MCP]["requestId"], "r");
+            let links = &tools.sessions["s"].servers[0].links;
+            assert_eq!(links["item"].request, "r");
+            assert!(!links.contains_key("part1"));
+        }
+    }
+
+    #[test]
+    fn native_call_does_not_guess_between_server_owners() {
+        let mut tools = Tools::default();
+        for id in ["s1", "s2"] {
+            let mut session = registered().sessions.remove("s").unwrap();
+            session.servers[0].id = "shared".into();
+            tools.sessions.insert(id.into(), session);
+        }
+        for server in ["shared", "absent"] {
+            let mut params = native_call(server);
+            assert!(
+                tools
+                    .reverse(&Id::from(9), params.as_object_mut().unwrap())
+                    .is_none()
+            );
+            assert_eq!(params, native_call(server));
+        }
+        assert!(
+            tools
+                .sessions
+                .values()
+                .all(|s| s.servers[0].links.is_empty())
+        );
     }
 
     #[test]

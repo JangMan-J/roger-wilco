@@ -53,7 +53,7 @@ def handshake(name):
     return result
 
 
-def http_tools(server, legacy, before_call=None):
+def http_tools(server, legacy, before_call=None, call_meta=None):
     assert server["type"] == "http" and server["url"].startswith("http://127.0.0.1:")
     auth = {h["name"]: h["value"] for h in server["headers"]}
     assert auth["Authorization"].startswith("Bearer ")
@@ -66,6 +66,8 @@ def http_tools(server, legacy, before_call=None):
             msg["id"] = method
         if not legacy:
             p["_meta"] = {PV: VERSION, CAPS: FORM, "progressToken": "stage"}
+            if method == "tools/call" and call_meta:
+                p["_meta"].update(call_meta)
             headers.update({"MCP-Protocol-Version": VERSION, "MCP-Method": method})
             if "name" in p:
                 headers["MCP-Name"] = p["name"]
@@ -124,7 +126,9 @@ def http_tools(server, legacy, before_call=None):
     if before_call:
         before_call(tool["name"], args["arguments"])
     result = post("tools/call", **args)
-    if not legacy:
+    if call_meta is not None:
+        assert result["resultType"] == "complete"
+    elif not legacy:
         assert result["resultType"] == "input_required" and result["requestState"] == STATE
         result = post("tools/call", **args, requestState=result["requestState"], inputResponses=ANSWER)
     return result["content"][0]["text"], probes
@@ -261,12 +265,16 @@ def hook_peer(native):
         data = {"event": event, "conversationId": "s", **payload}
         return json.loads(subprocess.check_output(args, input=json.dumps(data).encode(), timeout=5))
 
-    alias = "--alias" in sys.argv
+    conflict = "--conflict" in sys.argv
+    own_id = "--own-id" in sys.argv or conflict
+    alias = "--alias" in sys.argv or own_id
+    hook_session = "other" if conflict else "s"
+    hook_id = "item" if own_id and "--report-first" in sys.argv else "part1"
 
     def before_call(name, arguments):
         if alias:
-            assert hook("PreToolUse", hookEventName="pre_tool_use", hook_event_name="PreToolUse",
-                        toolUseId="part1", toolName="wrapper", toolInput={"name": name, "input": arguments}) == {}
+            assert hook("PreToolUse", conversationId=hook_session, hookEventName="pre_tool_use", hook_event_name="PreToolUse",
+                        toolUseId=hook_id, toolName="wrapper", toolInput={"name": name, "input": arguments}) == {}
         else:
             assert hook("PreToolUse", toolCall={"id": "call", "name": name, "args": arguments}) == {}
 
@@ -298,15 +306,16 @@ def hook_peer(native):
             assert hook("Finish", summary="short", estimatedTokenCount=12) == {}
             assert hook("Notify", message="ready") == {}
             assert hook("Stop") == {}
-            canonical = ("item" if native else "part1\npart2") if alias else "call"
+            canonical = ("item" if native or own_id else "part1\npart2") if alias else "call"
             call = report("tool_call_update" if native else "tool_call", toolCallId=canonical,
-                          _meta={"ns": {"providerToolCallId": "part1"}} if native and alias else {},
+                          _meta={"ns": {"providerToolCallId": "part1"}} if canonical == "item" else {},
                           name="a_b:demo", title="a_b:demo", kind="read", status="completed")
             if "--report-first" in sys.argv:
                 emit(**call)
-            answer, _ = http_tools(server, True, before_call)
+            call_meta = {"callId": "part1", "taskId": "item"} if own_id else None
+            answer, _ = http_tools(server, not own_id, before_call, call_meta)
             assert answer == "worked"
-            assert hook("PostToolUse", toolCallId="part1" if alias else "call") == {}
+            assert hook("PostToolUse", conversationId=hook_session, toolCallId=hook_id if alias else "call") == {}
             if "--report-first" not in sys.argv:
                 emit(**call)
             if not alias:
@@ -739,9 +748,12 @@ class Forward(unittest.TestCase):
 
     def test_live_hooks(self):
         flags = (False, True)
-        for route, native, first, alias in itertools.product(("open", "agent"), flags, flags, flags):
-            with self.subTest(route=route, native=native, report_first=first, alias=alias), tempfile.TemporaryDirectory() as tmp:
-                canonical = ("item" if native else "part1\npart2") if alias else "call"
+        cases = itertools.product(("open", "agent"), flags, flags, ("direct", "alias", "own-id"))
+        for route, native, first, mode in itertools.chain(cases, [("open", True, True, "conflict")]):
+            with self.subTest(route=route, native=native, report_first=first, mode=mode), tempfile.TemporaryDirectory() as tmp:
+                alias = mode != "direct"
+                own_id = mode in ("own-id", "conflict")
+                canonical = ("item" if native or own_id else "part1\npart2") if alias else "call"
                 base = pathlib.Path(tmp) / "base"
                 base.mkdir()
                 events = {"Start": "session_start", "Stop": "work_complete", "Notify": "notice",
@@ -755,7 +767,7 @@ class Forward(unittest.TestCase):
                 if first:
                     target["command"].append("--report-first")
                 if alias:
-                    target["command"].append("--alias")
+                    target["command"].append("--" + mode)
                 config = pathlib.Path(tmp) / "targets.json"
                 config.write_text(json.dumps({"targets": [target]}))
                 args = ["local/m"] if route == "open" else ["--target", "local"]
@@ -812,10 +824,14 @@ class Forward(unittest.TestCase):
                     self.assertIsNotNone(linked)
                     self.assertEqual(saw_report, first)
                     expected = "part1" if alias and not first else canonical
-                    self.assertEqual((envelope.get("sessionId"), envelope.get("toolCallId")), ("s", expected))
-                    self.assertNotIn("roger/toolCallId", envelope["params"]["_meta"])
+                    pair = (envelope.get("sessionId"), envelope.get("toolCallId"))
+                    self.assertEqual(pair, (None, None) if mode == "conflict" else ("s", expected))
+                    call_meta = envelope["params"]["_meta"]
+                    self.assertNotIn("roger/toolCallId", call_meta)
+                    if own_id:
+                        self.assertEqual((call_meta[PV], call_meta["callId"], call_meta["taskId"]), (VERSION, "part1", "item"))
                     linked_calls = [u["toolCallId"] for u in updates if u.get("_meta", {}).get(CLAIM, {}).get("requestId") == linked]
-                    self.assertEqual(linked_calls, [canonical])
+                    self.assertEqual(linked_calls, [] if mode == "conflict" else [canonical])
                     def by(kind):
                         return [u for u in updates if u["sessionUpdate"] == kind]
                     children = by("subagent_update")

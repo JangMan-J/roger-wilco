@@ -639,15 +639,25 @@ impl PendingHookCalls {
         hits.next().is_none().then_some(index)
     }
 
+    fn unstamped(
+        calls: &VecDeque<HookLink>,
+        ids: Option<&[&str]>,
+        tool: &str,
+        args: &Value,
+    ) -> Option<usize> {
+        let wanted = name_keys(tool);
+        Self::unique(calls, |entry| {
+            !entry.stamped
+                && ids.is_none_or(|ids| ids.contains(&entry.call.tool_call_id.as_str()))
+                && !call_keys(&entry.call).is_disjoint(&wanted)
+                && arguments_match(entry.call.tool_input.as_ref(), args)
+        })
+    }
+
     /// Consume at most one pending call; keep its binding until the SDK relays it.
     pub fn take_unambiguous(&self, tool_name: &str, args: &Value) -> Option<String> {
         let mut calls = self.lock();
-        let wanted = name_keys(tool_name);
-        let index = Self::unique(&calls, |entry| {
-            !entry.stamped
-                && !call_keys(&entry.call).is_disjoint(&wanted)
-                && arguments_match(entry.call.tool_input.as_ref(), args)
-        })?;
+        let index = Self::unstamped(&calls, None, tool_name, args)?;
         let mut entry = calls.remove(index)?;
         let id = entry.call.tool_call_id.clone();
         if entry.session.is_some() {
@@ -670,6 +680,42 @@ impl PendingHookCalls {
                 && entry.call.tool_input.as_ref() == Some(args)
         })?;
         calls.remove(index)?.session
+    }
+
+    // Requests carrying their own call ID bypass bridge stamping.
+    pub(super) fn take_unstamped_session(
+        &self,
+        id: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Option<String> {
+        let mut calls = self.lock();
+        let index = Self::unstamped(&calls, Some(&[id]), tool, args)?;
+        calls.remove(index)?.session
+    }
+
+    // The hook may have used the report ID rather than the request's alias.
+    // Keep conflicting records for their actual owners.
+    pub(super) fn retire_matching(
+        &self,
+        sid: &str,
+        ids: &[&str],
+        tool: &str,
+        args: &Value,
+    ) -> bool {
+        let mut calls = self.lock();
+        let Some(index) = Self::unstamped(&calls, Some(ids), tool, args) else {
+            return true;
+        };
+        if calls[index]
+            .session
+            .as_deref()
+            .is_some_and(|owner| owner != sid)
+        {
+            return false;
+        }
+        calls.remove(index);
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -2030,6 +2076,56 @@ mod tests {
             }
         ));
         assert_eq!(event.kind(), HookEventKind::WorkComplete);
+    }
+
+    #[test]
+    fn native_ids_consume_only_unique_matching_hook_records() {
+        let p = PendingHookCalls::default();
+        let args = json!({"n":7});
+        let record = |sid: &str, id: &str| {
+            p.record_for(
+                Some(sid.into()),
+                PendingHookCall {
+                    tool_call_id: id.into(),
+                    tool_name: "wrapper".into(),
+                    tool_input: Some(json!({"name":"lab__check","input":args})),
+                    recorded: std::time::Instant::now(),
+                },
+            )
+        };
+        record("s", "part1");
+        assert_eq!(p.take_unstamped_session("other", "check", &args), None);
+        assert_eq!(p.take_unstamped_session("part1", "other", &args), None);
+        assert_eq!(p.take_unstamped_session("part1", "check", &json!({})), None);
+        assert_eq!(
+            p.take_unstamped_session("part1", "check", &args).as_deref(),
+            Some("s")
+        );
+        assert!(p.is_empty());
+
+        let ids = ["item", "part1"];
+        record("s", "item");
+        assert!(!p.retire_matching("other", &ids, "check", &args));
+        assert!(p.retire_matching("s", &ids, "check", &json!({})));
+        assert_eq!(p.len(), 1);
+        assert!(p.retire_matching("s", &ids, "check", &args));
+        assert!(p.is_empty());
+        assert!(p.retire_matching("s", &ids, "check", &args));
+
+        record("s", "part1");
+        assert_eq!(p.take_unambiguous("check", &args).as_deref(), Some("part1"));
+        assert_eq!(p.take_unstamped_session("part1", "check", &args), None);
+        assert!(p.retire_matching("other", &ids, "check", &args));
+        assert_eq!(
+            p.take_session("part1", "check", &args).as_deref(),
+            Some("s")
+        );
+
+        record("s", "part1");
+        record("other", "part1");
+        assert_eq!(p.take_unstamped_session("part1", "check", &args), None);
+        assert!(p.retire_matching("s", &ids, "check", &args));
+        assert_eq!(p.len(), 2);
     }
 
     #[test]
