@@ -3,7 +3,7 @@
 
 mod mcp;
 
-use crate::AcpAgentConfig;
+use crate::{AcpAgentConfig, target::Target};
 use agent_client_protocol::schema::ProtocolVersion;
 use serde_json::{Value as Json, json};
 use std::collections::HashSet;
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines, Take};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{ChildStdin, ChildStdout};
 use tokio::time::timeout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,16 +208,10 @@ struct Probe {
     setup: Vec<Json>,
 }
 
-fn launch(config: &AcpAgentConfig) -> Result<(Child, Probe), String> {
-    let mut child = tokio::process::Command::new(config.command())
-        .args(config.arguments())
-        .envs(config.environment())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+fn launch(config: &AcpAgentConfig) -> Result<(Target, Probe), String> {
+    let mut target = Target::spawn(config, Stdio::null())
         .map_err(|e| format!("spawn {}: {e}", config.command().display()))?;
+    let child = &mut target.child;
     let probe = Probe {
         stdin: child.stdin.take().expect("piped stdin"),
         lines: BufReader::new(
@@ -231,7 +225,7 @@ fn launch(config: &AcpAgentConfig) -> Result<(Child, Probe), String> {
         sequence: 0,
         setup: Vec::new(),
     };
-    Ok((child, probe))
+    Ok((target, probe))
 }
 
 async fn inspect(
@@ -242,23 +236,20 @@ async fn inspect(
 ) -> Result<Inspection, String> {
     let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
     loop {
-        let (mut child, mut probe) = launch(config)?;
+        let (mut target, mut probe) = launch(config)?;
         let result = match probe.initialize(offers[0]).await {
             // A rejecting peer may exit. Retry in a fresh process only for
             // negotiation errors, not an accepted downgrade or an unrelated error.
             Err(Outcome::Rejected(-32022 | -32602)) if offers.len() > 1 => {
                 offers = &offers[1..];
                 drop(probe);
-                let _ = child.kill().await;
                 continue;
             }
             Err(why) => Err(format!("ACP{} initialize: {why}", offers[0])),
             Ok(init) => probe.inspect(init, offers, cwd.path(), scope, auth).await,
         };
         drop(probe);
-        if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-            let _ = child.kill().await;
-        }
+        let _ = timeout(Duration::from_secs(2), target.child.wait()).await;
         return result;
     }
 }

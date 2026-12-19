@@ -12,11 +12,12 @@ mod http_mcp;
 mod observation;
 mod probe;
 mod synthesis;
+mod target;
 
 pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::{
-    AcpAgent, Agent, BoxFuture, ByteStreams, Channel, ConnectTo, Error, RawJsonRpcError,
-    RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcRequest,
+    Agent, BoxFuture, ByteStreams, Channel, ConnectTo, Error, RawJsonRpcError, RawJsonRpcId,
+    RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcRequest,
     RawJsonRpcResponse, Role, Stdio, TransportFrame,
     schema::{MaybeUndefined, ProtocolVersion},
     v2,
@@ -139,6 +140,14 @@ fn replay(channel: Channel, frames: Vec<TransportFrame>) -> Channel {
     wrap
 }
 
+async fn forward(mut pipe: Channel) {
+    while let Some(frame) = pipe.rx.next().await {
+        if pipe.tx.unbounded_send(frame).is_err() {
+            break;
+        }
+    }
+}
+
 /// Replay buffered frames into a wrapped channel, then pump both directions.
 async fn replay_pump(real: Channel, peer: Channel, injected: Vec<TransportFrame>) {
     for frame in injected {
@@ -148,13 +157,6 @@ async fn replay_pump(real: Channel, peer: Channel, injected: Vec<TransportFrame>
     }
     // Half-close each direction independently: EOF on stdin can arrive
     // before the agent flushes replies to requests queued during login.
-    async fn forward(mut pipe: Channel) {
-        while let Some(frame) = pipe.rx.next().await {
-            if pipe.tx.unbounded_send(frame).is_err() {
-                break;
-            }
-        }
-    }
     tokio::join!(
         forward(Channel::new(real.rx, peer.tx)),
         forward(Channel::new(peer.rx, real.tx))
@@ -189,9 +191,8 @@ async fn serve_connection(
     } else {
         None
     };
-    let endpoint = AcpAgent::new(child);
     if mode == ServeMode::AdaptiveV2 {
-        return serve_adaptive_endpoint(transport, config, auth, endpoint, state).await;
+        return serve_adaptive_endpoint(transport, config, auth, child, state).await;
     }
     let versions: &[ProtocolVersion] = match mode {
         ServeMode::Auto => &[ProtocolVersion::V1, ProtocolVersion::V2],
@@ -205,7 +206,7 @@ async fn serve_connection(
         versions,
         mode == ServeMode::SynthesizeV2,
         auth,
-        endpoint,
+        child,
         state,
     )
     .await
@@ -215,15 +216,13 @@ async fn serve_adaptive_endpoint(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
     auth: Option<Value>,
-    endpoint: AcpAgent,
+    endpoint: AcpAgentConfig,
     mut state: Ingress,
 ) -> Result<(), Error> {
     let (host, driver) = transport.into_channel_and_future();
     let (mut client, observer) = Channel::duplex();
     let (mut agent, ingress) = Channel::duplex();
-    let connect = tokio::spawn(async move {
-        ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress).await
-    });
+    let connect = target::connect(endpoint, ingress);
     let serve = async move {
         let Some(mut first) = client.rx.next().await else {
             return Ok(());
@@ -237,11 +236,7 @@ async fn serve_adaptive_endpoint(
             }
             _ => {
                 let wrap = replay(client, vec![first]);
-                tokio::try_join!(
-                    async { connect.await.map_err(acp_error)? },
-                    negotiate(wrap, agent, None, &config, state, auth)
-                )?;
-                return Ok(());
+                return negotiate(wrap, agent, None, &config, state, auth).await;
             }
         };
         agent.tx.unbounded_send(first).map_err(acp_error)?;
@@ -284,11 +279,7 @@ async fn serve_adaptive_endpoint(
             injected.extend(agent_buffer);
             let wrap = replay(agent, injected);
             let client = replay(client, client_buffer);
-            tokio::try_join!(
-                async { connect.await.map_err(acp_error)? },
-                negotiate(client, wrap, None, &config, state, auth)
-            )?;
-            Ok(())
+            negotiate(client, wrap, None, &config, state, auth).await
         } else {
             // v1 reply or version error: synthesis splices in-band. A v1 Result
             // means the target already handshaked, so its lowered initialize
@@ -315,7 +306,6 @@ async fn serve_adaptive_endpoint(
             };
             state.setup_init = None;
             tokio::try_join!(
-                async { connect.await.map_err(acp_error)? },
                 synthesis::run(client_wrap, outer, state.hooks.take()),
                 negotiate(
                     inner,
@@ -329,7 +319,10 @@ async fn serve_adaptive_endpoint(
             Ok(())
         }
     };
-    let serve = observation::run(host, observer, serve);
+    let serve = observation::run(host, observer, async {
+        tokio::try_join!(connect, serve)?;
+        Ok(())
+    });
     let Some(mut driver) = driver else {
         return serve.await;
     };
@@ -402,7 +395,7 @@ async fn serve_endpoint(
     versions: &[ProtocolVersion],
     synthesize: bool,
     auth: Option<Value>,
-    endpoint: AcpAgent,
+    endpoint: AcpAgentConfig,
     mut state: Ingress,
 ) -> Result<(), Error> {
     let versions = (versions.len() == 1).then_some(versions);
@@ -414,13 +407,13 @@ async fn serve_endpoint(
             state.setup_init = None;
             let (outer, inner) = Channel::duplex();
             tokio::try_join!(
-                ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
+                target::connect(endpoint, ingress),
                 synthesis::run(client, outer, state.hooks.take()),
                 negotiate(inner, agent, versions, &config, state, auth)
             )?;
         } else {
             tokio::try_join!(
-                ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
+                target::connect(endpoint, ingress),
                 negotiate(client, agent, versions, &config, state, auth)
             )?;
         }
@@ -1186,13 +1179,20 @@ async fn serve_local(
 ) -> Result<(), Error> {
     let launcher: Arc<dyn AcpLauncher> = Arc::new(launcher);
     let mut serve = client.serve_acp().await.map_err(acp_error)?;
-    while let Some(incoming) = serve.next_incoming().await.map_err(acp_error)? {
+    // The listener owns its connections; cancelling it drops their targets too.
+    let mut connections = futures::stream::FuturesUnordered::new();
+    loop {
+        let incoming = tokio::select! {
+            next = serve.next_incoming() => next.map_err(acp_error)?,
+            _ = connections.next(), if !connections.is_empty() => continue,
+        };
+        let Some(incoming) = incoming else { break };
         let peer = incoming.peer.clone();
         let stream = serve.accept(incoming.stream).await.map_err(acp_error)?;
         let launcher = launcher.clone();
         let hooks = hooks.clone();
         let auth = auth.clone();
-        tokio::spawn(async move {
+        connections.push(async move {
             let config = match launcher.launch(&peer).await {
                 Ok(config) => config,
                 Err(e) => {

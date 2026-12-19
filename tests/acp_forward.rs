@@ -1,6 +1,16 @@
 //! Drive the public catalog/stdio boundary using a local peer, without model credentials.
 use std::process::Command;
 
+#[cfg(unix)]
+#[test]
+fn target_group_teardown() {
+    let status = Command::new("python3")
+        .args(["-I", "tests/acp_process.py", env!("CARGO_BIN_EXE_roger")])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[test]
 fn forward_and_bridge() {
     let state = tempfile::tempdir().unwrap();

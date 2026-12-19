@@ -515,13 +515,22 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
     } = parse_serve(args)?;
     let client = open_home_client(home).await?;
     let Some(DiscoveryArg { acp_version, group }) = discover else {
-        return serve_local(&client, ProcessLauncher::new(config), mode, auth, hooks)
-            .await
-            .map_err(|e| format!("ACP serve through home peer: {e}"));
+        return until_shutdown(async {
+            serve_local(&client, ProcessLauncher::new(config), mode, auth, hooks)
+                .await
+                .map_err(|e| format!("ACP serve through home peer: {e}"))
+        })
+        .await;
     };
+    let stop = shutdown_signal();
+    tokio::pin!(stop);
     let discovery = Discovery {
         acp_version,
-        models: probe_offer_models(&config).await,
+        models: tokio::select! {
+            biased;
+            result = &mut stop => return result,
+            models = probe_offer_models(&config) => models,
+        },
     };
     let group = group.or_else(|| {
         std::env::var("ROGER_ACP_DISCOVERY_GROUP")
@@ -547,14 +556,19 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         }
         offers.push((qualified, None));
     }
-    let serve = serve_local(&client, ProcessLauncher::new(config), mode, auth, hooks);
-    tokio::pin!(serve);
+    let mut serve = Box::pin(serve_local(
+        &client,
+        ProcessLauncher::new(config),
+        mode,
+        auth,
+        hooks,
+    ));
     // no-poll: renew the expiring discovery offer, not a check for peer activity.
     let mut refresh = tokio::time::interval(Duration::from_millis((DISCOVERY_TTL_MS / 2) as u64));
     let result = loop {
         tokio::select! {
             res = &mut serve => break res.map_err(|e| format!("ACP serve through home peer: {e}")),
-            _ = tokio::signal::ctrl_c() => break Ok(()),
+            result = &mut stop => break result,
             _ = refresh.tick() => {
                 let expires = match now_unix_ms() {
                     Ok(now) => now + DISCOVERY_TTL_MS,
@@ -578,6 +592,8 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
             }
         }
     };
+    // Stop the targets before awaiting any network cleanup.
+    drop(serve);
     for (_, offer) in offers {
         if let Some(old) = offer {
             let _ = client.close(&host, &old, None).await;
@@ -758,6 +774,30 @@ fn read_hook_input(path: &std::path::Path) -> Result<(HookEndpoint, serde_json::
     Ok((endpoint, payload))
 }
 
+async fn shutdown_signal() -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await.map_err(|e| e.to_string())
+}
+
+async fn until_shutdown(work: impl Future<Output = Result<(), String>>) -> Result<(), String> {
+    tokio::select! {
+        biased;
+        result = shutdown_signal() => result,
+        result = work => result,
+    }
+}
+
 async fn dispatch(args: &[String]) -> Result<(), String> {
     let Some((command, rest)) = args.split_first() else {
         return Err(format!("missing command\n{USAGE}"));
@@ -767,9 +807,9 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
             println!("{USAGE}");
             Ok(())
         }
-        "list" => run_list(rest).await,
-        "open" => run_open(rest).await,
-        "agent" => run_agent(rest).await,
+        "list" => until_shutdown(run_list(rest)).await,
+        "open" => until_shutdown(run_open(rest)).await,
+        "agent" => until_shutdown(run_agent(rest)).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
         "hook" => run_hook(rest).await,
@@ -791,7 +831,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     let connecting = args
         .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "connect" | "open"));
+        .is_some_and(|arg| matches!(arg.as_str(), "connect" | "open" | "agent"));
     let result = rt.block_on(dispatch(args));
     // A server disconnect ends the bridge even if the caller still holds stdin
     // open. Tokio's blocking stdin read cannot be cancelled by dropping it.

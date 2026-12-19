@@ -714,7 +714,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         let mut handles = Vec::with_capacity(to_probe.len());
         let refresh = options.refresh;
         for (idx, fp, target, pinned_only) in to_probe {
-            handles.push(tokio::spawn(async move {
+            handles.push(async move {
                 let res = tokio::time::timeout(PROBE_TIMEOUT, probe_target(&target, refresh))
                     .await
                     .unwrap_or_else(|_| {
@@ -724,17 +724,15 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                         ))
                     });
                 (idx, fp, target, pinned_only, res)
-            }));
+            });
         }
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         let mut cache_dirty = false;
-        for handle in handles {
-            let Ok((idx, fp, target, pinned_only, res)) = handle.await else {
-                continue;
-            };
+        // Keep probes concurrent without detaching them on cancellation.
+        for (idx, fp, target, pinned_only, res) in futures::future::join_all(handles).await {
             match res {
                 Ok(probed) => {
                     let cache_key = format!("target/{}", target.id);
