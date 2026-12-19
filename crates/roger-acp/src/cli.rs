@@ -1,10 +1,10 @@
 //! `roger acp`: local ACP agent/client face over the home Roger peer.
 
 use crate::{
-    AcpAgentConfig, ProcessLauncher,
+    AcpAgentConfig, ProcessLauncher, ServeMode,
     catalog::{self, ListOptions, LocalAdapter, TargetRoute},
-    connect_peer_stdio, serve_agent_stdio, serve_catalog_stdio, serve_local_agent,
-    serve_synthesized_stdio,
+    connect_peer_stdio, serve_adaptive_v2_stdio, serve_agent_stdio, serve_catalog_stdio,
+    serve_local_agent_with_mode, serve_synthesized_stdio,
 };
 use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms, parse_json_value};
 use std::path::PathBuf;
@@ -17,10 +17,10 @@ usage:
   roger acp list [--json] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
   roger acp open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] <KEY>
   roger acp agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
-                  [-- PROGRAM [ARG]...]
+                  [--synthesize] [-- PROGRAM [ARG]...]
   roger acp serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
                   [--env KEY=VALUE]... [--discoverable[=1|2]] [--discover-group GROUP]
-                  [-- PROGRAM [ARG]...]
+                  [--synthesize] [-- PROGRAM [ARG]...]
   roger acp connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
 
 list/open work directly against local harnesses without wilco; remote entries
@@ -95,10 +95,11 @@ fn default_agent_isolates_sessions() {
     }
 }
 
-fn parse_agent(args: &[String]) -> Result<AcpAgentConfig, String> {
+fn parse_agent(args: &[String]) -> Result<(AcpAgentConfig, bool), String> {
     let mut program = None;
     let mut cmd_args = Vec::new();
     let mut env = Vec::new();
+    let mut synthesize = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -108,6 +109,7 @@ fn parse_agent(args: &[String]) -> Result<AcpAgentConfig, String> {
             }
             "--program" => program = Some(next_value(&mut it, "--program")?),
             "--arg" => cmd_args.push(next_value(&mut it, "--arg")?),
+            "--synthesize" => synthesize = true,
             "--" => {
                 let rest: Vec<String> = it.cloned().collect();
                 if rest.is_empty() {
@@ -130,7 +132,10 @@ fn parse_agent(args: &[String]) -> Result<AcpAgentConfig, String> {
     if cmd_args.is_empty() {
         cmd_args = default_args;
     }
-    Ok(AcpAgentConfig::new(program).args(cmd_args).envs(env))
+    Ok((
+        AcpAgentConfig::new(program).args(cmd_args).envs(env),
+        synthesize,
+    ))
 }
 
 const DISCOVERY_TTL_MS: i64 = 300_000;
@@ -139,6 +144,8 @@ struct ServeArgs {
     home: HomeOptions,
     config: AcpAgentConfig,
     discover: Option<DiscoveryArg>,
+    synthesize: bool,
+    acp_version: Option<i64>,
 }
 
 struct DiscoveryArg {
@@ -149,6 +156,7 @@ struct DiscoveryArg {
 struct Discovery {
     acp_version: i64,
     group: String,
+    models: Vec<(String, String)>,
 }
 
 fn parse_acp_version(raw: &str) -> Option<i64> {
@@ -168,6 +176,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
     let mut home = HomeOptions::new();
     let mut agent_args = Vec::new();
     let mut discover = false;
+    let mut synthesize = false;
     let mut acp_version: Option<i64> = None;
     let mut explicit_group: Option<String> = None;
     let mut it = args.iter();
@@ -206,6 +215,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
                 explicit_group = Some(next_value(&mut it, "--discover-group")?);
                 discover = true;
             }
+            "--synthesize" => synthesize = true,
             "--env" | "--program" | "--arg" => {
                 agent_args.push(arg.clone());
                 agent_args.push(next_value(&mut it, arg)?);
@@ -218,7 +228,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
-    let config = parse_agent(&agent_args)?;
+    let (config, agent_synthesize) = parse_agent(&agent_args)?;
     Ok(ServeArgs {
         home,
         config,
@@ -226,6 +236,8 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
             acp_version,
             group: explicit_group,
         }),
+        synthesize: synthesize || agent_synthesize,
+        acp_version,
     })
 }
 
@@ -278,14 +290,17 @@ async fn open_home_client(home: HomeOptions) -> Result<Client, String> {
 }
 
 async fn run_agent(args: &[String]) -> Result<(), String> {
-    let config = parse_agent(args)?;
-    serve_agent_stdio(config)
-        .await
-        .map_err(|e| format!("stdio ACP agent: {e}"))
+    let (config, synthesize) = parse_agent(args)?;
+    let served = if synthesize {
+        serve_synthesized_stdio(config).await
+    } else {
+        serve_agent_stdio(config).await
+    };
+    served.map_err(|e| format!("stdio ACP agent: {e}"))
 }
 
 async fn negotiate_acp_version(config: &AcpAgentConfig) -> Option<i64> {
-    for probe_version in [1i64, 2] {
+    for probe_version in [2i64, 1] {
         let params = if probe_version == 1 {
             r#"{"protocolVersion":1,"clientInfo":{"name":"roger-acp","version":"0"},"clientCapabilities":{}}"#
         } else {
@@ -313,9 +328,22 @@ async fn negotiate_acp_version(config: &AcpAgentConfig) -> Option<i64> {
             stdin.write_all(message.as_bytes()).await.ok()?;
             stdin.flush().await.ok()?;
             let mut reader = tokio::io::BufReader::new(stdout);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.ok()?;
-            Some(line)
+            // Notifications may precede the reply; skip them within the deadline.
+            for _ in 0..64 {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.ok()? == 0 {
+                    return None;
+                }
+                let Ok(value) = parse_json_value(line.trim()) else {
+                    continue;
+                };
+                if value.get("id").and_then(Value::as_i64) == Some(1)
+                    && (value.get("result").is_some() || value.get("error").is_some())
+                {
+                    return Some(line);
+                }
+            }
+            None
         })
         .await
         .ok()
@@ -360,18 +388,56 @@ fn qualify_group(group: &str, home: &str) -> String {
     }
 }
 
+/// One disposable probe of the local agent's model choices; empty on failure.
+async fn probe_offer_models(config: &AcpAgentConfig) -> Vec<(String, String)> {
+    match crate::probe::catalog(config, 1, "local", false).await {
+        Ok(inspection) => catalog::extract_session_models(&inspection.session, 1)
+            .into_iter()
+            .map(|model| (model.id, model.name))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn discovery_body(
+    discovery: &Discovery,
+    host: &str,
+    id: &str,
+    nick: Option<&str>,
+    expires_ms: i64,
+) -> Result<String, String> {
+    let mut pairs = vec![
+        ("acp".to_string(), Value::Int(discovery.acp_version)),
+        ("peer".to_string(), Value::str(host)),
+        ("id".to_string(), Value::str(id)),
+        ("nick".to_string(), nick.map_or(Value::Null, Value::str)),
+        ("expires_ms".to_string(), Value::Int(expires_ms)),
+    ];
+    if !discovery.models.is_empty() {
+        pairs.push((
+            "models".to_string(),
+            Value::Arr(
+                discovery
+                    .models
+                    .iter()
+                    .map(|(model_id, name)| {
+                        Value::Obj(vec![
+                            ("id".to_string(), Value::str(model_id.as_str())),
+                            ("name".to_string(), Value::str(name.as_str())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
+    }
+    canon_string(&Value::Obj(pairs)).map_err(|e| e.to_string())
+}
+
 async fn open_discovery_offer(client: &Client, discovery: &Discovery) -> Result<String, String> {
     let host = client.home_peer().to_string();
     let expires_ms = now_unix_ms().map_err(|e| e.to_string())? + DISCOVERY_TTL_MS;
     let nick = local_nick(client).await;
-    let body = canon_string(&Value::Obj(vec![
-        ("acp".to_string(), Value::Int(discovery.acp_version)),
-        ("peer".to_string(), Value::str(host.as_str())),
-        ("id".to_string(), Value::str(client.id())),
-        ("nick".to_string(), nick.map_or(Value::Null, Value::str)),
-        ("expires_ms".to_string(), Value::Int(expires_ms)),
-    ]))
-    .map_err(|e| e.to_string())?;
+    let body = discovery_body(discovery, &host, client.id(), nick.as_deref(), expires_ms)?;
     let group = qualify_group(&discovery.group, &host);
     let outcome = client
         .open_offer(
@@ -407,23 +473,43 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         home,
         config,
         discover,
+        synthesize,
+        acp_version,
     } = parse_serve(args)?;
     let client = open_home_client(home).await?;
     let Some(discovery_arg) = discover else {
-        return serve_local_agent(&client, ProcessLauncher::new(config))
+        let mode = if synthesize {
+            ServeMode::SynthesizeV2
+        } else if acp_version == Some(2) {
+            ServeMode::AdaptiveV2
+        } else {
+            ServeMode::Auto
+        };
+        return serve_local_agent_with_mode(&client, ProcessLauncher::new(config), mode)
             .await
             .map_err(|e| format!("ACP serve through home peer: {e}"));
     };
-    let acp_version = match discovery_arg.acp_version {
+    let detected = negotiate_acp_version(&config).await;
+    let mut acp_version = match discovery_arg.acp_version {
         Some(version) => version,
         None => {
-            let detected = negotiate_acp_version(&config).await;
             if detected.is_none() {
                 eprintln!("roger acp: could not negotiate ACP version; assuming ACP1");
             }
             detected.unwrap_or(1)
         }
     };
+    // A v2 advertisement probes v2 first and adapts in-band: native v2 when
+    // the target speaks it, synthesis over a v1 target on the same connection.
+    let mode = if synthesize {
+        acp_version = 2;
+        ServeMode::SynthesizeV2
+    } else if acp_version == 2 {
+        ServeMode::AdaptiveV2
+    } else {
+        ServeMode::Auto
+    };
+    let models = probe_offer_models(&config).await;
     let group = discovery_arg
         .group
         .or_else(|| {
@@ -432,7 +518,11 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| format!("lfg.acp{acp_version}"));
-    let discovery = Discovery { acp_version, group };
+    let discovery = Discovery {
+        acp_version,
+        group,
+        models,
+    };
     let host = client.home_peer().to_string();
     let qualified = qualify_group(&discovery.group, &host);
     let local = qualified
@@ -443,7 +533,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
     {
         eprintln!("roger acp: discovery group: {e}");
     }
-    let serve = serve_local_agent(&client, ProcessLauncher::new(config));
+    let serve = serve_local_agent_with_mode(&client, ProcessLauncher::new(config), mode);
     tokio::pin!(serve);
     // no-poll: renew the expiring discovery offer, not a check for peer activity.
     let mut refresh = tokio::time::interval(Duration::from_millis((DISCOVERY_TTL_MS / 2) as u64));
@@ -554,7 +644,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 .local_config()
                 .ok_or_else(|| format!("target {:?} has no local command", plan.target.id))?;
             match adapter {
-                LocalAdapter::Acp if synthesize => serve_synthesized_stdio(config)
+                LocalAdapter::Acp if synthesize => serve_adaptive_v2_stdio(config)
                     .await
                     .map_err(|e| format!("open {key}: {e}")),
                 LocalAdapter::Acp => serve_catalog_stdio(config, plan.target.acp_version)
@@ -628,5 +718,53 @@ pub fn run(args: &[String]) -> i32 {
             eprintln!("{e}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOTIFY_FIRST: &str = r#"
+import json, sys
+print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+    "sessionId": "s1", "update": {"sessionUpdate": "config_option_update", "configOptions": []}}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 1, "agentInfo": {"name": "notify-first", "version": "1"},
+            "agentCapabilities": {}}}), flush=True)
+"#;
+
+    #[tokio::test]
+    async fn negotiate_skips_notifications_before_the_initialize_reply() {
+        let config = AcpAgentConfig::new("python3").args(vec![
+            "-u".to_string(),
+            "-c".to_string(),
+            NOTIFY_FIRST.to_string(),
+        ]);
+        assert_eq!(negotiate_acp_version(&config).await, Some(1));
+    }
+
+    #[test]
+    fn discovery_body_renders_models_only_when_probed() {
+        let mut discovery = Discovery {
+            acp_version: 2,
+            group: "lfg.acp2".to_string(),
+            models: Vec::new(),
+        };
+        let empty =
+            parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
+        assert!(empty.get("models").is_none());
+        discovery.models = vec![("family/one".to_string(), "One".to_string())];
+        let full =
+            parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
+        let models = full.get("models").and_then(Value::as_arr).unwrap();
+        assert_eq!(
+            models[0].get("id").and_then(Value::as_str),
+            Some("family/one")
+        );
+        assert_eq!(models[0].get("name").and_then(Value::as_str), Some("One"));
     }
 }

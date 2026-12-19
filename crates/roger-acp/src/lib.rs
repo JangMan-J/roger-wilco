@@ -14,8 +14,8 @@ mod synthesis;
 pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::{
     AcpAgent, Agent, BoxFuture, ByteStreams, Channel, ConnectTo, Error, RawJsonRpcError,
-    RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcRequest, RawJsonRpcResponse, Role,
-    Stdio, TransportFrame,
+    RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcRequest,
+    RawJsonRpcResponse, Role, Stdio, TransportFrame,
     schema::{MaybeUndefined, ProtocolVersion},
     v2,
 };
@@ -86,6 +86,170 @@ pub async fn serve_synthesized_stdio(config: AcpAgentConfig) -> Result<(), Error
     serve_endpoint(Stdio::new(), config, &[ProtocolVersion::V1], true).await
 }
 
+/// Present a v1 agent to a v2 client over any transport, not only stdio.
+pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
+    transport: T,
+    config: AcpAgentConfig,
+) -> Result<(), Error> {
+    serve_endpoint(transport, config, &[ProtocolVersion::V1], true).await
+}
+
+/// How inbound peer streams are served: native negotiation, one pinned
+/// protocol, or v1-to-v2 synthesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeMode {
+    Auto,
+    Pinned(u8),
+    SynthesizeV2,
+    AdaptiveV2,
+}
+
+/// Probe v2 first on the live connection and serve native v2 or splice
+/// synthesis in-band, without respawning the target.
+pub async fn serve_adaptive_v2_with_transport<T: ConnectTo<Agent>>(
+    transport: T,
+    config: AcpAgentConfig,
+) -> Result<(), Error> {
+    serve_adaptive_endpoint(transport, config).await
+}
+
+/// Stdio face of the adaptive v2-first handshake.
+pub async fn serve_adaptive_v2_stdio(config: AcpAgentConfig) -> Result<(), Error> {
+    serve_adaptive_endpoint(Stdio::new(), config).await
+}
+
+/// Replay buffered frames into a wrapped channel, then pump both directions.
+async fn replay_pump(mut real: Channel, mut peer: Channel, injected: Vec<TransportFrame>) {
+    for frame in injected {
+        if peer.tx.unbounded_send(frame).is_err() {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            frame = real.rx.next() => {
+                let Some(frame) = frame else { break };
+                if peer.tx.unbounded_send(frame).is_err() {
+                    break;
+                }
+            }
+            frame = peer.rx.next() => {
+                let Some(frame) = frame else { break };
+                if real.tx.unbounded_send(frame).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn serve_adaptive_endpoint(
+    transport: impl ConnectTo<Agent>,
+    config: AcpAgentConfig,
+) -> Result<(), Error> {
+    let endpoint = AcpAgent::new(config.clone());
+    let (mut client, driver) = transport.into_channel_and_future();
+    let (mut agent, ingress) = Channel::duplex();
+    let connect = tokio::spawn(async move {
+        ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress).await
+    });
+    let serve = async move {
+        let Some(first) = client.rx.next().await else {
+            return Ok(());
+        };
+        let init_request = match &first {
+            TransportFrame::Single(RawJsonRpcMessage::Request(request))
+                if request.method.as_ref() == "initialize" =>
+            {
+                request.clone()
+            }
+            _ => {
+                let (wrap, peer) = Channel::duplex();
+                tokio::spawn(replay_pump(client, peer, vec![first]));
+                tokio::try_join!(
+                    async { connect.await.map_err(acp_error)? },
+                    negotiate_with_ingress(wrap, agent, None, &config, Ingress::default())
+                )?;
+                return Ok(());
+            }
+        };
+        agent.tx.unbounded_send(first).map_err(acp_error)?;
+        let mut agent_buffer = Vec::new();
+        let mut client_buffer = Vec::new();
+        let reply = loop {
+            tokio::select! {
+                frame = agent.rx.next() => {
+                    let Some(frame) = frame else { return Ok(()) };
+                    if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &frame
+                        && response.id() == &init_request.id
+                    {
+                        break frame;
+                    }
+                    agent_buffer.push(frame);
+                }
+                frame = client.rx.next() => {
+                    let Some(frame) = frame else { return Ok(()) };
+                    client_buffer.push(frame);
+                }
+            }
+        };
+        let native_v2 = match &reply {
+            TransportFrame::Single(RawJsonRpcMessage::Response(RawJsonRpcResponse::Result {
+                result,
+                ..
+            })) => {
+                result["protocolVersion"].as_u64() == Some(2)
+                    && result["capabilities"]["session"].is_object()
+            }
+            _ => false,
+        };
+        if native_v2 {
+            let mut seeded = Ingress::default();
+            seeded.pending.insert(
+                init_request.id.clone(),
+                Pending::Initialize(Some(init_request)),
+            );
+            let mut injected = vec![reply];
+            injected.extend(agent_buffer);
+            injected.extend(client_buffer);
+            let (wrap, peer) = Channel::duplex();
+            tokio::spawn(replay_pump(agent, peer, injected));
+            tokio::try_join!(
+                async { connect.await.map_err(acp_error)? },
+                negotiate_with_ingress(client, wrap, None, &config, seeded)
+            )?;
+            Ok(())
+        } else {
+            // v1 reply or version error: synthesis splices in-band; its lowered
+            // v1 initialize is the single downgrade retry on this connection.
+            let mut injected = vec![TransportFrame::Single(RawJsonRpcMessage::Request(
+                init_request,
+            ))];
+            injected.extend(client_buffer);
+            let (client_wrap, client_peer) = Channel::duplex();
+            tokio::spawn(replay_pump(client, client_peer, injected));
+            let (outer, inner) = Channel::duplex();
+            tokio::try_join!(
+                async { connect.await.map_err(acp_error)? },
+                synthesis::run(client_wrap, outer),
+                negotiate(inner, agent, Some(&[ProtocolVersion::V1]), &config)
+            )?;
+            Ok(())
+        }
+    };
+    let Some(mut driver) = driver else {
+        return serve.await;
+    };
+    tokio::select! {
+        result = &mut driver => result,
+        result = serve => {
+            result?;
+            let _ = driver.request_finish();
+            driver.await
+        }
+    }
+}
+
 async fn serve_endpoint(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
@@ -138,6 +302,7 @@ struct Ingress {
     version: Option<u64>,
     started: bool,
     pending: HashMap<RawJsonRpcId, Pending>,
+    tool_calls: HashMap<(String, String), serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Ingress {
@@ -167,7 +332,7 @@ impl Ingress {
                     .get("cursor")
                     .and_then(|v| v.as_str())
                     .map(|s| Pending::List(s.to_owned())),
-                "session/load" | "session/resume" if self.version == Some(1) => params
+                "session/load" | "session/resume" if matches!(self.version, Some(1 | 2)) => params
                     .get("sessionId")
                     .and_then(|v| v.as_str())
                     .map(|s| Pending::Restore(s.to_owned())),
@@ -182,12 +347,100 @@ impl Ingress {
         Ok(())
     }
 
+    fn observe_notification(&mut self, notification: &RawJsonRpcNotification) {
+        let Some(RawJsonRpcParams::Object(params)) = &notification.params else {
+            return;
+        };
+        match notification.method.as_ref() {
+            "session/update" => {
+                let Some(session) = params.get("sessionId").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let update = &params["update"];
+                if !matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call") | Some("tool_call_update")
+                ) {
+                    return;
+                }
+                let Some(id) = update["toolCallId"].as_str() else {
+                    return;
+                };
+                let entry = self
+                    .tool_calls
+                    .entry((session.to_owned(), id.to_owned()))
+                    .or_default();
+                for field in ["name", "title", "kind", "rawInput", "_meta"] {
+                    if let Some(value) = update.get(field).filter(|v| !v.is_null()) {
+                        entry.insert(field.to_owned(), value.clone());
+                    }
+                }
+            }
+            "session/close" => {
+                self.evict_session(params.get("sessionId").and_then(|v| v.as_str()));
+            }
+            _ => {}
+        }
+    }
+
+    fn evict_session(&mut self, session: Option<&str>) {
+        if let Some(session) = session {
+            self.tool_calls.retain(|(s, _), _| s != session);
+        }
+    }
+
+    /// Fill only omitted tool_call fields from the passing-update cache.
+    fn hydrate_permission(&mut self, request: &mut RawJsonRpcRequest) {
+        if request.method.as_ref() != "session/request_permission" {
+            return;
+        }
+        let Some(RawJsonRpcParams::Object(params)) = &mut request.params else {
+            return;
+        };
+        let Some(session) = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(subject) = params.get_mut("subject") else {
+            return;
+        };
+        if subject.get("type").and_then(|t| t.as_str()) != Some("tool_call") {
+            return;
+        }
+        let Some(tool_call) = subject.get_mut("toolCall") else {
+            return;
+        };
+        let Some(id) = tool_call
+            .get("toolCallId")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(cached) = self.tool_calls.get(&(session, id)) else {
+            return;
+        };
+        let Some(obj) = tool_call.as_object_mut() else {
+            return;
+        };
+        for (field, value) in cached {
+            obj.entry(field.clone()).or_insert_with(|| value.clone());
+        }
+    }
+
     async fn response(
         &mut self,
         frame: &mut TransportFrame,
         config: &AcpAgentConfig,
         versions: Option<&[ProtocolVersion]>,
     ) -> Option<http_mcp::Handshake> {
+        if let TransportFrame::Single(RawJsonRpcMessage::Notification(notification)) = frame {
+            self.observe_notification(notification);
+            return None;
+        }
         let TransportFrame::Single(RawJsonRpcMessage::Response(reply)) = frame else {
             return None;
         };
@@ -331,12 +584,21 @@ fn missing_session(details: &str, id: &str) -> bool {
 }
 
 async fn negotiate(
+    client: Channel,
+    agent: Channel,
+    versions: Option<&[ProtocolVersion]>,
+    config: &AcpAgentConfig,
+) -> Result<(), Error> {
+    negotiate_with_ingress(client, agent, versions, config, Ingress::default()).await
+}
+
+async fn negotiate_with_ingress(
     mut client: Channel,
     mut agent: Channel,
     versions: Option<&[ProtocolVersion]>,
     config: &AcpAgentConfig,
+    mut ingress: Ingress,
 ) -> Result<(), Error> {
-    let mut ingress = Ingress::default();
     let mut service = tokio::task::JoinSet::new();
     let mut bridge_tag: Option<String> = None;
     loop {
@@ -360,6 +622,12 @@ async fn negotiate(
                 if let Some(tag) = &bridge_tag {
                     http_mcp::mark_declarations(tag, &mut frame);
                 }
+                if let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = &frame
+                    && request.method.as_ref() == "session/close"
+                    && let Some(RawJsonRpcParams::Object(params)) = &request.params
+                {
+                    ingress.evict_session(params.get("sessionId").and_then(|v| v.as_str()));
+                }
                 agent.tx.unbounded_send(frame).map_err(acp_error)?;
             }
             frame = agent.rx.next() => {
@@ -367,6 +635,9 @@ async fn negotiate(
                     drop(agent.tx);
                     break;
                 };
+                if let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = &mut frame {
+                    ingress.hydrate_permission(request);
+                }
                 if let Some(bridge) = ingress.response(&mut frame, config, versions).await {
                     let (channel, tag) = bridge.attach(agent, &mut service)?;
                     agent = channel;
@@ -477,6 +748,15 @@ impl<Counterpart: Role> ConnectTo<Counterpart> for PeerAcpTransport {
 
 /// Serve inbound ACP streams routed through the home peer to a local agent process.
 pub async fn serve_local_agent(client: &Client, launcher: impl AcpLauncher) -> Result<(), Error> {
+    serve_local_agent_with_mode(client, launcher, ServeMode::Auto).await
+}
+
+/// Accept inbound peer streams and serve each launched agent in `mode`.
+pub async fn serve_local_agent_with_mode(
+    client: &Client,
+    launcher: impl AcpLauncher,
+    mode: ServeMode,
+) -> Result<(), Error> {
     let launcher: Arc<dyn AcpLauncher> = Arc::new(launcher);
     let mut serve = client.serve_acp().await.map_err(acp_error)?;
     while let Some(incoming) = serve.next_incoming().await.map_err(acp_error)? {
@@ -491,8 +771,39 @@ pub async fn serve_local_agent(client: &Client, launcher: impl AcpLauncher) -> R
                     return;
                 }
             };
-            if let Err(e) = serve_agent_with_transport(PeerAcpTransport::new(stream), config).await
-            {
+            let outcome = match mode {
+                ServeMode::SynthesizeV2 => {
+                    serve_synthesized_with_transport(PeerAcpTransport::new(stream), config).await
+                }
+                ServeMode::AdaptiveV2 => {
+                    serve_adaptive_v2_with_transport(PeerAcpTransport::new(stream), config).await
+                }
+                ServeMode::Pinned(1) => {
+                    serve_endpoint(
+                        PeerAcpTransport::new(stream),
+                        config,
+                        &[ProtocolVersion::V1],
+                        false,
+                    )
+                    .await
+                }
+                ServeMode::Pinned(2) => {
+                    serve_endpoint(
+                        PeerAcpTransport::new(stream),
+                        config,
+                        &[ProtocolVersion::V2],
+                        false,
+                    )
+                    .await
+                }
+                ServeMode::Pinned(_) => {
+                    Err(Error::invalid_params().data("unknown ACP catalog version"))
+                }
+                ServeMode::Auto => {
+                    serve_agent_with_transport(PeerAcpTransport::new(stream), config).await
+                }
+            };
+            if let Err(e) = outcome {
                 eprintln!("roger acp: peer {peer}: {e}");
             }
         });
