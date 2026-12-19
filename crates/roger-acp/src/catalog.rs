@@ -451,7 +451,10 @@ pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<C
     extract_session_models(&fallback, version)
 }
 
-async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<(u8, Vec<CatalogModel>), String> {
+async fn probe_target(
+    target: &TargetSpec,
+    refresh: bool,
+) -> Result<(u8, Vec<CatalogModel>), String> {
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
         return Err("catalog probe requires a local target".into());
     };

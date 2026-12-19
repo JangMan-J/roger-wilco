@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines, Take};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::time::timeout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,7 +162,11 @@ pub(super) async fn catalog(
     } else {
         Scope::Models
     };
-    let offers: &[u8] = if configured_version == 2 { &[2] } else { &[2, 1] };
+    let offers: &[u8] = if configured_version == 2 {
+        &[2]
+    } else {
+        &[2, 1]
+    };
     inspect(config, offers, scope).await
 }
 
@@ -201,12 +205,7 @@ struct Probe {
     sequence: u64,
 }
 
-async fn inspect(
-    config: &AcpAgentConfig,
-    offers: &[u8],
-    scope: Scope<'_>,
-) -> Result<Inspection, String> {
-    let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
+fn launch(config: &AcpAgentConfig) -> Result<(Child, Probe), String> {
     let mut child = tokio::process::Command::new(config.command())
         .args(config.arguments())
         .envs(config.environment())
@@ -216,7 +215,7 @@ async fn inspect(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", config.command().display()))?;
-    let mut probe = Probe {
+    let probe = Probe {
         stdin: child.stdin.take().expect("piped stdin"),
         lines: BufReader::new(
             child
@@ -228,12 +227,35 @@ async fn inspect(
         .lines(),
         sequence: 0,
     };
-    let result = probe.inspect(offers, cwd.path(), scope).await;
-    drop(probe);
-    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-        let _ = child.kill().await;
+    Ok((child, probe))
+}
+
+async fn inspect(
+    config: &AcpAgentConfig,
+    mut offers: &[u8],
+    scope: Scope<'_>,
+) -> Result<Inspection, String> {
+    let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
+    loop {
+        let (mut child, mut probe) = launch(config)?;
+        let result = match probe.initialize(offers[0]).await {
+            // A rejecting peer may exit. Retry in a fresh process only for
+            // negotiation errors, not an accepted downgrade or an unrelated error.
+            Err(Outcome::Rejected(-32022 | -32602)) if offers.len() > 1 => {
+                offers = &offers[1..];
+                drop(probe);
+                let _ = child.kill().await;
+                continue;
+            }
+            Err(why) => Err(format!("ACP{} initialize: {why}", offers[0])),
+            Ok(init) => probe.inspect(init, offers, cwd.path(), scope).await,
+        };
+        drop(probe);
+        if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+        return result;
     }
-    result
 }
 
 impl Probe {
@@ -249,23 +271,22 @@ impl Probe {
 
     async fn inspect(
         &mut self,
+        init: Json,
         offers: &[u8],
         cwd: &Path,
         scope: Scope<'_>,
     ) -> Result<Inspection, String> {
-        let mut offered = offers[0];
-        let mut reply = self.initialize(offered).await;
-        if offers == [2, 1] && matches!(reply, Err(Outcome::Rejected(-32022 | -32602))) {
-            offered = 1;
-            reply = self.initialize(offered).await;
-        }
-        let init = reply.map_err(|why| format!("ACP{offered} initialize: {why}"))?;
         let negotiated = negotiated(&init).ok_or("missing or invalid ACP protocolVersion")?;
         let version = offers
             .iter()
             .copied()
-            .find(|&v| v <= offered && u16::from(v) == negotiated.as_u16())
-            .ok_or_else(|| format!("unexpected ACP{negotiated} reply to ACP{offered} initialize"))?;
+            .find(|&v| u16::from(v) == negotiated.as_u16())
+            .ok_or_else(|| {
+                format!(
+                    "unexpected ACP{negotiated} reply to ACP{} initialize",
+                    offers[0]
+                )
+            })?;
         let mut result = Inspection {
             version,
             init,

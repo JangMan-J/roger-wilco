@@ -132,7 +132,7 @@ impl Peer {
         let path = self.options.config_path.as_ref().unwrap();
         let mut config = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         edit(&mut config);
-        std::fs::write(path,config.to_string()).unwrap();
+        std::fs::write(path, config.to_string()).unwrap();
     }
 
     async fn models(&self) -> Vec<String> {
@@ -145,55 +145,73 @@ impl Peer {
 async fn upgraded_peer_lists_one_native_face_and_caches_the_detected_version() {
     let mut peer = Peer::new("native");
     assert_eq!(peer.models().await, ["acp2/local/new"]);
-    let cache: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(peer.options.cache_path.as_ref().unwrap()).unwrap()
-    ).unwrap();
-    assert_eq!(cache["entries"]["acp1/local"]["detected_acp_version"],2);
+    let cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(peer.options.cache_path.as_ref().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(cache["entries"]["acp1/local"]["detected_acp_version"], 2);
     peer.options.no_probe = true;
     let faces = list_with_synthesis(&peer.options).await.unwrap().models;
-    assert_eq!(faces.len(),1);
-    assert_eq!(faces[0].key,"acp2/local/new");
-    assert_eq!(faces[0].acp_version,2);
-    assert_eq!(peer.offers(),"2\n");
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].key, "acp2/local/new");
+    assert_eq!(faces[0].acp_version, 2);
+    assert_eq!(peer.offers(), "2\n");
 
-    peer.configure(|c| c["targets"].as_array_mut().unwrap().push(json!({"id":"local","harness_label":"Explicit",
+    peer.configure(|c| {
+        c["targets"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"local","harness_label":"Explicit",
         "transport":"local","command":["not-launched"],"acp_version":2,
-        "models":[{"id":"fixed","name":"Fixed"}]})));
+        "models":[{"id":"fixed","name":"Fixed"}]}))
+    });
     let faces = list_with_synthesis(&peer.options).await.unwrap().models;
-    assert_eq!(faces.len(),1);
-    assert_eq!(faces[0].key,"acp2/local/fixed");
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].key, "acp2/local/fixed");
 }
 
 #[tokio::test]
 async fn omitted_version_negotiates_both_generations() {
-    for mode in ["native","session"] {
+    for mode in ["native", "session"] {
         let peer = Peer::new(mode);
-        peer.configure(|c| { c["targets"][0].as_object_mut().unwrap().remove("acp_version"); });
+        peer.configure(|c| {
+            c["targets"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("acp_version");
+        });
         let rows = list_with_synthesis(&peer.options).await.unwrap().models;
-        let keys: Vec<_> = rows.iter().map(|row|row.key.as_str()).collect();
+        let keys: Vec<_> = rows.iter().map(|row| row.key.as_str()).collect();
         if mode == "native" {
-            assert_eq!(keys,["acp2/local/new"]);
+            assert_eq!(keys, ["acp2/local/new"]);
         } else {
-            assert_eq!(keys,["acp1/local/m-1","acp2/local/m-1","acp1/local/m-2","acp2/local/m-2"]);
+            assert_eq!(
+                keys,
+                [
+                    "acp1/local/m-1",
+                    "acp2/local/m-1",
+                    "acp1/local/m-2",
+                    "acp2/local/m-2"
+                ]
+            );
         }
-        assert_eq!(peer.offers(),"2\n");
+        assert_eq!(peer.offers(), "2\n");
     }
 }
 
 #[tokio::test]
 async fn only_negotiation_rejections_retry_and_native_pins_stay_strict() {
-    for mode in ["-32022","-32602"] {
+    for mode in ["-32022", "-32602"] {
         let peer = Peer::new(mode);
-        assert_eq!(peer.models().await,["acp1/local/m-1","acp1/local/m-2"]);
-        assert_eq!(peer.offers(),"2\n1\n");
+        assert_eq!(peer.models().await, ["acp1/local/m-1", "acp1/local/m-2"]);
+        assert_eq!(peer.offers(), "2\n1\n");
     }
     let peer = Peer::new("-32603");
     assert!(peer.models().await.is_empty());
-    assert_eq!(peer.offers(),"2\n");
+    assert_eq!(peer.offers(), "2\n");
     let peer = Peer::new("session");
     peer.configure(|c| c["targets"][0]["acp_version"] = json!(2));
     assert!(peer.models().await.is_empty());
-    assert_eq!(peer.offers(),"2\n");
+    assert_eq!(peer.offers(), "2\n");
 }
 
 #[tokio::test]

@@ -33,7 +33,11 @@ impl Handshake {
             2 => &result["capabilities"]["session"]["mcp"],
             _ => return None,
         };
-        let http = if version == 1 { mcp["http"] == true } else { mcp["http"].is_object() };
+        let http = if version == 1 {
+            mcp["http"] == true
+        } else {
+            mcp["http"].is_object()
+        };
         if !http || !mcp["acp"].is_null() {
             return None;
         }
