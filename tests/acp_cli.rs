@@ -1340,3 +1340,242 @@ async fn unknown_session_invalid_params_repairs_id_anchored_only() {
     let _ = connect.kill().await;
     let _ = serve.kill().await;
 }
+
+const CAPS_PEER: &str = r#"
+import json, os, sys
+mode = os.environ.get("CAPS_IMAGE", "true")
+ver = int(os.environ.get("CAPS_VERSION", "1"))
+window = os.environ.get("CAPS_WINDOW", "")
+secret = os.environ.get("CAPS_SECRET", "")
+key = "id" if ver == 1 else "configId"
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        if ver == 1:
+            caps = {}
+            if mode != "absent":
+                caps["promptCapabilities"] = {"image": mode == "true", "audio": False}
+            r = {"protocolVersion": 1, "agentCapabilities": caps}
+        else:
+            sess = {} if mode == "absent" else {"prompt": {"image": {} if mode == "true" else None}}
+            r = {"protocolVersion": 2, "info": {"name": "caps-peer", "version": "1"},
+                 "capabilities": {"session": sess}}
+    elif m == "session/new":
+        opts = [
+            {key: "model", "type": "select", "category": "model", "currentValue": "m-1",
+             "options": [{"value": "m-1", "name": "One"}, {"value": "m-2", "name": "Two"}]},
+            {key: "thought_level", "type": "select", "category": "thought_level", "currentValue": "high",
+             "options": [{"name": "Effort", "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+                         {"value": "xhigh", "name": "XHigh"}]},
+            {key: "speed", "type": "boolean", "category": "speed", "currentValue": True},
+            {key: "mode", "type": "select", "category": "mode", "currentValue": "default",
+             "options": [{"value": "default", "name": "Default", "description": "Standard"},
+                         {"value": "plan", "name": "Plan"}]},
+        ]
+        r = {"sessionId": "s1", "configOptions": opts}
+        if window == "size":
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1", "update": {"sessionUpdate": "usage_update", "used": 5, "size": 128000}}}), flush=True)
+        if secret:
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1", "update": {"sessionUpdate": "config_option_update",
+                "configOptions": opts, "secret": secret}}}), flush=True)
+    else:
+        r = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
+"#;
+
+async fn read_offer_models(
+    dir: &std::path::Path,
+    socket: &std::path::Path,
+    home: &str,
+) -> Vec<serde_json::Value> {
+    let reader = dir.join("reader");
+    std::fs::create_dir_all(&reader).unwrap();
+    let _ = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("--data-dir")
+        .arg(&reader)
+        .arg("--socket")
+        .arg(socket)
+        .arg("identity")
+        .arg("create")
+        .output()
+        .await
+        .unwrap();
+    let group = format!("{home}.lfg.acp2");
+    for _ in 0..40 {
+        let out = Command::new(env!("CARGO_BIN_EXE_roger"))
+            .arg("--data-dir")
+            .arg(&reader)
+            .arg("--socket")
+            .arg(socket)
+            .arg("--json")
+            .arg("offers")
+            .arg("--group")
+            .arg(&group)
+            .output()
+            .await
+            .unwrap();
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            let items = value
+                .as_array()
+                .cloned()
+                .unwrap_or_else(|| value["offers"].as_array().cloned().unwrap_or_default());
+            for item in items {
+                let body = item["body"].as_str().map(str::to_owned).or_else(|| {
+                    item["opening"]["request"]["body"]["body"]
+                        .as_str()
+                        .map(str::to_owned)
+                });
+                if let Some(body) = body {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    if parsed["acp"] == json!(2) && parsed["models"].is_array() {
+                        return parsed["models"].as_array().unwrap().clone();
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("no discovery offer with models appeared");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discovery_offer_and_catalog_list_carry_identical_capability_payloads() {
+    let v1 = assert_discovery_catalog_parity(1, "true").await;
+    let v2 = assert_discovery_catalog_parity(2, "false").await;
+    // The route labels are unchanged; the changed image evidence appears on both surfaces.
+    assert_eq!(v1["name"], v2["name"]);
+    assert_eq!(v1["supports_images"], true);
+    assert_eq!(v2["supports_images"], false);
+}
+
+async fn assert_discovery_catalog_parity(version: u8, image: &str) -> serde_json::Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let node = start_node(dir, &socket).await;
+    let config = dir.join("targets.json");
+    std::fs::write(
+        &config,
+        json!({"targets": [{"id": "caps", "harness_label": "Caps", "acp_version": 1,
+            "transport": "local", "command": ["python3", "-u", "-c", CAPS_PEER],
+            "env": {"CAPS_WINDOW": "size", "CAPS_VERSION": version.to_string(), "CAPS_IMAGE": image}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("acp")
+        .arg("serve")
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--discoverable=2")
+        .arg("--")
+        .arg("python3")
+        .arg("-u")
+        .arg("-c")
+        .arg(CAPS_PEER)
+        .env("CAPS_WINDOW", "size")
+        .env("CAPS_VERSION", version.to_string())
+        .env("CAPS_IMAGE", image)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let offer_models = read_offer_models(dir, &socket, node.id32()).await;
+    let list = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("acp")
+        .arg("list")
+        .arg("--json")
+        .arg("--config")
+        .arg(&config)
+        .arg("--cache")
+        .arg(dir.join("cache.json"))
+        .output()
+        .await
+        .unwrap();
+    assert!(list.status.success());
+    let listing: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(offer_models.len(), 2);
+    for offer_model in &offer_models {
+        let id = offer_model["id"].as_str().unwrap();
+        let row = listing["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["model_id"] == id && r["acp_version"] == version)
+            .unwrap_or_else(|| panic!("missing list row for {id}"));
+        let mut expected = row.clone();
+        let obj = expected.as_object_mut().unwrap();
+        for field in [
+            "key",
+            "target",
+            "harness",
+            "harness_label",
+            "acp_version",
+            "model_id",
+            "display_name",
+            "transport",
+        ] {
+            obj.remove(field);
+        }
+        let mut actual = offer_model.clone();
+        let aobj = actual.as_object_mut().unwrap();
+        aobj.remove("id");
+        aobj.remove("name");
+        assert_eq!(actual, expected, "offer vs list payload for {id}");
+        assert_eq!(offer_model["name"], row["display_name"]);
+    }
+    let _ = serve.kill().await;
+    offer_models.into_iter().find(|m| m["id"] == "m-1").unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_offer_publishes_capabilities_not_setup_metadata_or_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let node = start_node(dir, &socket).await;
+    let secret = "tok-9f8e7d6c5b4a";
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("acp")
+        .arg("serve")
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(&socket)
+        .arg("--discoverable=2")
+        .arg("--")
+        .arg("python3")
+        .arg("-u")
+        .arg("-c")
+        .arg(CAPS_PEER)
+        .env("CAPS_SECRET", secret)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let offer_models = read_offer_models(dir, &socket, node.id32()).await;
+    let raw = serde_json::to_string(&offer_models).unwrap();
+    assert!(!raw.contains(secret), "credential leaked into offer");
+    assert!(
+        !raw.contains("configOptions"),
+        "raw setup metadata leaked into offer"
+    );
+    assert!(
+        !raw.contains("\"secret\""),
+        "setup secret key leaked into offer"
+    );
+    assert!(
+        raw.contains("supports_images"),
+        "capability payload missing"
+    );
+    let _ = serve.kill().await;
+}

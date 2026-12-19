@@ -156,7 +156,7 @@ struct DiscoveryArg {
 struct Discovery {
     acp_version: i64,
     group: String,
-    models: Vec<(String, String)>,
+    models: Vec<(String, String, catalog::ModelCapabilities)>,
 }
 
 fn parse_acp_version(raw: &str) -> Option<i64> {
@@ -388,14 +388,58 @@ fn qualify_group(group: &str, home: &str) -> String {
     }
 }
 
-/// One disposable probe of the local agent's model choices; empty on failure.
-async fn probe_offer_models(config: &AcpAgentConfig) -> Vec<(String, String)> {
-    match crate::probe::catalog(config, 1, "local", false).await {
-        Ok(inspection) => catalog::extract_session_models(&inspection.session, 1)
-            .into_iter()
-            .map(|model| (model.id, model.name))
-            .collect(),
+/// One disposable probe of the local agent's model choices and capabilities;
+/// empty on failure. The same payload feeds catalog rows and offer models.
+async fn probe_offer_models(
+    config: &AcpAgentConfig,
+) -> Vec<(String, String, catalog::ModelCapabilities)> {
+    match crate::probe::catalog(config, 1, "local", false, None).await {
+        Ok(inspection) => {
+            let models = catalog::extract_catalog_models(
+                &inspection.init,
+                &inspection.session,
+                inspection.version,
+            );
+            let (agent, sess, current) = catalog::capabilities_from_inspection(
+                &inspection.init,
+                &inspection.session,
+                inspection.version,
+            );
+            models
+                .into_iter()
+                .map(|model| {
+                    let caps = catalog::ModelCapabilities::for_model(
+                        &agent,
+                        &sess,
+                        current.as_deref(),
+                        &model.id,
+                    );
+                    (model.id, model.name, caps)
+                })
+                .collect()
+        }
         Err(_) => Vec::new(),
+    }
+}
+
+fn json_to_value(json: &serde_json::Value) -> Value {
+    match json {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Int(i)
+            } else {
+                Value::str(n.to_string().as_str())
+            }
+        }
+        serde_json::Value::String(s) => Value::str(s.as_str()),
+        serde_json::Value::Array(arr) => Value::Arr(arr.iter().map(json_to_value).collect()),
+        serde_json::Value::Object(obj) => Value::Obj(
+            obj.iter()
+                .map(|(k, v)| (k.clone(), json_to_value(v)))
+                .collect(),
+        ),
     }
 }
 
@@ -420,11 +464,19 @@ fn discovery_body(
                 discovery
                     .models
                     .iter()
-                    .map(|(model_id, name)| {
-                        Value::Obj(vec![
+                    .map(|(model_id, name, caps)| {
+                        let mut fields = vec![
                             ("id".to_string(), Value::str(model_id.as_str())),
                             ("name".to_string(), Value::str(name.as_str())),
-                        ])
+                        ];
+                        if let serde_json::Value::Object(extra) =
+                            serde_json::to_value(caps).unwrap_or_default()
+                        {
+                            for (k, v) in extra {
+                                fields.push((k, json_to_value(&v)));
+                            }
+                        }
+                        Value::Obj(fields)
                     })
                     .collect(),
             ),
@@ -757,7 +809,11 @@ for line in sys.stdin:
         let empty =
             parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
         assert!(empty.get("models").is_none());
-        discovery.models = vec![("family/one".to_string(), "One".to_string())];
+        discovery.models = vec![(
+            "family/one".to_string(),
+            "One".to_string(),
+            catalog::ModelCapabilities::default(),
+        )];
         let full =
             parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
         let models = full.get("models").and_then(Value::as_arr).unwrap();

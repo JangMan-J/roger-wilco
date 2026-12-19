@@ -18,6 +18,73 @@ pub struct CatalogModel {
     pub name: String,
 }
 
+/// Optional per-model capability payload, shared identically by catalog rows
+/// and discovery offer models. Unknown evidence is absent, never `false`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_images: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<SpeedSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<Vec<ModeChoice>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+}
+
+/// A speed selector preserved for negotiated setters: ids and values, not labels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpeedSelector {
+    pub config_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
+}
+
+/// One selectable execution mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeChoice {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl ModelCapabilities {
+    /// Session-scoped evidence applies only to the model the session selected;
+    /// agent-wide evidence (image/modalities) applies to every sibling.
+    pub fn for_model(
+        agent: &ModelCapabilities,
+        session: &ModelCapabilities,
+        current: Option<&str>,
+        model_id: &str,
+    ) -> ModelCapabilities {
+        let mut caps = agent.clone();
+        if current == Some(model_id) {
+            if session.thinking_levels.is_some() {
+                caps.thinking_levels = session.thinking_levels.clone();
+            }
+            if session.speed.is_some() {
+                caps.speed = session.speed.clone();
+            }
+            if session.modes.is_some() {
+                caps.modes = session.modes.clone();
+            }
+            if session.context_window.is_some() {
+                caps.context_window = session.context_window;
+            }
+        }
+        caps
+    }
+}
+
 /// Wire adapter used when launching a local target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +135,13 @@ pub struct TargetSpec {
     /// Model ids to hide. An entry ending in `*` matches a prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_models: Vec<String>,
+    /// Optional headless auth step (`authenticate`/`auth/login` methodId) run
+    /// after initialize and before session/new. Vendor-neutral id only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<String>,
+    /// Optional metadata sent only with the configured probe auth request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_meta: Option<serde_json::Map<String, Json>>,
 }
 
 fn minimum_version() -> u8 {
@@ -186,6 +260,8 @@ impl TargetSpec {
             "id": self.id,
             "acp_version": self.acp_version,
             "route": self.route,
+            "auth_method": self.auth_method,
+            "auth_meta": self.auth_meta,
             "resolved_bin": resolved.map(|p| p.to_string_lossy().to_string()),
             "bin_len": meta.as_ref().map(std::fs::Metadata::len),
             "bin_mtime_ns": mtime_ns,
@@ -213,6 +289,8 @@ pub struct CatalogRow {
     pub model_id: String,
     pub display_name: String,
     pub transport: String,
+    #[serde(flatten)]
+    pub capabilities: ModelCapabilities,
 }
 
 /// Top-level JSON output of `roger acp list --json`.
@@ -244,12 +322,32 @@ struct CatalogCache {
     entries: BTreeMap<String, CachedTarget>,
 }
 
+/// Bumped when cached evidence gains fields; old readers miss cleanly and
+/// old caches are re-probed instead of being misread.
+const CACHE_VERSION: u32 = 2;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedTarget {
     detected_acp_version: Option<u8>,
     fingerprint: String,
     probed_at_ms: u64,
     models: Vec<CatalogModel>,
+    #[serde(default)]
+    agent_caps: ModelCapabilities,
+    #[serde(default)]
+    model_caps: ModelCapabilities,
+    #[serde(default)]
+    current_model: Option<String>,
+}
+
+/// One target's resolved listing evidence.
+#[derive(Clone, Debug)]
+struct ResolvedTarget {
+    version: u8,
+    models: Vec<CatalogModel>,
+    agent_caps: ModelCapabilities,
+    model_caps: ModelCapabilities,
+    current_model: Option<String>,
 }
 
 fn find_executable(program: &str) -> Option<PathBuf> {
@@ -369,9 +467,9 @@ fn read_cache(path: &Path) -> CatalogCache {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<CatalogCache>(&s).ok())
-        .filter(|c| c.version == 1)
+        .filter(|c| c.version == CACHE_VERSION)
         .unwrap_or_else(|| CatalogCache {
-            version: 1,
+            version: CACHE_VERSION,
             entries: BTreeMap::new(),
         })
 }
@@ -451,16 +549,39 @@ pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<C
     extract_session_models(&fallback, version)
 }
 
-async fn probe_target(
-    target: &TargetSpec,
-    refresh: bool,
-) -> Result<(u8, Vec<CatalogModel>), String> {
+async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<ResolvedTarget, String> {
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
         return Err("catalog probe requires a local target".into());
     };
-    let result = probe::catalog(&config, target.acp_version, &target.id, refresh).await?;
+    let auth = target.auth_method.as_ref().map(|id| {
+        let mut params = json!({"methodId": id});
+        if let Some(meta) = &target.auth_meta {
+            params["_meta"] = Json::Object(meta.clone());
+        }
+        params
+    });
+    let result = probe::catalog(&config, target.acp_version, &target.id, refresh, auth).await?;
     let models = extract_catalog_models(&result.init, &result.session, result.version);
-    Ok((result.version, models))
+    let (agent_caps, model_caps, current_model) =
+        capabilities_from_inspection(&result.init, &result.session, result.version);
+    Ok(ResolvedTarget {
+        version: result.version,
+        models,
+        agent_caps,
+        model_caps,
+        current_model,
+    })
+}
+
+/// Split agent-wide from session-scoped capability evidence for one probe.
+pub fn capabilities_from_inspection(
+    init: &Json,
+    session: &Json,
+    version: u8,
+) -> (ModelCapabilities, ModelCapabilities, Option<String>) {
+    let (agent, sess) = probe::extract_capabilities(init, session, version);
+    let current = probe::current_model_id(session, version);
+    (agent, sess, current)
 }
 
 /// List all catalog models across configured/default targets, probing uncached local targets
@@ -481,41 +602,70 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
         .as_deref()
         .map(read_cache)
         .unwrap_or_else(|| CatalogCache {
-            version: 1,
+            version: CACHE_VERSION,
             entries: BTreeMap::new(),
         });
 
-    let mut to_probe: Vec<(usize, String, TargetSpec)> = Vec::new();
-    let mut resolved_models = vec![None; targets.len()];
+    let mut to_probe: Vec<(usize, String, TargetSpec, bool)> = Vec::new();
+    let mut resolved: Vec<Option<ResolvedTarget>> = vec![None; targets.len()];
 
     for (idx, target) in targets.iter().enumerate() {
-        if let Some(pinned) = &target.models {
-            resolved_models[idx] = Some((target.acp_version, pinned.clone()));
-            continue;
-        }
         let cache_key = format!("acp{}/{}", target.acp_version, target.id);
         let fp = target.fingerprint();
+        if let Some(pinned) = &target.models {
+            // Pinned identities stay authoritative; an explicit refresh may
+            // still enrich them with capability evidence.
+            let mut entry = ResolvedTarget {
+                version: target.acp_version,
+                models: pinned.clone(),
+                agent_caps: ModelCapabilities::default(),
+                model_caps: ModelCapabilities::default(),
+                current_model: None,
+            };
+            if !options.refresh
+                && let Some(cached) = cache.entries.get(&cache_key)
+                && cached.fingerprint == fp
+            {
+                entry.agent_caps = cached.agent_caps.clone();
+                entry.model_caps = cached.model_caps.clone();
+                entry.current_model = cached.current_model.clone();
+            }
+            resolved[idx] = Some(entry);
+            if options.refresh
+                && !options.no_probe
+                && matches!(target.route, TargetRoute::Local { .. })
+            {
+                to_probe.push((idx, fp, target.clone(), true));
+            }
+            continue;
+        }
         if !options.refresh
             && let Some(entry) = cache.entries.get(&cache_key)
             && entry.fingerprint == fp
             && (entry.detected_acp_version.is_some() || options.no_probe)
         {
             let version = entry.detected_acp_version.unwrap_or(target.acp_version);
-            resolved_models[idx] = Some((version, entry.models.clone()));
+            resolved[idx] = Some(ResolvedTarget {
+                version,
+                models: entry.models.clone(),
+                agent_caps: entry.agent_caps.clone(),
+                model_caps: entry.model_caps.clone(),
+                current_model: entry.current_model.clone(),
+            });
             continue;
         }
         if !options.no_probe && matches!(target.route, TargetRoute::Local { .. }) {
-            to_probe.push((idx, fp, target.clone()));
+            to_probe.push((idx, fp, target.clone(), false));
         }
     }
 
     if !to_probe.is_empty() {
         let mut handles = Vec::with_capacity(to_probe.len());
         let refresh = options.refresh;
-        for (idx, fp, target) in to_probe {
+        for (idx, fp, target, pinned_only) in to_probe {
             handles.push(tokio::spawn(async move {
                 let res = probe_target(&target, refresh).await;
-                (idx, fp, target, res)
+                (idx, fp, target, pinned_only, res)
             }));
         }
         let now_ms = SystemTime::now()
@@ -524,25 +674,46 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
             .as_millis() as u64;
         let mut cache_dirty = false;
         for handle in handles {
-            let Ok((idx, fp, target, res)) = handle.await else {
+            let Ok((idx, fp, target, pinned_only, res)) = handle.await else {
                 continue;
             };
             match res {
-                Ok((version, models)) => {
+                Ok(probed) => {
                     let cache_key = format!("acp{}/{}", target.acp_version, target.id);
+                    let models = if pinned_only {
+                        resolved[idx]
+                            .as_ref()
+                            .map(|r| r.models.clone())
+                            .unwrap_or_default()
+                    } else {
+                        probed.models.clone()
+                    };
                     if !models.is_empty() {
                         cache.entries.insert(
                             cache_key,
                             CachedTarget {
-                                detected_acp_version: Some(version),
+                                detected_acp_version: Some(probed.version),
                                 fingerprint: fp,
                                 probed_at_ms: now_ms,
                                 models: models.clone(),
+                                agent_caps: probed.agent_caps.clone(),
+                                model_caps: probed.model_caps.clone(),
+                                current_model: probed.current_model.clone(),
                             },
                         );
                         cache_dirty = true;
                     }
-                    resolved_models[idx] = Some((version, models));
+                    resolved[idx] = Some(ResolvedTarget {
+                        version: if pinned_only {
+                            target.acp_version
+                        } else {
+                            probed.version
+                        },
+                        models,
+                        agent_caps: probed.agent_caps,
+                        model_caps: probed.model_caps,
+                        current_model: probed.current_model,
+                    });
                 }
                 Err(err) => {
                     eprintln!(
@@ -565,21 +736,27 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
         .map(|t| t.id.as_str())
         .collect();
     let mut rows = Vec::new();
-    for (target, models) in targets.iter().zip(resolved_models) {
-        let Some((version, models)) = models else {
+    for (target, resolved_target) in targets.iter().zip(resolved) {
+        let Some(res) = resolved_target else {
             continue;
         };
-        if version == 2 && target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
+        if res.version == 2 && target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
             continue;
         }
         let extra = synthesize
-            && version == 1
+            && res.version == 1
             && matches!(target.route, TargetRoute::Local { .. })
             && !native_v2.contains(target.id.as_str());
         let transport = target.transport_name().to_owned();
         let harness = target.harness_name().to_owned();
-        for model in models.into_iter().filter(|m| target.lists_model(&m.id)) {
-            for acp_version in std::iter::once(version).chain(extra.then_some(2)) {
+        for model in res.models.into_iter().filter(|m| target.lists_model(&m.id)) {
+            let capabilities = ModelCapabilities::for_model(
+                &res.agent_caps,
+                &res.model_caps,
+                res.current_model.as_deref(),
+                &model.id,
+            );
+            for acp_version in std::iter::once(res.version).chain(extra.then_some(2)) {
                 rows.push(CatalogRow {
                     key: format!("acp{acp_version}/{}/{}", target.id, model.id),
                     target: target.id.clone(),
@@ -589,6 +766,7 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
                     model_id: model.id.clone(),
                     display_name: model.name.clone(),
                     transport: transport.clone(),
+                    capabilities: capabilities.clone(),
                 });
             }
         }
