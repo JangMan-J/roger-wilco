@@ -2,7 +2,7 @@
 
 use crate::{
     AcpAgentConfig, ProcessLauncher, ServeMode,
-    catalog::{self, ListOptions, LocalAdapter, TargetRoute},
+    catalog::{self, ListOptions, LocalAdapter, RequestedFace, TargetRoute},
     connect_peer_stdio, serve_adaptive_v2_stdio, serve_agent_stdio, serve_catalog_stdio,
     serve_local_agent_with_mode, serve_synthesized_stdio,
 };
@@ -674,21 +674,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
         }
     }
     let key = key.ok_or_else(|| format!("missing <KEY> for open\n{USAGE}"))?;
-    // `acp2/<t>/<m>` for a target with only an ACP1 entry opens that target
-    // behind the v1->v2 synthesis. A native ACP2 entry always wins.
-    let (plan, synthesize) = match catalog::resolve_open(&key, config_path.as_deref()) {
-        Ok(plan) => (plan, false),
-        // Synthesis runs where the v1 process runs: local targets only. A
-        // remote ACP2 route belongs to the serving host.
-        Err(native) => match key.strip_prefix("acp2/").and_then(|rest| {
-            catalog::resolve_open(&format!("acp1/{rest}"), config_path.as_deref())
-                .ok()
-                .filter(|v1| matches!(v1.target.route, TargetRoute::Local { .. }))
-        }) {
-            Some(v1) => (v1, true),
-            None => return Err(native),
-        },
-    };
+    let plan = catalog::resolve_open(&key, config_path.as_deref())?;
     match &plan.target.route {
         TargetRoute::Local { .. } => {
             let (adapter, config) = plan
@@ -696,9 +682,13 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 .local_config()
                 .ok_or_else(|| format!("target {:?} has no local command", plan.target.id))?;
             match adapter {
-                LocalAdapter::Acp if synthesize => serve_adaptive_v2_stdio(config)
-                    .await
-                    .map_err(|e| format!("open {key}: {e}")),
+                LocalAdapter::Acp
+                    if plan.face == RequestedFace::NormalizedV2 && plan.target.acp_version == 1 =>
+                {
+                    serve_adaptive_v2_stdio(config)
+                        .await
+                        .map_err(|e| format!("open {key}: {e}"))
+                }
                 LocalAdapter::Acp => serve_catalog_stdio(config, plan.target.acp_version)
                     .await
                     .map_err(|e| format!("open {key}: {e}")),

@@ -186,6 +186,13 @@ impl TargetSpec {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        // A target named after an alias would produce ambiguous picker keys.
+        if self.id.eq_ignore_ascii_case("acp1") || self.id.eq_ignore_ascii_case("acp2") {
+            return Err(format!(
+                "target id {:?} is reserved for route aliases",
+                self.id
+            ));
+        }
         if self.id.is_empty()
             || !self
                 .id
@@ -294,6 +301,7 @@ pub struct CatalogRow {
     pub target: String,
     pub harness: String,
     pub harness_label: String,
+    /// Upstream protocol evidence, not the requested host face.
     pub acp_version: u8,
     pub model_id: String,
     pub display_name: String,
@@ -318,9 +326,17 @@ pub struct ListOptions {
     pub no_probe: bool,
 }
 
+/// The host protocol requested by the route, independent of the upstream pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestedFace {
+    NormalizedV2,
+    LegacyV1,
+}
+
 /// Resolved target plan for `roger acp open <key>`.
 #[derive(Clone, Debug)]
 pub struct OpenPlan {
+    pub face: RequestedFace,
     pub target: TargetSpec,
     pub model_id: String,
 }
@@ -331,9 +347,9 @@ struct CatalogCache {
     entries: BTreeMap<String, CachedTarget>,
 }
 
-/// Bumped when cached evidence gains fields; old readers miss cleanly and
+/// Bumped when cached keys or evidence change; old readers miss cleanly and
 /// old caches are re-probed instead of being misread.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedTarget {
@@ -436,40 +452,42 @@ pub fn load_targets(config_path: Option<&Path>) -> Result<Vec<TargetSpec>, Strin
     Ok(merged)
 }
 
-/// Parse a picker key of the form `acp<1|2>/<target_id>/<model_id>`.
+/// Parse a target/model key. The first tuple field is the host face, not a pin.
+/// Keep the model suffix intact: model ids can contain slashes.
 pub fn parse_key(key: &str) -> Result<(u8, String, String), String> {
-    let mut parts = key.splitn(3, '/');
-    let proto = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-    let model = parts.next().unwrap_or("");
-    let acp_version = match proto {
-        "acp1" => 1,
-        "acp2" => 2,
-        _ => {
-            return Err(format!(
-                "invalid key {key:?}: expected acp1/<target>/<model> or acp2/<target>/<model>"
-            ));
-        }
+    let (version, route) = match key.strip_prefix("acp1/") {
+        Some(route) => (1, route),
+        None => (2, key.strip_prefix("acp2/").unwrap_or(key)),
     };
-    if target.is_empty() || model.is_empty() {
-        return Err(format!(
-            "invalid key {key:?}: expected acp{acp_version}/<target>/<model>"
-        ));
-    }
-    Ok((acp_version, target.to_owned(), model.to_owned()))
+    let (target, model) = route
+        .split_once('/')
+        .filter(|(target, model)| !target.is_empty() && !model.is_empty())
+        .ok_or_else(|| format!("invalid key {key:?}: expected <target>/<model>"))?;
+    Ok((version, target.to_owned(), model.to_owned()))
 }
 
-/// Resolve an exact `open <key>` route without probing or silently substituting protocols.
+/// Resolve without probing. Only the legacy alias requires a v1 entry.
 pub fn resolve_open(key: &str, config_path: Option<&Path>) -> Result<OpenPlan, String> {
-    let (acp_version, target_id, model_id) = parse_key(key)?;
-    let targets = load_targets(config_path)?;
-    let target = targets
+    let (version, target_id, model_id) = parse_key(key)?;
+    let face = if version == 1 {
+        RequestedFace::LegacyV1
+    } else {
+        RequestedFace::NormalizedV2
+    };
+    let target = load_targets(config_path)?
         .into_iter()
-        .find(|t| t.acp_version == acp_version && t.id == target_id)
+        .filter(|t| {
+            t.id == target_id && (face == RequestedFace::NormalizedV2 || t.acp_version == 1)
+        })
+        .max_by_key(|t| t.acp_version)
         .ok_or_else(|| {
-            format!("no ACP{acp_version} target named {target_id:?} in catalog (key {key:?})")
+            format!("no ACP{version} target named {target_id:?} in catalog (key {key:?})")
         })?;
-    Ok(OpenPlan { target, model_id })
+    Ok(OpenPlan {
+        face,
+        target,
+        model_id,
+    })
 }
 
 fn read_cache(path: &Path) -> CatalogCache {
@@ -593,19 +611,19 @@ pub fn capabilities_from_inspection(
     (agent, sess, current)
 }
 
-/// List all catalog models across configured/default targets, probing uncached local targets
-/// once on demand (or all local targets when `refresh` is set).
+/// Both listing entry points expose one normalized row per target and model.
+pub use list_catalog as list_with_synthesis;
+
+/// Probe uncached local targets on demand, or all local targets on refresh.
 pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, String> {
-    list(options, false).await
-}
-
-/// Include ACP2 faces for local targets when the caller provides v1 synthesis.
-pub async fn list_with_synthesis(options: &ListOptions) -> Result<CatalogListing, String> {
-    list(options, true).await
-}
-
-async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing, String> {
     let targets = load_targets(options.config_path.as_deref())?;
+    // Select ownership before probing: twins share a cache key, and a filtered
+    // or unreachable v2 target must not fall back to its v1 sibling.
+    let native_v2: HashSet<_> = targets
+        .iter()
+        .filter(|t| t.acp_version == 2)
+        .map(|t| t.id.as_str())
+        .collect();
     let cache_path = options.cache_path.clone().or_else(default_cache_path);
     let mut cache = cache_path
         .as_deref()
@@ -619,7 +637,10 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
     let mut resolved: Vec<Option<ResolvedTarget>> = vec![None; targets.len()];
 
     for (idx, target) in targets.iter().enumerate() {
-        let cache_key = format!("acp{}/{}", target.acp_version, target.id);
+        if target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
+            continue;
+        }
+        let cache_key = format!("target/{}", target.id);
         let fp = target.fingerprint();
         if let Some(pinned) = &target.models {
             // Pinned identities stay authoritative; an explicit refresh may
@@ -635,6 +656,7 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
                 && let Some(cached) = cache.entries.get(&cache_key)
                 && cached.fingerprint == fp
             {
+                entry.version = cached.detected_acp_version.unwrap_or(target.acp_version);
                 entry.agent_caps = cached.agent_caps.clone();
                 entry.model_caps = cached.model_caps.clone();
                 entry.current_model = cached.current_model.clone();
@@ -695,7 +717,7 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
             };
             match res {
                 Ok(probed) => {
-                    let cache_key = format!("acp{}/{}", target.acp_version, target.id);
+                    let cache_key = format!("target/{}", target.id);
                     let models = if pinned_only {
                         resolved[idx]
                             .as_ref()
@@ -720,11 +742,7 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
                         cache_dirty = true;
                     }
                     resolved[idx] = Some(ResolvedTarget {
-                        version: if pinned_only {
-                            target.acp_version
-                        } else {
-                            probed.version
-                        },
+                        version: probed.version,
                         models,
                         agent_caps: probed.agent_caps,
                         model_caps: probed.model_caps,
@@ -744,47 +762,33 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
         }
     }
 
-    // A configured native route owns the entire target, even when its
-    // model list is empty, filtered or the probe failed.
-    let native_v2: HashSet<_> = targets
-        .iter()
-        .filter(|t| t.acp_version == 2)
-        .map(|t| t.id.as_str())
-        .collect();
     let mut rows = Vec::new();
     for (target, resolved_target) in targets.iter().zip(resolved) {
         let Some(res) = resolved_target else {
             continue;
         };
-        if res.version == 2 && target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
-            continue;
-        }
-        let extra = synthesize
-            && res.version == 1
-            && matches!(target.route, TargetRoute::Local { .. })
-            && !native_v2.contains(target.id.as_str());
-        let transport = target.transport_name().to_owned();
-        let harness = target.harness_name().to_owned();
-        for model in res.models.into_iter().filter(|m| target.lists_model(&m.id)) {
+        let mut seen = HashSet::new();
+        for model in &res.models {
+            if model.id.is_empty() || !target.lists_model(&model.id) || !seen.insert(&model.id) {
+                continue;
+            }
             let capabilities = ModelCapabilities::for_model(
                 &res.agent_caps,
                 &res.model_caps,
                 res.current_model.as_deref(),
                 &model.id,
             );
-            for acp_version in std::iter::once(res.version).chain(extra.then_some(2)) {
-                rows.push(CatalogRow {
-                    key: format!("acp{acp_version}/{}/{}", target.id, model.id),
-                    target: target.id.clone(),
-                    harness: harness.clone(),
-                    harness_label: target.harness_label.clone(),
-                    acp_version,
-                    model_id: model.id.clone(),
-                    display_name: model.name.clone(),
-                    transport: transport.clone(),
-                    capabilities: capabilities.clone(),
-                });
-            }
+            rows.push(CatalogRow {
+                key: format!("{}/{}", target.id, model.id),
+                target: target.id.clone(),
+                harness: target.harness_name().to_owned(),
+                harness_label: target.harness_label.clone(),
+                acp_version: res.version,
+                model_id: model.id.clone(),
+                display_name: model.name.clone(),
+                transport: target.transport_name().to_owned(),
+                capabilities,
+            });
         }
     }
 

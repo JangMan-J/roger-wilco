@@ -89,7 +89,7 @@ async fn read_initialize_response(
 }
 
 #[test]
-fn catalog_flags_and_versioned_keys_reach_the_acp_dispatcher() {
+fn catalog_flags_and_normalized_keys_reach_the_acp_dispatcher() {
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("targets.json");
     let catalog = json!({"include_defaults":false,"targets":[{
@@ -117,18 +117,19 @@ fn catalog_flags_and_versioned_keys_reach_the_acp_dispatcher() {
         .iter()
         .map(|m| m["key"].clone())
         .collect();
-    assert_eq!(keys, [json!("acp1/home/family/model")]);
+    assert_eq!(keys, [json!("home/family/model")]);
+    assert_eq!(result["models"][0]["acp_version"], 1);
 
-    // A different protocol for the same target must fail before any peer connection.
+    // An unknown target fails before any peer connection.
     let open = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
         .args(["acp", "open", "--config"])
         .arg(config)
-        .arg("acp2/home/family/model")
+        .arg("missing/family/model")
         .output()
         .unwrap();
     assert_eq!(open.status.code(), Some(2));
     assert!(open.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&open.stderr).contains("no ACP2 target"));
+    assert!(String::from_utf8_lossy(&open.stderr).contains("missing"));
 }
 
 const SNAKE_TWIN_AGENT: &str = r#"
@@ -892,7 +893,7 @@ for line in sys.stdin:
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn open_acp2_adapts_in_place_when_the_peer_upgrades_to_v2() {
+async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let peer = dir.join("peer.py");
@@ -913,7 +914,7 @@ async fn open_acp2_adapts_in_place_when_the_peer_upgrades_to_v2() {
             .arg("open")
             .arg("--config")
             .arg(config)
-            .arg("acp2/local/family/model")
+            .arg("local/family/model")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -921,7 +922,7 @@ async fn open_acp2_adapts_in_place_when_the_peer_upgrades_to_v2() {
             .spawn()
             .unwrap()
     };
-    // v1 peer behind an acp2 key: synthesized, marker present.
+    // v1 peer behind a normalized key: synthesized, marker present.
     let mut child = open(&config);
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());

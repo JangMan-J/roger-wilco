@@ -1,15 +1,17 @@
-use roger_acp::catalog::{ListOptions, list_catalog, list_with_synthesis};
+use roger_acp::catalog::{
+    ListOptions, RequestedFace, list_catalog, list_with_synthesis, parse_key, resolve_open,
+};
 use serde_json::json;
 
 #[tokio::test]
-async fn synthesized_faces_follow_filters_and_do_not_shadow_native_routes() {
+async fn normalized_listing_preserves_filters_and_native_target_ownership() {
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("targets.json");
     let local = |id: &str, version, model: &str| {
         json!({
             "id":id, "harness_label":id, "acp_version":version, "transport":"local",
             "command":["not-launched"], "exclude_models":["hidden"],
-            "models":[{"id":model,"name":"Model"},{"id":"hidden","name":"Hidden"}]
+            "models":[{"id":model,"name":"Model"},{"id":model,"name":"Duplicate"},{"id":"","name":"Empty"},{"id":"hidden","name":"Hidden"}]
         })
     };
     std::fs::write(
@@ -34,12 +36,92 @@ async fn synthesized_faces_follow_filters_and_do_not_shadow_native_routes() {
     };
     let native = list_catalog(&options).await.unwrap();
     let faces = list_with_synthesis(&options).await.unwrap();
-    let mut expected = native.models;
-    let mut extra = expected[0].clone();
-    extra.key = "acp2/worker/family/a".into();
-    extra.acp_version = 2;
-    expected.insert(1, extra);
-    assert_eq!(faces.models, expected);
+    assert_eq!(faces, native);
+    assert_eq!(
+        faces
+            .models
+            .iter()
+            .map(|row| (row.key.as_str(), row.acp_version))
+            .collect::<Vec<_>>(),
+        [("worker/family/a", 1), ("both/native", 2), ("remote/a", 1)]
+    );
+    assert_eq!(faces.models[0].display_name, "Model");
+}
+
+#[test]
+fn route_aliases_preserve_model_suffix_and_select_the_configured_pin() {
+    let peer = Peer::new("session");
+    let config = peer.options.config_path.as_deref();
+    for key in ["local/family/a", "acp2/local/family/a"] {
+        let plan = resolve_open(key, config).unwrap();
+        assert_eq!(plan.face, RequestedFace::NormalizedV2);
+        assert_eq!(plan.target.acp_version, 1);
+        assert_eq!(plan.model_id, "family/a");
+    }
+    peer.configure(|c| {
+        let mut native = c["targets"][0].clone();
+        native["acp_version"] = json!(2);
+        c["targets"].as_array_mut().unwrap().push(native);
+    });
+    for (key, face, pin) in [
+        ("local/family/a", RequestedFace::NormalizedV2, 2),
+        ("acp2/local/family/a", RequestedFace::NormalizedV2, 2),
+        ("acp1/local/family/a", RequestedFace::LegacyV1, 1),
+    ] {
+        let plan = resolve_open(key, config).unwrap();
+        assert_eq!(plan.face, face);
+        assert_eq!(plan.target.id, "local");
+        assert_eq!(plan.model_id, "family/a");
+        assert_eq!(plan.target.acp_version, pin);
+    }
+    peer.configure(|c| {
+        c["targets"].as_array_mut().unwrap().remove(0);
+    });
+    assert!(resolve_open("acp1/local/family/a", config).is_err());
+    assert_eq!(peer.launches(), 0);
+}
+
+#[tokio::test]
+async fn target_ids_cannot_shadow_transition_aliases() {
+    let peer = Peer::new("session");
+    for id in ["acp1", "acp2", "ACP1", "Acp2"] {
+        peer.configure(|c| c["targets"][0]["id"] = json!(id));
+        let err = list_catalog(&peer.options).await.unwrap_err();
+        assert!(err.contains(id), "{err}");
+    }
+    assert_eq!(peer.launches(), 0);
+}
+
+#[test]
+fn picker_keys_require_a_target_and_model() {
+    for key in [
+        "",
+        "/",
+        "/m",
+        "local",
+        "local/",
+        "acp1//m",
+        "acp2/local",
+        "acp2/local/",
+    ] {
+        assert!(parse_key(key).is_err(), "{key:?}");
+    }
+}
+
+#[tokio::test]
+async fn native_twin_alone_probes_and_populates_the_shared_cache() {
+    let mut peer = Peer::new("session");
+    peer.configure(|c| {
+        let mut native = c["targets"][0].clone();
+        native["acp_version"] = json!(2);
+        native["env"]["PEER_MODELS"] = json!("native");
+        c["targets"].as_array_mut().unwrap().insert(0, native);
+    });
+    assert_eq!(peer.models().await, ["local/new"]);
+    assert_eq!(peer.launches(), 1);
+    peer.options.no_probe = true;
+    assert_eq!(peer.models().await, ["local/new"]);
+    assert_eq!(peer.launches(), 1);
 }
 
 /// Record offers separately from launches: a successful downgrade needs
@@ -173,13 +255,13 @@ async fn silent_target_times_out_without_losing_the_fast_sibling_or_its_cache() 
         "listing took {elapsed:?}"
     );
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].key, "acp2/local/new");
+    assert_eq!(rows[0].key, "local/new");
 
     let cache: serde_json::Value =
         serde_json::from_slice(&std::fs::read(peer.options.cache_path.as_ref().unwrap()).unwrap())
             .unwrap();
-    assert_eq!(cache["entries"]["acp1/local"]["models"][0]["id"], "new");
-    assert!(cache["entries"].get("acp1/silent").is_none());
+    assert_eq!(cache["entries"]["target/local"]["models"][0]["id"], "new");
+    assert!(cache["entries"].get("target/silent").is_none());
 }
 
 #[tokio::test]
@@ -197,12 +279,7 @@ async fn stalled_mcp_discovery_preserves_setup_models_and_cache() {
     );
     assert_eq!(
         rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
-        [
-            "acp1/local/m-1",
-            "acp2/local/m-1",
-            "acp1/local/m-2",
-            "acp2/local/m-2"
-        ],
+        ["local/m-1", "local/m-2"],
         "listing took {elapsed:?}"
     );
     assert!(elapsed < Duration::from_secs(6), "listing took {elapsed:?}");
@@ -222,15 +299,15 @@ async fn stalled_mcp_discovery_preserves_setup_models_and_cache() {
 #[tokio::test]
 async fn upgraded_peer_lists_one_native_face_and_caches_the_detected_version() {
     let mut peer = Peer::new("native");
-    assert_eq!(peer.models().await, ["acp2/local/new"]);
+    assert_eq!(peer.models().await, ["local/new"]);
     let cache: serde_json::Value =
         serde_json::from_slice(&std::fs::read(peer.options.cache_path.as_ref().unwrap()).unwrap())
             .unwrap();
-    assert_eq!(cache["entries"]["acp1/local"]["detected_acp_version"], 2);
+    assert_eq!(cache["entries"]["target/local"]["detected_acp_version"], 2);
     peer.options.no_probe = true;
     let faces = list_with_synthesis(&peer.options).await.unwrap().models;
     assert_eq!(faces.len(), 1);
-    assert_eq!(faces[0].key, "acp2/local/new");
+    assert_eq!(faces[0].key, "local/new");
     assert_eq!(faces[0].acp_version, 2);
     assert_eq!(peer.offers(), "2\n");
 
@@ -244,7 +321,7 @@ async fn upgraded_peer_lists_one_native_face_and_caches_the_detected_version() {
     });
     let faces = list_with_synthesis(&peer.options).await.unwrap().models;
     assert_eq!(faces.len(), 1);
-    assert_eq!(faces[0].key, "acp2/local/fixed");
+    assert_eq!(faces[0].key, "local/fixed");
 }
 
 #[tokio::test]
@@ -260,17 +337,11 @@ async fn omitted_version_negotiates_both_generations() {
         let rows = list_with_synthesis(&peer.options).await.unwrap().models;
         let keys: Vec<_> = rows.iter().map(|row| row.key.as_str()).collect();
         if mode == "native" {
-            assert_eq!(keys, ["acp2/local/new"]);
+            assert_eq!(keys, ["local/new"]);
+            assert_eq!(rows[0].acp_version, 2);
         } else {
-            assert_eq!(
-                keys,
-                [
-                    "acp1/local/m-1",
-                    "acp2/local/m-1",
-                    "acp1/local/m-2",
-                    "acp2/local/m-2"
-                ]
-            );
+            assert_eq!(keys, ["local/m-1", "local/m-2"]);
+            assert!(rows.iter().all(|row| row.acp_version == 1));
         }
         assert_eq!(peer.offers(), "2\n");
     }
@@ -280,7 +351,7 @@ async fn omitted_version_negotiates_both_generations() {
 async fn only_negotiation_rejections_retry_and_native_pins_stay_strict() {
     for mode in ["-32022", "-32602"] {
         let peer = Peer::new(mode);
-        assert_eq!(peer.models().await, ["acp1/local/m-1", "acp1/local/m-2"]);
+        assert_eq!(peer.models().await, ["local/m-1", "local/m-2"]);
         assert_eq!(peer.offers(), "2\n1\n");
     }
     let peer = Peer::new("-32603");
@@ -295,7 +366,7 @@ async fn only_negotiation_rejections_retry_and_native_pins_stay_strict() {
 #[tokio::test]
 async fn a_changed_target_executable_is_probed_again_without_refresh() {
     let peer = Peer::new("session");
-    let expected = ["acp1/local/m-1", "acp1/local/m-2"];
+    let expected = ["local/m-1", "local/m-2"];
     assert_eq!(peer.models().await, expected);
     assert_eq!(peer.launches(), 1);
     assert_eq!(peer.models().await, expected);
@@ -337,7 +408,7 @@ async fn a_changed_target_executable_is_probed_again_without_refresh() {
 #[tokio::test]
 async fn models_fall_back_to_initialize_metadata() {
     let peer = Peer::new("init");
-    assert_eq!(peer.models().await, ["acp1/local/m-1", "acp1/local/m-2"]);
+    assert_eq!(peer.models().await, ["local/m-1", "local/m-2"]);
     let init = json!({"_meta":{"modelState":{"availableModels":[
         {"modelId":"m-1","name":"One"},{"modelId":"m-1","name":"Again"},{"modelId":"","name":"None"}]}}});
     let session = json!({"sessionId":"s"});
@@ -652,28 +723,48 @@ async fn stale_cache_version_reprobes_and_warm_no_probe_spawns_nothing() {
     )
     .unwrap();
     let cache = tmp.path().join("c");
-    // A version-1 cache is stale evidence: it must miss and re-probe.
-    std::fs::write(&cache, json!({"version": 1, "entries": {}}).to_string()).unwrap();
     let first = list_with(&config, &cache, false, false).await;
-    assert!(!first.models.is_empty());
-    let launches = std::fs::read_to_string(&log).unwrap().lines().count();
-    assert_eq!(launches, 1);
-    // Warm no-probe listing: zero additional setups.
-    let warm = list_with(&config, &cache, false, true).await;
-    assert_eq!(warm.models, first.models);
-    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
-    // A current-version cache with a wrong fingerprint also re-probes.
-    std::fs::write(
-        &cache,
-        json!({"version": 3, "entries": {"acp1/caps": {
-            "detected_acp_version": 1, "fingerprint": "stale", "probed_at_ms": 0,
-            "models": [{"id": "m-1", "name": "One"}]}}})
-        .to_string(),
-    )
-    .unwrap();
-    let again = list_with(&config, &cache, false, false).await;
-    assert!(!again.models.is_empty());
-    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+    assert_eq!(first.models[0].key, "caps/m-1");
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+    assert_eq!(stored["version"], 4);
+    assert!(stored["entries"]["target/caps"].is_object());
+    let launches = || std::fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(list_with(&config, &cache, false, true).await, first);
+    assert_eq!(launches(), 1);
+
+    // Even a matching fingerprint and key cannot rescue an obsolete schema.
+    stored["version"] = json!(3);
+    std::fs::write(&cache, stored.to_string()).unwrap();
+    assert!(
+        list_with(&config, &cache, false, true)
+            .await
+            .models
+            .is_empty()
+    );
+    assert_eq!(launches(), 1);
+    assert_eq!(list_with(&config, &cache, false, false).await, first);
+    assert_eq!(launches(), 2);
+
+    stored["version"] = json!(4);
+    stored["entries"]["target/caps"]["fingerprint"] = json!("stale");
+    std::fs::write(&cache, stored.to_string()).unwrap();
+    assert_eq!(list_with(&config, &cache, false, false).await, first);
+    assert_eq!(launches(), 3);
+}
+
+#[tokio::test]
+async fn pinned_models_retain_the_detected_version_in_warm_listings() {
+    let mut peer = Peer::new("native");
+    peer.configure(|c| c["targets"][0]["models"] = json!([{"id":"fixed","name":"Fixed"}]));
+    peer.options.refresh = true;
+    let fresh = list_catalog(&peer.options).await.unwrap();
+    assert_eq!(fresh.models[0].key, "local/fixed");
+    assert_eq!(fresh.models[0].acp_version, 2);
+    peer.options.refresh = false;
+    peer.options.no_probe = true;
+    assert_eq!(list_with_synthesis(&peer.options).await.unwrap(), fresh);
+    assert_eq!(peer.launches(), 1);
 }
 
 #[tokio::test]
