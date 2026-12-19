@@ -2,6 +2,8 @@
 //! exist only inside the private mount, nothing in the base tree changes, and
 //! `{overlay}` in extra arguments resolves to the mount before the target runs.
 
+#![cfg(unix)]
+
 use roger_acp::{HookEndpoint, HookMount, HookSpec};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -98,7 +100,7 @@ fn staged_files_and_overlay_args_live_only_for_the_mount_lifetime() {
                 "mode": 420
             },
             {
-                "rel_path": "cfg/agents/nested/helper.md",
+                "rel_path": "./cfg/agents/nested/helper.md",
                 "content": "helper\n",
                 "mode": 292
             }
@@ -194,7 +196,10 @@ fn unsafe_or_colliding_staged_paths_fail_validation_and_staging() {
         json!([{"rel_path": "../outside.md", "content": "x"}]),
         json!([{"rel_path": "/tmp/outside.md", "content": "x"}]),
         json!([{"rel_path": "", "content": "x"}]),
+        json!([{"rel_path": ".", "content": "x"}]),
         json!([{"rel_path": "cfg/settings.json", "content": "x"}]),
+        json!([{"rel_path": "cfg/settings.json/child", "content": "x"}]),
+        json!([{"rel_path": "cfg", "content": "x"}]),
         json!([
             {"rel_path": "cfg/agents/a.md", "content": "x"},
             {"rel_path": "cfg/agents/a.md", "content": "y"}
@@ -207,7 +212,10 @@ fn unsafe_or_colliding_staged_paths_fail_validation_and_staging() {
         json!([{"rel_path": "cfg/agents/a.md", "content": "x", "mode": 0o1000}]),
     ] {
         let spec = declaration(&base, staged.clone());
-        let error = spec.validate().expect_err("accepted {staged}");
+        let error = spec
+            .validate()
+            .err()
+            .unwrap_or_else(|| panic!("accepted {staged}"));
         assert!(error.contains("overlay.staged_files"), "{error}");
         assert!(
             HookMount::stage(&spec, &endpoint, &exe).is_err(),

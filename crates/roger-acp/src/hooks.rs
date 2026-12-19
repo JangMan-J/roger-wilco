@@ -153,13 +153,10 @@ fn relative(label: &str, value: &str) -> Result<(), String> {
     }
 }
 
-/// Path components with a leading `.` dropped, so `cfg/x` and `./cfg/x` compare
-/// as the same destination.
-fn path_parts(path: &str) -> Vec<Component<'_>> {
-    Path::new(path)
-        .components()
-        .filter(|part| !matches!(part, Component::CurDir))
-        .collect()
+/// Drop a leading `.` for both collision checks and staging.
+fn overlay_rel(path: &str) -> &Path {
+    let path = Path::new(path);
+    path.strip_prefix(".").unwrap_or(path)
 }
 
 impl HookSpec {
@@ -171,27 +168,32 @@ impl HookSpec {
             relative("overlay.preserve_subdirs", path)?;
         }
         relative("overlay.config_rel_path", &self.overlay.config_rel_path)?;
+        let mut taken = vec![overlay_rel(&self.overlay.config_rel_path)];
         if let Some(managed) = &self.overlay.managed_rel_path {
             relative("overlay.managed_rel_path", managed)?;
+            taken.push(overlay_rel(managed));
         }
-        let mut taken: Vec<Vec<Component>> = [
-            Some(&self.overlay.config_rel_path),
-            self.overlay.managed_rel_path.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|path| path_parts(path))
-        .collect();
         for file in &self.overlay.staged_files {
             relative("overlay.staged_files", &file.rel_path)?;
-            let parts = path_parts(&file.rel_path);
-            if taken.contains(&parts) {
+            let rel = overlay_rel(&file.rel_path);
+            if rel.file_name().is_none()
+                || rel.components().any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(format!(
+                    "hooks: overlay.staged_files {:?} must name a relative file",
+                    file.rel_path
+                ));
+            }
+            if taken
+                .iter()
+                .any(|other| rel.starts_with(other) || other.starts_with(rel))
+            {
                 return Err(format!(
                     "hooks: overlay.staged_files {:?} collides with another overlay path",
                     file.rel_path
                 ));
             }
-            taken.push(parts);
+            taken.push(rel);
             if file.mode.is_some_and(|mode| mode == 0 || mode > 0o777) {
                 return Err(format!(
                     "hooks: overlay.staged_files {:?} mode must be within 0o001..=0o777",
@@ -275,13 +277,10 @@ impl HookMount {
                 ensure_real_dirs(&base_dir, &overlay, parent)?;
             }
         }
-        let config = overlay.join(&spec.overlay.config_rel_path);
         for file in &spec.overlay.staged_files {
-            if let Some(parent) = Path::new(&file.rel_path).parent() {
-                ensure_real_dirs(&base_dir, &overlay, parent)?;
-            }
-            stage_file(&overlay, file)?;
+            stage_file(&base_dir, &overlay, file)?;
         }
+        let config = overlay.join(&spec.overlay.config_rel_path);
         match spec.format {
             HookConfigFormat::NamedEventGroups => write_merged(
                 &base_dir,
@@ -359,13 +358,14 @@ fn expand_overlay_args(args: &[String], overlay: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Write one staged file. Its parent is already a real directory of the overlay,
-/// and the rename replaces any linked sibling itself, so no byte reaches the
-/// base tree.
-fn stage_file(overlay: &Path, file: &StagedFile) -> Result<(), Error> {
-    let path = overlay.join(&file.rel_path);
-    let mut staged =
-        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(overlay)).map_err(acp_error)?;
+/// Write into a real overlay directory, then replace any linked destination
+/// by renaming over the link itself.
+fn stage_file(base_dir: &Path, overlay: &Path, file: &StagedFile) -> Result<(), Error> {
+    let rel = overlay_rel(&file.rel_path);
+    let parent = rel.parent().ok_or_else(Error::invalid_params)?;
+    ensure_real_dirs(base_dir, overlay, parent)?;
+    let path = overlay.join(rel);
+    let mut staged = tempfile::NamedTempFile::new_in(overlay.join(parent)).map_err(acp_error)?;
     staged
         .write_all(file.content.as_bytes())
         .map_err(acp_error)?;
@@ -1568,6 +1568,7 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    #[cfg(unix)]
     #[test]
     fn staged_files_never_write_through_links_into_the_base_tree() {
         let temp = tempfile::tempdir().unwrap();
