@@ -56,20 +56,20 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/JangMan-J/roger-wilco"
 
 [workspace.dependencies]
 # Cargo drops paths on publish. Keep the CLI, adapters and libraries on one release.
-roger = { package = "roger-client", version = "=0.1.10", path = "crates/roger" }
-roger-acp = { version = "=0.1.10", path = "crates/roger-acp" }
-roger-crypto = { version = "=0.1.10", path = "crates/roger-crypto" }
-roger-mcp = { version = "=0.1.10", path = "crates/roger-mcp" }
-roger-wilco-cli = { version = "=0.1.10", path = "crates/roger-cli" }
-roger-wire = { version = "=0.1.10", path = "crates/roger-wire" }
-wilco = { version = "=0.1.10", path = "crates/wilco" }
+roger = { package = "roger-client", version = "=0.1.11", path = "crates/roger" }
+roger-acp = { version = "=0.1.11", path = "crates/roger-acp" }
+roger-crypto = { version = "=0.1.11", path = "crates/roger-crypto" }
+roger-mcp = { version = "=0.1.11", path = "crates/roger-mcp" }
+roger-wilco-cli = { version = "=0.1.11", path = "crates/roger-cli" }
+roger-wire = { version = "=0.1.11", path = "crates/roger-wire" }
+wilco = { version = "=0.1.11", path = "crates/wilco" }
 
 base64 = "0.22"
 curve25519-dalek = "5.1"
