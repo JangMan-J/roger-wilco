@@ -149,7 +149,7 @@ fn initialize_maps_both_directions() {
     assert_eq!(sent["params"]["clientInfo"]["name"], "client");
     assert_eq!(
         sent["params"]["clientCapabilities"],
-        json!({"elicitation": {"form": {}}})
+        json!({"elicitation": {"form": {}}, "session": {"notices": {}}})
     );
 
     let out = s.on_agent(ok(
@@ -861,6 +861,134 @@ fn metadata_identity_and_command_defaults_respect_session_overrides() {
             json!([])
         );
     }
+}
+
+#[test]
+fn setup_adds_eager_names_in_order_only_to_advertised_namespaces() {
+    let mut s = synth();
+    let servers = json!([
+        {"type":"http","name":"z","url":"http://localhost/z","headers":[{"name":"X-Example","value":"z"}]},
+        {"type":"stdio","name":"a","command":"local","args":["arg"],"env":[]},
+        {"type":"http","name":"z","url":"http://localhost/next","headers":[]},
+        {"type":"http","url":"http://localhost/unnamed","headers":[]}
+    ]);
+    let mut lowered_servers = servers.clone();
+    lowered_servers[1].as_object_mut().unwrap().remove("type");
+    let prompt = json!({"mode":"append","content":[{"type":"text","text":"preserve"}]});
+    let params = json!({"cwd":"/w","additionalDirectories":["/second"],"systemPrompt":prompt,
+        "mcpServers":servers,"_meta":{"alpha":{"keep":1},"beta":{"eagerMcpServers":null},"other":"keep"}});
+    for advertised in [true, false] {
+        let mut caps = json!({"sessionCapabilities":{"systemPrompt":{}}, "_meta":{
+            "unrelated":{"other":{"eagerMcpServers":true}},
+            "off":{"eagerMcpServers":false}
+        }});
+        if advertised {
+            caps["_meta"]["alpha"] = json!({"eagerMcpServers":true});
+            caps["_meta"]["beta"] = json!({"eagerMcpServers":{}});
+        }
+        init_with(&mut s, caps);
+        let frames = agent(&s.on_client(request(json!(1), "session/new", params.clone())));
+        let mut expected = params.clone();
+        expected["mcpServers"] = lowered_servers.clone();
+        if advertised {
+            expected["_meta"]["alpha"]["eagerMcpServers"] = json!(["z", "a"]);
+        }
+        assert_eq!(frames[0]["params"], expected);
+        let mut empty = params.clone();
+        empty["mcpServers"] = json!([]);
+        let frames = agent(&s.on_client(request(json!(1), "session/new", empty.clone())));
+        assert_eq!(frames[0]["params"], empty);
+    }
+}
+
+#[test]
+fn setup_lowering_uses_the_original_offer_and_is_idempotent() {
+    let offer = json!({"protocolVersion":2,"capabilities":{"session":{"systemPrompt":{}},"_meta":{
+        "alpha":{"eagerMcpServers":true,"systemPrompt":{"append":true}},
+        "beta":{"eagerMcpServers":{}},"off":{"eagerMcpServers":null}
+    }},"_meta":{"other":{"eagerMcpServers":true}}});
+    let mut params = json!({"mcpServers":[{"name":"svc"}],"systemPrompt":{
+        "mode":"append","content":[{"type":"text","text":"first"}]
+    }});
+    let mut expected = params.clone();
+    expected["_meta"] =
+        json!({"alpha":{"eagerMcpServers":["svc"]},"beta":{"eagerMcpServers":["svc"]}});
+    lower_setup(&offer, &mut params);
+    assert_eq!(params, expected);
+    lower_setup(&offer, &mut params);
+    assert_eq!(params, expected);
+
+    let mut append_only =
+        json!({"capabilities":{"_meta":{"alpha":{"systemPrompt":{"append":true}}}}});
+    let mut params =
+        json!({"systemPrompt":{"mode":"append","content":[{"type":"text","text":"first"}]}});
+    let expected = json!({"_meta":{"alpha":{"systemPrompt":{"append":"first"}}}});
+    lower_setup(&append_only, &mut params);
+    assert_eq!(params, expected);
+    lower_setup(&append_only, &mut params);
+    assert_eq!(params, expected);
+
+    append_only["capabilities"]["_meta"] = Value::Null;
+    let mut params =
+        json!({"mcpServers":[{"name":"svc"}],"systemPrompt":{"mode":"replace","content":[]}});
+    let before = params.clone();
+    lower_setup(&append_only, &mut params);
+    assert_eq!(params, before);
+
+    let mut params = json!({"mcpServers":[{"name":"svc"}],"_meta":null});
+    let before = params.clone();
+    lower_setup(&offer, &mut params);
+    assert_eq!(params, before);
+}
+
+#[test]
+fn setup_initialize_adds_notices_without_losing_client_capabilities() {
+    for caller_notices in [None, Some(json!({"_meta":{"x":1}})), Some(Value::Null)] {
+        let mut s = synth();
+        let mut caps = json!({"elicitation":{"form":{}},"auth":{"terminal":{},"other":1},
+            "session":{"other":{}},"_meta":{"client":true}});
+        if let Some(notices) = &caller_notices {
+            caps["session"]["notices"] = notices.clone();
+        }
+        let frames = agent(&s.on_client(request(
+            json!(1),
+            "initialize",
+            json!({"capabilities":caps}),
+        )));
+        let mut expected = caps;
+        expected["auth"]["terminal"] = json!(true);
+        expected["session"]["notices"] = caller_notices.unwrap_or(json!({}));
+        assert_eq!(frames[0]["params"]["clientCapabilities"], expected);
+        let notice = json!({"sessionUpdate":"notice","level":"warning","message":"wait"});
+        assert_eq!(
+            client(&s.on_agent(agent_update(notice.clone()))),
+            [agent_update(notice)]
+        );
+    }
+}
+
+#[test]
+fn setup_completion_keeps_raw_usage_without_claiming_normalized_counts() {
+    let mut s = synth();
+    let outbound = s.on_client(prompt(1, "work", None));
+    let raw = json!({"inputTokens":12,"outputTokens":3,"totalTokens":15});
+    let result_meta = json!({"alpha":{"input":12},"keep":true});
+    let mut upstream = json!({"stopReason":"max_tokens","usage":raw,"_meta":result_meta,"other":"not a status field"});
+    let frames = client(&s.on_agent(ok(v1_id(&outbound), upstream.clone())));
+    let stop = &frames.last().unwrap()["params"]["update"];
+    assert_eq!(stop["stopReason"], "max_tokens");
+    let mut expected_meta = result_meta;
+    expected_meta["roger/v1Usage"] = raw;
+    assert_eq!(stop["_meta"], expected_meta);
+    assert!(stop.get("usage").is_none() && stop.get("other").is_none());
+
+    let next = s.on_client(prompt(2, "more", None));
+    upstream["usage"] = json!("not an object");
+    upstream["_meta"] = json!([42]);
+    let frames = client(&s.on_agent(ok(v1_id(&next), upstream)));
+    let stop = &frames.last().unwrap()["params"]["update"];
+    assert_eq!(stop["stopReason"], "max_tokens");
+    assert!(stop.get("_meta").is_none() && stop.get("usage").is_none());
 }
 
 #[test]

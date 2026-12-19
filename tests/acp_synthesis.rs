@@ -627,6 +627,74 @@ async fn reconnect_retries_do_not_repeat_native_prompts_with_or_without_replay()
 }
 
 #[tokio::test]
+async fn setup_hints_follow_declarations_on_a_single_initialize_and_load_fallback() {
+    const SETUP: &str = r#"
+import json, sys
+history = open(sys.argv[1], 'w')
+initialized = False
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, p = msg['method'], msg['params']
+    print(json.dumps(msg), file=history, flush=True)
+    if method == 'initialize':
+        assert not initialized and p['protocolVersion'] == 2, msg
+        initialized = True
+        caps = dict(loadSession=True, promptCapabilities=dict(image=True),
+                    _meta=dict(alpha=dict(eagerMcpServers=True), beta=dict(eagerMcpServers={})))
+        result = dict(protocolVersion=1, agentCapabilities=caps, agentInfo=dict(name='v1-peer', version='1'))
+    elif method == 'session/new':
+        result = dict(sessionId='s1')
+    else:
+        assert method == 'session/load' and p['sessionId'] == 's1', msg
+        result = {}
+    print(json.dumps(dict(jsonrpc='2.0', id=msg['id'], result=result)), flush=True)
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    catalog_with(&tmp, SETUP);
+    let mut peer = connect(&tmp).await;
+    for (id, method, name) in [(1, "session/new", "first"), (2, "session/resume", "second")] {
+        let mut params = json!({"cwd":"/tmp","mcpServers":[{
+            "type":"stdio","name":name,"command":"local","args":[],"env":[]
+        }]});
+        if id == 2 {
+            params["sessionId"] = json!("s1");
+        }
+        peer.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
+        let frames = peer.until(|v| v["id"] == id).await;
+        assert!(
+            frames.last().unwrap().get("result").is_some(),
+            "{frames:#?}"
+        );
+    }
+    let received: Vec<Value> = std::fs::read_to_string(tmp.path().join("history"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let methods: Vec<_> = received
+        .iter()
+        .map(|f| f["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(methods, ["initialize", "session/new", "session/load"]);
+    for (frame, name) in [(&received[1], "first"), (&received[2], "second")] {
+        let params = &frame["params"];
+        assert_eq!(
+            params["_meta"],
+            json!({
+                "alpha":{"eagerMcpServers":[name]},"beta":{"eagerMcpServers":[name]}
+            })
+        );
+        assert_eq!(
+            params["mcpServers"],
+            json!([{
+                "name":name,"command":"local","args":[],"env":[]
+            }])
+        );
+    }
+}
+
+#[tokio::test]
 async fn setup_selects_prompt_transport_and_normalizes_speed_over_stdio() {
     const SETUP: &str = r#"
 import json, sys
