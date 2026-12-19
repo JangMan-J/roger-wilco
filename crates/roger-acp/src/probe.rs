@@ -542,7 +542,7 @@ fn apply_setup(session: &mut Json, id: &str, setup: &[Json], version: u8) {
     }
 }
 
-fn flatten_values(selector: &Json) -> Vec<String> {
+pub(super) fn flatten_values(selector: &Json) -> Vec<String> {
     let mut values = Vec::new();
     let mut seen = HashSet::new();
     let Some(options) = selector["options"].as_array() else {

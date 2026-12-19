@@ -10,6 +10,7 @@ mod cli;
 mod hooks;
 mod http_mcp;
 mod observation;
+mod open_model;
 mod probe;
 mod synthesis;
 mod target;
@@ -69,7 +70,7 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, ServeMode::Auto, None, None, true).await
+    serve_connection(transport, config, ServeMode::Auto, None, None, true, None).await
 }
 
 /// Keep the catalog key's protocol on repeated initialization as well as the first offer.
@@ -89,6 +90,7 @@ pub async fn serve_catalog_stdio_with_auth(
         auth,
         None,
         false,
+        None,
     )
     .await
 }
@@ -105,7 +107,16 @@ pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, ServeMode::SynthesizeV2, None, None, true).await
+    serve_connection(
+        transport,
+        config,
+        ServeMode::SynthesizeV2,
+        None,
+        None,
+        true,
+        None,
+    )
+    .await
 }
 
 /// How inbound peer streams are served: native negotiation, one pinned
@@ -124,7 +135,16 @@ pub async fn serve_adaptive_v2_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, ServeMode::AdaptiveV2, None, None, true).await
+    serve_connection(
+        transport,
+        config,
+        ServeMode::AdaptiveV2,
+        None,
+        None,
+        true,
+        None,
+    )
+    .await
 }
 
 /// Stdio face of the adaptive v2-first handshake.
@@ -143,6 +163,7 @@ pub async fn serve_adaptive_v2_stdio_with_auth(
         auth,
         None,
         true,
+        None,
     )
     .await
 }
@@ -188,6 +209,7 @@ async fn serve_connection(
     auth: Option<Value>,
     spec: Option<&HookSpec>,
     allow_subagents: bool,
+    default_model: Option<String>,
 ) -> Result<(), Error> {
     let mut state = Ingress::native(allow_subagents);
     let mut child = config.clone();
@@ -209,24 +231,9 @@ async fn serve_connection(
         None
     };
     if mode == ServeMode::AdaptiveV2 {
-        return serve_adaptive_endpoint(transport, config, auth, child, state).await;
+        return serve_adaptive_endpoint(transport, config, auth, child, state, default_model).await;
     }
-    let versions: &[ProtocolVersion] = match mode {
-        ServeMode::Auto => &[ProtocolVersion::V1, ProtocolVersion::V2],
-        ServeMode::SynthesizeV2 | ServeMode::Pinned(1) => &[ProtocolVersion::V1],
-        ServeMode::Pinned(2) => &[ProtocolVersion::V2],
-        _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
-    };
-    serve_endpoint(
-        transport,
-        config,
-        versions,
-        mode == ServeMode::SynthesizeV2,
-        auth,
-        child,
-        state,
-    )
-    .await
+    serve_endpoint(transport, config, mode, auth, child, state, default_model).await
 }
 
 async fn serve_adaptive_endpoint(
@@ -235,6 +242,7 @@ async fn serve_adaptive_endpoint(
     auth: Option<Value>,
     endpoint: AcpAgentConfig,
     mut state: Ingress,
+    default_model: Option<String>,
 ) -> Result<(), Error> {
     let (host, driver) = transport.into_channel_and_future();
     let (mut client, observer) = Channel::duplex();
@@ -341,7 +349,7 @@ async fn serve_adaptive_endpoint(
             Ok(())
         }
     };
-    let serve = observation::run(host, observer, async {
+    let serve = observation::run(host, observer, default_model, async {
         tokio::try_join!(connect, serve)?;
         Ok(())
     });
@@ -414,18 +422,23 @@ async fn swallow_initialize_pump(
 async fn serve_endpoint(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
-    versions: &[ProtocolVersion],
-    synthesize: bool,
+    mode: ServeMode,
     auth: Option<Value>,
     endpoint: AcpAgentConfig,
     mut state: Ingress,
+    default_model: Option<String>,
 ) -> Result<(), Error> {
-    let versions = (versions.len() == 1).then_some(versions);
+    let versions: Option<&[ProtocolVersion]> = match mode {
+        ServeMode::Auto => None,
+        ServeMode::SynthesizeV2 | ServeMode::Pinned(1) => Some(&[ProtocolVersion::V1]),
+        ServeMode::Pinned(2) => Some(&[ProtocolVersion::V2]),
+        _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
+    };
     let (host, driver) = transport.into_channel_and_future();
     let (client, observer) = Channel::duplex();
     let (agent, ingress) = Channel::duplex();
     let serve = async move {
-        if synthesize {
+        if mode == ServeMode::SynthesizeV2 {
             state.setup_init = None;
             let (outer, inner) = Channel::duplex();
             tokio::try_join!(
@@ -446,7 +459,7 @@ async fn serve_endpoint(
         }
         Ok::<(), Error>(())
     };
-    let serve = observation::run(host, observer, serve);
+    let serve = observation::run(host, observer, default_model, serve);
     let Some(mut driver) = driver else {
         return serve.await;
     };
@@ -1310,6 +1323,7 @@ async fn serve_local(
                 auth,
                 hooks.as_ref(),
                 allow_subagents,
+                None,
             )
             .await;
             if let Err(e) = outcome {
@@ -1322,95 +1336,121 @@ async fn serve_local(
 
 /// Bridge stdio to a served agent. `"local"` or the home ID stays on peer.sock.
 pub async fn connect_peer_stdio(client: &Client, peer: &str) -> Result<(), String> {
-    connect_with_policy(client, peer, true).await
+    connect_with_policy(client, peer, true, None).await
 }
 
 async fn connect_with_policy(
     client: &Client,
     peer: &str,
     allow_subagents: bool,
+    default_model: Option<String>,
 ) -> Result<(), String> {
     let stream = client
         .open_acp(peer)
         .await
         .map_err(|e| format!("open ACP stream to {peer}: {e}"))?;
-    bridge_with_policy(stream, allow_subagents)
+    bridge_with_policy(stream, allow_subagents, default_model)
         .await
         .map_err(|e| format!("ACP stream to {peer}: {e}"))
 }
 
 /// Bridge local stdio ACP lines directly to one tunneled ACP stream.
 pub async fn bridge_stdio(stream: roger::AcpStream) -> std::io::Result<()> {
-    bridge_with_policy(stream, true).await
+    bridge_with_policy(stream, true, None).await
 }
 
 // A remote picker route tunnels lines rather than running local negotiation.
-// Track only the matching initialize reply. Preserve other lines byte-for-byte.
+// Only rewrite frames affected by picker policy. Plain connect stays opaque.
 struct RemotePolicy {
     subagents: Subagents,
-    initialize: Option<Value>,
+    model: open_model::OpenModel,
+    initialize: Option<RawJsonRpcId>,
     caps: Value,
 }
 
 impl RemotePolicy {
-    fn request(&mut self, line: String) -> String {
-        if self.subagents.allowed() {
-            return line;
+    fn request(&mut self, line: String) -> std::io::Result<String> {
+        if self.subagents.allowed() && !self.model.enabled() {
+            return Ok(line);
         }
-        let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
-            return line;
+        let Ok(RawJsonRpcMessage::Request(mut request)) = serde_json::from_str(&line) else {
+            return Ok(line);
         };
-        if msg["method"] == "initialize" {
-            self.initialize = msg.get("id").cloned();
+        self.model.request(&request);
+        if request.method.as_ref() == "initialize" {
+            self.initialize = Some(request.id);
             self.caps = Value::Null;
-        } else if matches!(
-            msg["method"].as_str(),
-            Some("session/new" | "session/resume" | "session/load")
-        ) && let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut)
+        } else if !self.subagents.allowed()
+            && matches!(
+                request.method.as_ref(),
+                "session/new" | "session/resume" | "session/load"
+            )
+            && let Some(RawJsonRpcParams::Object(params)) = &mut request.params
             && synthesis::restrict_subagents(&self.caps, params)
         {
-            return msg.to_string();
+            return Ok(serde_json::to_string(&RawJsonRpcMessage::Request(request))?);
         }
-        line
+        Ok(line)
     }
 
-    fn response(&mut self, line: String) -> Option<String> {
-        if self.subagents.allowed() {
-            return Some(line);
+    async fn response(
+        &mut self,
+        stream: &roger::AcpStream,
+        line: String,
+    ) -> std::io::Result<Option<String>> {
+        if self.subagents.allowed() && !self.model.enabled() {
+            return Ok(Some(line));
         }
-        let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
-            return Some(line);
+        let Ok(mut msg) = serde_json::from_str::<RawJsonRpcMessage>(&line) else {
+            return Ok(Some(line));
         };
-        if self.initialize.is_some()
-            && msg.get("id") == self.initialize.as_ref()
-            && msg.get("method").is_none()
-        {
-            self.initialize = None;
-            let result = &msg["result"];
-            self.caps = if result["protocolVersion"] == 1 {
-                result["agentCapabilities"].clone()
-            } else {
-                result["capabilities"].clone()
-            };
-        } else if msg["method"] == "session/update"
-            && msg["params"]["update"]["sessionUpdate"] == "subagent_update"
-        {
-            if !self.subagents.retain_params(&mut msg["params"]) {
-                return None;
+        if let RawJsonRpcMessage::Response(reply) = &msg {
+            if Some(reply.id()) == self.initialize.as_ref() {
+                self.initialize = None;
+                if let RawJsonRpcResponse::Result { result, .. } = reply {
+                    self.caps = if result["protocolVersion"] == 1 {
+                        result["agentCapabilities"].clone()
+                    } else {
+                        result["capabilities"].clone()
+                    };
+                }
             }
-            if msg["params"]["update"]["sessionUpdate"] == "notice" {
-                return Some(msg.to_string());
+            if let Some(next) = self.model.response(reply) {
+                let text = serde_json::to_string(&next)?;
+                if matches!(next, RawJsonRpcMessage::Request(_)) {
+                    stream
+                        .send_line(&text)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    return Ok(None);
+                }
+                return Ok(Some(text));
+            }
+        } else if let RawJsonRpcMessage::Notification(note) = &mut msg
+            && note.method.as_ref() == "session/update"
+            && let Some(RawJsonRpcParams::Object(params)) = &mut note.params
+            && params
+                .get("update")
+                .is_some_and(|u| u["sessionUpdate"] == "subagent_update")
+        {
+            if !self.subagents.retain(params) {
+                return Ok(None);
+            }
+            if params["update"]["sessionUpdate"] == "notice" {
+                return Ok(Some(serde_json::to_string(&msg)?));
             }
         }
-        Some(line)
+        Ok(Some(line))
     }
 }
 
 async fn bridge_with_policy(
     stream: roger::AcpStream,
     allow_subagents: bool,
+    default_model: Option<String>,
 ) -> std::io::Result<()> {
     let mut policy = RemotePolicy {
+        model: open_model::OpenModel::new(default_model),
         subagents: Subagents::new(allow_subagents),
         initialize: None,
         caps: Value::Null,
@@ -1419,21 +1459,19 @@ async fn bridge_with_policy(
     let mut reader = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     let mut received = false;
+    let mut reading = true;
+    let mut closed = false;
     loop {
+        if !reading && !closed && !policy.model.awaiting_setup() {
+            let _ = stream.close().await;
+            closed = true;
+        }
         tokio::select! {
-            read_result = reader.next_line() => {
+            read_result = reader.next_line(), if reading => {
                 match read_result? {
-                    None => {
-                        let _ = stream.close().await;
-                        while let Some(text) = stream.next_line().await.map_err(std::io::Error::other)? {
-                            let Some(text) = policy.response(text) else { continue };
-                            stdout.write_all(text.as_bytes()).await?;
-                            stdout.write_all(b"\n").await?;
-                        }
-                        break;
-                    }
+                    None => reading = false,
                     Some(line) => {
-                        stream.send_line(&policy.request(line)).await.map_err(std::io::Error::other)?;
+                        stream.send_line(&policy.request(line)?).await.map_err(std::io::Error::other)?;
                     }
                 }
             }
@@ -1441,11 +1479,11 @@ async fn bridge_with_policy(
                 match incoming.map_err(std::io::Error::other)? {
                     Some(text) => {
                         received = true;
-                        let Some(text) = policy.response(text) else { continue };
+                        let Some(text) = policy.response(&stream, text).await? else { continue };
                         stdout.write_all(text.as_bytes()).await?;
                         stdout.write_all(b"\n").await?;
                     }
-                    None if !received => {
+                    None if !received && reading => {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::UnexpectedEof,
                             "peer closed before the first ACP reply",

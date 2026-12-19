@@ -391,6 +391,102 @@ async fn local_socket_routes_by_alias_and_home_id() {
 }
 
 #[tokio::test]
+async fn remote_open_model_waits_for_native_setter_and_relays_reverse_requests() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let _node = start_node(dir, &socket).await;
+    let server = Client::create(dir, &socket).await.unwrap();
+    let mut service = server.serve_acp().await.unwrap();
+    server.status().await.unwrap();
+    let config = dir.join("targets.json");
+    std::fs::write(
+        &config,
+        json!({"targets":[{
+            "id":"tunnel","transport":"remote","peer":"local","harness_label":"Tunnel",
+            "data_dir":dir,"socket":socket,"subagents":true
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut picker = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acpx", "open", "tunnel/two", "--config"])
+        .arg(config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = picker.stdin.take().unwrap();
+    let mut stdout = BufReader::new(picker.stdout.take().unwrap()).lines();
+    let exchange = async {
+        let incoming = service.next_incoming().await.unwrap().unwrap();
+        let stream = service.accept(incoming.stream).await.unwrap();
+        stdin
+            .write_all(initialize_line(2).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            stream.next_line().await.unwrap().unwrap(),
+            initialize_line(2).trim()
+        );
+        let init = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"capabilities":{"session":{}}}});
+        stream.send_line(&init.to_string()).await.unwrap();
+        assert_eq!(stdout.next_line().await.unwrap().unwrap(), init.to_string());
+        let new = json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":dir}});
+        stdin
+            .write_all(format!("{new}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(stream.next_line().await.unwrap().unwrap(), new.to_string());
+        let mut setup = json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","configOptions":[
+            {"configId":"model","type":"select","currentValue":"one","options":[{"value":"one"},{"value":"two"}]}
+        ]}});
+        stream.send_line(&setup.to_string()).await.unwrap();
+        let setter = tokio::select! {
+            early = stdout.next_line() => panic!("premature session/new: {early:?}"),
+            setter = stream.next_line() => setter.unwrap().unwrap(),
+        };
+        let setter: serde_json::Value = serde_json::from_str(&setter).unwrap();
+        assert_eq!(setter["method"], "session/set_config_option");
+        assert_eq!(
+            setter["params"],
+            json!({"sessionId":"s","configId":"model","type":"id","value":"two"})
+        );
+        let reverse = json!({"jsonrpc":"2.0","id":setter["id"],"method":"_reverse","params":{}});
+        stream.send_line(&reverse.to_string()).await.unwrap();
+        assert_eq!(
+            stdout.next_line().await.unwrap().unwrap(),
+            reverse.to_string()
+        );
+        let ack = json!({"jsonrpc":"2.0","id":setter["id"],"result":{}});
+        stdin
+            .write_all(format!("{ack}\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(stream.next_line().await.unwrap().unwrap(), ack.to_string());
+        setup["result"]["configOptions"][0]["currentValue"] = json!("two");
+        stream
+            .send_line(
+                &json!({"jsonrpc":"2.0","id":setter["id"],"result":{
+                    "configOptions":setup["result"]["configOptions"]
+                }})
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        let reply = stdout.next_line().await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+            setup
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(5), exchange)
+        .await
+        .expect("remote open deadline");
+}
+
+#[tokio::test]
 async fn local_acp_requires_a_live_server_and_leaves_other_peers_remote() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("peer.sock");

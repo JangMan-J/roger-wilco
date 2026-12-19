@@ -22,19 +22,36 @@ const WORK: &str = "roger/workUsage";
 pub(super) async fn run(
     mut host: Channel,
     mut peer: Channel,
+    default_model: Option<String>,
     serve: impl Future<Output = Result<(), Error>>,
 ) -> Result<(), Error> {
     let pump = async move {
         let mut state = Accounting::default();
-        loop {
+        let mut model = crate::open_model::OpenModel::new(default_model);
+        let mut reading = true;
+        // A piped client can half-close before setup responds. Keep the
+        // request side alive for any setter still owed by session/new.
+        while reading || model.awaiting_setup() {
             tokio::select! {
-                frame = host.rx.next() => {
-                    let Some(frame) = frame else { break };
+                frame = host.rx.next(), if reading => {
+                    let Some(frame) = frame else { reading = false; continue };
+                    if let Single(Message::Request(request)) = &frame {
+                        model.request(request);
+                    }
                     state.client(&frame);
                     if peer.tx.unbounded_send(frame).is_err() { break; }
                 }
                 frame = peer.rx.next() => {
-                    let Some(frame) = frame else { break };
+                    let Some(mut frame) = frame else { break };
+                    if let Single(Message::Response(reply)) = &frame
+                        && let Some(next) = model.response(reply)
+                    {
+                        if matches!(next, Message::Request(_)) {
+                            peer.tx.unbounded_send(Single(next)).map_err(acp_error)?;
+                            continue;
+                        }
+                        frame = Single(next);
+                    }
                     state.deliver(&host, frame)?;
                 }
             }
