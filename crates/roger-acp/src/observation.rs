@@ -467,6 +467,26 @@ fn stamp(call: &mut Fields, claim: Value) {
     }
 }
 
+// Match prefixes generated from complete registered names. A delimiter
+// inside either name is data, not a split point.
+fn prefixes(name: &str) -> [String; 5] {
+    [
+        format!("mcp_{name}_"),
+        format!("mcp__{name}__"),
+        format!("{name}/"),
+        format!("{name}:"),
+        format!("{name}: "),
+    ]
+}
+
+fn scoped(candidate: &Value, server: &str, tool: &str) -> bool {
+    text(candidate).is_some_and(|name| {
+        prefixes(server)
+            .iter()
+            .any(|prefix| name.strip_prefix(prefix) == Some(tool))
+    })
+}
+
 fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Value> {
     let meta = call.get("_meta").unwrap_or(&Value::Null);
     let mut found = None;
@@ -487,18 +507,43 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
     };
     let id = call.get("toolCallId").and_then(text)?;
     let mut request = None;
-    if approval || meta["is_mcp_tool_approval"] == true {
-        let input = call.get("rawInput")?;
-        let name = text(&input["serverName"])?;
+    let approval = approval || meta["is_mcp_tool_approval"] == true;
+    let input = call.get("rawInput").unwrap_or(&Value::Null);
+    let tool = input.get("toolName").or_else(|| input.get("ToolName"));
+    let outer = call.get("name");
+    let wrapper = match outer {
+        Some(name) => name == "call_mcp_tool",
+        None => tool.and_then(text).is_some_and(|name| {
+            call.get("title")
+                .and_then(text)
+                .and_then(|s| s.strip_prefix("MCP Tool "))
+                == Some(name)
+        }),
+    };
+    // Only wrappers and marked approvals give routing meaning to arguments.
+    // Check both spellings against the resulting claim below.
+    if approval || wrapper {
+        let name = text(
+            input
+                .get("serverName")
+                .or_else(|| input.get("ServerName"))?,
+        )?;
         let mut matches = servers.iter().filter(|s| s.name == name);
         let server = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        let tool = match input.get("toolName") {
-            None => None,
-            Some(v) => Some(text(v)?),
+        let tool = match tool {
+            Some(value) => Some(text(value)?),
+            None if approval => None,
+            None => return None,
         };
+        if let Some(name) = outer
+            && !wrapper
+            && !scoped(name, &server.name, tool?)
+        {
+            return None;
+        }
         select(server, tool)?;
     }
     let candidates = [call.get("name"), call.get("title")]
@@ -513,16 +558,7 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
     for candidate in candidates.filter_map(text) {
         let mut matched = false;
         for server in servers {
-            let name = &server.name;
-            // Match prefixes generated from complete registered names. A
-            // delimiter inside either name is data, not a split point.
-            for prefix in [
-                format!("mcp_{name}_"),
-                format!("mcp__{name}__"),
-                format!("{name}/"),
-                format!("{name}:"),
-                format!("{name}: "),
-            ] {
+            for prefix in prefixes(&server.name) {
                 if let Some(tool) = candidate.strip_prefix(&prefix)
                     && server.listed(tool)
                 {
@@ -559,18 +595,31 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
     if call.get("serverId").is_some_and(|v| v != expected) {
         return None;
     }
-    for obj in [call.get("rawInput"), Some(meta)]
-        .into_iter()
-        .flatten()
-        .chain(meta.as_object().into_iter().flat_map(|m| m.values()))
-    {
+    for (obj, namespace) in [(input, false), (meta, false)].into_iter().chain(
+        meta.as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .map(|v| (v, true)),
+    ) {
         if obj.get("serverId").is_some_and(|v| v != expected)
             || obj.get("toolCallId").is_some_and(|v| v != id)
-            || obj
-                .get("serverName")
-                .is_some_and(|v| v != &claim["serverName"])
+            || ["serverName", "ServerName"]
+                .iter()
+                .any(|key| obj.get(key).is_some_and(|v| v != &claim["serverName"]))
         {
             return None;
+        }
+        if let Some(tool) = text(&claim["toolName"]) {
+            if obj.get("ToolName").is_some_and(|v| v != tool) {
+                return None;
+            }
+            // Namespaced toolName hints can themselves be scoped candidates.
+            if let Some(value) = obj.get("toolName")
+                && value != tool
+                && !(namespace && scoped(value, text(&claim["serverName"])?, tool))
+            {
+                return None;
+            }
         }
     }
     if let Some(request) = request {
@@ -974,6 +1023,56 @@ mod tests {
         );
         servers[0].next = Some("cursor".into());
         assert!(attribution(&servers, report.as_object().unwrap(), false).is_none());
+    }
+
+    fn wrapper_claim(call: &Value, approval: bool) -> Option<Value> {
+        let servers = [Server {
+            name: "lab".into(),
+            id: "one".into(),
+            tools: HashMap::from([("codemode".into(), json!({}))]),
+            ..Server::default()
+        }];
+        attribution(&servers, call.as_object().unwrap(), approval)
+    }
+
+    #[test]
+    fn wrapper_and_approval_require_consistent_registered_names() {
+        let args = json!({"ServerName":"lab","ToolName":"codemode"});
+        let expected =
+            json!({"serverId":"one","serverName":"lab","scope":"tool","toolName":"codemode"});
+        let mut call = json!({"toolCallId":"k","title":"MCP Tool codemode","rawInput":args});
+        assert_eq!(wrapper_claim(&call, false), Some(expected.clone()));
+        call["title"] = json!("MCP Tool other");
+        assert_eq!(wrapper_claim(&call, false), None);
+        call["name"] = json!("call_mcp_tool");
+        call["title"] = json!("MCP Tool codemode");
+        assert_eq!(wrapper_claim(&call, false), Some(expected.clone()));
+        call["rawInput"] = json!({"serverName":"lab","toolName":"codemode"});
+        assert_eq!(wrapper_claim(&call, false), Some(expected.clone()));
+        call["name"] = json!("lab/codemode");
+        assert_eq!(wrapper_claim(&call, true), Some(expected));
+    }
+
+    #[test]
+    fn scoped_name_cannot_override_conflicting_arguments() {
+        let mut call = json!({"toolCallId":"k","name":"lab/codemode"});
+        for bad in [
+            json!({"ServerName":"other"}),
+            json!({"ToolName":"other"}),
+            json!({"toolName":"other"}),
+            json!({"serverName":"lab","ServerName":"other","toolName":"codemode"}),
+            json!({"toolName":"codemode","ToolName":"other","serverName":"lab"}),
+        ] {
+            call["rawInput"] = bad;
+            assert_eq!(wrapper_claim(&call, false), None, "{call}");
+        }
+    }
+
+    #[test]
+    fn approval_does_not_override_a_conflicting_outer_name() {
+        let call = json!({"toolCallId":"k","name":"write_file",
+                          "rawInput":{"serverName":"lab","toolName":"codemode"}});
+        assert_eq!(wrapper_claim(&call, true), None);
     }
 
     #[test]

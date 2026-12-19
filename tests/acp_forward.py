@@ -280,7 +280,7 @@ class Forward(unittest.TestCase):
     def recv(self):
         return json.loads(self.pipe.stdout.readline())
 
-    def setup_session(self, servers, method="session/new", sid="s", fail=False):
+    def setup_session(self, servers, method="session/new", sid="s", fail=False, listed=TOOL):
         params = {"cwd": "/tmp", "mcpServers": servers, "_meta": {"sid": sid, "fail": fail}}
         if method != "session/new":
             params["sessionId"] = sid
@@ -294,7 +294,7 @@ class Forward(unittest.TestCase):
                 return
             p = msg["params"]
             page = p["params"].get("cursor")
-            tool = TOOL if page else "first"
+            tool = listed if page else "first"
             result = {"tools": [{"name": tool, "inputSchema": {"type": "object"}}]}
             if not page:
                 result["nextCursor"] = "next"
@@ -376,6 +376,39 @@ class Forward(unittest.TestCase):
         self.assertEqual(server["_meta"][CLAIM], {"scope": "server", "serverName": "a_b", "serverId": "one"})
         for unmatched in (bare, conflict, unknown):
             self.assertNotIn(CLAIM, unmatched.get("_meta", {}))
+
+    def test_structured_wrapper(self):
+        server = SERVER["name"]
+        args = {"ServerName": server, "ToolName": "codemode",
+                "Arguments": {"code": "return await tools.read({path:'marker'});"}}
+        call = {"toolCallId": "wrapped", "name": "call_mcp_tool", "title": "MCP Tool codemode",
+                "rawInput": args}
+        scope = {"serverId": SERVER["serverId"], "serverName": server, "scope": "server"}
+        expected = {**scope, "scope": "tool", "toolName": "codemode"}
+        for name in ("reports", "reports1"):
+            self.start(name, 2)
+            self.setup_session([SERVER], listed="codemode")
+            start, patch, permission = self.reports(
+                report("tool_call", **call, status="in_progress"),
+                report(**call, status="pending"), ask(call))
+            for event in (start, patch, permission):
+                with self.subTest(name=name, event=event.get("sessionUpdate", "permission")):
+                    self.assertEqual(event.get("_meta", {}).get(CLAIM), expected)
+                    self.assertEqual(event["rawInput"], args)
+            server_only, = self.reports(ask({"toolCallId": "approval", "rawInput": {"ServerName": server}},
+                                            is_mcp_tool_approval=True))
+            with self.subTest(name=name, event="server"):
+                self.assertEqual(server_only.get("_meta", {}).get(CLAIM), scope)
+            for i, change in enumerate((
+                {"rawInput": {**args, "ToolName": "not_listed"}},
+                {"rawInput": {**args, "serverName": "other"}},
+                {"rawInput": {**args, "toolName": "first"}},
+                {"name": "write_file"},
+            )):
+                bad = {**call, **change, "toolCallId": str(i)}
+                update, permission = self.reports(report(**bad), ask(bad, is_mcp_tool_approval=True))
+                for event in (update, permission):
+                    self.assertNotIn(CLAIM, event.get("_meta", {}), event)
 
     def test_permission_after_replacement(self):
         for name in ("reports", "reports1"):
