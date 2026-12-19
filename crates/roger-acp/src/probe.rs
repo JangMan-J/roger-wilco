@@ -339,7 +339,7 @@ impl Probe {
         let id = id.to_owned();
         // An optional operation stalling must not discard the already resolved catalog.
         let _ = timeout(
-            Duration::from_secs(15),
+            Duration::from_millis(3500),
             self.discover(version, cwd, scope, &mut result, &id),
         )
         .await;

@@ -67,11 +67,18 @@ for line in sys.stdin:
                               "error":{"code":int(mode),"message":"rejected"}}), flush=True)
             break
         result = {"protocolVersion": 1, "agentCapabilities": {}}
+        if mode == "stall-mcp":
+            result["agentCapabilities"]["mcpCapabilities"] = {"http": True}
         if mode == "native" and version == 2:
             result = {"protocolVersion":2,"capabilities":{"session":{}}}
         if mode == "init":
             result["_meta"] = {"modelState": {"currentModelId": "m-1", "availableModels": models}}
     elif msg["method"] == "session/new":
+        if mode == "stall-mcp" and msg["params"]["mcpServers"]:
+            import time
+            with open(os.environ["PEER_LAUNCHES"] + ".mcp", "w") as log:
+                log.write(msg["params"]["mcpServers"][0]["type"])
+            time.sleep(10)
         result = {"sessionId": "s"}
         if mode == "native":
             result["configOptions"] = [{"configId":"model","type":"select","currentValue":"new",
@@ -173,6 +180,43 @@ async fn silent_target_times_out_without_losing_the_fast_sibling_or_its_cache() 
             .unwrap();
     assert_eq!(cache["entries"]["acp1/local"]["models"][0]["id"], "new");
     assert!(cache["entries"].get("acp1/silent").is_none());
+}
+
+#[tokio::test]
+async fn stalled_mcp_discovery_preserves_setup_models_and_cache() {
+    use std::time::{Duration, Instant};
+
+    let mut peer = Peer::new("stall-mcp");
+    peer.options.refresh = true;
+    let start = Instant::now();
+    let rows = list_with_synthesis(&peer.options).await.unwrap().models;
+    let elapsed = start.elapsed();
+    assert_eq!(
+        std::fs::read_to_string(peer.dir.path().join("launches.mcp")).unwrap(),
+        "acp"
+    );
+    assert_eq!(
+        rows.iter().map(|row| row.key.as_str()).collect::<Vec<_>>(),
+        [
+            "acp1/local/m-1",
+            "acp2/local/m-1",
+            "acp1/local/m-2",
+            "acp2/local/m-2"
+        ],
+        "listing took {elapsed:?}"
+    );
+    assert!(elapsed < Duration::from_secs(6), "listing took {elapsed:?}");
+    for row in &rows {
+        assert_eq!(serde_json::to_value(&row.capabilities).unwrap(), json!({}));
+    }
+
+    peer.options.refresh = false;
+    peer.options.no_probe = true;
+    assert_eq!(
+        list_with_synthesis(&peer.options).await.unwrap().models,
+        rows
+    );
+    assert_eq!(peer.launches(), 1);
 }
 
 #[tokio::test]
