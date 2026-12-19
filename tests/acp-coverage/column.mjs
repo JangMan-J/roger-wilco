@@ -9,7 +9,8 @@ const relay = "lib.rs:595";
 const restore = ["MODIFIES", "lib.rs:335,505,562", "A known -32603 missing-session diagnostic naming the requested id becomes -32002 Resource not found with data.sessionId; unrelated errors pass unchanged"];
 const special = {
   "C>A req initialize": ["MODIFIES", "lib.rs:146,434,526,657; http_mcp.rs:23,47", "Negotiates the protocol, removes duplicate snake_case capabilities outside _meta, and bridges HTTP MCP when ACP transport is absent (v1 and v2). A v2 offer to a v1 catalog target can select native v2 or in-band synthesis"],
-  "C>A req session/list": ["MODIFIES", "lib.rs:331,498", "Relayed; an agent -32603 whose data.details is exactly 'invalid cursor: <sent cursor>' is rewritten to -32602 Invalid params (v1+v2, all routes). Other errors untouched"],
+  "v1 C>A req session/list": ["MODIFIES", "lib.rs:604,776", "Relays results. Repairs a matching -32603 invalid-cursor diagnostic to -32602; other errors pass unchanged"],
+  "v2 C>A req session/list": ["MODIFIES", "lib.rs:528,604,736,776; synthesis.rs:710,906", "Native v2 appends missing open sessions matching cwd without changing upstream rows or pagination. Over v1 also merges saved sessions. Repairs matching -32603 invalid-cursor diagnostics to -32602"],
   "v1 C>A req session/load": restore,
   "C>A req session/resume": restore,
   "v1 C>A ntf mcp/message": ["PASS/BRIDGE-CONSUMES", "lib.rs:595; http_mcp.rs:107", "Plain open/wilco: reaches agent unchanged. With HTTP-only MCP, the conductor consumes the notification instead of forwarding it"],
@@ -26,7 +27,10 @@ for (const k of keys) {
     row = bad.length ? ["DIFFERS", relay, bad.map(([n, , x]) => `${n}: ${x}`).join("; ")] : ["PASS", relay, `${what} relayed unchanged on ${o.map(([n]) => n).join(", ")} (identical to direct)${kind === "upd" ? "; conductor does not validate session/update (an unknown kind also passed)" : ""}`]; }
   // The mirror compares success/error, not whether the request reached the peer.
   if (k === "v2 C>A req session/status" && row[0] === "PASS") {
-    row = ["MODIFIES", "lib.rs:426,582,864; synthesis.rs:711,958", "Relays advertised status. Otherwise answers locally from tracked sessions: open with state, saved, or -32002 for an unknown ID"];
+    row = ["MODIFIES", "lib.rs:489,698,1006; synthesis.rs:691,938", "Relays advertised status. Otherwise answers locally from tracked sessions: open with state, saved, or -32002 for an unknown ID"];
+  }
+  if (k === "v2 C>A ntf session/cancel" && row[0] === "PASS") {
+    row = ["PASS", "lib.rs:998; synthesis.rs:944,964", "Relays the notification. Also accepts request form, forwards a notification and acknowledges locally"];
   }
   console.log([k, ...row].join("\t").replace(/\|/g, "/"));
 }

@@ -308,7 +308,41 @@ def hook_peer(native):
         emit(id=msg["id"], result=result)
 
 
+def ingress_peer(native_status):
+    cancelled = []
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method, p = msg["method"], msg.get("params", {})
+        if method == "initialize":
+            result = handshake("native")
+            if native_status:
+                result["capabilities"]["session"]["status"] = {}
+        elif method == "session/new":
+            result = {"sessionId": "fresh"}
+        elif method == "session/list":
+            if p.get("cursor") == "bad":
+                emit(id=msg["id"], error={"code": -32603, "message": "Internal error",
+                                          "data": {"details": "invalid cursor: bad"}})
+                continue
+            result = p.get("_meta", {}).get("page", {"sessions": []})
+        elif method == "session/cancel":
+            cancelled.append(msg)
+            if "id" in msg:
+                emit(id=msg["id"], error={"code": -32601, "message": "Method not found"})
+            continue
+        elif method == "_cancelled":
+            result = {"messages": cancelled}
+        elif p.get("_meta", {}).get("reject"):
+            emit(id=msg["id"], error={"code": -32603, "message": "declined"})
+            continue
+        else:
+            result = {}
+        emit(id=msg["id"], result=result)
+
+
 def peer(name):
+    if name in ("tracked", "declared"):
+        return ingress_peer(name == "declared")
     if name in ("hook1", "hook2"):
         return hook_peer(name == "hook2")
     if name in ("reports", "reports1"):
@@ -776,6 +810,65 @@ class Forward(unittest.TestCase):
                 self.assertEqual(child.returncode, 0)
                 self.assertFalse(pathlib.Path(meta["overlay"]).exists())
                 self.assertFalse(list(base.iterdir()))
+
+    def test_native_list_keeps_open_sessions(self):
+        for name in ("tracked", "declared"):
+            with self.subTest(name=name):
+                self.start(name, 2)
+
+                def call(method, **params):
+                    self.send(id=method, method=method, params=params)
+                    reply = self.recv()
+                    self.assertEqual(reply["id"], method)
+                    return reply["result"]
+
+                def listed(**params):
+                    return call("session/list", **params)["sessions"]
+
+                fresh = {"sessionId": "fresh", "cwd": "/a"}
+                resumed = {"sessionId": "old", "cwd": "/b"}
+                loaded = {"sessionId": "loaded", "cwd": ""}
+                self.assertEqual(call("session/new", cwd="/a", mcpServers=[]), {"sessionId": "fresh"})
+                self.assertEqual(listed(), [fresh])
+                self.send(id=5, method="session/list")
+                self.assertEqual(self.recv()["result"]["sessions"], [fresh])
+                self.assertEqual(call("session/list", _meta={"page": {"sessions": None}}), {"sessions": None})
+                call("session/resume", **resumed)
+                self.assertEqual(listed(cwd="/a"), [fresh])
+                self.assertEqual(listed(cwd="/b"), [resumed])
+                self.assertEqual(listed(cwd="/other"), [])
+                page = {"sessions": [{"sessionId": "z", "cwd": "/z"}, {**fresh, "title": "keep"}],
+                        "nextCursor": "next", "_meta": {"kept": True}}
+                self.assertEqual(call("session/list", cursor="more", cwd="/b", _meta={"page": page}),
+                                 {**page, "sessions": [*page["sessions"], resumed]})
+                self.assertEqual(call("session/list", _meta={"page": page}),
+                                 {**page, "sessions": [*page["sessions"], resumed]})
+                self.send(id=7, method="session/list", params={"cursor": "bad"})
+                self.assertEqual(self.recv()["error"]["code"], -32602)
+                call("session/load", sessionId="loaded")
+                self.assertEqual(listed(cwd=""), [loaded])
+                for method, sid in (("session/close", "fresh"), ("session/resume", "failed")):
+                    self.send(id=8, method=method, params={"sessionId": sid, "_meta": {"reject": True}})
+                    self.assertIn("error", self.recv())
+                self.assertCountEqual(listed(), [fresh, resumed, loaded])
+                call("session/close", sessionId="fresh")
+                call("session/delete", sessionId="old")
+                self.assertEqual(listed(), [loaded])
+                call("session/delete", sessionId="loaded")
+                self.assertEqual(listed(), [])
+                if name == "tracked":
+                    self.assertEqual(call("session/status", sessionId="fresh"), {"status": "saved"})
+                    self.send(id=9, method="session/status", params={"sessionId": "old"})
+                    self.assertEqual(self.recv()["error"]["code"], -32002)
+
+    def test_native_cancel_request_acknowledges_without_peer_reply(self):
+        self.start("declared", 2)
+        params = {"sessionId": "fresh", "_meta": {"why": "stop"}}
+        self.send(id="cancel", method="session/cancel", params=params)
+        self.assertEqual(self.recv(), {"jsonrpc": "2.0", "id": "cancel", "result": {}})
+        self.send(id=2, method="_cancelled", params={})
+        self.assertEqual(self.recv()["result"]["messages"],
+                         [{"jsonrpc": "2.0", "method": "session/cancel", "params": params}])
 
     def test_native(self):
         name = "native"

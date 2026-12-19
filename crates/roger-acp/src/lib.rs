@@ -16,8 +16,8 @@ mod synthesis;
 pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::{
     AcpAgent, Agent, BoxFuture, ByteStreams, Channel, ConnectTo, Error, RawJsonRpcError,
-    RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcRequest, RawJsonRpcResponse, Role,
-    Stdio, TransportFrame,
+    RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcRequest,
+    RawJsonRpcResponse, Role, Stdio, TransportFrame,
     schema::{MaybeUndefined, ProtocolVersion},
     v2,
 };
@@ -30,7 +30,7 @@ pub use hooks::{
 };
 use roger::Client;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -440,14 +440,27 @@ async fn serve_endpoint(
     }
 }
 
-// Retain only the initial handshake and parameters needed to disambiguate
-// native errors. Agent-issued requests use a separate ID space.
+// Correlate setup, listing and repair with client requests only. Agent-issued
+// requests use a separate ID space.
 enum Pending {
     Initialize(Option<RawJsonRpcRequest>),
-    List(String),
-    New,
+    List {
+        cursor: Option<String>,
+        filter_cwd: Option<String>,
+    },
+    New(String),
     Close(String),
-    Restore(String, Option<Value>),
+    Delete(String),
+    Restore {
+        id: String,
+        cwd: String,
+        snapshot: Option<Value>,
+    },
+}
+
+struct OpenSession {
+    cwd: String,
+    state: Value,
 }
 
 #[derive(Default)]
@@ -459,8 +472,10 @@ struct Ingress {
     hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
     // Only native ingress uses this slot. Synthesis lowers its own setup.
     setup_init: Option<Value>,
-    // Only populated for v2 peers without status. None rows are closed sessions.
-    local_status: Option<HashMap<String, Option<Value>>>,
+    // Listing also needs open sessions when the peer provides its own status.
+    // Keep saved (None) entries only when answering status locally.
+    sessions: BTreeMap<String, Option<OpenSession>>,
+    local_status: bool,
 }
 
 impl Ingress {
@@ -472,7 +487,9 @@ impl Ingress {
     }
 
     fn status(&self, frame: &TransportFrame) -> Option<RawJsonRpcResponse> {
-        let sessions = self.local_status.as_ref()?;
+        if !self.local_status {
+            return None;
+        }
         let TransportFrame::Single(RawJsonRpcMessage::Request(r)) = frame else {
             return None;
         };
@@ -485,8 +502,8 @@ impl Ingress {
         };
         let answer = match sid {
             None => Err(RawJsonRpcError::new(-32602, "Invalid params")),
-            Some(sid) => match sessions.get(sid) {
-                Some(Some(state)) => Ok(json!({"status":"open","state":state})),
+            Some(sid) => match self.sessions.get(sid) {
+                Some(Some(session)) => Ok(json!({"status":"open","state":session.state})),
                 Some(None) => Ok(json!({"status":"saved"})),
                 None => Err(RawJsonRpcError::new(-32002, "Resource not found")
                     .data(json!({"sessionId":sid}))),
@@ -496,6 +513,42 @@ impl Ingress {
             r.id.clone(),
             answer.map_err(Box::new),
         ))
+    }
+
+    fn close(&mut self, sid: &str) {
+        if self.local_status {
+            if let Some(row) = self.sessions.get_mut(sid) {
+                *row = None;
+            }
+        } else {
+            self.sessions.remove(sid);
+        }
+    }
+
+    fn supplement_list(&self, result: &mut Value, filter_cwd: Option<&str>) {
+        let Some(rows) = result.get_mut("sessions").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut missing: BTreeMap<_, _> = self
+            .sessions
+            .iter()
+            .filter_map(|(sid, session)| {
+                let cwd = &session.as_ref()?.cwd;
+                filter_cwd
+                    .is_none_or(|filter| filter == cwd)
+                    .then_some((sid.as_str(), cwd))
+            })
+            .collect();
+        for row in rows.iter() {
+            if let Some(id) = row["sessionId"].as_str() {
+                missing.remove(id);
+            }
+        }
+        rows.extend(
+            missing
+                .into_iter()
+                .map(|(id, cwd)| json!({"sessionId":id,"cwd":cwd})),
+        );
     }
 
     fn lower_setup(&self, frame: &mut TransportFrame) {
@@ -535,23 +588,31 @@ impl Ingress {
             Pending::Initialize(first.then(|| request.clone()))
         } else {
             self.started |= self.version.is_some();
-            let Some(RawJsonRpcParams::Object(params)) = &request.params else {
-                return Ok(());
+            let field = |key: &str| match &request.params {
+                Some(RawJsonRpcParams::Object(params)) => {
+                    params.get(key).and_then(Value::as_str).map(str::to_owned)
+                }
+                _ => None,
             };
+            let v2 = self.version == Some(2);
             let tracked = match request.method.as_ref() {
-                "session/new" if self.local_status.is_some() => Some(Pending::New),
-                "session/close" if self.local_status.is_some() => params
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(|s| Pending::Close(s.into())),
-                "session/list" => params
-                    .get("cursor")
-                    .and_then(|v| v.as_str())
-                    .map(|s| Pending::List(s.to_owned())),
-                "session/load" | "session/resume" if matches!(self.version, Some(1 | 2)) => params
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .map(|s| Pending::Restore(s.to_owned(), None)),
+                "session/new" if v2 => Some(Pending::New(field("cwd").unwrap_or_default())),
+                "session/close" if v2 => field("sessionId").map(Pending::Close),
+                "session/delete" if v2 => field("sessionId").map(Pending::Delete),
+                "session/list" => {
+                    let cursor = field("cursor");
+                    (v2 || cursor.is_some()).then(|| Pending::List {
+                        cursor,
+                        filter_cwd: field("cwd"),
+                    })
+                }
+                "session/load" | "session/resume" if matches!(self.version, Some(1 | 2)) => {
+                    field("sessionId").map(|id| Pending::Restore {
+                        id,
+                        cwd: field("cwd").unwrap_or_default(),
+                        snapshot: None,
+                    })
+                }
                 _ => None,
             };
             let Some(pending) = tracked else {
@@ -569,31 +630,31 @@ impl Ingress {
         config: &AcpAgentConfig,
         versions: Option<&[ProtocolVersion]>,
     ) -> Option<http_mcp::Handshake> {
-        if let Some(sessions) = &mut self.local_status
+        if self.version == Some(2)
             && let TransportFrame::Single(RawJsonRpcMessage::Notification(n)) = &*frame
             && let Some(RawJsonRpcParams::Object(p)) = &n.params
             && let Some(sid) = p.get("sessionId").and_then(Value::as_str)
         {
             match n.method.as_ref() {
-                "session/close" => {
-                    if let Some(row) = sessions.get_mut(sid) {
-                        *row = None;
-                    }
+                "session/close" => self.close(sid),
+                "session/delete" => {
+                    self.sessions.remove(sid);
                 }
                 "session/update"
-                    if p.get("update")
-                        .is_some_and(|u| u["sessionUpdate"] == "state_update") =>
+                    if self.local_status
+                        && p.get("update")
+                            .is_some_and(|u| u["sessionUpdate"] == "state_update") =>
                 {
                     // Resume may send its snapshot before it acknowledges the request.
                     // Commit that state only on success.
-                    if let Some(Pending::Restore(_, snapshot)) = self
+                    if let Some(Pending::Restore { snapshot, .. }) = self
                         .pending
                         .values_mut()
-                        .find(|item| matches!(item, Pending::Restore(id,_) if id==sid))
+                        .find(|item| matches!(item, Pending::Restore{id,..} if id==sid))
                     {
                         *snapshot = Some(p["update"].clone());
-                    } else if let Some(Some(state)) = sessions.get_mut(sid) {
-                        state.clone_from(&p["update"]);
+                    } else if let Some(Some(session)) = self.sessions.get_mut(sid) {
+                        session.state.clone_from(&p["update"]);
                     }
                 }
                 _ => {}
@@ -626,6 +687,7 @@ impl Ingress {
                 }
                 drop_snake_case_twins(result);
                 self.version = result["protocolVersion"].as_u64();
+                self.sessions.clear();
                 if self.version == Some(2)
                     && result["capabilities"]["session"]["status"].is_null()
                     && (result["capabilities"].is_null() || result["capabilities"].is_object())
@@ -633,9 +695,9 @@ impl Ingress {
                         || result["capabilities"]["session"].is_object())
                 {
                     result["capabilities"]["session"]["status"] = json!({});
-                    self.local_status = Some(HashMap::new());
+                    self.local_status = true;
                 } else {
-                    self.local_status = None;
+                    self.local_status = false;
                 }
                 if self.pending.is_empty()
                     && let Some(request) = offer
@@ -645,32 +707,41 @@ impl Ingress {
                 }
                 probe::expand_advertisement(config, result).await;
             }
-            (request, RawJsonRpcResponse::Result { result, .. }) => {
-                if let Some(sessions) = &mut self.local_status {
-                    match request {
-                        Pending::New => {
-                            if let Some(sid) = result["sessionId"].as_str() {
-                                sessions.insert(sid.into(), Some(synthesis::initial_state()));
-                            }
-                        }
-                        Pending::Restore(sid, snapshot) => {
-                            sessions.insert(
-                                sid,
-                                Some(snapshot.unwrap_or_else(synthesis::initial_state)),
+            (request, RawJsonRpcResponse::Result { result, .. }) if self.version == Some(2) => {
+                match request {
+                    Pending::New(cwd) => {
+                        if let Some(sid) = result["sessionId"].as_str() {
+                            self.sessions.insert(
+                                sid.into(),
+                                Some(OpenSession {
+                                    cwd,
+                                    state: synthesis::initial_state(),
+                                }),
                             );
                         }
-                        Pending::Close(sid) => {
-                            if let Some(row) = sessions.get_mut(&sid) {
-                                *row = None;
-                            }
-                        }
-                        _ => {}
                     }
+                    Pending::Restore { id, cwd, snapshot } => {
+                        self.sessions.insert(
+                            id,
+                            Some(OpenSession {
+                                cwd,
+                                state: snapshot.unwrap_or_else(synthesis::initial_state),
+                            }),
+                        );
+                    }
+                    Pending::Close(sid) => self.close(&sid),
+                    Pending::Delete(sid) => {
+                        self.sessions.remove(&sid);
+                    }
+                    Pending::List { filter_cwd, .. } => {
+                        self.supplement_list(result, filter_cwd.as_deref())
+                    }
+                    Pending::Initialize(_) => unreachable!(),
                 }
             }
             (request, RawJsonRpcResponse::Error { error, .. })
                 if error.code == -32603
-                    || (error.code == -32602 && matches!(request, Pending::Restore(..))) =>
+                    || (error.code == -32602 && matches!(request, Pending::Restore { .. })) =>
             {
                 request.repair(error);
             }
@@ -702,19 +773,21 @@ impl Pending {
         // A backend failure on the same method is not a bad cursor or a
         // missing session. Require a specific diagnostic, not just -32603.
         match self {
-            Self::List(cursor)
-                if message == "Internal error"
-                    && data_details.is_some()
-                    && diagnostic.strip_prefix("invalid cursor: ") == Some(&cursor)
-                    && existing
-                        .as_ref()
-                        .and_then(|data| data.get("cursor"))
-                        .is_none_or(|v| v == &cursor) =>
+            Self::List {
+                cursor: Some(cursor),
+                ..
+            } if message == "Internal error"
+                && data_details.is_some()
+                && diagnostic.strip_prefix("invalid cursor: ") == Some(&cursor)
+                && existing
+                    .as_ref()
+                    .and_then(|data| data.get("cursor"))
+                    .is_none_or(|v| v == &cursor) =>
             {
                 error.code = -32602;
                 error.message = "Invalid params".into();
             }
-            Self::Restore(id, _)
+            Self::Restore { id, .. }
                 if !id.is_empty()
                     && existing
                         .as_ref()
@@ -918,6 +991,18 @@ async fn negotiate(
                     }
                     break;
                 };
+                // A request-form cancel is acknowledged locally. Only the notification
+                // belongs on the native v2 wire; it has no pending response.
+                if ingress.version == Some(2)
+                    && let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = &mut frame
+                    && request.method.as_ref() == "session/cancel"
+                {
+                    let reply = RawJsonRpcResponse::Result { id: request.id.clone(), result: json!({}) };
+                    let cancel = RawJsonRpcNotification { method: request.method.clone(), params: request.params.take() };
+                    agent.tx.unbounded_send(TransportFrame::Single(cancel.into())).map_err(acp_error)?;
+                    client.tx.unbounded_send(TransportFrame::Single(reply.into())).map_err(acp_error)?;
+                    continue;
+                }
                 if let Some(reply)=ingress.status(&frame) {
                     client.tx.unbounded_send(TransportFrame::Single(reply.into())).map_err(acp_error)?;
                     continue;
