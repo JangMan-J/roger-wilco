@@ -691,7 +691,7 @@ async fn replay_restores_receipts_for_distinct_insertions_of_the_same_content() 
 
 // Record the actual wire writes, not just the selector that the client sees.
 const MODEL_PEER: &str = r#"
-import json, sys
+import json, os, pathlib, sys
 version, style = int(sys.argv[2]), sys.argv[3]
 legacy = style.startswith("legacy")
 key = "model" if legacy else "backend"
@@ -715,6 +715,9 @@ for line in sys.stdin:
         else:
             r = dict(protocolVersion=2, capabilities=dict(session={}), info=info)
     elif m == "session/new":
+        if style == "staged":
+            staged = pathlib.Path(os.environ["PEER_HOME"]) / "notes/session.txt"
+            assert not staged.exists()
         current = p.get("model","one")
         for option in p.get("configOptions", []):
             if option["configId"] == key:
@@ -728,6 +731,8 @@ for line in sys.stdin:
         elif style != "none":
             r["configOptions"] = options()
     elif m in ("session/set_model", "session/set_config_option"):
+        if style == "staged":
+            assert staged.read_text() == "ready:session"
         if legacy:
             assert m == "session/set_model" and p == dict(sessionId="session",modelId=p["modelId"]), q
             current = p["modelId"]
@@ -757,6 +762,18 @@ for line in sys.stdin:
 async fn model_peer(tmp: &tempfile::TempDir, version: u8, style: &str, model: &str) -> Peer {
     let mut config = catalog_with(tmp, MODEL_PEER);
     let target = &mut config["targets"][0];
+    if style == "staged" {
+        let base = tmp.path().join("base");
+        std::fs::create_dir(&base).unwrap();
+        target["hooks"] = json!({
+            "transport":"command","format":"named_event_groups","reply_style":"empty",
+            "overlay":{"env_key":"PEER_HOME","base_dir":base,"config_rel_path":"hooks.json",
+                "preserve_subdirs":[], "session_files":[
+                    {"rel_path":"notes/{session_id}.txt","content":"ready:{session_id}"}
+                ]},
+            "events":[{"wire_event":"Start","kind":"session_start"}]
+        });
+    }
     target["acp_version"] = json!(version);
     target["command"]
         .as_array_mut()
@@ -774,6 +791,8 @@ async fn open_model_selects_before_setup_and_allows_reselection_and_switches() {
     for (version, style, model) in [
         (2, "select", "family/two"),
         (1, "select", "family/two"),
+        (2, "staged", "family/two"),
+        (1, "staged", "family/two"),
         (1, "legacy", "family/two"),
         (1, "legacy-unlisted", "custom"),
     ] {

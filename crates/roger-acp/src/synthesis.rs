@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 mod setup;
 pub(crate) use setup::{lower_setup, restrict_subagents};
 
-use crate::hooks::{HookEvent as HookSignal, HookOutcome, HookRequest};
+use crate::hooks::{HookEvent as HookSignal, HookOutcome, HookRequest, SessionStager};
 
 /// One frame to send, tagged with its destination.
 #[derive(Debug, Clone, PartialEq)]
@@ -319,6 +319,7 @@ enum Reverse {
 
 pub(crate) struct Synth {
     subagents: crate::Subagents,
+    session_stager: Option<SessionStager>,
     sessions: HashMap<String, Session>,
     /// Client request id (as JSON text) -> what its v1 response means.
     pending: HashMap<String, Pending>,
@@ -454,6 +455,7 @@ impl Synth {
     pub(crate) fn with_nonce(nonce: &str) -> Self {
         Self {
             subagents: crate::Subagents::Allowed,
+            session_stager: None,
             sessions: HashMap::new(),
             pending: HashMap::new(),
             prompts: HashMap::new(),
@@ -1574,6 +1576,11 @@ impl Synth {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 if let Some(session) = &session {
+                    if let Some(stager) = &self.session_stager
+                        && let Err(err) = stager.stage_session(session)
+                    {
+                        return Ok(vec![Out::Client(error(id, -32603, &err.to_string()))]);
+                    }
                     let Ok(s) = self.attach(session, true) else {
                         return Ok(vec![Out::Client(error(
                             id,
@@ -2033,10 +2040,12 @@ pub(crate) async fn run(
     client: Channel,
     agent: Channel,
     hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
+    session_stager: Option<SessionStager>,
     subagents: crate::Subagents,
 ) -> Result<(), Error> {
     let synth = Synth {
         subagents,
+        session_stager,
         state_dir: Some(state_dir()?),
         ..Synth::default()
     };

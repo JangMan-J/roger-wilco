@@ -28,7 +28,7 @@ use futures::StreamExt;
 pub use hooks::{
     HookBinding, HookConfigFormat, HookEndpoint, HookEvent, HookEventKind, HookMount, HookOutcome,
     HookReplyStyle, HookRequest, HookServer, HookSpec, HookTransport, OverlaySpec, PendingHookCall,
-    PendingHookCalls,
+    PendingHookCalls, SessionStager,
 };
 use roger::Client;
 use serde_json::{Value, json};
@@ -168,6 +168,17 @@ pub async fn serve_adaptive_v2_stdio_with_auth(
     .await
 }
 
+/// Serve one ACP transport with explicit mode, hook overlay specification, and subagent policy.
+pub async fn serve_with_hooks<T: ConnectTo<Agent>>(
+    transport: T,
+    config: AcpAgentConfig,
+    mode: ServeMode,
+    hooks: Option<&HookSpec>,
+    allow_subagents: bool,
+) -> Result<(), Error> {
+    serve_connection(transport, config, mode, None, hooks, allow_subagents, None).await
+}
+
 fn replay(channel: Channel, frames: Vec<TransportFrame>) -> Channel {
     if frames.is_empty() {
         return channel;
@@ -226,6 +237,7 @@ async fn serve_connection(
             .args(mount.extra_args().iter().cloned());
         state.tools.pending_hooks = Some(pending);
         state.hooks = Some(rx);
+        state.session_stager = mount.session_stager();
         Some((server, mount))
     } else {
         None
@@ -335,6 +347,7 @@ async fn serve_adaptive_endpoint(
                     client_wrap,
                     outer,
                     state.hooks.take(),
+                    state.session_stager.take(),
                     std::mem::take(&mut state.subagents)
                 ),
                 negotiate(
@@ -437,6 +450,7 @@ async fn serve_endpoint(
                     client,
                     outer,
                     state.hooks.take(),
+                    state.session_stager.take(),
                     std::mem::take(&mut state.subagents)
                 ),
                 negotiate(inner, agent, versions, &config, state, auth)
@@ -567,6 +581,7 @@ struct Ingress {
     pending: HashMap<RawJsonRpcId, Pending>,
     tools: observation::Tools,
     hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
+    session_stager: Option<SessionStager>,
     // Only native ingress uses this slot. Synthesis lowers its own setup.
     setup_init: Option<Value>,
     // Listing also needs open sessions when the peer provides its own status.
@@ -705,7 +720,9 @@ impl Ingress {
             };
             let v2 = self.version == Some(2);
             let tracked = match request.method.as_ref() {
-                "session/new" if v2 => Some(Pending::New(field("cwd").unwrap_or_default())),
+                "session/new" if v2 || self.session_stager.is_some() => {
+                    Some(Pending::New(field("cwd").unwrap_or_default()))
+                }
                 "session/close" if v2 => field("sessionId").map(Pending::Close),
                 "session/delete" if v2 => field("sessionId").map(Pending::Delete),
                 "session/list" => {
@@ -787,6 +804,14 @@ impl Ingress {
                 None => Error::invalid_request().data("Missing or invalid protocolVersion"),
             };
             *reply = RawJsonRpcResponse::new(id.clone(), Err(Box::new(error.into())));
+            return None;
+        }
+        if let (Pending::New(_), RawJsonRpcResponse::Result { result, id }) = (&pending, &*reply)
+            && let Some(sid) = result.get("sessionId").and_then(Value::as_str)
+            && let Some(stager) = &self.session_stager
+            && let Err(err) = stager.stage_session(sid)
+        {
+            *reply = RawJsonRpcResponse::new(id.clone(), Err(Box::new(err.into())));
             return None;
         }
         match (pending, reply) {
