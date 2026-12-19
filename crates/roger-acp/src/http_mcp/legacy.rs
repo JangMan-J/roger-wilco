@@ -135,8 +135,13 @@ async fn handle(State(routes): State<Routes>, request: Request) -> Result<Respon
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header(header::CONTENT_TYPE, "application/json")
         .header("MCP-Protocol-Version", VERSION);
+    let mut legacy_version = LEGACY;
     let method = match rpc["method"].as_str() {
         Some("initialize") => {
+            let requested_version = rpc["params"]["protocolVersion"].as_str().map(str::to_owned);
+            if requested_version.as_deref() == Some("2025-06-18") {
+                legacy_version = "2025-06-18";
+            }
             rpc["method"] = json!("server/discover");
             rpc["params"] = json!({});
             "server/discover"
@@ -188,7 +193,7 @@ async fn handle(State(routes): State<Routes>, request: Request) -> Result<Respon
         if !result["capabilities"]["tools"].is_object() {
             return fail(-32603, "No tool provider");
         }
-        *result = json!({"protocolVersion":LEGACY,"capabilities":{"tools":{}},
+        *result = json!({"protocolVersion":legacy_version,"capabilities":{"tools":{}},
             "serverInfo":{"name":"roger-acp","version":env!("CARGO_PKG_VERSION")}});
     }
     Ok(Json(reply).into_response())
@@ -219,28 +224,18 @@ async fn relay(addr: SocketAddr, mut request: Request) -> Result<Response, Statu
 mod tests {
     use super::*;
 
-    async fn upstream() -> SocketAddr {
-        // Distinct answers per method show what reached the upstream unchanged.
-        async fn answer(request: Request) -> Response {
-            match *request.method() {
-                Method::GET => (StatusCode::IM_A_TEAPOT, [("x-upstream", "get")]).into_response(),
-                Method::DELETE => StatusCode::NO_CONTENT.into_response(),
-                _ => {
-                    let header = request.headers().get("mcp-protocol-version").cloned();
-                    let body = to_bytes(request.into_body(), 1 << 16).await.unwrap();
-                    let mut response = Response::new(Body::from(body));
-                    if let Some(value) = header {
-                        response.headers_mut().insert("x-version", value);
-                    }
-                    response
-                }
-            }
-        }
+    async fn wrap(adapter: &mut Adapter, app: Router) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route("/{server}", any(answer));
+        let origin = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
-        addr
+        let mut server = json!({"type":"http","url":format!("http://{origin}/mcp"),
+            "headers":[{"name":"Authorization","value":"Bearer key"}]});
+        adapter.wrap(&mut server).await.unwrap();
+        let url: Uri = server["url"].as_str().unwrap().parse().unwrap();
+        assert_eq!(url.path(), "/mcp");
+        let local: SocketAddr = url.authority().unwrap().as_str().parse().unwrap();
+        assert_ne!(local, origin);
+        local
     }
 
     async fn send(
@@ -260,15 +255,24 @@ mod tests {
 
     #[tokio::test]
     async fn native_requests_of_any_method_pass_and_legacy_ones_only_post() {
-        let origin = upstream().await;
+        // Distinct answers per method show what reached the upstream unchanged.
+        async fn answer(request: Request) -> Response {
+            match *request.method() {
+                Method::GET => (StatusCode::IM_A_TEAPOT, [("x-upstream", "get")]).into_response(),
+                Method::DELETE => StatusCode::NO_CONTENT.into_response(),
+                _ => {
+                    let header = request.headers().get("mcp-protocol-version").cloned();
+                    let body = to_bytes(request.into_body(), 1 << 16).await.unwrap();
+                    let mut response = Response::new(Body::from(body));
+                    if let Some(value) = header {
+                        response.headers_mut().insert("x-version", value);
+                    }
+                    response
+                }
+            }
+        }
         let mut adapter = Adapter::default();
-        let mut server = json!({"type":"http","url":format!("http://{origin}/mcp"),
-            "headers":[{"name":"Authorization","value":"Bearer key"}]});
-        adapter.wrap(&mut server).await.unwrap();
-        let url: Uri = server["url"].as_str().unwrap().parse().unwrap();
-        assert_eq!(url.path(), "/mcp");
-        let local: SocketAddr = url.authority().unwrap().as_str().parse().unwrap();
-        assert_ne!(local, origin);
+        let local = wrap(&mut adapter, Router::new().route("/mcp", any(answer))).await;
         let auth = ("authorization", "Bearer key");
         let native = ("mcp-protocol-version", VERSION);
 
@@ -298,5 +302,52 @@ mod tests {
             let got = send(local, Method::GET, headers, "").await;
             assert_eq!(got.status(), StatusCode::UNAUTHORIZED);
         }
+    }
+
+    #[tokio::test]
+    async fn june_client_negotiates_and_calls_a_listed_tool() {
+        async fn answer(Json(rpc): Json<Value>) -> Json<Value> {
+            assert_eq!(rpc["params"]["_meta"][PROTOCOL], VERSION);
+            let result = match rpc["method"].as_str().unwrap() {
+                "server/discover" => json!({"capabilities":{"tools":{}}}),
+                "tools/list" => json!({"tools":[{"name":"read","inputSchema":{"type":"object"}}]}),
+                "tools/call" => {
+                    assert_eq!(rpc["params"]["name"], "read");
+                    json!({"content":[{"type":"text","text":"ok"}]})
+                }
+                method => panic!("unexpected upstream method: {method}"),
+            };
+            Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":result}))
+        }
+        let mut adapter = Adapter::default();
+        let local = wrap(&mut adapter, Router::new().route("/mcp", any(answer))).await;
+        let version = "2025-06-18";
+        let headers = [
+            ("authorization", "Bearer key"),
+            ("mcp-protocol-version", version),
+        ];
+        let post = async |rpc: Value| {
+            let response = send(local, Method::POST, &headers, &rpc.to_string()).await;
+            if rpc.get("id").is_none() {
+                assert_eq!(response.status(), StatusCode::ACCEPTED);
+                return Value::Null;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+            let reply: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(reply["id"], rpc["id"]);
+            reply["result"].clone()
+        };
+
+        let init = post(json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":version,"capabilities":{}}}))
+        .await;
+        assert_eq!(init["protocolVersion"], version);
+        post(json!({"jsonrpc":"2.0","method":"notifications/initialized"})).await;
+        let list = post(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
+        let call = post(json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":list["tools"][0]["name"],"arguments":{}}}))
+        .await;
+        assert_eq!(call["content"][0]["text"], "ok");
     }
 }
