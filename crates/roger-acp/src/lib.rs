@@ -220,8 +220,10 @@ async fn serve_adaptive_endpoint(
             )?;
             Ok(())
         } else {
-            // v1 reply or version error: synthesis splices in-band; its lowered
-            // v1 initialize is the single downgrade retry on this connection.
+            // v1 reply or version error: synthesis splices in-band. A v1 Result
+            // means the target already handshaked, so its lowered initialize
+            // must never reach the wire again; an Error reply keeps the single
+            // downgrade retry on this connection.
             let mut injected = vec![TransportFrame::Single(RawJsonRpcMessage::Request(
                 init_request,
             ))];
@@ -229,11 +231,27 @@ async fn serve_adaptive_endpoint(
             let (client_wrap, client_peer) = Channel::duplex();
             tokio::spawn(replay_pump(client, client_peer, injected));
             let (outer, inner) = Channel::duplex();
-            tokio::try_join!(
-                async { connect.await.map_err(acp_error)? },
-                synthesis::run(client_wrap, outer),
-                negotiate(inner, agent, Some(&[ProtocolVersion::V1]), &config)
-            )?;
+            let already_initialized = matches!(
+                &reply,
+                TransportFrame::Single(RawJsonRpcMessage::Response(RawJsonRpcResponse::Result {
+                    ..
+                }))
+            );
+            if already_initialized {
+                let (agent_wrap, agent_peer) = Channel::duplex();
+                tokio::spawn(swallow_initialize_pump(agent, agent_peer, reply, agent_buffer));
+                tokio::try_join!(
+                    async { connect.await.map_err(acp_error)? },
+                    synthesis::run(client_wrap, outer),
+                    negotiate(inner, agent_wrap, Some(&[ProtocolVersion::V1]), &config)
+                )?;
+            } else {
+                tokio::try_join!(
+                    async { connect.await.map_err(acp_error)? },
+                    synthesis::run(client_wrap, outer),
+                    negotiate(inner, agent, Some(&[ProtocolVersion::V1]), &config)
+                )?;
+            }
             Ok(())
         }
     };
@@ -246,6 +264,64 @@ async fn serve_adaptive_endpoint(
             result?;
             let _ = driver.request_finish();
             driver.await
+        }
+    }
+}
+
+/// The target already answered the v2 offer with a v1 Result: swallow the
+/// lowered initialize synthesis emits, answer it with the tap reply re-anchored
+/// to the lowered id, then pump the live connection bidirectionally.
+async fn swallow_initialize_pump(
+    mut real: Channel,
+    mut peer: Channel,
+    reply: TransportFrame,
+    buffer: Vec<TransportFrame>,
+) {
+    if let Some(frame) = peer.rx.next().await {
+        let lowered_id = match &frame {
+            TransportFrame::Single(RawJsonRpcMessage::Request(request))
+                if request.method.as_ref() == "initialize" =>
+            {
+                Some(request.id.clone())
+            }
+            _ => {
+                let _ = real.tx.unbounded_send(frame);
+                None
+            }
+        };
+        let mut rewritten = reply;
+        if let Some(id) = lowered_id {
+            match &mut rewritten {
+                TransportFrame::Single(RawJsonRpcMessage::Response(
+                    RawJsonRpcResponse::Result { id: rid, .. },
+                )) => *rid = id,
+                TransportFrame::Single(RawJsonRpcMessage::Response(
+                    RawJsonRpcResponse::Error { id: rid, .. },
+                )) => *rid = id,
+                _ => {}
+            }
+        }
+        let _ = peer.tx.unbounded_send(rewritten);
+        for frame in buffer {
+            if peer.tx.unbounded_send(frame).is_err() {
+                return;
+            }
+        }
+    }
+    loop {
+        tokio::select! {
+            frame = real.rx.next() => {
+                let Some(frame) = frame else { break };
+                if peer.tx.unbounded_send(frame).is_err() {
+                    break;
+                }
+            }
+            frame = peer.rx.next() => {
+                let Some(frame) = frame else { break };
+                if real.tx.unbounded_send(frame).is_err() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -474,7 +550,7 @@ impl Ingress {
                 probe::expand_advertisement(config, result).await;
             }
             (request, RawJsonRpcResponse::Error { error, .. })
-                if error.code == -32603 && error.message == "Internal error" =>
+                if error.code == -32603 =>
             {
                 request.repair(error);
             }
@@ -486,30 +562,52 @@ impl Ingress {
 
 impl Pending {
     fn repair(self, error: &mut RawJsonRpcError) {
-        let MaybeUndefined::Value(serde_json::Value::Object(data)) = &mut error.data else {
-            return;
+        let existing = match &error.data {
+            MaybeUndefined::Value(serde_json::Value::Object(data)) => Some(data.clone()),
+            _ => None,
         };
-        let Some(details) = data.get("details").and_then(|d| d.as_str()) else {
-            return;
+        let data_details = existing
+            .as_ref()
+            .and_then(|data| data.get("details"))
+            .and_then(|d| d.as_str())
+            .map(str::to_owned);
+        let message = (&*error.message).to_owned();
+        // Prefer the structured diagnostic; fall back to a non-generic message
+        // so backends that report lookup failures without data still repair.
+        let diagnostic = match data_details.clone() {
+            Some(details) => details,
+            None if message != "Internal error" => message.clone(),
+            None => return,
         };
         // A backend failure on the same method is not a bad cursor or a
         // missing session. Require a specific diagnostic, not just -32603.
         match self {
             Self::List(cursor)
-                if details.strip_prefix("invalid cursor: ") == Some(&cursor)
-                    && data.get("cursor").is_none_or(|v| v == &cursor) =>
+                if message == "Internal error"
+                    && data_details.is_some()
+                    && diagnostic.strip_prefix("invalid cursor: ") == Some(&cursor)
+                    && existing
+                        .as_ref()
+                        .and_then(|data| data.get("cursor"))
+                        .is_none_or(|v| v == &cursor) =>
             {
                 error.code = -32602;
                 error.message = "Invalid params".into();
             }
             Self::Restore(id)
                 if !id.is_empty()
-                    && data.get("sessionId").is_none_or(|v| v == &id)
-                    && missing_session(details, &id) =>
+                    && existing
+                        .as_ref()
+                        .and_then(|data| data.get("sessionId"))
+                        .is_none_or(|v| v == &id)
+                    && missing_session(&diagnostic, &id) =>
             {
                 error.code = -32002;
                 error.message = "Resource not found".into();
+                let mut data = existing.unwrap_or_default();
                 data.insert("sessionId".into(), id.into());
+                data.insert("details".into(), diagnostic.into());
+                error.data = MaybeUndefined::Value(serde_json::Value::Object(data));
             }
             _ => {}
         }
@@ -560,6 +658,13 @@ fn snake_to_camel(key: &str) -> String {
 }
 
 fn missing_session(details: &str, id: &str) -> bool {
+    if details
+        .strip_prefix("Failed to read session ")
+        .and_then(|rest| rest.strip_suffix("; retry, or load it with session/load"))
+        == Some(id)
+    {
+        return true;
+    }
     if details.strip_prefix("no rollout found for thread id ") == Some(id) {
         return true;
     }
