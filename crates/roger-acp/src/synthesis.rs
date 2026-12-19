@@ -28,7 +28,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 mod setup;
-pub(crate) use setup::lower_setup;
+pub(crate) use setup::{lower_setup, restrict_subagents};
 
 use crate::hooks::{HookEvent as HookSignal, HookOutcome, HookRequest};
 
@@ -318,6 +318,7 @@ enum Reverse {
 }
 
 pub(crate) struct Synth {
+    subagents: crate::Subagents,
     sessions: HashMap<String, Session>,
     /// Client request id (as JSON text) -> what its v1 response means.
     pending: HashMap<String, Pending>,
@@ -452,6 +453,7 @@ impl Default for Synth {
 impl Synth {
     pub(crate) fn with_nonce(nonce: &str) -> Self {
         Self {
+            subagents: crate::Subagents::Allowed,
             sessions: HashMap::new(),
             pending: HashMap::new(),
             prompts: HashMap::new(),
@@ -532,7 +534,8 @@ impl Synth {
             .sessions
             .get_mut(&sid)
             .and_then(|s| s.compaction_id.take());
-        let updates = hook_updates(event, &sid, &mut current, || self.next("compact"));
+        let mut updates = hook_updates(event, &sid, &mut current, || self.next("compact"));
+        updates.retain_mut(|msg| self.subagents.retain_params(&mut msg["params"]));
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.compaction_id = current;
         }
@@ -785,7 +788,7 @@ impl Synth {
             ),
             "session/new" => {
                 let cwd = params.get("cwd").cloned();
-                let (v1, append) = environment(params, &self.negotiated);
+                let (v1, append) = environment(params, &self.negotiated, self.subagents.allowed());
                 forward(self, Pending::New { cwd, append }, method, v1)
             }
             "session/resume" | "session/load" => {
@@ -804,7 +807,8 @@ impl Synth {
                     }
                 };
                 let cwd = params.get("cwd").cloned();
-                let (mut v1, append) = environment(params, &self.negotiated);
+                let (mut v1, append) =
+                    environment(params, &self.negotiated, self.subagents.allowed());
                 v1["sessionId"] = json!(session);
                 let v1_method = match (replay, self.native.resume, self.native.load) {
                     (false, true, _) => "session/resume",
@@ -1323,11 +1327,13 @@ impl Synth {
         Ok(out)
     }
 
-    fn agent_update(&mut self, params: Value) -> io::Result<Vec<Out>> {
+    fn agent_update(&mut self, mut params: Value) -> io::Result<Vec<Out>> {
         let Some(session) = session_of(&params) else {
             return Ok(vec![Out::Client(notification("session/update", params))]);
         };
-        if self.sessions.get(&session).is_some_and(|s| s.suppress) {
+        if self.sessions.get(&session).is_some_and(|s| s.suppress)
+            || !self.subagents.retain_params(&mut params)
+        {
             return Ok(Vec::new());
         }
         let kind = params
@@ -1795,8 +1801,12 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
 
 /// v2 `session/new|resume` params -> v1: stdio servers lose `type`, required
 /// empty arrays come back, `replayFrom` is not a v1 field.
-fn environment(mut params: Value, negotiated: &Value) -> (Value, Option<String>) {
-    let append = lower_setup(negotiated, &mut params);
+fn environment(
+    mut params: Value,
+    negotiated: &Value,
+    allow_subagents: bool,
+) -> (Value, Option<String>) {
+    let append = lower_setup(negotiated, &mut params, allow_subagents);
     let mut v1 = match params {
         Value::Object(params) => params,
         _ => Map::new(),
@@ -2018,8 +2028,10 @@ pub(crate) async fn run(
     client: Channel,
     agent: Channel,
     hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
+    subagents: crate::Subagents,
 ) -> Result<(), Error> {
     let synth = Synth {
+        subagents,
         state_dir: Some(state_dir()?),
         ..Synth::default()
     };

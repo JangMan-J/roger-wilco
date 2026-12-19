@@ -467,9 +467,12 @@ for line in sys.stdin:
     method = msg.get("method")
     if method == "initialize":
         result = {"protocolVersion": 1, "agentInfo": {"name": "notify-first", "version": "1"},
-                  "agentCapabilities": {}}
+                  "agentCapabilities": {"_meta": {"controls": {"enableSubagents": True}}}}
     elif method == "session/new":
-        result = {"sessionId": "s1", "configOptions": [{"type": "select", "category": "model",
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {"sessionUpdate": "subagent_update", "sessionId": "child"}}}), flush=True)
+        result = {"sessionId": "s1", "_meta": msg["params"].get("_meta", {}),
+                  "configOptions": [{"type": "select", "category": "model",
             "id": "model", "options": [{"value": "family/one", "name": "One"},
                                        {"value": "family/two", "name": "Two"}]}]}
     elif method == "session/prompt":
@@ -745,7 +748,7 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
     )
     .await;
     assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (_, new) = exchange(
+    let (updates, new) = exchange(
         &mut stdin,
         &mut stdout,
         2,
@@ -754,6 +757,13 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
     )
     .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
+    assert!(
+        updates.iter().any(
+            |m| m["params"]["update"]["sessionUpdate"] == "subagent_update"
+                && m["params"]["update"]["sessionId"] == "child"
+        ),
+        "{updates:?}"
+    );
     let (updates, prompt) = exchange(
         &mut stdin,
         &mut stdout,
@@ -796,6 +806,52 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
     assert!(close["result"].is_object(), "{close}");
     drop(stdin);
     let _ = connect.kill().await;
+    assert_eq!(new["result"]["_meta"], json!({}));
+
+    // The same standalone listener, now reached through a remote picker entry.
+    let config = dir.join("targets.json");
+    std::fs::write(
+        &config,
+        json!({"targets":[{
+            "id":"tunnel","transport":"remote","peer":"local","harness_label":"Tunnel",
+            "data_dir":dir,"socket":socket
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut picker = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acpx", "open", "tunnel/m", "--config"])
+        .arg(config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = picker.stdin.take().unwrap();
+    let mut output = BufReader::new(picker.stdout.take().unwrap());
+    exchange(
+        &mut input,
+        &mut output,
+        1,
+        "initialize",
+        initialize_params(2),
+    )
+    .await;
+    let (updates, new) = exchange(
+        &mut input,
+        &mut output,
+        2,
+        "session/new",
+        json!({"cwd":dir}),
+    )
+    .await;
+    assert_eq!(
+        new["result"]["_meta"],
+        json!({"controls":{"enableSubagents":false}})
+    );
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["params"]["update"]["severity"], "warning");
+    let _ = picker.kill().await;
     let _ = serve.kill().await;
 }
 
@@ -829,7 +885,7 @@ async fn agent_synthesize_flag_wraps_a_v1_peer_as_v2() {
     )
     .await;
     assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (_, new) = exchange(
+    let (updates, new) = exchange(
         &mut stdin,
         &mut stdout,
         2,
@@ -838,6 +894,13 @@ async fn agent_synthesize_flag_wraps_a_v1_peer_as_v2() {
     )
     .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
+    assert!(
+        updates.iter().any(
+            |m| m["params"]["update"]["sessionUpdate"] == "subagent_update"
+                && m["params"]["update"]["sessionId"] == "child"
+        ),
+        "{updates:?}"
+    );
     let (_, prompt) = exchange(
         &mut stdin,
         &mut stdout,

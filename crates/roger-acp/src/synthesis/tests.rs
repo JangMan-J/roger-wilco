@@ -607,7 +607,7 @@ async fn native_ingress_answers_only_missing_status() {
             agent,
             None,
             &AcpAgentConfig::new("unused"),
-            Ingress::native(),
+            Ingress::native(true),
             None,
         )
         .await
@@ -1393,6 +1393,88 @@ fn setup_adds_eager_names_in_order_only_to_advertised_namespaces() {
 }
 
 #[test]
+fn subagent_setup_mirrors_only_declared_fields_and_preserves_closed_slots() {
+    let init = json!({"protocolVersion":2,"capabilities":{"session":{"subagents":{}}, "_meta":{
+        "partial":{"capabilitiesConfig":{"enableSubagents":true,"allowedSubagents":false}},
+        "flat":{"max_subagent_depth":{}},
+        "closed":{"enable_subagents":true},
+        "empty":{"capabilitiesConfig":{}},
+        "other":{"subagents":true}
+    }}});
+    let original = json!({"cwd":"/w","_meta":{
+        "partial":{"capabilitiesConfig":{"enableSubagents":true,"keep":42}},
+        "closed":null
+    }});
+    let mut params = original.clone();
+    lower_setup(&init, &mut params, true);
+    assert_eq!(params, original);
+    for _ in 0..2 {
+        lower_setup(&init, &mut params, false);
+        assert_eq!(
+            params,
+            json!({"cwd":"/w","_meta":{
+                "partial":{"capabilitiesConfig":{"enableSubagents":false,"keep":42}},
+                "closed":null, "flat":{"max_subagent_depth":1}
+            }})
+        );
+    }
+    for caps in [
+        json!({}),
+        json!({"session":{"subagents":{}}}),
+        json!({"_meta":{"x":{"enableSubagents":false}}}),
+    ] {
+        let mut params = json!({"cwd":"/w"});
+        lower_setup(
+            &json!({"protocolVersion":2,"capabilities":caps}),
+            &mut params,
+            false,
+        );
+        assert_eq!(params, json!({"cwd":"/w"}));
+    }
+}
+
+#[test]
+fn subagent_warnings_belong_to_parents_not_children_or_turns() {
+    let mut s = synth();
+    s.subagents = crate::Subagents::new(false);
+    for parent in [S, "second"] {
+        open(&mut s, parent, "/w");
+        for (child, expected) in [(parent, 0), ("a", 1), ("b", 0), ("a", 0)] {
+            let (_, out) = s.hook(HookSignal::Subagent {
+                parent_session_id: Some(parent.into()),
+                child_session_id: Some(child.into()),
+                title: None,
+                description: None,
+                active: true,
+                stop_reason: None,
+            });
+            assert_eq!(out.len(), expected);
+            if expected == 1 {
+                let p = &client(&out)[0]["params"];
+                assert_eq!(p["sessionId"], parent);
+                assert_eq!(p["update"]["sessionUpdate"], "notice");
+                assert_eq!(p["update"]["severity"], "warning");
+            }
+        }
+    }
+    let sent = s.on_client(prompt(3, "work", None));
+    assert!(
+        s.on_agent(agent_update(
+            json!({"sessionUpdate":"subagent_update","sessionId":"c"})
+        ))
+        .is_empty()
+    );
+    let finished = client(&s.on_agent(ok(v1_id(&sent), json!({"stopReason":"end_turn"}))));
+    assert_eq!(
+        finished
+            .iter()
+            .filter(|m| m["result"]["messageId"].is_string())
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn setup_lowering_uses_the_original_offer_and_is_idempotent() {
     let offer = json!({"protocolVersion":2,"capabilities":{"session":{"systemPrompt":{}},"_meta":{
         "alpha":{"eagerMcpServers":true,"systemPrompt":{"append":true}},
@@ -1404,9 +1486,9 @@ fn setup_lowering_uses_the_original_offer_and_is_idempotent() {
     let mut expected = params.clone();
     expected["_meta"] =
         json!({"alpha":{"eagerMcpServers":["svc"]},"beta":{"eagerMcpServers":["svc"]}});
-    lower_setup(&offer, &mut params);
+    lower_setup(&offer, &mut params, true);
     assert_eq!(params, expected);
-    lower_setup(&offer, &mut params);
+    lower_setup(&offer, &mut params, true);
     assert_eq!(params, expected);
 
     let mut append_only =
@@ -1414,21 +1496,21 @@ fn setup_lowering_uses_the_original_offer_and_is_idempotent() {
     let mut params =
         json!({"systemPrompt":{"mode":"append","content":[{"type":"text","text":"first"}]}});
     let expected = json!({"_meta":{"alpha":{"systemPrompt":{"append":"first"}}}});
-    lower_setup(&append_only, &mut params);
+    lower_setup(&append_only, &mut params, true);
     assert_eq!(params, expected);
-    lower_setup(&append_only, &mut params);
+    lower_setup(&append_only, &mut params, true);
     assert_eq!(params, expected);
 
     append_only["capabilities"]["_meta"] = Value::Null;
     let mut params =
         json!({"mcpServers":[{"name":"svc"}],"systemPrompt":{"mode":"replace","content":[]}});
     let before = params.clone();
-    lower_setup(&append_only, &mut params);
+    lower_setup(&append_only, &mut params, false);
     assert_eq!(params, before);
 
     let mut params = json!({"mcpServers":[{"name":"svc"}],"_meta":null});
     let before = params.clone();
-    lower_setup(&offer, &mut params);
+    lower_setup(&offer, &mut params, false);
     assert_eq!(params, before);
 }
 

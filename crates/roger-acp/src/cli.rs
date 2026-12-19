@@ -27,6 +27,7 @@ roger acp remains accepted as an alias for roger acpx.
 list/open work directly against local agents without wilco; remote entries
 in targets.json use peer/target routes on demand.
 Use <target>/<model> or acpx/<target>/<model> for open.
+The subagents setting defaults to false for open and true for agent and serve.
 --local routes to roger acpx serve on this peer.sock without pairing.
 agent and serve default to the local peer and `ROGER_ACP_AGENT`.
 Use --target ID [--config PATH] instead of a program to launch a configured local target.
@@ -102,6 +103,7 @@ struct Launch {
     config: AcpAgentConfig,
     auth: Option<serde_json::Value>,
     hooks: Option<HookSpec>,
+    allow_subagents: bool,
 }
 
 fn parse_agent(args: &[String]) -> Result<(Launch, bool), String> {
@@ -155,6 +157,7 @@ fn parse_agent(args: &[String]) -> Result<(Launch, bool), String> {
                 config: config.envs(env),
                 auth: target.auth_request(),
                 hooks: target.hooks,
+                allow_subagents: target.subagents.unwrap_or(true),
             },
             synthesize,
         ));
@@ -174,6 +177,7 @@ fn parse_agent(args: &[String]) -> Result<(Launch, bool), String> {
             config: AcpAgentConfig::new(program).args(cmd_args).envs(env),
             auth: None,
             hooks: None,
+            allow_subagents: true,
         },
         synthesize,
     ))
@@ -328,6 +332,7 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
             config,
             hooks,
             auth,
+            allow_subagents,
         },
         synthesize,
     ) = parse_agent(args)?;
@@ -336,7 +341,15 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
     } else {
         ServeMode::Auto
     };
-    let served = serve_connection(Stdio::new(), config, mode, auth, hooks.as_ref()).await;
+    let served = serve_connection(
+        Stdio::new(),
+        config,
+        mode,
+        auth,
+        hooks.as_ref(),
+        allow_subagents,
+    )
+    .await;
     served.map_err(|e| format!("stdio ACP agent: {e}"))
 }
 
@@ -490,20 +503,29 @@ async fn open_discovery_offer(client: &Client, group: &str, body: &str) -> Resul
 async fn run_serve(args: &[String]) -> Result<(), String> {
     let ServeArgs {
         home,
-        launch: Launch {
-            config,
-            hooks,
-            auth,
-        },
+        launch:
+            Launch {
+                config,
+                hooks,
+                auth,
+                allow_subagents,
+            },
         discover_group,
         mode,
     } = parse_serve(args)?;
     let client = open_home_client(home).await?;
     let Some(group) = discover_group else {
         return until_shutdown(async {
-            serve_local(&client, ProcessLauncher::new(config), mode, auth, hooks)
-                .await
-                .map_err(|e| format!("ACP serve through home peer: {e}"))
+            serve_local(
+                &client,
+                ProcessLauncher::new(config),
+                mode,
+                auth,
+                hooks,
+                allow_subagents,
+            )
+            .await
+            .map_err(|e| format!("ACP serve through home peer: {e}"))
         })
         .await;
     };
@@ -529,6 +551,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         mode,
         auth,
         hooks,
+        allow_subagents,
     ));
     // no-poll: renew the expiring discovery offer, not a check for peer activity.
     let mut refresh = tokio::time::interval(Duration::from_millis((DISCOVERY_TTL_MS / 2) as u64));
@@ -628,6 +651,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     }
     let key = key.ok_or_else(|| format!("missing <KEY> for open\n{USAGE}"))?;
     let plan = catalog::resolve_open(&key, config_path.as_deref())?;
+    let allow_subagents = plan.target.subagents.unwrap_or(false);
     match &plan.target.route {
         TargetRoute::Local { .. } => {
             let (adapter, config) = plan
@@ -644,6 +668,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 mode,
                 plan.target.auth_request(),
                 plan.target.hooks.as_ref(),
+                allow_subagents,
             )
             .await
             .map_err(|e| format!("open {key}: {e}"))
@@ -664,7 +689,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 .as_ref()
                 .map_or_else(|| peer.clone(), |t| format!("{peer}/{t}"));
             let client = open_home_client(home).await?;
-            connect_peer_stdio(&client, &route).await
+            crate::connect_with_policy(&client, &route, allow_subagents).await
         }
     }
 }
@@ -856,11 +881,31 @@ mod tests {
             let args: Vec<_> = args.into_iter().map(String::from).collect();
             let serve = parse_serve(&args).unwrap();
             assert_eq!(serve.mode, mode, "{args:?}");
+            assert!(serve.launch.allow_subagents);
             assert_eq!(serve.discover_group.is_some(), advertised, "{args:?}");
         }
         let custom = parse_serve(&["--discover-group".into(), "custom".into()]).unwrap();
         assert_eq!(custom.discover_group.as_deref(), Some("custom"));
         assert_eq!(custom.mode, ServeMode::AdaptiveV2);
+    }
+
+    #[test]
+    fn named_launch_respects_explicit_subagent_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("targets.json");
+        let args = [
+            "--target".into(),
+            "local".into(),
+            "--config".into(),
+            config.display().to_string(),
+        ];
+        for allowed in [true, false] {
+            let target = serde_json::json!({"id":"local","harness_label":"Local","transport":"local",
+                "command":["worker"],"subagents":allowed});
+            std::fs::write(&config, serde_json::json!({"targets":[target]}).to_string()).unwrap();
+            assert_eq!(parse_agent(&args).unwrap().0.allow_subagents, allowed);
+            assert_eq!(parse_serve(&args).unwrap().launch.allow_subagents, allowed);
+        }
     }
 
     #[test]
