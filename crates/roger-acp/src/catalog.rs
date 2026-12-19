@@ -151,6 +151,9 @@ pub struct TargetSpec {
     /// Optional metadata sent only with the configured auth request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_meta: Option<serde_json::Map<String, Json>>,
+    /// Allow child sessions. Defaults off for `open`, on for `agent` and `serve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<bool>,
     /// Optional declarative target hooks served over a private loopback sideband.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HookSpec>,

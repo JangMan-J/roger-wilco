@@ -836,6 +836,126 @@ async fn reconnect_retries_do_not_repeat_native_prompts_with_or_without_replay()
     }
 }
 
+// A real sideband event can precede the setup reply. A wire patch and a
+// second hook for the same parent must share its warning budget.
+#[tokio::test]
+async fn subagent_policy_covers_hooks_and_wire_updates_on_both_protocols() {
+    const PEER: &str = r#"
+import json, os, pathlib, shlex, subprocess, sys
+events = json.loads((pathlib.Path(os.environ["PEER_HOME"]) / "hooks.json").read_text())["roger-acpx"]
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+def hook(name):
+    group = events[name][0]
+    cmd = group.get("hooks", [group])[0]["command"]
+    payload = dict(event=name, conversationId="kid", rootConversationId="parent")
+    subprocess.run(shlex.split(cmd), input=json.dumps(payload), text=True, stdout=subprocess.PIPE, check=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["method"] == "initialize":
+        info = dict(name="fixture", version="1")
+        if sys.argv[2] == "2":
+            caps = dict(session={})
+            if sys.argv[3] != "default":
+                caps["_meta"] = dict(policy=dict(capabilitiesConfig=dict(enableSubagents=True)))
+            result = dict(protocolVersion=2, info=info, capabilities=caps)
+        else:
+            result = dict(protocolVersion=1, agentInfo=info, agentCapabilities={})
+    elif m["method"] == "session/new":
+        expected = dict(cwd="/tmp", mcpServers=[])
+        if sys.argv[2:] == ["2", "false"]:
+            expected["_meta"] = dict(policy=dict(capabilitiesConfig=dict(enableSubagents=False)))
+        assert m["params"] == expected, m
+        hook("Start")
+        result = dict(sessionId="parent")
+    else:
+        hook("Stop")
+        for child in ["kid", "other"]:
+            send(method="session/update", params=dict(sessionId="parent",
+                update=dict(sessionUpdate="subagent_update", sessionId=child, title="wire")))
+        send(method="session/update", params=dict(sessionId="parent",
+            update=dict(sessionUpdate="tool_call_update", toolCallId="kept", status="completed")))
+        result = {}
+    send(id=m["id"], result=result)
+"#;
+    for version in [1, 2] {
+        for policy in [None, Some(true), Some(false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = catalog_with(&tmp, PEER);
+            let target = &mut config["targets"][0];
+            let setting = policy.map_or_else(|| "default".to_owned(), |v| v.to_string());
+            target["command"]
+                .as_array_mut()
+                .unwrap()
+                .extend([json!(version.to_string()), json!(setting)]);
+            let base = tmp.path().join("base");
+            std::fs::create_dir(&base).unwrap();
+            target["hooks"] = json!({
+                "transport":"command","format":"named_event_groups","reply_style":"empty",
+                "overlay":{"env_key":"PEER_HOME","base_dir":base,"config_rel_path":"hooks.json","preserve_subdirs":[]},
+                "events":[{"wire_event":"Start","kind":"session_start"},{"wire_event":"Stop","kind":"work_complete"}]
+            });
+            if let Some(value) = policy {
+                target["subagents"] = json!(value);
+            }
+            std::fs::write(tmp.path().join("targets.json"), config.to_string()).unwrap();
+            let mut peer = spawn_peer(&tmp, "acpx", "py/m");
+            peer.send(init_request()).await;
+            peer.until(|v| v["id"] == 7).await;
+            peer.send(json!({"jsonrpc":"2.0","id":8,"method":"session/new",
+                "params":{"cwd":"/tmp","mcpServers":[]}}))
+                .await;
+            let setup = peer.until(|v| v["id"] == 8).await;
+            assert_eq!(setup.last().unwrap()["result"]["sessionId"], "parent");
+            assert_eq!(
+                setup[0]["params"]["update"]["sessionUpdate"],
+                if policy == Some(true) {
+                    "subagent_update"
+                } else {
+                    "notice"
+                }
+            );
+            peer.send(json!({"jsonrpc":"2.0","id":9,"method":"_finish","params":{}}))
+                .await;
+            peer.until(|v| v["id"] == 9).await;
+            let updates: Vec<_> = peer
+                .seen
+                .iter()
+                .filter(|v| v["method"] == "session/update")
+                .map(|v| {
+                    assert_eq!(v["params"]["sessionId"], "parent");
+                    &v["params"]["update"]
+                })
+                .collect();
+            assert_eq!(updates.last().unwrap()["toolCallId"], "kept", "{updates:?}");
+            let children: Vec<_> = updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "subagent_update")
+                .collect();
+            let notices: Vec<_> = updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "notice")
+                .collect();
+            if policy == Some(true) {
+                assert_eq!(children.len(), 4, "{updates:?}");
+                assert_eq!(children[0]["state"]["state"], "running");
+                assert_eq!(children[3]["sessionId"], "other");
+                assert!(notices.is_empty());
+            } else {
+                assert!(children.is_empty(), "{updates:?}");
+                assert_eq!(notices.len(), 1, "{updates:?}");
+                assert_eq!(notices[0]["severity"], "warning");
+                assert!(
+                    notices[0]["title"]
+                        .as_str()
+                        .unwrap()
+                        .contains("subagents are disabled")
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn setup_hints_follow_declarations_on_a_single_initialize_and_load_fallback() {
     const SETUP: &str = r#"
@@ -850,7 +970,8 @@ for line in sys.stdin:
         assert not initialized and p['protocolVersion'] == 2, msg
         initialized = True
         caps = dict(loadSession=True, promptCapabilities=dict(image=True),
-                    _meta=dict(alpha=dict(eagerMcpServers=True), beta=dict(eagerMcpServers={})))
+                    _meta=dict(alpha=dict(eagerMcpServers=True), beta=dict(eagerMcpServers={}),
+                               limits=dict(enable_subagents=True, max_subagent_depth={}, allowed_subagents=True)))
         result = dict(protocolVersion=1, agentCapabilities=caps, agentInfo=dict(name='v1-peer', version='1'))
     elif method == 'session/new':
         result = dict(sessionId='s1')
@@ -895,7 +1016,8 @@ for line in sys.stdin:
         assert_eq!(
             params["_meta"],
             json!({
-                "alpha":{"eagerMcpServers":[name]},"beta":{"eagerMcpServers":[name]}
+                "alpha":{"eagerMcpServers":[name]},"beta":{"eagerMcpServers":[name]},
+                "limits":{"enable_subagents":false,"max_subagent_depth":1,"allowed_subagents":[]}
             })
         );
         assert_eq!(

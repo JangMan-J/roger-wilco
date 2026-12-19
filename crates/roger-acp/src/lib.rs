@@ -31,7 +31,7 @@ pub use hooks::{
 };
 use roger::Client;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -69,7 +69,7 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, ServeMode::Auto, None, None).await
+    serve_connection(transport, config, ServeMode::Auto, None, None, true).await
 }
 
 /// Keep the catalog key's protocol on repeated initialization as well as the first offer.
@@ -82,7 +82,15 @@ pub async fn serve_catalog_stdio_with_auth(
     version: u8,
     auth: Option<Value>,
 ) -> Result<(), Error> {
-    serve_connection(Stdio::new(), config, ServeMode::Pinned(version), auth, None).await
+    serve_connection(
+        Stdio::new(),
+        config,
+        ServeMode::Pinned(version),
+        auth,
+        None,
+        false,
+    )
+    .await
 }
 
 /// Present a v1 catalog target to a v2 client: `synthesis` sits on the client
@@ -97,7 +105,7 @@ pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, ServeMode::SynthesizeV2, None, None).await
+    serve_connection(transport, config, ServeMode::SynthesizeV2, None, None, true).await
 }
 
 /// How inbound peer streams are served: native negotiation, one pinned
@@ -116,7 +124,7 @@ pub async fn serve_adaptive_v2_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, ServeMode::AdaptiveV2, None, None).await
+    serve_connection(transport, config, ServeMode::AdaptiveV2, None, None, true).await
 }
 
 /// Stdio face of the adaptive v2-first handshake.
@@ -128,7 +136,15 @@ pub async fn serve_adaptive_v2_stdio_with_auth(
     config: AcpAgentConfig,
     auth: Option<Value>,
 ) -> Result<(), Error> {
-    serve_connection(Stdio::new(), config, ServeMode::AdaptiveV2, auth, None).await
+    serve_connection(
+        Stdio::new(),
+        config,
+        ServeMode::AdaptiveV2,
+        auth,
+        None,
+        true,
+    )
+    .await
 }
 
 fn replay(channel: Channel, frames: Vec<TransportFrame>) -> Channel {
@@ -171,8 +187,9 @@ async fn serve_connection(
     mode: ServeMode,
     auth: Option<Value>,
     spec: Option<&HookSpec>,
+    allow_subagents: bool,
 ) -> Result<(), Error> {
-    let mut state = Ingress::native();
+    let mut state = Ingress::native(allow_subagents);
     let mut child = config.clone();
     let _lifetime = if let Some(spec) = spec {
         let (server, endpoint, pending, rx) = HookServer::bind(spec).await?;
@@ -306,7 +323,12 @@ async fn serve_adaptive_endpoint(
             };
             state.setup_init = None;
             tokio::try_join!(
-                synthesis::run(client_wrap, outer, state.hooks.take()),
+                synthesis::run(
+                    client_wrap,
+                    outer,
+                    state.hooks.take(),
+                    std::mem::take(&mut state.subagents)
+                ),
                 negotiate(
                     inner,
                     agent,
@@ -408,7 +430,12 @@ async fn serve_endpoint(
             let (outer, inner) = Channel::duplex();
             tokio::try_join!(
                 target::connect(endpoint, ingress),
-                synthesis::run(client, outer, state.hooks.take()),
+                synthesis::run(
+                    client,
+                    outer,
+                    state.hooks.take(),
+                    std::mem::take(&mut state.subagents)
+                ),
                 negotiate(inner, agent, versions, &config, state, auth)
             )?;
         } else {
@@ -456,8 +483,69 @@ struct OpenSession {
     state: Value,
 }
 
+// One connection can host several parents. A child hook can precede the
+// setup reply, so the warning budget cannot depend on an open-session row.
+// Keep it through close/resume and share it between hook and wire reports.
+#[derive(Default)]
+enum Subagents {
+    #[default]
+    Allowed,
+    Disabled(HashSet<String>),
+}
+
+impl Subagents {
+    fn new(allow_subagents: bool) -> Self {
+        if allow_subagents {
+            Self::Allowed
+        } else {
+            Self::Disabled(HashSet::new())
+        }
+    }
+
+    fn allowed(&self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+
+    fn retain_params(&mut self, params: &mut Value) -> bool {
+        params.as_object_mut().is_none_or(|p| self.retain(p))
+    }
+
+    // Only a reference to a distinct child is a subagent announcement.
+    // Leave tool patches (including child references) and usage untouched.
+    fn retain(&mut self, params: &mut serde_json::Map<String, Value>) -> bool {
+        let Self::Disabled(warned) = self else {
+            return true;
+        };
+        let Some(parent) = params.get("sessionId").and_then(Value::as_str) else {
+            return true;
+        };
+        let Some(update) = params.get("update") else {
+            return true;
+        };
+        if update["sessionUpdate"] != "subagent_update"
+            || !update["sessionId"]
+                .as_str()
+                .is_some_and(|child| !child.is_empty() && child != parent)
+        {
+            return true;
+        }
+        if !warned.insert(parent.to_owned()) {
+            return false;
+        }
+        params.insert(
+            "update".into(),
+            json!({
+                "sessionUpdate": "notice", "severity": "warning",
+                "title": "Child subagent observed while subagents are disabled"
+            }),
+        );
+        true
+    }
+}
+
 #[derive(Default)]
 struct Ingress {
+    subagents: Subagents,
     version: Option<u64>,
     started: bool,
     pending: HashMap<RawJsonRpcId, Pending>,
@@ -472,8 +560,9 @@ struct Ingress {
 }
 
 impl Ingress {
-    fn native() -> Self {
+    fn native(allow_subagents: bool) -> Self {
         Self {
+            subagents: Subagents::new(allow_subagents),
             setup_init: Some(Value::Null),
             ..Self::default()
         }
@@ -544,6 +633,17 @@ impl Ingress {
         );
     }
 
+    fn deliver(&mut self, client: &Channel, mut frame: TransportFrame) -> Result<(), Error> {
+        if let TransportFrame::Single(RawJsonRpcMessage::Notification(n)) = &mut frame
+            && n.method.as_ref() == "session/update"
+            && let Some(RawJsonRpcParams::Object(params)) = &mut n.params
+            && !self.subagents.retain(params)
+        {
+            return Ok(());
+        }
+        self.tools.deliver(client, frame)
+    }
+
     fn lower_setup(&self, frame: &mut TransportFrame) {
         if let Some(init) = &self.setup_init
             && init.is_object()
@@ -555,7 +655,7 @@ impl Ingress {
             && let Some(RawJsonRpcParams::Object(params)) = &mut request.params
         {
             let mut setup = Value::Object(std::mem::take(params));
-            synthesis::lower_setup(init, &mut setup);
+            synthesis::lower_setup(init, &mut setup, self.subagents.allowed());
             *params = setup
                 .as_object_mut()
                 .map(std::mem::take)
@@ -970,8 +1070,10 @@ async fn negotiate(
                 let Some(hook) = hook else { ingress.hooks=None; continue };
                 if let Some(reply)=hook.reply { let _=reply.send(HookOutcome::None); }
                 if ingress.version==Some(2) {
-                    for msg in ingress.tools.hook(hook.event) {
-                        client.tx.unbounded_send(synthesis::to_frame(msg)?).map_err(acp_error)?;
+                    for mut msg in ingress.tools.hook(hook.event) {
+                        if ingress.subagents.retain_params(&mut msg["params"]) {
+                            client.tx.unbounded_send(synthesis::to_frame(msg)?).map_err(acp_error)?;
+                        }
                     }
                 }
             }
@@ -980,7 +1082,7 @@ async fn negotiate(
                     drop(agent.tx);
                     while let Some(mut reply) = agent.rx.next().await {
                         ingress.response(&mut reply, config, versions).await;
-                        ingress.tools.deliver(&client, reply)?;
+                        ingress.deliver(&client, reply)?;
                     }
                     break;
                 };
@@ -1031,9 +1133,9 @@ async fn negotiate(
                 {
                     if let Err(error) = perform_headless_auth(&mut agent, version as u8, result, params, &mut buffered).await {
                         let reply = RawJsonRpcResponse::Error { id: id.clone(), error };
-                        ingress.tools.deliver(&client, TransportFrame::Single(reply.into()))?;
+                        ingress.deliver(&client, TransportFrame::Single(reply.into()))?;
                         for frame in buffered {
-                            ingress.tools.deliver(&client, frame)?;
+                            ingress.deliver(&client, frame)?;
                         }
                         break;
                     }
@@ -1051,9 +1153,9 @@ async fn negotiate(
                     let Some(reply) = matching_response(&mut agent, &id, &mut buffered).await else { break };
                     frame = TransportFrame::Single(reply.into());
                 }
-                ingress.tools.deliver(&client, frame)?;
+                ingress.deliver(&client, frame)?;
                 for frame in buffered {
-                    ingress.tools.deliver(&client, frame)?;
+                    ingress.deliver(&client, frame)?;
                 }
             }
         }
@@ -1167,7 +1269,7 @@ pub async fn serve_local_agent_with_mode(
     launcher: impl AcpLauncher,
     mode: ServeMode,
 ) -> Result<(), Error> {
-    serve_local(client, launcher, mode, None, None).await
+    serve_local(client, launcher, mode, None, None, true).await
 }
 
 async fn serve_local(
@@ -1176,6 +1278,7 @@ async fn serve_local(
     mode: ServeMode,
     auth: Option<Value>,
     hooks: Option<HookSpec>,
+    allow_subagents: bool,
 ) -> Result<(), Error> {
     let launcher: Arc<dyn AcpLauncher> = Arc::new(launcher);
     let mut serve = client.serve_acp().await.map_err(acp_error)?;
@@ -1206,6 +1309,7 @@ async fn serve_local(
                 mode,
                 auth,
                 hooks.as_ref(),
+                allow_subagents,
             )
             .await;
             if let Err(e) = outcome {
@@ -1218,17 +1322,99 @@ async fn serve_local(
 
 /// Bridge stdio to a served agent. `"local"` or the home ID stays on peer.sock.
 pub async fn connect_peer_stdio(client: &Client, peer: &str) -> Result<(), String> {
+    connect_with_policy(client, peer, true).await
+}
+
+async fn connect_with_policy(
+    client: &Client,
+    peer: &str,
+    allow_subagents: bool,
+) -> Result<(), String> {
     let stream = client
         .open_acp(peer)
         .await
         .map_err(|e| format!("open ACP stream to {peer}: {e}"))?;
-    bridge_stdio(stream)
+    bridge_with_policy(stream, allow_subagents)
         .await
         .map_err(|e| format!("ACP stream to {peer}: {e}"))
 }
 
 /// Bridge local stdio ACP lines directly to one tunneled ACP stream.
 pub async fn bridge_stdio(stream: roger::AcpStream) -> std::io::Result<()> {
+    bridge_with_policy(stream, true).await
+}
+
+// A remote picker route tunnels lines rather than running local negotiation.
+// Track only the matching initialize reply. Preserve other lines byte-for-byte.
+struct RemotePolicy {
+    subagents: Subagents,
+    initialize: Option<Value>,
+    caps: Value,
+}
+
+impl RemotePolicy {
+    fn request(&mut self, line: String) -> String {
+        if self.subagents.allowed() {
+            return line;
+        }
+        let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
+            return line;
+        };
+        if msg["method"] == "initialize" {
+            self.initialize = msg.get("id").cloned();
+            self.caps = Value::Null;
+        } else if matches!(
+            msg["method"].as_str(),
+            Some("session/new" | "session/resume" | "session/load")
+        ) && let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut)
+            && synthesis::restrict_subagents(&self.caps, params)
+        {
+            return msg.to_string();
+        }
+        line
+    }
+
+    fn response(&mut self, line: String) -> Option<String> {
+        if self.subagents.allowed() {
+            return Some(line);
+        }
+        let Ok(mut msg) = serde_json::from_str::<Value>(&line) else {
+            return Some(line);
+        };
+        if self.initialize.is_some()
+            && msg.get("id") == self.initialize.as_ref()
+            && msg.get("method").is_none()
+        {
+            self.initialize = None;
+            let result = &msg["result"];
+            self.caps = if result["protocolVersion"] == 1 {
+                result["agentCapabilities"].clone()
+            } else {
+                result["capabilities"].clone()
+            };
+        } else if msg["method"] == "session/update"
+            && msg["params"]["update"]["sessionUpdate"] == "subagent_update"
+        {
+            if !self.subagents.retain_params(&mut msg["params"]) {
+                return None;
+            }
+            if msg["params"]["update"]["sessionUpdate"] == "notice" {
+                return Some(msg.to_string());
+            }
+        }
+        Some(line)
+    }
+}
+
+async fn bridge_with_policy(
+    stream: roger::AcpStream,
+    allow_subagents: bool,
+) -> std::io::Result<()> {
+    let mut policy = RemotePolicy {
+        subagents: Subagents::new(allow_subagents),
+        initialize: None,
+        caps: Value::Null,
+    };
     let stream = Arc::new(stream);
     let mut reader = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
@@ -1240,13 +1426,14 @@ pub async fn bridge_stdio(stream: roger::AcpStream) -> std::io::Result<()> {
                     None => {
                         let _ = stream.close().await;
                         while let Some(text) = stream.next_line().await.map_err(std::io::Error::other)? {
+                            let Some(text) = policy.response(text) else { continue };
                             stdout.write_all(text.as_bytes()).await?;
                             stdout.write_all(b"\n").await?;
                         }
                         break;
                     }
                     Some(line) => {
-                        stream.send_line(&line).await.map_err(std::io::Error::other)?;
+                        stream.send_line(&policy.request(line)).await.map_err(std::io::Error::other)?;
                     }
                 }
             }
@@ -1254,6 +1441,7 @@ pub async fn bridge_stdio(stream: roger::AcpStream) -> std::io::Result<()> {
                 match incoming.map_err(std::io::Error::other)? {
                     Some(text) => {
                         received = true;
+                        let Some(text) = policy.response(text) else { continue };
                         stdout.write_all(text.as_bytes()).await?;
                         stdout.write_all(b"\n").await?;
                     }
