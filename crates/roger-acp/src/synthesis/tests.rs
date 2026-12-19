@@ -654,6 +654,261 @@ fn resume_sends_a_state_snapshot_before_the_response() {
     assert_eq!(labels(&out), ["err5:-32602"]);
 }
 
+fn select(id: i64, key: &str, value: &str) -> Value {
+    request(
+        json!(id),
+        "session/set_config_option",
+        json!({"sessionId": S, "configId": key, "type": "id", "value": value}),
+    )
+}
+
+fn legacy_state() -> Value {
+    json!({
+        "models": {"currentModelId": "b", "availableModels": [
+            {"modelId": "a", "name": "A", "description": "small"},
+            {"modelId": "b", "name": "B"}]},
+        "modes": {"availableModes": [{"id": "ask", "name": "Ask"},
+            {"id": "plan", "name": "Plan", "description": "preview"}]}
+    })
+}
+
+#[test]
+fn legacy_selectors_commit_only_successful_changes() {
+    let mut s = synth();
+    let mut state = legacy_state();
+    state["sessionId"] = json!(S);
+    s.on_client(request(json!(1), "session/new", json!({})));
+    let reply = client(&s.on_agent(ok(json!(1), state)));
+    let mut options = json!([
+        {"configId":"model","category":"model","type":"select","name":"Model","currentValue":"b",
+         "options":[{"value":"a","name":"A","description":"small"},{"value":"b","name":"B"}]},
+        {"configId":"mode","category":"mode","type":"select","name":"Mode","currentValue":"ask",
+         "options":[{"value":"ask","name":"Ask"},{"value":"plan","name":"Plan","description":"preview"}]}
+    ]);
+    assert_eq!(
+        reply[0]["result"],
+        json!({"sessionId":S,"configOptions":options})
+    );
+    for key in ["model", "mode"] {
+        assert_eq!(
+            labels(&s.on_client(select(2, key, "other"))),
+            ["err2:-32602"]
+        );
+    }
+    assert_eq!(
+        agent(&s.on_client(select(3, "model", "a"))),
+        [request(
+            json!(3),
+            "session/set_model",
+            json!({"sessionId":S,"modelId":"a"})
+        )]
+    );
+    assert_eq!(
+        labels(&s.on_agent(error(json!(3), -32000, "refused"))),
+        ["err3:-32000"]
+    );
+    assert_eq!(
+        agent(&s.on_client(select(4, "mode", "plan"))),
+        [request(
+            json!(4),
+            "session/set_mode",
+            json!({"sessionId":S,"modeId":"plan"})
+        )]
+    );
+    options[1]["currentValue"] = json!("plan");
+    assert_eq!(
+        client(&s.on_agent(ok(json!(4), json!({}))))[0]["result"],
+        json!({"configOptions":options})
+    );
+    let note = s.on_agent(agent_update(
+        json!({"sessionUpdate":"current_mode_update","currentModeId":"ask"}),
+    ));
+    options[1]["currentValue"] = json!("ask");
+    assert_eq!(
+        client(&note),
+        [agent_update(
+            json!({"sessionUpdate":"config_option_update","configOptions":options})
+        )]
+    );
+    s.on_client(select(5, "model", "a"));
+    options[0]["currentValue"] = json!("a");
+    assert_eq!(
+        client(&s.on_agent(ok(json!(5), json!({}))))[0]["result"]["configOptions"],
+        options
+    );
+}
+
+#[test]
+fn native_selectors_win_and_native_snapshots_keep_legacy_choices() {
+    let mut s = synth();
+    let native = json!({"type":"select","id":"engine","category":"model","name":"Engine",
+        "currentValue":"one","options":[{"value":"one","name":"One"}]});
+    let mut state = legacy_state();
+    state["configOptions"] = json!([native]);
+    s.on_client(request(json!(1), "session/resume", json!({"sessionId":S})));
+    let frames = client(&s.on_agent(ok(json!(1), state)));
+    let options = &frames.last().unwrap()["result"]["configOptions"];
+    assert_eq!(options.as_array().unwrap().len(), 2);
+    assert_eq!(options[0]["configId"], "engine");
+    assert_eq!(options[1]["configId"], "mode");
+    let sent = agent(&s.on_client(select(2, "engine", "one")));
+    assert_eq!(sent[0]["method"], "session/set_config_option");
+    let response = client(&s.on_agent(ok(json!(2), json!({"configOptions":[native]}))));
+    assert_eq!(response[0]["result"]["configOptions"], *options);
+    let note = client(
+        &s.on_agent(agent_update(json!({"sessionUpdate":"config_option_update",
+        "configOptions":[{"id":"detail","type":"select","currentValue":"low"}]}))),
+    );
+    let merged = &note[0]["params"]["update"]["configOptions"];
+    assert_eq!(merged[0]["configId"], "detail");
+    assert_eq!(merged[1], options[1]);
+    s.on_client(select(3, "mode", "plan"));
+    let response = client(&s.on_agent(ok(json!(3), json!({}))));
+    assert_eq!(response[0]["result"]["configOptions"][0], merged[0]);
+
+    let note = client(
+        &s.on_agent(agent_update(json!({"sessionUpdate":"config_option_update",
+        "configOptions":[{"id":"mode","type":"select","currentValue":"plan"}]}))),
+    );
+    assert_eq!(
+        note[0]["params"]["update"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        agent(&s.on_client(select(4, "mode", "x")))[0]["method"],
+        "session/set_config_option"
+    );
+}
+
+#[test]
+fn unlisted_models_are_opt_in_and_do_not_relax_mode_validation() {
+    for via_init in [true, false] {
+        let mut s = synth();
+        let meta = json!({"acceptsUnlistedModelIds":true});
+        if via_init {
+            s.on_client(request(json!(0), "initialize", json!({})));
+            s.on_agent(ok(
+                json!(0),
+                json!({"agentCapabilities":{"loadSession":true},
+                "_meta":{"modelState":{"_meta":meta}}}),
+            ));
+        }
+        let mut state = legacy_state();
+        if !via_init {
+            init_with(&mut s, json!({"loadSession":true}));
+            state["models"]["_meta"] = meta;
+        }
+        s.on_client(request(json!(1), "session/load", json!({"sessionId":S})));
+        s.on_agent(ok(json!(1), state));
+        assert_eq!(
+            labels(&s.on_client(select(2, "mode", "other"))),
+            ["err2:-32602"]
+        );
+        let mut invalid = select(3, "model", "other");
+        invalid["params"]["value"] = json!(42);
+        assert_eq!(labels(&s.on_client(invalid)), ["err3:-32602"]);
+        assert_eq!(
+            agent(&s.on_client(select(4, "model", "other")))[0]["method"],
+            "session/set_model"
+        );
+        assert_eq!(
+            client(&s.on_agent(ok(json!(4), json!({}))))[0]["result"]["configOptions"][0]["currentValue"],
+            "other"
+        );
+    }
+}
+
+#[test]
+fn metadata_identity_and_command_defaults_respect_session_overrides() {
+    for (identity, expected) in [
+        (json!({"agentName":"A","agentId":"B"}), "A"),
+        (json!({"agentId":"B"}), "B"),
+        (json!({"agentName":"","agentId":"B"}), "B"),
+    ] {
+        let mut s = synth();
+        let mut meta = identity;
+        meta["agentVersion"] = json!("7");
+        meta["availableCommands"] =
+            json!([{"name":"open","description":"Open","input":{"hint":"file"}}]);
+        s.on_client(request(json!(0), "initialize", json!({})));
+        let init = client(&s.on_agent(ok(
+            json!(0),
+            json!({"_meta":meta,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}),
+        )));
+        assert_eq!(init[0]["result"]["_meta"], meta);
+        assert_eq!(
+            init[0]["result"]["info"],
+            json!({"name":expected,"version":"7"})
+        );
+        assert_eq!(s.agent_name, expected);
+        s.on_client(request(json!(1), "session/new", json!({})));
+        let reply = client(&s.on_agent(ok(json!(1), json!({"sessionId":S}))));
+        assert_eq!(
+            reply[0]["result"]["availableCommands"],
+            json!([
+            {"name":"open","description":"Open","input":{"hint":"file","type":"text"},"type":"command"}])
+        );
+        s.on_client(request(json!(2), "session/resume", json!({"sessionId":S})));
+        s.on_agent(agent_update(
+            json!({"sessionUpdate":"available_commands_update","availableCommands":[]}),
+        ));
+        let frames = client(&s.on_agent(ok(json!(2), json!({}))));
+        assert_eq!(
+            frames.last().unwrap()["result"]["availableCommands"],
+            json!([])
+        );
+    }
+}
+
+#[test]
+fn environment_keeps_supplied_fields_on_new_and_resume() {
+    for method in ["session/new", "session/resume"] {
+        let mut s = synth();
+        init_with(&mut s, json!({"sessionCapabilities":{"resume":{}}}));
+        let mut params = json!({"cwd":"/w","additionalDirectories":["/x"],"systemPrompt":{"append":"short"},
+            "configOptions":[{"configId":"mode","value":"ask"}],"_meta":{"scope":{"id":"a"}}});
+        if method == "session/resume" {
+            params["sessionId"] = json!(S);
+        }
+        let sent = agent(&s.on_client(request(json!(1), method, params.clone())));
+        params["mcpServers"] = json!([]);
+        assert_eq!(sent[0]["method"], method);
+        assert_eq!(sent[0]["params"], params);
+    }
+}
+
+#[test]
+fn live_user_echoes_are_not_insertion_evidence_or_extra_messages() {
+    let mut s = synth();
+    let id = v1_id(&s.on_client(prompt(1, "x", None)));
+    let echoes = [
+        agent_update(
+            json!({"sessionUpdate":"user_message_chunk","messageId":"native","content":{"type":"text","text":"x"}}),
+        ),
+        agent_update(
+            json!({"sessionUpdate":"user_message","messageId":"native","content":[{"type":"text","text":"x"}]}),
+        ),
+    ];
+    for echo in &echoes {
+        assert!(s.on_agent(echo.clone()).is_empty());
+    }
+    let first = client(&s.on_agent(agent_update(
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}),
+    )));
+    assert_eq!(
+        first[0]["params"]["update"]["messageId"],
+        first[2]["result"]["messageId"]
+    );
+    for echo in &echoes {
+        assert!(s.on_agent(echo.clone()).is_empty());
+    }
+    s.on_agent(ok(id, json!({"stopReason":"end_turn"})));
+    assert_eq!(client(&s.on_agent(echoes[0].clone())), [echoes[0].clone()]);
+}
+
 #[test]
 fn auth_and_config_methods_are_renamed() {
     let mut s = synth();

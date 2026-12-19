@@ -62,7 +62,11 @@ for line in lines:
             assert note["method"] == "session/cancel", note
             send(dict(id=mid, result=dict(stopReason="cancelled")))
             continue
-        if text == "ask":
+        if text == "split":
+            update(sid, dict(sessionUpdate="user_message_chunk", messageId="native", content=p["prompt"][0]))
+            say(sid, "reply")
+            update(sid, dict(sessionUpdate="user_message", messageId="native", content=p["prompt"]))
+        elif text == "ask":
             send(dict(id="ask-1", method="elicitation/create",
                       params=dict(sessionId=sid, mode="form", message="Seat?",
                                   requestedSchema=dict(type="object", properties=dict(seat=dict(type="string"))))))
@@ -171,10 +175,14 @@ fn text_of(frames: &[Value]) -> String {
 }
 
 fn catalog(tmp: &tempfile::TempDir) -> Value {
+    catalog_with(tmp, V1_AGENT)
+}
+
+fn catalog_with(tmp: &tempfile::TempDir, script: &str) -> Value {
     let config = tmp.path().join("targets.json");
     let catalog = json!({"include_defaults": false, "targets": [{
         "id": "py", "harness_label": "Py", "transport": "local", "acp_version": 1,
-        "command": ["python3", "-u", "-c", V1_AGENT, tmp.path().join("history")]}]});
+        "command": ["python3", "-u", "-c", script, tmp.path().join("history")]}]});
     std::fs::write(&config, catalog.to_string()).unwrap();
 
     catalog
@@ -461,12 +469,111 @@ async fn replay_restores_receipts_for_distinct_insertions_of_the_same_content() 
 }
 
 #[tokio::test]
-async fn load_on_the_same_connection_reassembles_split_text_under_the_receipt() {
+async fn legacy_peer_exposes_selectors_and_metadata_over_stdio() {
+    const LEGACY: &str = r#"
+import json, sys
+def send(**frame):
+    print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method, p = req["method"], req["params"]
+    if method == "initialize":
+        res = dict(protocolVersion=1, agentCapabilities=dict(loadSession=True, promptCapabilities=dict(image=True)),
+                   _meta=dict(agentId="v1-peer", agentVersion="2", availableCommands=[dict(name="open", description="Open")],
+                              modelState=dict(_meta=dict(acceptsUnlistedModelIds=True))))
+    elif method in ("session/new", "session/load"):
+        assert p["additionalDirectories"] == ["/tmp/extra"] and p["_meta"] == {"hint":"keep"}, p
+        assert p["systemPrompt"] == {"append":"short"} and p["configOptions"] == [], p
+        assert "replayFrom" not in p, p
+        res = dict(models=dict(availableModels=[dict(modelId="a", name="A")]),
+                   modes=dict(currentModeId="ask", availableModes=[dict(id="ask", name="Ask"),dict(id="plan", name="Plan")]))
+        if method == "session/new":
+            res["sessionId"] = "s1"
+    elif method == "session/set_model":
+        assert p == dict(sessionId="s1", modelId="custom"), p
+        res = {}
+    elif method == "session/set_mode":
+        assert p == dict(sessionId="s1", modeId="plan"), p
+        send(method="session/update", params=dict(sessionId="s1", update=dict(sessionUpdate="current_mode_update",currentModeId="plan")))
+        res = {}
+    else:
+        raise AssertionError(req)
+    send(id=req["id"], result=res)
+"#;
+    let tmp = tempfile::tempdir().unwrap();
+    catalog_with(&tmp, LEGACY);
+    let mut peer = connect(&tmp).await;
+    let init = &peer.seen[0]["result"];
+    assert_eq!(init["info"]["version"], "2");
+    assert_eq!(init["_meta"]["agentId"], "v1-peer");
+    for (id, method) in [(1, "session/new"), (2, "session/resume")] {
+        let mut params = json!({"cwd":"/tmp","additionalDirectories":["/tmp/extra"],
+            "_meta":{"hint":"keep"},"systemPrompt":{"append":"short"},"configOptions":[]});
+        if id == 2 {
+            params["sessionId"] = json!("s1");
+            params["replayFrom"] = json!({"type":"start"});
+        }
+        peer.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
+        let frames = peer.until(|v| v["id"] == id).await;
+        let r = &frames.last().unwrap()["result"];
+        assert_eq!(r["availableCommands"][0]["type"], "command");
+        assert_eq!(r["configOptions"][0]["currentValue"], "a");
+        assert_eq!(r["configOptions"][1]["currentValue"], "ask");
+        assert!(r.get("models").is_none() && r.get("modes").is_none());
+    }
+    for (id, key, value) in [
+        (3, "mode", "x"),
+        (4, "model", "custom"),
+        (5, "mode", "plan"),
+    ] {
+        peer.send(
+            json!({"jsonrpc":"2.0","id":id,"method":"session/set_config_option","params":{
+            "sessionId":"s1","configId":key,"type":"id","value":value}}),
+        )
+        .await;
+        let frames = peer.until(|v| v["id"] == id).await;
+        if id == 3 {
+            assert_eq!(frames[0]["error"]["code"], -32602);
+            continue;
+        }
+        let options = &frames.last().unwrap()["result"]["configOptions"];
+        assert_eq!(options[0]["currentValue"], "custom");
+        if id == 5 {
+            assert_eq!(options[1]["currentValue"], "plan");
+            assert_eq!(
+                frames[0]["params"]["update"],
+                json!({"sessionUpdate":"config_option_update","configOptions":options})
+            );
+        }
+    }
+    let index: Value = serde_json::from_reader(
+        std::fs::File::open(tmp.path().join("roger-acp/sessions/s1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(index["agent_name"], "v1-peer");
+}
+
+#[tokio::test]
+async fn live_echo_is_single_and_load_reassembles_split_text_under_the_receipt() {
     let tmp = tempfile::tempdir().unwrap();
     catalog(&tmp);
     let mut peer = new_session(&tmp).await;
     peer.send(prompt(2, "split", "key")).await;
-    let receipt = peer.stopped().await[2]["result"]["messageId"].clone();
+    let live = peer.stopped().await;
+    let receipt = live.iter().find(|v| v["id"] == 2).unwrap()["result"]["messageId"].clone();
+    let echoes: Vec<_> = live
+        .iter()
+        .map(|v| &v["params"]["update"])
+        .filter(|u| {
+            matches!(
+                u["sessionUpdate"].as_str(),
+                Some("user_message" | "user_message_chunk")
+            )
+        })
+        .map(|u| &u["messageId"])
+        .collect();
+    assert_eq!(echoes, [&receipt]);
     close(&mut peer).await;
     peer.send(json!({"jsonrpc":"2.0","id":10,"method":"session/load",
                      "params":{"sessionId":"s1","cwd":"/tmp"}}))

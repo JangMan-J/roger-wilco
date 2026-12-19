@@ -242,6 +242,7 @@ struct Session {
     closing: Option<(Value, Value)>,
     chunk: Option<(&'static str, String)>,
     commands: Option<Value>,
+    config: Config,
     /// Drop replayed updates of a resume served by v1 `session/load`.
     suppress: bool,
 }
@@ -269,7 +270,12 @@ enum Pending {
         replay: bool,
         cwd: Option<Value>,
     },
-    Config,
+    Config(Option<String>),
+    Legacy {
+        session: String,
+        key: String,
+        value: String,
+    },
     Close {
         session: String,
     },
@@ -295,6 +301,8 @@ pub(crate) struct Synth {
     reverse: HashMap<Value, Reverse>,
     state_dir: Option<PathBuf>,
     agent_name: String,
+    default_commands: Option<Value>,
+    unlisted_model: bool,
     native: Native,
     nonce: String,
     counter: u64,
@@ -395,6 +403,8 @@ impl Synth {
             reverse: HashMap::new(),
             state_dir: None,
             agent_name: String::new(),
+            default_commands: None,
+            unlisted_model: false,
             native: Native::default(),
             nonce: nonce.to_owned(),
             counter: 0,
@@ -507,11 +517,43 @@ impl Synth {
             }
             "session/prompt" => self.prompt(id, params),
             "session/set_config_option" => {
+                let session = session_of(&params);
+                if let Some(sid) = &session
+                    && let Some(s) = self.sessions.get(sid)
+                    && let Some(key) = params["configId"].as_str()
+                    && let Some(option) = s.config.legacy.iter().find(|o| o["configId"] == key)
+                {
+                    let Some(value) = params["value"].as_str() else {
+                        return vec![Out::Client(error(id, -32602, "Invalid selector value"))];
+                    };
+                    let listed = option["options"]
+                        .as_array()
+                        .is_some_and(|choices| choices.iter().any(|c| c["value"] == value));
+                    if !(listed || key == "model" && s.config.unlisted_model) {
+                        return vec![Out::Client(error(id, -32602, "Unknown selector value"))];
+                    }
+                    let (setter, field) = if key == "model" {
+                        ("session/set_model", "modelId")
+                    } else {
+                        ("session/set_mode", "modeId")
+                    };
+                    let pending = Pending::Legacy {
+                        session: sid.clone(),
+                        key: key.to_owned(),
+                        value: value.to_owned(),
+                    };
+                    return forward(
+                        self,
+                        pending,
+                        setter,
+                        json!({"sessionId":sid, (field):value}),
+                    );
+                }
                 let mut v1 = params;
                 if let Some(o) = v1.as_object_mut() {
                     o.remove("type");
                 }
-                forward(self, Pending::Config, method, v1)
+                forward(self, Pending::Config(session), method, v1)
             }
             "session/close" => {
                 let Some(session) = session_of(&params) else {
@@ -957,6 +999,14 @@ impl Synth {
                 out.extend(self.flush_user(&session, !chunk));
                 return Ok(out);
             }
+        } else if matches!(kind, Some("user_message_chunk" | "user_message"))
+            && self
+                .sessions
+                .get(&session)
+                .is_some_and(|s| s.work.is_some())
+        {
+            // insert() owns the live echo and its receipt ID.
+            return Ok(out);
         } else if kind.is_some_and(|k| EVIDENCE.contains(&k)) {
             out.extend(self.insert(&session)?);
         }
@@ -1045,10 +1095,25 @@ impl Synth {
                     json!({"type": "items", "planId": "plan", "entries": entries}),
                 );
             }
-            "current_mode_update" => return false,
+            "current_mode_update" => {
+                let Some(s) = self.sessions.get_mut(session) else {
+                    return false;
+                };
+                let Some(mode) = o.get("currentModeId").and_then(Value::as_str) else {
+                    return false;
+                };
+                if !s.config.set("mode", mode) {
+                    return false;
+                }
+                *u = json!({"sessionUpdate":"config_option_update","configOptions":s.config.merged()});
+            }
             "config_option_update" => {
                 if let Some(options) = o.get_mut("configOptions") {
-                    config_options(options);
+                    self.sessions
+                        .entry(session.to_owned())
+                        .or_default()
+                        .config
+                        .snapshot(options);
                 }
             }
             "available_commands_update" => {
@@ -1063,6 +1128,23 @@ impl Synth {
             _ => {}
         }
         true
+    }
+
+    fn session_result(&mut self, session: Option<&str>, mut res: Value) -> Value {
+        if !res.is_object() {
+            res = json!({});
+        }
+        if let Some(s) = session.and_then(|id| self.sessions.get_mut(id)) {
+            s.config.bind(&mut res, self.unlisted_model);
+            if let Some(commands) = &s.commands {
+                res["availableCommands"] = commands.clone();
+            } else if let Some(commands) = res.get_mut("availableCommands") {
+                available_commands(commands);
+            } else if let Some(commands) = &self.default_commands {
+                res["availableCommands"] = commands.clone();
+            }
+        }
+        res
     }
 
     fn agent_response(&mut self, id: Value, message: Value) -> io::Result<Vec<Out>> {
@@ -1097,6 +1179,16 @@ impl Synth {
                     v2["capabilities"]["_meta"]["roger.synthesis"]["idempotency"] =
                         json!("session");
                 }
+                self.default_commands = res
+                    .pointer("/_meta/availableCommands")
+                    .filter(|v| v.is_array())
+                    .cloned();
+                if let Some(commands) = &mut self.default_commands {
+                    available_commands(commands);
+                }
+                self.unlisted_model = res
+                    .pointer("/_meta/modelState/_meta/acceptsUnlistedModelIds")
+                    == Some(&Value::Bool(true));
                 self.native = native;
                 vec![Out::Client(result(id, v2))]
             }
@@ -1105,12 +1197,8 @@ impl Synth {
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                let commands = session
-                    .as_deref()
-                    .and_then(|s| self.sessions.get(s))
-                    .and_then(|s| s.commands.clone());
-                if let Some(session) = session {
-                    let Ok(s) = self.attach(&session, true) else {
+                if let Some(session) = &session {
+                    let Ok(s) = self.attach(session, true) else {
                         return Ok(vec![Out::Client(error(
                             id,
                             -32603,
@@ -1119,7 +1207,10 @@ impl Synth {
                     };
                     s.activate(cwd)?;
                 }
-                vec![Out::Client(result(id, session_result(&res, commands)))]
+                vec![Out::Client(result(
+                    id,
+                    self.session_result(session.as_deref(), res),
+                ))]
             }
             Pending::Resume {
                 session,
@@ -1140,16 +1231,36 @@ impl Synth {
                 }
                 let state = s.state.take().unwrap_or(State::Stopped);
                 out.extend(self.set_state(&session, state, None));
-                let commands = self.sessions.get(&session).and_then(|s| s.commands.clone());
-                out.push(Out::Client(result(id, session_result(&res, commands))));
+                out.push(Out::Client(result(
+                    id,
+                    self.session_result(Some(&session), res),
+                )));
                 out
             }
-            Pending::Config => {
+            Pending::Config(session) => {
                 let mut r = res;
                 if let Some(options) = r.get_mut("configOptions") {
-                    config_options(options);
+                    if let Some(s) = session.and_then(|sid| self.sessions.get_mut(&sid)) {
+                        s.config.snapshot(options);
+                    } else {
+                        config_options(options);
+                    }
                 }
                 vec![Out::Client(result(id, r))]
+            }
+            Pending::Legacy {
+                session,
+                key,
+                value,
+            } => {
+                let Some(s) = self.sessions.get_mut(&session) else {
+                    return Ok(vec![Out::Client(error(id, -32002, "Resource not found"))]);
+                };
+                s.config.set(&key, &value);
+                vec![Out::Client(result(
+                    id,
+                    json!({"configOptions": s.config.merged()}),
+                ))]
             }
             Pending::Close { session } => {
                 let mut out = self.withdraw(&session, true);
@@ -1267,10 +1378,22 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
         .collect();
     let info = v1
         .get("agentInfo")
+        .filter(|v| v.is_object())
         .cloned()
-        .unwrap_or(json!({"name": "unknown", "version": "unknown"}));
-    let v2 =
+        .unwrap_or_else(|| {
+            let meta = &v1["_meta"];
+            let field = |key: &str| meta[key].as_str().filter(|s| !s.is_empty());
+            let name = field("agentName")
+                .or_else(|| field("agentId"))
+                .unwrap_or("unknown");
+            let version = field("agentVersion").unwrap_or("unknown");
+            json!({"name":name,"version":version})
+        });
+    let mut v2 =
         json!({"protocolVersion": 2, "info": info, "capabilities": v2caps, "authMethods": methods});
+    if let Some(meta) = v1.get("_meta") {
+        v2["_meta"] = meta.clone();
+    }
     (v2, native)
 }
 
@@ -1300,17 +1423,107 @@ fn environment(v2: &Value) -> Value {
     Value::Object(v1)
 }
 
-fn session_result(v1: &Value, commands: Option<Value>) -> Value {
-    let mut r = v1.as_object().cloned().unwrap_or_default();
-    r.remove("models");
-    r.remove("modes");
-    if let Some(options) = r.get_mut("configOptions") {
+/// Native snapshots replace one another. Selectors backed by separate v1
+/// setters survive those snapshots unless the peer starts providing them.
+#[derive(Debug, Default)]
+struct Config {
+    native: Vec<Value>,
+    legacy: Vec<Value>,
+    unlisted_model: bool,
+}
+
+impl Config {
+    fn merged(&self) -> Value {
+        Value::Array(self.native.iter().chain(&self.legacy).cloned().collect())
+    }
+
+    fn snapshot(&mut self, options: &mut Value) {
         config_options(options);
+        let Some(items) = options.as_array_mut() else {
+            return;
+        };
+        self.native.clone_from(items);
+        self.legacy
+            .retain(|option| !has_select(&self.native, &option["configId"]));
+        items.extend_from_slice(&self.legacy);
     }
-    if let Some(commands) = commands {
-        r.insert("availableCommands".into(), commands);
+
+    fn bind(&mut self, res: &mut Value, unlisted_model: bool) {
+        self.legacy.clear();
+        if let Some(options) = res.get_mut("configOptions") {
+            self.snapshot(options);
+        }
+        self.unlisted_model = unlisted_model
+            || res.pointer("/models/_meta/acceptsUnlistedModelIds") == Some(&Value::Bool(true));
+        let Some(r) = res.as_object_mut() else { return };
+        for (key, name, field, list, id, current) in [
+            (
+                "model",
+                "Model",
+                "models",
+                "availableModels",
+                "modelId",
+                "currentModelId",
+            ),
+            (
+                "mode",
+                "Mode",
+                "modes",
+                "availableModes",
+                "id",
+                "currentModeId",
+            ),
+        ] {
+            let Some(state) = r.remove(field) else {
+                continue;
+            };
+            if has_select(&self.native, &json!(key)) {
+                continue;
+            }
+            let choices: Vec<_> = state[list]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let value = item[id].as_str()?;
+                    let mut choice =
+                        json!({"value":value, "name":item["name"].as_str().unwrap_or(value)});
+                    if let Some(description) = item["description"].as_str() {
+                        choice["description"] = json!(description);
+                    }
+                    Some(choice)
+                })
+                .collect();
+            let Some(first) = choices.first() else {
+                continue;
+            };
+            let selected = state
+                .get(current)
+                .filter(|v| v.is_string())
+                .unwrap_or(&first["value"]);
+            self.legacy.push(json!({
+                "configId":key, "category":key, "name":name, "type":"select",
+                "currentValue":selected, "options":choices
+            }));
+        }
+        if !self.legacy.is_empty() {
+            r.insert("configOptions".into(), self.merged());
+        }
     }
-    Value::Object(r)
+
+    fn set(&mut self, key: &str, value: &str) -> bool {
+        let Some(option) = self.legacy.iter_mut().find(|o| o["configId"] == key) else {
+            return false;
+        };
+        option["currentValue"] = json!(value);
+        true
+    }
+}
+
+fn has_select(options: &[Value], key: &Value) -> bool {
+    options
+        .iter()
+        .any(|o| o["type"] == "select" && (o["configId"] == *key || o["category"] == *key))
 }
 
 fn config_options(options: &mut Value) {
