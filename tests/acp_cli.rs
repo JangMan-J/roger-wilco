@@ -1,4 +1,4 @@
-use roger::{Client, OwnerAuthority, Value};
+use roger::{parse_offer_listing, verify_offer_listing, Client, OwnerAuthority, Value};
 use roger_wire::wire::DEFAULT_OFFER_TTL_MS;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -433,4 +433,295 @@ async fn native_tool_round_trip(
     let response: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(response["id"], 2);
     assert_eq!(response["result"]["_meta"]["tools"], tools);
+}
+
+// A v1 peer that emits a notification before answering initialize, and offers
+// a model select on session/new so discovery can advertise choices.
+const NOTIFY_FIRST_V1_AGENT: &str = r#"
+import json, sys
+print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+    "sessionId": "s1", "update": {"sessionUpdate": "config_option_update", "configOptions": []}}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": 1, "agentInfo": {"name": "notify-first", "version": "1"},
+                  "agentCapabilities": {}}
+    elif method == "session/new":
+        result = {"sessionId": "s1", "configOptions": [{"type": "select", "category": "model",
+            "id": "model", "options": [{"value": "family/one", "name": "One"},
+                                       {"value": "family/two", "name": "Two"}]}]}
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "ok"}}}}), flush=True)
+        result = {"stopReason": "end_turn"}
+    elif method in ("session/load", "session/resume", "session/close"):
+        result = {}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+// A native v2 peer whose backend reports missing sessions as -32603 with a
+// specific diagnostic, plus one unrelated -32603 that must stay untouched.
+const NATIVE_V2_REPAIR_AGENT: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 2, "info": {"name": "native-v2", "version": "1"},
+            "capabilities": {}}}), flush=True)
+    elif method == "session/resume":
+        sid = msg["params"]["sessionId"]
+        if sid == "gone":
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32603, "message": "Internal error",
+                "data": {"details": "no rollout found for thread id gone", "sessionId": "gone"}}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32603, "message": "Internal error",
+                "data": {"details": "disk full", "sessionId": sid}}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+"#;
+
+// Send one request and collect notifications until its reply arrives.
+async fn exchange(
+    stdin: &mut tokio::process::ChildStdin,
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
+) -> (Vec<serde_json::Value>, serde_json::Value) {
+    stdin
+        .write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).as_bytes())
+        .await
+        .unwrap();
+    stdin.flush().await.unwrap();
+    let mut updates = Vec::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let mut line = String::new();
+            stdout.read_line(&mut line).await.unwrap();
+            let frame: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            if frame.get("id") == Some(&json!(id))
+                && (frame.get("result").is_some() || frame.get("error").is_some())
+            {
+                return (updates, frame);
+            }
+            updates.push(frame);
+        }
+    })
+    .await
+    .expect("exchange deadline")
+}
+
+async fn spawn_serve(dir: &std::path::Path, socket: &std::path::Path, extra: &[&str], agent: &str) -> tokio::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("acp")
+        .arg("serve")
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(socket)
+        .args(extra)
+        .arg("--")
+        .arg("python3")
+        .arg("-u")
+        .arg("-c")
+        .arg(agent)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+async fn connect_local(dir: &std::path::Path, socket: &std::path::Path) -> tokio::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("acp")
+        .arg("connect")
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("--socket")
+        .arg(socket)
+        .arg("--local")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let node = start_node(dir, &socket).await;
+    let client = Client::create(dir, &socket).await.unwrap();
+    let mut serve = spawn_serve(dir, &socket, &["--discoverable=2"], NOTIFY_FIRST_V1_AGENT).await;
+    let group = format!("{}.lfg.acp2", node.id32());
+    let body = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(articles) = client.articles(&group, 0, 10).await {
+                for article in articles {
+                    let Some(listing) = article.body().and_then(|s| parse_offer_listing(s).ok()) else {
+                        continue;
+                    };
+                    let Ok(status) = client
+                        .op_status(&listing.host, &listing.issuer, &listing.offer)
+                        .await
+                    else {
+                        continue;
+                    };
+                    if status
+                        .get("proof")
+                        .and_then(|p| p.get("body"))
+                        .and_then(|b| b.get("status"))
+                        .and_then(Value::as_str)
+                        != Some("opened")
+                    {
+                        continue;
+                    }
+                    let Ok(opening) = verify_offer_listing(&article.from, &group, &listing, &status) else {
+                        continue;
+                    };
+                    let Some(body) = opening
+                        .get("request")
+                        .and_then(|r| r.get("body"))
+                        .and_then(|b| b.get("body"))
+                        .and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+                    if value["acp"] == json!(2) {
+                        return value;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("discovery offer deadline");
+    let models: Vec<_> = body["models"]
+        .as_array()
+        .expect("models advertised")
+        .iter()
+        .map(|m| m["id"].clone())
+        .collect();
+    assert_eq!(models, [json!("family/one"), json!("family/two")], "{body}");
+
+    let mut connect = connect_local(dir, &socket).await;
+    let mut stdin = connect.stdin.take().unwrap();
+    let mut stdout = BufReader::new(connect.stdout.take().unwrap());
+    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    let (_, new) = exchange(&mut stdin, &mut stdout, 2, "session/new", json!({"cwd": dir, "mcpServers": []})).await;
+    assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
+    let (updates, prompt) = exchange(&mut stdin, &mut stdout, 3, "session/prompt", json!({
+        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]})).await;
+    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
+    assert!(updates.iter().any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"), "{updates:?}");
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n").await.unwrap();
+    drop(stdin);
+    let _ = connect.kill().await;
+    let _ = serve.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let _node = start_node(dir, &socket).await;
+    let mut serve = spawn_serve(dir, &socket, &["--synthesize"], NOTIFY_FIRST_V1_AGENT).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut connect = connect_local(dir, &socket).await;
+    let mut stdin = connect.stdin.take().unwrap();
+    let mut stdout = BufReader::new(connect.stdout.take().unwrap());
+    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    let (_, new) = exchange(&mut stdin, &mut stdout, 2, "session/new", json!({"cwd": dir, "mcpServers": []})).await;
+    assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
+    let (updates, prompt) = exchange(&mut stdin, &mut stdout, 3, "session/prompt", json!({
+        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]})).await;
+    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
+    assert!(updates.iter().any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"), "{updates:?}");
+    // The stopped state follows the reply; read until it arrives.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut line = String::new();
+            stdout.read_line(&mut line).await.unwrap();
+            let frame: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            let u = &frame["params"]["update"];
+            // vocab-allow: ACP state_update wire value
+            if u["state"] == "idle" && u["stopReason"] == "end_turn" {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("stopped state deadline");
+    let (_, close) = exchange(&mut stdin, &mut stdout, 4, "session/close", json!({"sessionId": "s1"})).await;
+    assert!(close["result"].is_object(), "{close}");
+    drop(stdin);
+    let _ = connect.kill().await;
+    let _ = serve.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_synthesize_flag_wraps_a_v1_peer_as_v2() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acp", "agent", "--synthesize", "--", "python3", "-u", "-c", NOTIFY_FIRST_V1_AGENT])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    let (_, new) = exchange(&mut stdin, &mut stdout, 2, "session/new", json!({"cwd": "/tmp", "mcpServers": []})).await;
+    assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
+    let (_, prompt) = exchange(&mut stdin, &mut stdout, 3, "session/prompt", json!({
+        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]})).await;
+    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_v2_missing_session_errors_are_repaired_like_v1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let _node = start_node(dir, &socket).await;
+    let mut serve = spawn_serve(dir, &socket, &[], NATIVE_V2_REPAIR_AGENT).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut connect = connect_local(dir, &socket).await;
+    let mut stdin = connect.stdin.take().unwrap();
+    let mut stdout = BufReader::new(connect.stdout.take().unwrap());
+    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    let (_, missing) = exchange(&mut stdin, &mut stdout, 2, "session/resume", json!({"sessionId": "gone", "cwd": dir})).await;
+    assert_eq!(missing["error"]["code"], json!(-32002), "{missing}");
+    assert_eq!(missing["error"]["data"]["sessionId"], json!("gone"), "{missing}");
+    let (_, unrelated) = exchange(&mut stdin, &mut stdout, 3, "session/resume", json!({"sessionId": "other", "cwd": dir})).await;
+    assert_eq!(unrelated["error"]["code"], json!(-32603), "{unrelated}");
+    drop(stdin);
+    let _ = connect.kill().await;
+    let _ = serve.kill().await;
 }

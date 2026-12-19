@@ -86,6 +86,23 @@ pub async fn serve_synthesized_stdio(config: AcpAgentConfig) -> Result<(), Error
     serve_endpoint(Stdio::new(), config, &[ProtocolVersion::V1], true).await
 }
 
+/// Present a v1 agent to a v2 client over any transport, not only stdio.
+pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
+    transport: T,
+    config: AcpAgentConfig,
+) -> Result<(), Error> {
+    serve_endpoint(transport, config, &[ProtocolVersion::V1], true).await
+}
+
+/// How inbound peer streams are served: native negotiation, one pinned
+/// protocol, or v1-to-v2 synthesis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeMode {
+    Auto,
+    Pinned(u8),
+    SynthesizeV2,
+}
+
 async fn serve_endpoint(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
@@ -167,7 +184,7 @@ impl Ingress {
                     .get("cursor")
                     .and_then(|v| v.as_str())
                     .map(|s| Pending::List(s.to_owned())),
-                "session/load" | "session/resume" if self.version == Some(1) => params
+                "session/load" | "session/resume" if matches!(self.version, Some(1 | 2)) => params
                     .get("sessionId")
                     .and_then(|v| v.as_str())
                     .map(|s| Pending::Restore(s.to_owned())),
@@ -477,6 +494,15 @@ impl<Counterpart: Role> ConnectTo<Counterpart> for PeerAcpTransport {
 
 /// Serve inbound ACP streams routed through the home peer to a local agent process.
 pub async fn serve_local_agent(client: &Client, launcher: impl AcpLauncher) -> Result<(), Error> {
+    serve_local_agent_with_mode(client, launcher, ServeMode::Auto).await
+}
+
+/// Accept inbound peer streams and serve each launched agent in `mode`.
+pub async fn serve_local_agent_with_mode(
+    client: &Client,
+    launcher: impl AcpLauncher,
+    mode: ServeMode,
+) -> Result<(), Error> {
     let launcher: Arc<dyn AcpLauncher> = Arc::new(launcher);
     let mut serve = client.serve_acp().await.map_err(acp_error)?;
     while let Some(incoming) = serve.next_incoming().await.map_err(acp_error)? {
@@ -491,8 +517,36 @@ pub async fn serve_local_agent(client: &Client, launcher: impl AcpLauncher) -> R
                     return;
                 }
             };
-            if let Err(e) = serve_agent_with_transport(PeerAcpTransport::new(stream), config).await
-            {
+            let outcome = match mode {
+                ServeMode::SynthesizeV2 => {
+                    serve_synthesized_with_transport(PeerAcpTransport::new(stream), config).await
+                }
+                ServeMode::Pinned(1) => {
+                    serve_endpoint(
+                        PeerAcpTransport::new(stream),
+                        config,
+                        &[ProtocolVersion::V1],
+                        false,
+                    )
+                    .await
+                }
+                ServeMode::Pinned(2) => {
+                    serve_endpoint(
+                        PeerAcpTransport::new(stream),
+                        config,
+                        &[ProtocolVersion::V2],
+                        false,
+                    )
+                    .await
+                }
+                ServeMode::Pinned(_) => {
+                    Err(Error::invalid_params().data("unknown ACP catalog version"))
+                }
+                ServeMode::Auto => {
+                    serve_agent_with_transport(PeerAcpTransport::new(stream), config).await
+                }
+            };
+            if let Err(e) = outcome {
                 eprintln!("roger acp: peer {peer}: {e}");
             }
         });
