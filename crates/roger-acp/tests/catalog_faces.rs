@@ -290,7 +290,9 @@ if os.environ.get("CAPS_FILE"):
     mode = open(os.environ["CAPS_FILE"]).read().strip()
 ver = int(os.environ.get("CAPS_VERSION", "1"))
 auth_req = os.environ.get("CAPS_AUTH", "")
+auth_advertised = os.environ.get("CAPS_AUTH_ADVERTISED", auth_req)
 window = os.environ.get("CAPS_WINDOW", "")
+switch = os.environ.get("CAPS_SWITCH", "")
 log = os.environ.get("CAPS_LOG", "")
 secret = os.environ.get("CAPS_SECRET", "")
 authed = False
@@ -311,8 +313,12 @@ for line in sys.stdin:
             sess = {} if mode == "absent" else {"prompt": {"image": {} if mode == "true" else None}}
             r = {"protocolVersion": 2, "info": {"name": "caps-peer", "version": "1"},
                  "capabilities": {"session": sess}}
+        if auth_advertised:
+            r["authMethods"] = [{"id" if ver == 1 else "methodId": auth_advertised,
+                                 "type": "agent", "name": "Headless"}]
     elif m in ("authenticate", "auth/login"):
-        if auth_req and msg["params"].get("methodId") != auth_req:
+        if (m != ("authenticate" if ver == 1 else "auth/login") or
+            msg["params"] != {"methodId": auth_req, "_meta": {"headless": True}}):
             print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "bad method"}}), flush=True)
             continue
         authed = True
@@ -345,6 +351,26 @@ for line in sys.stdin:
             print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
                 "sessionId": "s1", "update": {"sessionUpdate": "config_option_update",
                 "configOptions": [], "secret": secret}}}), flush=True)
+    elif m == "session/close" and switch:
+        def update(session_id, **payload):
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session_id, "update": payload}}), flush=True)
+        update("s1", sessionUpdate="usage_update", size=128000)
+        model = opts[0] | {"currentValue": "m-2"}
+        speed = {key: "fast_selector", "type": "select", "category": "speed",
+                 "options": [{"name": "Speeds", "options": [{"value": "fast", "name": "Fast"}]},
+                             {"value": "normal", "name": "Normal"}], "currentValue": "fast"}
+        update("s1", sessionUpdate="config_option_update", configOptions=[model, speed])
+        if switch == "new-size":
+            update("s1", sessionUpdate="usage_update", size=256000)
+            update("s1", sessionUpdate="usage_update", used=12)
+        if switch == "clear-size":
+            update("s1", sessionUpdate="usage_update", size=256000)
+            update("s1", sessionUpdate="usage_update", size=None)
+        update("other", sessionUpdate="usage_update", size=777000)
+        r = {}
+    elif m == "session/prompt" or m.startswith("work/"):
+        raise AssertionError("catalog probe sent a prompt")
     else:
         r = {}
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
@@ -429,6 +455,46 @@ async fn capability_payload_identical_across_protocol_versions_and_scoped_to_cur
     assert!(sibling.capabilities.speed.is_none());
     assert!(sibling.capabilities.modes.is_none());
     assert!(sibling.capabilities.context_window.is_none());
+}
+
+#[tokio::test]
+async fn setup_snapshot_reassigns_selectors_and_only_attributes_current_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("t.json");
+    for (switch, window) in [
+        ("new-size", Some(256000)),
+        ("clear-size", None),
+        ("switch", None),
+    ] {
+        std::fs::write(
+            &config,
+            json!({"targets": [caps_target("caps", &[("CAPS_VERSION", "2"), ("CAPS_SWITCH", switch), ("CAPS_WINDOW", "explicit")], json!({}))]}).to_string(),
+        ).unwrap();
+        let rows = list_with(&config, &tmp.path().join(switch), false, false)
+            .await
+            .models;
+        let original = &rows
+            .iter()
+            .find(|r| r.model_id == "m-1")
+            .unwrap()
+            .capabilities;
+        let selected = &rows
+            .iter()
+            .find(|r| r.model_id == "m-2")
+            .unwrap()
+            .capabilities;
+        assert!(original.speed.is_none());
+        assert!(original.context_window.is_none());
+        assert!(selected.thinking_levels.is_none());
+        assert!(selected.modes.is_none());
+        assert_eq!(selected.context_window, window);
+        assert_eq!(
+            serde_json::to_value(selected.speed.as_ref().unwrap()).unwrap(),
+            json!({
+                "config_id": "fast_selector", "type": "select", "values": ["fast", "normal"], "current": "fast"
+            })
+        );
+    }
 }
 
 #[tokio::test]
@@ -542,10 +608,13 @@ async fn pinned_rows_keep_identity_and_gain_capabilities_on_refresh() {
     )
     .unwrap();
     let cache = tmp.path().join("c");
-    let cold = list_with(&config, &cache, false, true).await;
-    assert_eq!(cold.models.len(), 1);
-    assert_eq!(cold.models[0].display_name, "Pinned");
-    assert!(cold.models[0].capabilities.thinking_levels.is_none());
+    for refresh in [false, true] {
+        let cold = list_with(&config, &cache, refresh, true).await;
+        assert_eq!(cold.models.len(), 1);
+        assert_eq!(cold.models[0].display_name, "Pinned");
+        assert!(cold.models[0].capabilities.thinking_levels.is_none());
+        assert!(!cache.exists());
+    }
     let refreshed = list_with(&config, &cache, true, false).await;
     assert_eq!(refreshed.models.len(), 1);
     assert_eq!(refreshed.models[0].display_name, "Pinned");
@@ -595,13 +664,16 @@ async fn optional_auth_method_runs_headless_step_before_session_new() {
     std::fs::write(
         &config,
         json!({"targets": [
-            caps_target("with", &[("CAPS_AUTH", "method-a")], json!({"auth_method": "method-a"})),
-            caps_target("without", &[("CAPS_AUTH", "method-a")], json!({}))
+            caps_target("with-v1", &[("CAPS_AUTH", "method-a")], json!({"auth_method": "method-a", "auth_meta": {"headless": true}})),
+            caps_target("with-v2", &[("CAPS_AUTH", "method-a"), ("CAPS_VERSION", "2")], json!({"auth_method": "method-a", "auth_meta": {"headless": true}})),
+            caps_target("without", &[("CAPS_AUTH", "method-a")], json!({})),
+            caps_target("unadvertised", &[("CAPS_AUTH", "method-a"), ("CAPS_AUTH_ADVERTISED", "method-b")], json!({"auth_method": "method-a", "auth_meta": {"headless": true}}))
         ]})
         .to_string(),
     )
     .unwrap();
     let listing = list_with(&config, &tmp.path().join("c"), false, false).await;
-    assert!(listing.models.iter().any(|r| r.target == "with"));
-    assert!(!listing.models.iter().any(|r| r.target == "without"));
+    let observed: std::collections::BTreeSet<_> =
+        listing.models.iter().map(|r| r.target.as_str()).collect();
+    assert_eq!(observed, ["with-v1", "with-v2"].into_iter().collect());
 }

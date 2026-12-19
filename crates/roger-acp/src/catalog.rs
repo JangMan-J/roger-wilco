@@ -139,6 +139,9 @@ pub struct TargetSpec {
     /// after initialize and before session/new. Vendor-neutral id only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
+    /// Optional metadata sent only with the configured probe auth request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_meta: Option<serde_json::Map<String, Json>>,
 }
 
 fn minimum_version() -> u8 {
@@ -258,6 +261,7 @@ impl TargetSpec {
             "acp_version": self.acp_version,
             "route": self.route,
             "auth_method": self.auth_method,
+            "auth_meta": self.auth_meta,
             "resolved_bin": resolved.map(|p| p.to_string_lossy().to_string()),
             "bin_len": meta.as_ref().map(std::fs::Metadata::len),
             "bin_mtime_ns": mtime_ns,
@@ -549,17 +553,17 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<ResolvedTarg
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
         return Err("catalog probe requires a local target".into());
     };
-    let result = probe::catalog(
-        &config,
-        target.acp_version,
-        &target.id,
-        refresh,
-        target.auth_method.as_deref(),
-    )
-    .await?;
+    let auth = target.auth_method.as_ref().map(|id| {
+        let mut params = json!({"methodId": id});
+        if let Some(meta) = &target.auth_meta {
+            params["_meta"] = Json::Object(meta.clone());
+        }
+        params
+    });
+    let result = probe::catalog(&config, target.acp_version, &target.id, refresh, auth).await?;
     let models = extract_catalog_models(&result.init, &result.session, result.version);
     let (agent_caps, model_caps, current_model) =
-        capabilities_from_inspection(&result.init, &result.session, &result.setup, result.version);
+        capabilities_from_inspection(&result.init, &result.session, result.version);
     Ok(ResolvedTarget {
         version: result.version,
         models,
@@ -573,10 +577,9 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<ResolvedTarg
 pub fn capabilities_from_inspection(
     init: &Json,
     session: &Json,
-    setup: &[Json],
     version: u8,
 ) -> (ModelCapabilities, ModelCapabilities, Option<String>) {
-    let (agent, sess) = probe::extract_capabilities(init, session, setup, version);
+    let (agent, sess) = probe::extract_capabilities(init, session, version);
     let current = probe::current_model_id(session, version);
     (agent, sess, current)
 }
@@ -628,7 +631,10 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
                 entry.current_model = cached.current_model.clone();
             }
             resolved[idx] = Some(entry);
-            if options.refresh && matches!(target.route, TargetRoute::Local { .. }) {
+            if options.refresh
+                && !options.no_probe
+                && matches!(target.route, TargetRoute::Local { .. })
+            {
                 to_probe.push((idx, fp, target.clone(), true));
             }
             continue;

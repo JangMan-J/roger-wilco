@@ -1380,7 +1380,7 @@ for line in sys.stdin:
         if secret:
             print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
                 "sessionId": "s1", "update": {"sessionUpdate": "config_option_update",
-                "configOptions": [], "secret": secret}}}), flush=True)
+                "configOptions": opts, "secret": secret}}}), flush=True)
     else:
         r = {}
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
@@ -1443,6 +1443,15 @@ async fn read_offer_models(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn discovery_offer_and_catalog_list_carry_identical_capability_payloads() {
+    let v1 = assert_discovery_catalog_parity(1, "true").await;
+    let v2 = assert_discovery_catalog_parity(2, "false").await;
+    // The route labels are unchanged; the changed image evidence appears on both surfaces.
+    assert_eq!(v1["name"], v2["name"]);
+    assert_eq!(v1["supports_images"], true);
+    assert_eq!(v2["supports_images"], false);
+}
+
+async fn assert_discovery_catalog_parity(version: u8, image: &str) -> serde_json::Value {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let socket = dir.join("peer.sock");
@@ -1452,7 +1461,7 @@ async fn discovery_offer_and_catalog_list_carry_identical_capability_payloads() 
         &config,
         json!({"targets": [{"id": "caps", "harness_label": "Caps", "acp_version": 1,
             "transport": "local", "command": ["python3", "-u", "-c", CAPS_PEER],
-            "env": {"CAPS_WINDOW": "size"}}]})
+            "env": {"CAPS_WINDOW": "size", "CAPS_VERSION": version.to_string(), "CAPS_IMAGE": image}}]})
         .to_string(),
     )
     .unwrap();
@@ -1470,13 +1479,15 @@ async fn discovery_offer_and_catalog_list_carry_identical_capability_payloads() 
         .arg("-c")
         .arg(CAPS_PEER)
         .env("CAPS_WINDOW", "size")
+        .env("CAPS_VERSION", version.to_string())
+        .env("CAPS_IMAGE", image)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let offer_models = read_offer_models(dir, &socket, &node.id32()).await;
+    let offer_models = read_offer_models(dir, &socket, node.id32()).await;
     let list = Command::new(env!("CARGO_BIN_EXE_roger"))
         .arg("acp")
         .arg("list")
@@ -1497,7 +1508,7 @@ async fn discovery_offer_and_catalog_list_carry_identical_capability_payloads() 
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r["model_id"] == id && r["acp_version"] == json!(1))
+            .find(|r| r["model_id"] == id && r["acp_version"] == version)
             .unwrap_or_else(|| panic!("missing list row for {id}"));
         let mut expected = row.clone();
         let obj = expected.as_object_mut().unwrap();
@@ -1521,6 +1532,7 @@ async fn discovery_offer_and_catalog_list_carry_identical_capability_payloads() 
         assert_eq!(offer_model["name"], row["display_name"]);
     }
     let _ = serve.kill().await;
+    offer_models.into_iter().find(|m| m["id"] == "m-1").unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1550,7 +1562,7 @@ async fn signed_offer_publishes_capabilities_not_setup_metadata_or_credentials()
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let offer_models = read_offer_models(dir, &socket, &node.id32()).await;
+    let offer_models = read_offer_models(dir, &socket, node.id32()).await;
     let raw = serde_json::to_string(&offer_models).unwrap();
     assert!(!raw.contains(secret), "credential leaked into offer");
     assert!(

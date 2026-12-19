@@ -403,7 +403,6 @@ async fn probe_offer_models(
             let (agent, sess, current) = catalog::capabilities_from_inspection(
                 &inspection.init,
                 &inspection.session,
-                &inspection.setup,
                 inspection.version,
             );
             models
