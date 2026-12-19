@@ -124,11 +124,90 @@ def http_tools(server, legacy):
     return result["content"][0]["text"], probes
 
 
+SERVER = {"type": "acp", "name": "a_b", "serverId": "one"}
+TOOL = "c_d"
+CLAIM = "roger/mcp"
+ATTR = {"serverId": "one", "serverName": "a_b", "scope": "tool", "toolName": TOOL}
+COUNTS = {"inputTokens": 7, "outputTokens": 2, "totalTokens": 12, "cachedReadTokens": 3}
+
+
+def report(event="tool_call_update", sid="s", **fields):
+    return {"method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": event, **fields}}}
+
+
+def ask(call, **meta):
+    return {"method": "session/request_permission", "id": "ask", "params": {
+        "sessionId": "s", "subject": {"type": "tool_call", "toolCall": call},
+        "options": [{"optionId": "once", "kind": "allow_once", "name": "Once"}], "_meta": meta}}
+
+
+def reverse(method, rid, **fields):
+    return {"method": "mcp/message", "id": rid, "params": {
+        "method": method, "requestId": "inner:" + rid, "serverId": "one", "params": {}, **fields}}
+
+
+def scripted(name):
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if "method" not in msg or "id" not in msg:
+            continue
+        p = msg["params"]
+        result = {}
+        if msg["method"] == "initialize":
+            result = handshake("native" if name == "reports" else "native1")
+        elif msg["method"] in ("session/new", "session/resume", "session/load"):
+            result = {"sessionId": p.get("sessionId", p.get("_meta", {}).get("sid", "s"))}
+            for server in p["mcpServers"]:
+                if server["type"] != "acp":
+                    continue
+                for index, params in enumerate(({}, {"cursor": "next"})):
+                    # Reverse and forward outer IDs intentionally coincide.
+                    req = reverse("tools/list", str(index), serverId=server["serverId"], params=params)
+                    emit(**{**req, "id": msg["id"]})
+                    reply = json.loads(sys.stdin.readline())
+                    assert reply["id"] == msg["id"]
+            if p.get("_meta", {}).get("fail"):
+                emit(id=msg["id"], error={"code": -32002, "message": "missing"})
+                continue
+        elif msg["method"] == "_drain":
+            assert not sys.stdin.readline()
+            emit(**report(toolCallId="x", title="Flushed"))
+            emit(**report(toolCallId="x", status="completed"))
+            return
+        elif msg["method"] == "_reports":
+            for frame in p["frames"]:
+                if name == "reports1" and frame["method"] == "session/request_permission":
+                    params = frame["params"]
+                    params["toolCall"] = params.pop("subject")["toolCall"]
+                emit(**frame)
+        elif msg["method"] == "session/prompt":
+            if name == "reports":
+                emit(id=msg["id"], result={"messageId": "u"})
+                emit(**report("user_message", messageId="u", content=p["prompt"]))
+                emit(**report("state_update", state="running"))
+            emit(**report("agent_message_chunk", content={"type": "text", "text": "answer"}))
+            for used in (60, 60, 70):
+                emit(**report("usage_update", used=used, size=100,
+                              _meta={"details": {"turnUsage": COUNTS}}))
+            if name == "reports":
+                emit(**report("state_update", state=STOP_STATE, stopReason="end_turn", usage={"inputTokens": 8}))
+                continue
+            result = {"stopReason": "end_turn"}
+        emit(id=msg["id"], result=result)
+
+
 def peer(name):
+    if name in ("reports", "reports1"):
+        return scripted(name)
     init = handshake(name)
     for line in sys.stdin:
         msg = json.loads(line)
         method, p = msg["method"], msg["params"]
+        if method == "_reports":
+            for frame in p["frames"]:
+                emit(**frame)
+            emit(id=msg["id"], result={})
+            continue
         if method == "initialize":
             result = init
         elif method in ("session/new", "session/resume"):
@@ -167,10 +246,11 @@ class Forward(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         config = pathlib.Path(tmp.name) / "targets.json"
         config.write_text(json.dumps({"targets": [{
-            "id": name, "harness_label": name, "transport": "local", "acp_version": version,
+            "id": name, "harness_label": name, "transport": "local", "acp_version": 1 if name == "reports1" else version,
             "command": [sys.executable, "-I", __file__, "--peer", name]}]}))
         child = subprocess.Popen([ROGER, "acp", "open", "--config", config, f"acp{version}/{name}/m"],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                 env={**os.environ, "XDG_STATE_HOME": tmp.name})
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait, 5)
         self.addCleanup(child.kill)
@@ -186,6 +266,208 @@ class Forward(unittest.TestCase):
 
     def recv(self):
         return json.loads(self.pipe.stdout.readline())
+
+    def setup_session(self, servers, method="session/new", sid="s", fail=False):
+        params = {"cwd": "/tmp", "mcpServers": servers, "_meta": {"sid": sid, "fail": fail}}
+        if method != "session/new":
+            params["sessionId"] = sid
+        self.send(id=7, method=method, params=params)
+        while True:
+            msg = self.recv()
+            if msg.get("method") == "session/update":
+                continue
+            if msg.get("method") != "mcp/message":
+                self.assertEqual("error" in msg, fail, msg)
+                return
+            p = msg["params"]
+            page = p["params"].get("cursor")
+            tool = TOOL if page else "first"
+            result = {"tools": [{"name": tool, "inputSchema": {"type": "object"}}]}
+            if not page:
+                result["nextCursor"] = "next"
+            self.send(id=msg["id"], result={"result": result})
+
+    def reports(self, *frames):
+        self.send(id=8, method="_reports", params={"frames": frames})
+        out = []
+        while True:
+            msg = self.recv()
+            if not msg.get("method"):
+                self.assertEqual(msg["id"], 8)
+                return out
+            p = msg["params"]
+            if msg["method"] == "session/request_permission":
+                self.assertEqual(p["options"][0]["optionId"], "once")
+                out.append(p["subject"]["toolCall"])
+                self.send(id=msg["id"], result={"outcome": {"outcome": "cancelled"}})
+            elif msg["method"] == "mcp/message":
+                self.send(id=msg["id"], result={"result": {"content": []}})
+            else:
+                out.append(p["update"])
+
+    def test_patch_stream(self):
+        for name in ("reports", "reports1"):
+            with self.subTest(name=name):
+                self.start(name, 2)
+                self.setup_session([SERVER])
+                self.setup_session([], sid="other")
+                key = {"toolCallId": "t"}
+                item = {"type": "content", "content": {"type": "text", "text": "line"}}
+                frames = self.reports(
+                    report("tool_call", **key, title="Check", name="mcp_a_b_c_d", rawInput={"x": 1},
+                           locations=[{"path": "/old"}], kind="read", capabilities={"cancel": {}},
+                           _meta={CLAIM: {"fake": True}, "keep": 1, "gone": 2}),
+                    report(**key, sid="other", title="Other"),
+                    report(**key, status="in_progress", locations=[], rawOutput=3, _meta={"gone": None}),
+                    report("tool_call_content_chunk", **key, content=item, _meta={"chunk": True}),
+                    report(**key, status="completed"),
+                    ask({**key, "title": "Explicit", "kind": None}),
+                    report(**key, name=None, rawInput=None, capabilities=None, content=[]),
+                    report(**key), report(**key, sid="other"))
+                first, other, patch, chunk, snapshot, permission, _, cleared, last = frames
+                self.assertEqual(first["_meta"][CLAIM], ATTR)
+                self.assertEqual(patch["name"], "mcp_a_b_c_d")
+                self.assertEqual(patch["locations"], [])
+                self.assertEqual(chunk["content"], item)
+                self.assertEqual(snapshot["content"], [item])
+                self.assertEqual(snapshot["_meta"], {"keep": 1, CLAIM: ATTR})
+                self.assertEqual(permission, {**{k: v for k, v in snapshot.items() if k != "sessionUpdate"},
+                                              "title": "Explicit", "kind": None})
+                for field in ("name", "rawInput", "capabilities"):
+                    self.assertIsNone(cleared.get(field))
+                self.assertEqual(cleared["content"], [])
+                self.assertNotIn(CLAIM, cleared["_meta"])
+                self.assertEqual(last, other)
+                permission, = self.reports(ask(key))
+                self.assertIsNone(permission.get("name"))
+                self.assertIsNone(permission.get("rawInput"))
+
+    def test_attribution_and_links(self):
+        self.start("reports", 2)
+        self.setup_session([SERVER, HTTP])
+        def link(call):
+            return reverse("tools/call", call, sessionId="s", toolCallId=call, params={"name": TOOL})
+        a, b, late, via_meta, server, bare, conflict, unknown = self.reports(
+            link("a"), report(toolCallId="a", title="a_b: c_d"),
+            report(toolCallId="b", name="mcp__a_b__c_d"), link("b"),
+            report(toolCallId="c", _meta={"ns": {"toolName": "a_b/c_d"}}),
+            ask({"toolCallId": "approve", "rawInput": {"serverName": "a_b"}}, is_mcp_tool_approval=True),
+            report(toolCallId="d", name=TOOL, _meta={CLAIM: ATTR}),
+            report(toolCallId="e", name="a_b:c_d", title="a_b:first"),
+            report(toolCallId="f", title="existing:c_d", _meta={CLAIM: ATTR}))
+        self.assertEqual(a["_meta"][CLAIM], {**ATTR, "requestId": "inner:a"})
+        self.assertEqual(b["_meta"][CLAIM], ATTR)
+        self.assertEqual(late["toolCallId"], "b")
+        self.assertEqual(late["_meta"][CLAIM], {**ATTR, "requestId": "inner:b"})
+        self.assertEqual(via_meta["_meta"][CLAIM], ATTR)
+        self.assertEqual(server["_meta"][CLAIM], {"scope": "server", "serverName": "a_b", "serverId": "one"})
+        for unmatched in (bare, conflict, unknown):
+            self.assertNotIn(CLAIM, unmatched.get("_meta", {}))
+
+    def test_permission_after_replacement(self):
+        for name in ("reports", "reports1"):
+            with self.subTest(name=name):
+                self.start(name, 2)
+                self.setup_session([SERVER])
+                self.reports(report(toolCallId="r", name="a_b:c_d", rawInput={"old": True}))
+                self.setup_session([], "session/resume")
+                fresh, = self.reports(ask({"toolCallId": "r"}))
+                self.assertEqual(fresh, {"toolCallId": "r"})
+
+    def test_registration_lifetime(self):
+        self.start("reports", 2)
+        self.setup_session([SERVER])
+        self.setup_session([{**SERVER, "name": "bad"}], "session/resume", fail=True)
+        old, failed = self.reports(report(toolCallId="a", name="a_b:first"),
+                                   report(toolCallId="b", name="bad:c_d"))
+        self.assertEqual(old["_meta"][CLAIM]["toolName"], "first")
+        self.assertNotIn(CLAIM, failed.get("_meta", {}))
+        self.setup_session([], "session/resume")
+        stale, replaced = self.reports(report(toolCallId="a"), report(toolCallId="b", name="a_b:c_d"))
+        self.assertNotIn("name", stale)
+        self.assertNotIn(CLAIM, replaced.get("_meta", {}))
+
+    def test_final_drain(self):
+        self.start("reports", 2)
+        self.setup_session([])
+        self.send(id=11, method="_drain", params={})
+        self.pipe.stdin.close()
+        self.assertEqual(self.recv()["params"]["update"]["title"], "Flushed")
+        self.assertEqual(self.recv()["params"]["update"]["title"], "Flushed")
+
+    def test_scope_invalidation(self):
+        self.start("reports", 2)
+        self.setup_session([SERVER])
+        self.send(method="mcp/message", params={"method": "notifications/tools/list_changed",
+                                               "serverId": "one", "requestId": "refresh", "params": {}})
+        stale, = self.reports(report(toolCallId="a", title="a_b:c_d"))
+        self.assertNotIn(CLAIM, stale.get("_meta", {}))
+        self.setup_session([SERVER], "session/resume")
+        one, two, three = self.reports(
+            ask({"toolCallId": "one", "rawInput": {"serverName": "a_b", "toolName": TOOL}},
+                is_mcp_tool_approval=True),
+            report(toolCallId="two", name="mcp_a_b_c_d", _meta={"ns": {"serverId": "wrong"}}),
+            report(toolCallId="three", name="a_b/c_d", _meta={"ns": {"toolName": "a_b/missing"}}))
+        self.assertEqual(one["_meta"][CLAIM], ATTR)
+        for item in (two, three):
+            self.assertNotIn(CLAIM, item.get("_meta", {}))
+        self.send(id=10, method="session/close", params={"sessionId": "s"})
+        self.assertEqual(self.recv()["id"], 10)
+        closed, = self.reports(ask({"toolCallId": "two"}))
+        self.assertEqual(closed, {"toolCallId": "two"})
+
+    def test_counts_only_and_context(self):
+        self.start("reports", 2)
+        self.setup_session([])
+        cost = {"amount": 0.5, "currency": "credits"}
+        data = {"details": {"usage": {"size": 100, "used": 50, "cost": cost}}}
+        frames = self.reports(report("user_message", messageId="work", content=[]),
+                              report("usage_update", used=60, _meta=data),
+                              report("usage_update", size=0, cost=None),
+                              report("usage_update", _meta={"scope": {"turnUsage": COUNTS}}),
+                              report("usage_update", _meta={"scope": {"turnUsage": COUNTS}}),
+                              report("state_update", state=STOP_STATE, messageId="work"),
+                              report("state_update", state=STOP_STATE, messageId="work", usage=COUNTS))
+        _, usage, reset, raw, work, terminal, repeated = frames
+        self.assertNotIn("roger/workUsage", raw["_meta"])
+        self.assertEqual((usage["used"], usage["size"], usage["cost"]), (60, 100, cost))
+        self.assertEqual(reset, {"sessionUpdate": "usage_update", "cost": None})
+        self.assertNotIn("used", work)
+        self.assertEqual(work["_meta"]["roger/workUsage"], {"messageId": "work", "usage": COUNTS})
+        self.assertNotIn("usage", terminal)
+        self.assertNotIn("usage", repeated)
+        # Native completion supersedes earlier count snapshots.
+        native = self.reports(report("user_message", messageId="next", content=[]),
+                              report("usage_update", _meta={"detail": {"turnUsage": COUNTS}}),
+                              report("state_update", state=STOP_STATE, messageId="next",
+                                     usage={**COUNTS, "totalTokens": 20}))
+        self.assertFalse(any("roger/workUsage" in u.get("_meta", {}) for u in native))
+        self.assertEqual(native[-1]["usage"]["totalTokens"], 20)
+
+    def test_usage(self):
+        for name in ("reports", "reports1"):
+            with self.subTest(name=name):
+                self.start(name, 2)
+                self.setup_session([])
+                self.send(id=9, method="session/prompt",
+                          params={"sessionId": "s", "prompt": [{"type": "text", "text": "go"}]})
+                usage = []
+                while True:
+                    msg = self.recv()
+                    if msg.get("id") == 9:
+                        receipt = msg["result"]["messageId"]
+                        continue
+                    u = msg["params"]["update"]
+                    if u["sessionUpdate"] == "usage_update":
+                        usage.append(u)
+                    if u.get("state") == STOP_STATE:
+                        break
+                self.assertEqual([v["used"] for v in usage], [60, 70])
+                self.assertEqual(u["usage"], {**COUNTS, "inputTokens": 8 if name == "reports" else 7})
+                self.setup_session([], "session/resume")
+                more = self.reports(report("user_message", messageId=receipt, content=[]),
+                                    report("state_update", state=STOP_STATE, usage=COUNTS))
+                self.assertNotIn("usage", more[-1])
 
     def test_native(self):
         name = "native"
@@ -270,6 +552,10 @@ class Forward(unittest.TestCase):
                                      (["tools/call"] if name not in LEGACY_CLIENTS else []))
                     self.assertEqual(msg["id"], op)
                     self.assertEqual(msg["result"]["_meta"]["answer"], "worked")
+                    if version == 2:
+                        observed, = self.reports(report(toolCallId="r", name="tool:demo"))
+                        self.assertEqual(observed["_meta"][CLAIM], {"serverId": op, "serverName": "tool",
+                                                                    "scope": "tool", "toolName": "demo"})
                     probes = msg["result"]["_meta"]["probes"]
                     # Refused locally, in this order: browser origin, missing key, then method.
                     self.assertEqual(probes["get_origin"][0], 403, probes)

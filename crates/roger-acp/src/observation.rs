@@ -1,0 +1,1058 @@
+//! Observe tool patches before v1 permission shaping can lose explicit clears.
+//! Observe usage after synthesis, where receipts and completed states exist.
+//! Evidence about a tool is not permission to execute it.
+use crate::acp_error;
+use agent_client_protocol::{
+    Channel, Error, RawJsonRpcId as Id, RawJsonRpcMessage as Message,
+    RawJsonRpcNotification as Notification,
+    RawJsonRpcParams::Object,
+    RawJsonRpcResponse as Reply,
+    TransportFrame::{self, Single},
+};
+use futures::StreamExt;
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+
+type Fields = Map<String, Value>;
+const MCP: &str = "roger/mcp";
+const WORK: &str = "roger/workUsage";
+
+/// Receipts and completed states exist only on the host side of synthesis.
+/// At client EOF, half-close the request stream and reduce the final replies too.
+pub(super) async fn run(
+    mut host: Channel,
+    mut peer: Channel,
+    mut permissions: tokio::sync::mpsc::UnboundedReceiver<(Id, Value)>,
+    serve: impl Future<Output = Result<(), Error>>,
+) -> Result<(), Error> {
+    let pump = async move {
+        let mut state = Accounting::default();
+        loop {
+            tokio::select! {
+                frame = host.rx.next() => {
+                    let Some(frame) = frame else { break };
+                    state.client(&frame);
+                    if peer.tx.unbounded_send(frame).is_err() { break; }
+                }
+                frame = peer.rx.next() => {
+                    let Some(frame) = frame else { break };
+                    state.deliver(&host, frame, &mut permissions)?;
+                }
+            }
+        }
+        drop(peer.tx);
+        while let Some(frame) = peer.rx.next().await {
+            state.deliver(&host, frame, &mut permissions)?;
+        }
+        Ok::<_, Error>(())
+    };
+    tokio::try_join!(serve, pump)?;
+    Ok(())
+}
+
+// The v1 shaper has a legacy best-effort permission cache. It can restore
+// cleared values, including a previous registration after resume. Preserve
+// the exact reduced subject across that step in request order, checking its
+// outer ID on delivery. No private marker crosses either wire.
+pub(super) type Preserve = tokio::sync::mpsc::UnboundedSender<(Id, Value)>;
+
+#[derive(Default)]
+pub(super) struct Tools {
+    pub(super) preserve: Option<Preserve>,
+    sessions: HashMap<String, Session>,
+    setup: HashMap<Id, Setup>,
+}
+
+struct Setup {
+    requested: Option<String>,
+    servers: Vec<Server>,
+}
+
+#[derive(Default)]
+struct Session {
+    servers: Vec<Server>,
+    calls: HashMap<String, Fields>,
+    attributed: HashSet<String>,
+}
+
+// The pending page travels with its registration when setup completes. No
+// global server-name index: different sessions can use the same declaration.
+#[derive(Default)]
+struct Server {
+    id: String,
+    name: String,
+    tools: HashMap<String, Value>,
+    page: Option<(Id, String)>,
+    eager_session: Option<String>,
+    next: Option<String>,
+    links: HashMap<String, (String, String)>,
+}
+
+fn text(v: &Value) -> Option<&str> {
+    v.as_str().filter(|s| !s.is_empty())
+}
+
+impl Server {
+    fn declaration(value: &Value) -> Option<Self> {
+        if value["type"] != "acp" {
+            return None;
+        }
+        Some(Self {
+            id: text(&value["serverId"])?.into(),
+            name: text(&value["name"])?.into(),
+            ..Self::default()
+        })
+    }
+
+    fn listed(&self, tool: &str) -> bool {
+        self.page.is_none() && self.next.is_none() && self.tools.contains_key(tool)
+    }
+
+    fn reset(&mut self) {
+        self.tools.clear();
+        self.page = None;
+        self.next = None;
+        self.eager_session = None;
+        self.links.clear();
+    }
+
+    fn list(&mut self, id: &Id, request: &str, params: &Value) {
+        if params["cursor"].is_null() {
+            self.reset();
+        } else if self.page.is_some()
+            || self.next.as_deref() != text(&params["cursor"])
+            || self.next.is_none()
+        {
+            return;
+        }
+        self.page = Some((id.clone(), request.into()));
+    }
+
+    fn receive(&mut self, reply: &Reply) {
+        let Some((id, inner)) = &self.page else {
+            return;
+        };
+        if id != reply.id() {
+            return;
+        }
+        let Reply::Result { result, .. } = reply else {
+            return self.reset();
+        };
+        let page = &result["result"];
+        if page
+            .get("resultType")
+            .is_some_and(|kind| kind != "complete")
+            || result.get("error").is_some()
+        {
+            return self.reset();
+        }
+        for data in [result, page] {
+            if data.get("serverId").is_some_and(|s| s != &self.id)
+                || data.get("requestId").is_some_and(|r| r != inner)
+            {
+                return self.reset();
+            }
+        }
+        let Some(tools) = page["tools"].as_array() else {
+            return self.reset();
+        };
+        for tool in tools {
+            let Some(name) = text(&tool["name"]) else {
+                return self.reset();
+            };
+            if !tool["inputSchema"].is_object()
+                || self
+                    .tools
+                    .insert(name.into(), tool["inputSchema"].clone())
+                    .is_some()
+            {
+                return self.reset();
+            }
+        }
+        if !page["nextCursor"].is_null() && text(&page["nextCursor"]).is_none() {
+            return self.reset();
+        }
+        self.next = text(&page["nextCursor"]).map(str::to_owned);
+        self.page = None;
+    }
+}
+
+fn update(session: &str, body: Value) -> TransportFrame {
+    Single(
+        Notification {
+            method: "session/update".into(),
+            params: Some(Object(Map::from_iter([
+                ("sessionId".into(), session.into()),
+                ("update".into(), body),
+            ]))),
+        }
+        .into(),
+    )
+}
+
+impl Tools {
+    fn servers(&mut self) -> impl Iterator<Item = &mut Server> {
+        self.setup
+            .values_mut()
+            .flat_map(|s| &mut s.servers)
+            .chain(self.sessions.values_mut().flat_map(|s| &mut s.servers))
+    }
+
+    pub(super) fn client(&mut self, frame: &TransportFrame) {
+        match frame {
+            Single(Message::Response(reply)) => {
+                for server in self.servers() {
+                    server.receive(reply);
+                }
+            }
+            Single(Message::Request(r)) => {
+                if self.setup.remove(&r.id).is_some() {
+                    return;
+                }
+                let Some(Object(p)) = &r.params else { return };
+                let sid = p.get("sessionId").and_then(text);
+                match r.method.as_ref() {
+                    "session/new" | "session/resume" | "session/load" => {
+                        let servers = p
+                            .get("mcpServers")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Server::declaration)
+                            .collect();
+                        self.setup.insert(
+                            r.id.clone(),
+                            Setup {
+                                requested: sid.map(str::to_owned),
+                                servers,
+                            },
+                        );
+                    }
+                    "session/close" => self.close(sid),
+                    _ => {}
+                }
+            }
+            Single(Message::Notification(n)) => {
+                if let Some(Object(p)) = &n.params
+                    && n.method.as_ref() == "mcp/message"
+                    && p.get("method").and_then(text) == Some("notifications/tools/list_changed")
+                {
+                    for server in self
+                        .servers()
+                        .filter(|s| Some(s.id.as_str()) == p.get("serverId").and_then(text))
+                    {
+                        server.reset();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn close(&mut self, sid: Option<&str>) {
+        if let Some(sid) = sid {
+            self.sessions.remove(sid);
+            self.setup
+                .retain(|_, s| s.requested.as_deref() != Some(sid));
+        }
+    }
+
+    fn response(&mut self, reply: &Reply) {
+        let Some(setup) = self.setup.remove(reply.id()) else {
+            return;
+        };
+        let Reply::Result { result, .. } = reply else {
+            return;
+        };
+        let Some(sid) = text(&result["sessionId"]).or(setup.requested.as_deref()) else {
+            return;
+        };
+        if setup.requested.as_deref().is_some_and(|s| s != sid) {
+            return;
+        }
+        self.sessions.insert(
+            sid.into(),
+            Session {
+                servers: setup
+                    .servers
+                    .into_iter()
+                    .filter(|s| s.eager_session.as_deref().is_none_or(|id| id == sid))
+                    .collect(),
+                ..Session::default()
+            },
+        );
+    }
+
+    fn reverse(&mut self, id: &Id, p: &Fields) -> Option<TransportFrame> {
+        let server = p.get("serverId").and_then(text)?;
+        let request = p.get("requestId").and_then(text)?;
+        let sid = p.get("sessionId").and_then(text);
+        let method = p.get("method").and_then(text)?;
+        let params = p.get("params").unwrap_or(&Value::Null);
+        if method == "tools/list" {
+            let mut matches = self
+                .setup
+                .values_mut()
+                .filter(|s| sid.is_none() || s.requested.is_none() || sid == s.requested.as_deref())
+                .flat_map(|s| &mut s.servers)
+                .filter(|s| s.id == server);
+            if let Some(staged) = matches.next() {
+                if matches.next().is_none() {
+                    if sid.is_some()
+                        && staged.eager_session.is_some()
+                        && staged.eager_session.as_deref() != sid
+                    {
+                        staged.reset();
+                    } else {
+                        staged.list(id, request, params);
+                        if sid.is_some() {
+                            staged.eager_session = sid.map(str::to_owned);
+                        }
+                    }
+                }
+                return None;
+            }
+            let mut matches = self
+                .sessions
+                .iter_mut()
+                .filter(|(s, _)| sid.is_none_or(|x| x == *s))
+                .flat_map(|(_, s)| &mut s.servers)
+                .filter(|s| s.id == server);
+            let active = matches.next()?;
+            if matches.next().is_none() {
+                active.list(id, request, params);
+            }
+            return None;
+        }
+        if method != "tools/call" {
+            return None;
+        }
+        let sid = sid?;
+        if self.restoring(sid) {
+            return None;
+        }
+        let session = self.sessions.get_mut(sid)?;
+        let tool = text(&params["name"])?;
+        let call = linked_id(p, &params["_meta"])?;
+        let mut matches = session.servers.iter_mut().filter(|s| s.id == server);
+        let active = matches.next()?;
+        if matches.next().is_some() || !active.listed(tool) {
+            return None;
+        }
+        active
+            .links
+            .insert(call.into(), (tool.into(), request.into()));
+        let fields = session.calls.get(call)?;
+        let claim = attribution(&session.servers, fields, false)?;
+        claim.get("requestId")?;
+        session.attributed.insert(call.into());
+        let mut snapshot = fields.clone();
+        snapshot.insert("sessionUpdate".into(), "tool_call_update".into());
+        stamp(&mut snapshot, claim);
+        Some(update(sid, Value::Object(snapshot)))
+    }
+
+    fn restoring(&self, sid: &str) -> bool {
+        self.setup
+            .values()
+            .any(|s| s.requested.as_deref() == Some(sid))
+    }
+
+    fn permission(&self, p: &mut Fields) {
+        let approval = p
+            .get("_meta")
+            .is_some_and(|m| m["is_mcp_tool_approval"] == true);
+        let session = p
+            .get("sessionId")
+            .and_then(text)
+            .filter(|id| !self.restoring(id))
+            .and_then(|id| self.sessions.get(id));
+        let call = if let Some(subject) = p.get_mut("subject") {
+            subject.get_mut("toolCall")
+        } else {
+            p.get_mut("toolCall")
+        };
+        if let Some(call) = call.and_then(Value::as_object_mut) {
+            strip(call);
+            if let Some(s) = session {
+                s.permission(call, approval);
+            }
+        }
+    }
+
+    fn notification(&mut self, n: &mut Notification) {
+        let Some(Object(p)) = &mut n.params else {
+            return;
+        };
+        let sid = p.get("sessionId").and_then(text).map(str::to_owned);
+        if n.method.as_ref() == "session/close" {
+            self.close(sid.as_deref());
+        }
+        if n.method.as_ref() != "session/update" {
+            return;
+        }
+        let Some(body) = p.get_mut("update") else {
+            return;
+        };
+        if let Some(sid) = sid
+            && !self.restoring(&sid)
+        {
+            self.sessions.entry(sid).or_default().report(body);
+        } else if let Some(fields) = body.as_object_mut() {
+            strip(fields);
+        }
+    }
+
+    pub(super) fn deliver(
+        &mut self,
+        host: &Channel,
+        mut frame: TransportFrame,
+    ) -> Result<(), Error> {
+        let mut late = None;
+        match &mut frame {
+            Single(Message::Response(reply)) => self.response(reply),
+            Single(Message::Request(r)) => {
+                // A reverse ID reused while discovery is pending cannot
+                // identify either response safely.
+                let mut reused = false;
+                for server in self.servers() {
+                    if server.page.as_ref().is_some_and(|(id, _)| id == &r.id) {
+                        server.reset();
+                        reused = true;
+                    }
+                }
+                if let Some(Object(p)) = &mut r.params {
+                    match r.method.as_ref() {
+                        "mcp/message" if !reused => late = self.reverse(&r.id, p),
+                        "session/request_permission" => {
+                            self.permission(p);
+                            if let Some(tx) = &self.preserve {
+                                let subject = p.remove("subject").unwrap_or_else(
+                                    || json!({"type":"tool_call","toolCall":p.remove("toolCall")}),
+                                );
+                                if let Some(title) = subject["toolCall"]["title"].as_str() {
+                                    p.entry("title").or_insert_with(|| json!(title));
+                                }
+                                tx.send((r.id.clone(), subject)).map_err(acp_error)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Single(Message::Notification(n)) => self.notification(n),
+            _ => {}
+        }
+        host.tx.unbounded_send(frame).map_err(acp_error)?;
+        if let Some(extra) = late {
+            host.tx.unbounded_send(extra).map_err(acp_error)?;
+        }
+        Ok(())
+    }
+}
+
+// A scoped MCP request and a report can arrive in either order. A name or
+// identical arguments alone do not connect two executions.
+fn linked_id<'a>(p: &'a Fields, meta: &'a Value) -> Option<&'a str> {
+    let mut ids = p.get("toolCallId").and_then(text).into_iter().chain(
+        meta.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| {
+                matches!(
+                    key.rsplit('/').next(),
+                    Some("callId" | "toolCallId" | "toolUseId")
+                )
+            })
+            .filter_map(|(_, v)| text(v)),
+    );
+    let first = ids.next()?;
+    ids.all(|id| id == first).then_some(first)
+}
+
+fn strip(fields: &mut Fields) {
+    if let Some(meta) = fields.get_mut("_meta").and_then(Value::as_object_mut) {
+        meta.remove(MCP);
+    }
+}
+
+fn stamp(call: &mut Fields, claim: Value) {
+    let meta = call.entry("_meta").or_insert_with(|| json!({}));
+    if meta.is_null() {
+        *meta = json!({});
+    }
+    if let Some(meta) = meta.as_object_mut() {
+        meta.insert(MCP.into(), claim);
+    }
+}
+
+fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Value> {
+    let meta = call.get("_meta").unwrap_or(&Value::Null);
+    let mut found = None;
+    let mut select = |server: &Server, tool: Option<&str>| {
+        let mut claim = json!({"serverId":server.id,"serverName":server.name,"scope":"server"});
+        if let Some(tool) = tool {
+            if !server.listed(tool) {
+                return None;
+            }
+            claim["scope"] = json!("tool");
+            claim["toolName"] = json!(tool);
+        }
+        if found.as_ref().is_some_and(|old| old != &claim) {
+            return None;
+        }
+        found = Some(claim);
+        Some(())
+    };
+    let id = call.get("toolCallId").and_then(text)?;
+    let mut request = None;
+    if approval || meta["is_mcp_tool_approval"] == true {
+        let input = call.get("rawInput")?;
+        let name = text(&input["serverName"])?;
+        let mut matches = servers.iter().filter(|s| s.name == name);
+        let server = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let tool = match input.get("toolName") {
+            None => None,
+            Some(v) => Some(text(v)?),
+        };
+        select(server, tool)?;
+    }
+    let candidates = [call.get("name"), call.get("title")]
+        .into_iter()
+        .flatten()
+        .chain(
+            meta.as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter_map(|v| v.get("toolName")),
+        );
+    for candidate in candidates.filter_map(text) {
+        let mut matched = false;
+        for server in servers {
+            let name = &server.name;
+            // Match prefixes generated from complete registered names. A
+            // delimiter inside either name is data, not a split point.
+            for prefix in [
+                format!("mcp_{name}_"),
+                format!("mcp__{name}__"),
+                format!("{name}/"),
+                format!("{name}:"),
+                format!("{name}: "),
+            ] {
+                if let Some(tool) = candidate.strip_prefix(&prefix)
+                    && server.listed(tool)
+                {
+                    if matched {
+                        return None;
+                    }
+                    matched = true;
+                    select(server, Some(tool))?;
+                }
+            }
+        }
+        if !matched
+            && (candidate.starts_with("mcp_")
+                || servers.iter().any(|s| {
+                    candidate
+                        .strip_prefix(&s.name)
+                        .is_some_and(|suffix| suffix.starts_with(['/', ':']))
+                }))
+        {
+            return None;
+        }
+    }
+    for server in servers {
+        if let Some((tool, inner)) = server.links.get(id) {
+            select(server, Some(tool))?;
+            request = Some(inner);
+        }
+    }
+    let mut claim = found?;
+    let expected = &claim["serverId"];
+    if servers.iter().filter(|s| s.id == *expected).count() != 1 {
+        return None;
+    }
+    if call.get("serverId").is_some_and(|v| v != expected) {
+        return None;
+    }
+    for obj in [call.get("rawInput"), Some(meta)]
+        .into_iter()
+        .flatten()
+        .chain(meta.as_object().into_iter().flat_map(|m| m.values()))
+    {
+        if obj.get("serverId").is_some_and(|v| v != expected)
+            || obj.get("toolCallId").is_some_and(|v| v != id)
+            || obj
+                .get("serverName")
+                .is_some_and(|v| v != &claim["serverName"])
+        {
+            return None;
+        }
+    }
+    if let Some(request) = request {
+        claim["requestId"] = json!(request);
+    }
+    Some(claim)
+}
+
+impl Session {
+    fn permission(&self, call: &mut Fields, approval: bool) {
+        if let Some(previous) = call
+            .get("toolCallId")
+            .and_then(text)
+            .and_then(|id| self.calls.get(id))
+        {
+            for (k, v) in previous {
+                if !call.contains_key(k) {
+                    call.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Some(claim) = attribution(&self.servers, call, approval) {
+            stamp(call, claim);
+        }
+    }
+
+    fn report(&mut self, body: &mut Value) {
+        let Some(fields) = body.as_object_mut() else {
+            return;
+        };
+        let chunk = match fields.get("sessionUpdate").and_then(text) {
+            Some("tool_call" | "tool_call_update") => false,
+            Some("tool_call_content_chunk") => true,
+            _ => return,
+        };
+        strip(fields);
+        let Some(id) = fields.get("toolCallId").and_then(text) else {
+            return;
+        };
+        let id = id.to_owned();
+        let previous = self.calls.entry(id.clone()).or_default();
+        if chunk {
+            if let Some(item) = fields.get("content") {
+                let content = previous.entry("content").or_insert_with(|| json!([]));
+                if !content.is_array() {
+                    *content = json!([]);
+                }
+                if let Some(items) = content.as_array_mut() {
+                    items.push(item.clone());
+                }
+            }
+            return;
+        }
+        for (key, value) in fields.iter() {
+            if key == "sessionUpdate" {
+                continue;
+            }
+            if key == "_meta"
+                && let Some(patch) = value.as_object()
+            {
+                let meta = previous.entry("_meta").or_insert_with(|| json!({}));
+                if !meta.is_object() {
+                    *meta = json!({});
+                }
+                if let Some(meta) = meta.as_object_mut() {
+                    for (k, v) in patch {
+                        if v.is_null() {
+                            meta.remove(k);
+                        } else {
+                            meta.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            } else {
+                previous.insert(key.clone(), value.clone());
+            }
+        }
+        // Preserve deletion markers on this patch, not on future snapshots.
+        let patch = fields.remove("_meta");
+        fields.extend(previous.clone());
+        if let Some(Value::Object(patch)) = patch
+            && let Some(meta) = fields.get_mut("_meta").and_then(Value::as_object_mut)
+        {
+            meta.extend(patch);
+        }
+        if let Some(claim) = attribution(&self.servers, previous, false) {
+            stamp(fields, claim);
+            self.attributed.insert(id);
+        } else if self.attributed.remove(&id) && !fields.get("_meta").is_some_and(Value::is_null) {
+            stamp(fields, Value::Null);
+            // Keep a cleared metadata snapshot for subsequent permissions.
+            previous.entry("_meta").or_insert_with(|| json!({}));
+        }
+    }
+}
+
+// Usage records are snapshots, not additive deltas. Inspect only usage-shaped
+// members directly under metadata or one advertised namespace, not tool data.
+fn records(value: &Value) -> impl Iterator<Item = &Value> {
+    let meta = &value["_meta"];
+    std::iter::once(meta)
+        .chain(
+            meta.as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, ns)| (key != WORK).then_some(ns)),
+        )
+        .flat_map(|ns| ["turnUsage", "usage"].into_iter().filter_map(|k| ns.get(k)))
+        .chain(value.get("usage"))
+}
+
+fn counts(value: &Value, prior: Option<&Value>) -> Option<Value> {
+    let mut result = Fields::new();
+    for source in prior.into_iter().chain(records(value)) {
+        for key in [
+            "inputTokens",
+            "outputTokens",
+            "totalTokens",
+            "cachedReadTokens",
+            "cachedWriteTokens",
+            "thoughtTokens",
+        ] {
+            if let Some(n) = source.get(key) {
+                n.as_u64()?;
+                result.insert(key.into(), n.clone());
+            }
+        }
+    }
+    ["inputTokens", "outputTokens", "totalTokens"]
+        .iter()
+        .all(|k| result.contains_key(*k))
+        .then_some(Value::Object(result))
+}
+
+pub(crate) fn completed_usage(result: &Value) -> Option<Value> {
+    counts(result, None)
+}
+
+// A prompt result and a reverse request can share an ID. Only client requests
+// enter this table. Do not book historical completions during a restore.
+#[derive(Default)]
+struct Accounting {
+    pending: HashMap<Id, Pending>,
+    sessions: HashMap<String, Usage>,
+}
+
+enum Pending {
+    New,
+    Restore(String),
+    Prompt(String),
+}
+
+impl Accounting {
+    fn client(&mut self, frame: &TransportFrame) {
+        let Single(Message::Request(r)) = frame else {
+            return;
+        };
+        if self.pending.remove(&r.id).is_some() {
+            return;
+        }
+        let Some(Object(p)) = &r.params else { return };
+        let sid = p.get("sessionId").and_then(text);
+        let request = match (r.method.as_ref(), sid) {
+            ("session/new", _) => Pending::New,
+            ("session/load" | "session/resume", Some(id)) => Pending::Restore(id.into()),
+            ("session/prompt", Some(id)) => Pending::Prompt(id.into()),
+            ("session/close", Some(id)) => {
+                self.close(id);
+                return;
+            }
+            _ => return,
+        };
+        self.pending.insert(r.id.clone(), request);
+    }
+
+    fn close(&mut self, sid: &str) {
+        self.sessions.remove(sid);
+        self.pending
+            .retain(|_, p| !matches!(p, Pending::Restore(id)|Pending::Prompt(id) if id==sid));
+    }
+
+    fn reply(&mut self, reply: &Reply) -> Option<TransportFrame> {
+        let pending = self.pending.remove(reply.id())?;
+        let Reply::Result { result, .. } = reply else {
+            return None;
+        };
+        let sid = match &pending {
+            Pending::New => text(&result["sessionId"])?,
+            Pending::Restore(id) | Pending::Prompt(id) => id,
+        };
+        let usage = self.sessions.entry(sid.to_owned()).or_default();
+        match pending {
+            Pending::New => *usage = Usage::default(),
+            Pending::Restore(_) => {
+                usage.receipt = None;
+                usage.work = None;
+                usage.counts_only = false;
+            }
+            Pending::Prompt(_) => usage.receipt(text(&result["messageId"])),
+        }
+        let event = usage.observe(result);
+        // A setup snapshot describes existing state, not the next prompt.
+        if !matches!(pending, Pending::Prompt(_)) {
+            usage.work = None;
+        }
+        event.map(|event| update(sid, event))
+    }
+
+    fn deliver(
+        &mut self,
+        host: &Channel,
+        mut frame: TransportFrame,
+        permissions: &mut tokio::sync::mpsc::UnboundedReceiver<(Id, Value)>,
+    ) -> Result<(), Error> {
+        let send = |frame| host.tx.unbounded_send(frame).map_err(acp_error);
+        match &mut frame {
+            Single(Message::Request(r)) if r.method.as_ref() == "session/request_permission" => {
+                if let Some(Object(p)) = &mut r.params
+                    && let Ok((id, subject)) = permissions.try_recv()
+                {
+                    if id != r.id {
+                        return Err(Error::invalid_request());
+                    }
+                    p.insert("subject".into(), subject);
+                }
+            }
+            Single(Message::Response(r)) => {
+                if let Some(extra) = self.reply(r) {
+                    send(extra)?;
+                }
+            }
+            Single(Message::Notification(n)) => {
+                if let Some(Object(p)) = &mut n.params
+                    && let Some(sid) = p.get("sessionId").and_then(text).map(str::to_owned)
+                {
+                    if n.method.as_ref() == "session/close" {
+                        self.close(&sid);
+                    }
+                    if n.method.as_ref() == "session/update"
+                        && let Some(body) = p.get_mut("update")
+                    {
+                        if self
+                            .pending
+                            .values()
+                            .any(|p| matches!(p,Pending::Restore(id) if id==&sid))
+                        {
+                            if body["sessionUpdate"] == "state_update"
+                                && let Some(fields) = body.as_object_mut()
+                            {
+                                fields.remove("usage");
+                            }
+                        } else {
+                            let usage = self.sessions.entry(sid.clone()).or_default();
+                            if !usage.apply(&sid, body, send)? {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        send(frame)
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    last_meta: Option<Value>,
+    context: Fields,
+    receipt: Option<String>,
+    completed: HashSet<String>,
+    work: Option<Value>,
+    counts_only: bool,
+}
+
+impl Usage {
+    fn receipt(&mut self, id: Option<&str>) {
+        if let Some(id) = id
+            && self.receipt.as_deref() != Some(id)
+        {
+            if self.receipt.is_some() {
+                self.work = None;
+                self.counts_only = false;
+            }
+            self.receipt = Some(id.into());
+        }
+    }
+
+    fn observe(&mut self, value: &Value) -> Option<Value> {
+        let native = value["sessionUpdate"] == "usage_update";
+        let mut event = Fields::new();
+        for source in records(value).chain(native.then_some(value)) {
+            for key in ["used", "size", "cost"] {
+                let Some(v) = source.get(key) else { continue };
+                if v.is_null()
+                    || match key {
+                        "used" => v.is_u64(),
+                        "size" => v.as_u64().is_some_and(|n| n > 0),
+                        _ => {
+                            v["amount"]
+                                .as_f64()
+                                .is_some_and(|n| n.is_finite() && n >= 0.0)
+                                && text(&v["currency"]).is_some()
+                        }
+                    }
+                {
+                    event.insert(key.into(), v.clone());
+                }
+            }
+        }
+        let counts_only = event.is_empty();
+        if event.iter().all(|(k, v)| self.context.get(k) == Some(v)) {
+            event.clear();
+        } else {
+            self.context.extend(event.clone());
+        }
+        if native
+            && let Some(meta) = value.get("_meta")
+            && self.last_meta.as_ref() != Some(meta)
+        {
+            self.last_meta = Some(meta.clone());
+            event.insert("_meta".into(), meta.clone());
+        }
+        if let Some(usage) = completed_usage(value)
+            && (value["sessionUpdate"] != "state_update" || value.get("usage").is_none())
+            && self
+                .receipt
+                .as_ref()
+                .is_none_or(|id| !self.completed.contains(id))
+        {
+            // Wait for the terminal state before publishing fallback counts.
+            // A native completion may supersede the last metadata snapshot.
+            self.counts_only = counts_only;
+            self.work = Some(usage);
+        }
+        if event.is_empty() {
+            return None;
+        }
+        event.insert("sessionUpdate".into(), "usage_update".into());
+        Some(Value::Object(event))
+    }
+
+    fn apply(
+        &mut self,
+        sid: &str,
+        body: &mut Value,
+        send: impl Fn(TransportFrame) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        if let Some(meta) = body.get_mut("_meta").and_then(Value::as_object_mut) {
+            meta.remove(WORK);
+        }
+        let Some(kind) = body["sessionUpdate"].as_str() else {
+            return Ok(true);
+        };
+        if matches!(kind, "user_message" | "user_message_chunk" | "state_update") {
+            self.receipt(text(&body["messageId"]));
+        }
+        if kind == "usage_update" {
+            let Some(event) = self.observe(body) else {
+                return Ok(false);
+            };
+            *body = event;
+            return Ok(true);
+        }
+        if let Some(extra) = self.observe(body) {
+            send(update(sid, extra))?;
+        }
+        // vocab-allow: ACP state_update wire value
+        if kind == "state_update" && body["state"] == "idle" {
+            let duplicate = self
+                .receipt
+                .as_ref()
+                .is_some_and(|id| !self.completed.insert(id.clone()));
+            if duplicate {
+                body.as_object_mut().expect("state").remove("usage");
+            } else if let Some(usage) = counts(body, self.work.as_ref()) {
+                if self.counts_only
+                    && body.get("usage").is_none()
+                    && let Some(id) = &self.receipt
+                {
+                    send(update(
+                        sid,
+                        json!({"sessionUpdate":"usage_update","_meta":{WORK:{"messageId":id,"usage":usage}}}),
+                    ))?;
+                } else {
+                    body["usage"] = usage;
+                }
+            }
+            self.work = None;
+            self.counts_only = false;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aliases_must_resolve_uniquely_and_only_after_the_last_page() {
+        let server = |name: &str, tool: &str| Server {
+            name: name.into(),
+            id: name.into(),
+            tools: HashMap::from([(tool.into(), json!({"type":"object"}))]),
+            ..Server::default()
+        };
+        let mut servers = [server("a_b", "c_d"), server("a", "b_c_d")];
+        let mut report = json!({"toolCallId":"k","name":"mcp_a_b_c_d"});
+        assert!(attribution(&servers, report.as_object().unwrap(), false).is_none());
+        report["name"] = json!("a_b/c_d");
+        assert_eq!(
+            attribution(&servers, report.as_object().unwrap(), false).unwrap()["toolName"],
+            "c_d"
+        );
+        servers[0].next = Some("cursor".into());
+        assert!(attribution(&servers, report.as_object().unwrap(), false).is_none());
+    }
+
+    #[test]
+    fn wrong_inner_or_outer_ids_cannot_register_a_tool() {
+        let mut server = Server {
+            id: "one".into(),
+            ..Server::default()
+        };
+        let id: Id = serde_json::from_value(json!(7)).unwrap();
+        let mut page =
+            json!({"requestId":"wrong","result":{"tools":[{"name":"read","inputSchema":{}}]}});
+        server.list(&id, "a", &Value::Null);
+        server.receive(&Reply::Result {
+            id: id.clone(),
+            result: page.clone(),
+        });
+        assert!(!server.listed("read"));
+        page["requestId"] = json!("a");
+        server.list(&id, "a", &Value::Null);
+        server.receive(&Reply::Result {
+            id: serde_json::from_value(json!("7")).unwrap(),
+            result: page.clone(),
+        });
+        assert!(!server.listed("read"));
+        server.receive(&Reply::Result { id, result: page });
+        assert!(server.listed("read"));
+    }
+
+    #[test]
+    fn completed_counts_require_nonnegative_integers_and_prefer_native_fields() {
+        let meta = json!({"detail":{"turnUsage":{"inputTokens":7,"outputTokens":3,"totalTokens":15,
+                                              "cachedReadTokens":5,"used":80}}});
+        assert_eq!(
+            completed_usage(&json!({"_meta":meta,"usage":{"inputTokens":8,"thoughtTokens":1}})),
+            Some(
+                json!({"inputTokens":8,"outputTokens":3,"totalTokens":15,"cachedReadTokens":5,"thoughtTokens":1})
+            )
+        );
+        for bad in [json!(-1), json!(1.5), json!("5"), Value::Null] {
+            assert_eq!(
+                completed_usage(&json!({"_meta":meta,"usage":{"outputTokens":bad}})),
+                None
+            );
+        }
+        assert!(completed_usage(&json!({"usage":{"used":5,"size":100}})).is_none());
+        assert!(completed_usage(&json!({"_meta":{"other":{"rawInput":meta}}})).is_none());
+    }
+}
