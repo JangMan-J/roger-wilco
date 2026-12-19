@@ -502,10 +502,11 @@ fn stamp(call: &mut Fields, claim: Value) {
 
 // Match prefixes generated from complete registered names. A delimiter
 // inside either name is data, not a split point.
-fn prefixes(name: &str) -> [String; 5] {
+fn prefixes(name: &str) -> [String; 6] {
     [
         format!("mcp_{name}_"),
         format!("mcp__{name}__"),
+        format!("{name}__"),
         format!("{name}/"),
         format!("{name}:"),
         format!("{name}: "),
@@ -579,7 +580,15 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
         }
         select(server, tool)?;
     }
-    let candidates = [call.get("name"), call.get("title")]
+    let wrapper_tool_name = if outer.or_else(|| call.get("title")).and_then(text)
+        == Some("use_tool")
+        || input.get("variant").and_then(text) == Some("MCPTool")
+    {
+        input.get("tool_name")
+    } else {
+        None
+    };
+    let candidates = [outer, call.get("title"), wrapper_tool_name]
         .into_iter()
         .flatten()
         .chain(
@@ -606,9 +615,9 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
         if !matched
             && (candidate.starts_with("mcp_")
                 || servers.iter().any(|s| {
-                    candidate
-                        .strip_prefix(&s.name)
-                        .is_some_and(|suffix| suffix.starts_with(['/', ':']))
+                    candidate.strip_prefix(&s.name).is_some_and(|suffix| {
+                        suffix.starts_with(['/', ':']) || suffix.starts_with("__")
+                    })
                 }))
         {
             return None;
@@ -644,6 +653,13 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
         }
         if let Some(tool) = text(&claim["toolName"]) {
             if obj.get("ToolName").is_some_and(|v| v != tool) {
+                return None;
+            }
+            if let Some(value) = obj.get("tool_name")
+                && text(value).is_some()
+                && value != tool
+                && !scoped(value, text(&claim["serverName"])?, tool)
+            {
                 return None;
             }
             // Namespaced toolName hints can themselves be scoped candidates.
@@ -1166,6 +1182,75 @@ mod tests {
         tools.sessions.get_mut("s").unwrap().report(&mut fresh);
         assert_eq!(fresh["_meta"][MCP]["requestId"], "next");
         assert!(fresh.get("rawOutput").is_none());
+    }
+
+    #[tokio::test]
+    async fn double_prefix_attributes_updates_and_permissions() {
+        let mut tools = registered();
+        let (host, mut reader) = Channel::duplex();
+        let expected =
+            json!({"serverId":"one","serverName":"lab","scope":"tool","toolName":"check"});
+        let body =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","title":"lab__check"});
+        tools.deliver(&host, update("s", body)).unwrap();
+        let request = json!({"jsonrpc":"2.0","method":"session/request_permission","id":1,
+            "params":{"sessionId":"s","subject":{"type":"tool_call",
+                "toolCall":{"toolCallId":"b","name":"lab__check"}}}});
+        tools
+            .deliver(&host, Single(serde_json::from_value(request).unwrap()))
+            .unwrap();
+        for path in ["/params/update", "/params/subject/toolCall"] {
+            let Single(message) = reader.rx.next().await.unwrap() else {
+                panic!("invalid frame")
+            };
+            let frame = serde_json::to_value(message).unwrap();
+            assert_eq!(
+                frame.pointer(path).unwrap()["_meta"][MCP],
+                expected,
+                "{frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn double_prefix_requires_a_recognized_wrapper_for_argument_hints() {
+        let mut call = json!({"toolCallId":"k","rawInput":{"tool_name":"lab__codemode"}});
+        assert_eq!(wrapper_claim(&call, false), None);
+        call["title"] = json!("use_tool");
+        let expected =
+            json!({"serverId":"one","serverName":"lab","scope":"tool","toolName":"codemode"});
+        assert_eq!(wrapper_claim(&call, false), Some(expected.clone()));
+        call["name"] = json!("other");
+        assert_eq!(wrapper_claim(&call, false), None);
+        call["rawInput"]["variant"] = json!("MCPTool");
+        assert_eq!(wrapper_claim(&call, false), Some(expected.clone()));
+        let mut named =
+            json!({"toolCallId":"k","name":"use_tool","rawInput":{"tool_name":"lab__codemode"}});
+        assert_eq!(wrapper_claim(&named, false), Some(expected.clone()));
+        named["rawInput"]["tool_name"] = json!("mcp__lab__codemode");
+        assert_eq!(wrapper_claim(&named, false), Some(expected));
+    }
+
+    #[test]
+    fn double_prefix_rejects_unlisted_names_despite_a_valid_hint() {
+        let call = json!({"toolCallId":"k","name":"lab__missing","title":"lab:codemode"});
+        assert_eq!(wrapper_claim(&call, false), None);
+    }
+
+    #[test]
+    fn double_prefix_rejects_conflicting_arguments_even_outside_wrappers() {
+        let mut tools = registered();
+        let servers = &mut tools.sessions.get_mut("s").unwrap().servers;
+        servers[0].tools.insert("other".into(), json!({}));
+        for title in ["mcp__lab__check", "lab__check"] {
+            let call =
+                json!({"toolCallId":"k","title":title,"rawInput":{"tool_name":"lab__other"}});
+            assert_eq!(
+                attribution(servers, call.as_object().unwrap(), false),
+                None,
+                "{call}"
+            );
+        }
     }
 
     #[test]
