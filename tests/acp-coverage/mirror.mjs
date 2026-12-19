@@ -1,8 +1,8 @@
-// Mirror ACP agent for the Roger coverage harness. argv: KEYS [--agy]. Answers every client->agent method and, on prompt, emits every agent->client message in KEYS.
+// Mirror ACP agent for the Roger coverage harness. argv: KEYS [--http]. Answers every client->agent method and, on prompt, emits every agent->client message in KEYS.
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 const keys = readFileSync(process.argv[2], "utf8").split("\n").filter(Boolean);
-const agy = process.argv.includes("--agy");
+const http = process.argv.includes("--http");
 const send = (f) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...f }) + "\n");
 let v = "v1"; const got = []; const replies = {}; let promptId; let pendingOut = 0; const sid = "s1"; let heldClient;
 const sel = (dir, kind) => keys.filter((k) => k.startsWith(`${v} ${dir} ${kind} `)).map((k) => k.split(" ")[3]);
@@ -19,8 +19,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   got.push(`req ${m.method}`); const { id, method } = m;
   if (method === "initialize") {
     v = m.params.protocolVersion === 1 ? "v1" : "v2";
-    const info = agy ? { name: "Antigravity ACP Server", version: "1.5.32" } : { name: "mirror", version: "1" };
-    send({ id, result: v === "v1" ? { protocolVersion: 1, agentInfo: info, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {}, list: {} }, mcpCapabilities: { http: true } }, authMethods: [] } : { protocolVersion: 2, info, capabilities: { session: {} } } });
+    const info = { name: "mirror", version: "1" };
+    send({ id, result: v === "v1" ? { protocolVersion: 1, agentInfo: info, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {}, list: {} }, mcpCapabilities: http ? { http: true } : {} }, authMethods: [] } : { protocolVersion: 2, info, capabilities: { session: {} } } });
   } else if (method === "_x/hold") { heldClient = id; // answered only via $/cancel_request
   } else if (method === "session/prompt") {
     promptId = id;
