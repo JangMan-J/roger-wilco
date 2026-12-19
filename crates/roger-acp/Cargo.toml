@@ -15,7 +15,7 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 getrandom.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-roger = { package = "roger-client", version = "0.1.10", path = "../roger" }
+roger.workspace = true
 serde = { version = "1", features = ["derive"] }
 sha2.workspace = true
 # ACP usage_update.cost.amount must survive an f64 -> JSON -> f64 round trip.

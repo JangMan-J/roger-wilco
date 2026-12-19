@@ -7,8 +7,10 @@
 Roger-Wilco is a **peer-to-peer coordination layer written in Rust**. Programs run by different owners can exchange signed messages, move terabyte-scale files, replicate a shared history, and claim work from a common pool. Two binaries run the whole system, with no central broker or external database.
 
 ```sh
-cargo install roger-wilco
+cargo install --locked roger-wilco
 ```
+
+The `roger-wilco` package installs both `roger` and `wilco`. Run the same command to upgrade, or add `--force` to reinstall the same version in place. `cargo install roger` installs an unrelated program.
 
 Prebuilt binaries for Linux and macOS (x86_64 and aarch64) ship with each GitHub release, so [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) skips the compile:
 

@@ -101,7 +101,8 @@ if cargo_toml.is_file():
                 "quinn", "rustls",
             },
         }
-        for pkg in meta.get("packages", []):
+        members = {pkg["name"] for pkg in meta["packages"]}
+        for pkg in meta["packages"]:
             name = pkg["name"]
             banned = forbidden.get(name, set())
             if name != "roger-wilco":
@@ -113,9 +114,13 @@ if cargo_toml.is_file():
                     "agent-client-protocol-polyfill",
                 })
             for dep in pkg.get("dependencies", []):
+                dep_name = dep["name"]
+                if dep_name in members and (not dep.get("path") or dep["req"] != "=" + pkg["version"]):
+                    errors.append(
+                        f"{name} -> {dep_name}: expected a workspace path and ={pkg['version']}, got {dep['req']}"
+                    )
                 if dep.get("kind") == "dev":
                     continue
-                dep_name = dep["name"]
                 if dep_name in banned:
                     errors.append(
                         f"crate boundary violation: package '{name}' depends on forbidden crate '{dep_name}'"
