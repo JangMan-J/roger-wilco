@@ -5,12 +5,26 @@
 
 mod common;
 
-use common::Daemon;
+use common::{Daemon, Ipc};
 use roger::{Client, OfferOptions, Payload};
 use roger_wire::canon::Value;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use wilco::peer_db::PeerDb;
+
+async fn pair(listener: &Daemon, joiner: &Daemon) {
+    let listener_owner = listener.owner();
+    let mut ipc_listener = Ipc::connect(listener, &listener_owner).await;
+    let uri = ipc_listener.open().await;
+    let joiner_owner = joiner.owner();
+    let mut ipc_joiner = Ipc::connect(joiner, &joiner_owner).await;
+    let joined = ipc_joiner.join(&joiner_owner, &joiner.id, &uri, 1).await;
+    assert_eq!(
+        joined.get("type").and_then(Value::as_str),
+        Some("joined"),
+        "{joined:?}"
+    );
+}
 
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key)
@@ -87,50 +101,18 @@ fn peers_report_connected(peers: &Value, relay: &str, target: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn spooled_blob_offer_wildcards_survive_restart() {
-    const F_BIND: &str = "127.0.0.1:19460";
-    const Y_BIND: &str = "127.0.0.1:19461";
-    const H_BIND: &str = "127.0.0.1:19462";
-    const J2_BIND: &str = "127.0.0.1:19463";
-
     let dir = tempfile::tempdir().unwrap();
-    let f = Daemon::spawn_with_bind(&dir.path().join("f"), F_BIND);
-    let y = Daemon::spawn_with_bind(&dir.path().join("y"), Y_BIND);
-    let h = Daemon::spawn_with_bind(&dir.path().join("h"), H_BIND);
-    let j2 = Daemon::spawn_with_bind(&dir.path().join("j2"), J2_BIND);
+    let f = Daemon::spawn(&dir.path().join("f"));
+    let y = Daemon::spawn(&dir.path().join("y"));
+    let h = Daemon::spawn(&dir.path().join("h"));
+    let j2 = Daemon::spawn(&dir.path().join("j2"));
 
     let (y_id, h_id) = (y.id.clone(), h.id.clone());
-    let (f_peer, f_owner) = (f.peer_identity(), f.owner());
-    let (y_peer, y_owner) = (y.peer_identity(), y.owner());
-    let (h_peer, h_owner) = (h.peer_identity(), h.owner());
-    let (j2_peer, j2_owner) = (j2.peer_identity(), j2.owner());
-    let (f_addr, y_addr, h_addr, j2_addr) = (f.addr, y.addr, h.addr, j2.addr);
-    let (f_root, y_root, h_root, j2_root) = (f.kill(), y.kill(), h.kill(), j2.kill());
+    let (f_root, y_root) = (f.root.clone(), y.root.clone());
 
-    PeerDb::open(&f_root.join("data/peer.redb"))
-        .unwrap()
-        .commit_admission(y_peer.chain(), y_owner.chain(), &y_addr.to_string(), 1)
-        .unwrap();
-    let y_db = PeerDb::open(&y_root.join("data/peer.redb")).unwrap();
-    y_db.commit_admission(f_peer.chain(), f_owner.chain(), &f_addr.to_string(), 1)
-        .unwrap();
-    y_db.commit_admission(h_peer.chain(), h_owner.chain(), &h_addr.to_string(), 2)
-        .unwrap();
-    y_db.commit_admission(j2_peer.chain(), j2_owner.chain(), &j2_addr.to_string(), 3)
-        .unwrap();
-    drop(y_db);
-    PeerDb::open(&h_root.join("data/peer.redb"))
-        .unwrap()
-        .commit_admission(y_peer.chain(), y_owner.chain(), &y_addr.to_string(), 1)
-        .unwrap();
-    PeerDb::open(&j2_root.join("data/peer.redb"))
-        .unwrap()
-        .commit_admission(y_peer.chain(), y_owner.chain(), &y_addr.to_string(), 1)
-        .unwrap();
-
-    let f = Daemon::spawn_with_bind(&f_root, F_BIND);
-    let y = Daemon::spawn_with_bind(&y_root, Y_BIND);
-    let h = Daemon::spawn_with_bind(&h_root, H_BIND);
-    let j2 = Daemon::spawn_with_bind(&j2_root, J2_BIND);
+    pair(&y, &f).await;
+    pair(&y, &h).await;
+    pair(&y, &j2).await;
 
     let alice_dir = dir.path().join("alice");
     let alice = Client::create(&alice_dir, &f.socket()).await.unwrap();
@@ -226,8 +208,8 @@ async fn spooled_blob_offer_wildcards_survive_restart() {
     assert_eq!(s(&queued.opening, "kind"), "op");
     drop(alice);
 
-    // 3. H restarts and F dispatches the spooled blob offer via Y.
-    let h = Daemon::spawn_with_bind(&h_root, H_BIND);
+    // 3. H restarts on a fresh ephemeral port and F dispatches the spooled blob offer via Y.
+    let h = Daemon::spawn(&h_root);
     let reader = Client::create(&dir.path().join("reader"), &f.socket())
         .await
         .unwrap();
