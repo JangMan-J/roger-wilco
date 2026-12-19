@@ -348,6 +348,7 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
         auth,
         hooks.as_ref(),
         allow_subagents,
+        None,
     )
     .await;
     served.map_err(|e| format!("stdio ACP agent: {e}"))
@@ -669,6 +670,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 plan.target.auth_request(),
                 plan.target.hooks.as_ref(),
                 allow_subagents,
+                Some(plan.model_id),
             )
             .await
             .map_err(|e| format!("open {key}: {e}"))
@@ -689,7 +691,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 .as_ref()
                 .map_or_else(|| peer.clone(), |t| format!("{peer}/{t}"));
             let client = open_home_client(home).await?;
-            crate::connect_with_policy(&client, &route, allow_subagents).await
+            crate::connect_with_policy(&client, &route, allow_subagents, Some(plan.model_id)).await
         }
     }
 }

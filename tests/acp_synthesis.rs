@@ -689,6 +689,196 @@ async fn replay_restores_receipts_for_distinct_insertions_of_the_same_content() 
     );
 }
 
+// Record the actual wire writes, not just the selector that the client sees.
+const MODEL_PEER: &str = r#"
+import json, sys
+version, style = int(sys.argv[2]), sys.argv[3]
+legacy = style.startswith("legacy")
+key = "model" if legacy else "backend"
+current = "one"
+sets = []
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+def options():
+    group = dict(name="Family", options=[dict(value=m, name=m) for m in ("one","family/two","three")])
+    group["group" if version == 1 else "groupId"] = "family"
+    model = dict(type="select", category="model", name="Model", currentValue=current, options=[group])
+    model["id" if version == 1 else "configId"] = key
+    return [model]
+for line in sys.stdin:
+    q = json.loads(line)
+    m, p = q["method"], q["params"]
+    if m == "initialize":
+        info = dict(name="fixture", version="1")
+        if version == 1:
+            r = dict(protocolVersion=1, agentCapabilities={}, agentInfo=info)
+        else:
+            r = dict(protocolVersion=2, capabilities=dict(session={}), info=info)
+    elif m == "session/new":
+        current = p.get("model","one")
+        for option in p.get("configOptions", []):
+            if option["configId"] == key:
+                current = option["value"]
+        r = dict(sessionId="session", _meta=dict(kept=True))
+        if legacy:
+            r["models"] = dict(currentModelId=current, availableModels=[
+                dict(modelId=model, name=model) for model in ("one","family/two","three")])
+            if style == "legacy-unlisted":
+                r["models"]["_meta"] = dict(acceptsUnlistedModelIds=True)
+        elif style != "none":
+            r["configOptions"] = options()
+    elif m in ("session/set_model", "session/set_config_option"):
+        if legacy:
+            assert m == "session/set_model" and p == dict(sessionId="session",modelId=p["modelId"]), q
+            current = p["modelId"]
+        else:
+            expected = dict(sessionId="session",configId=key,value=p["value"])
+            if version == 2:
+                expected["type"] = "id"
+            assert m == "session/set_config_option" and p == expected, q
+            current = p["value"]
+        sets.append(current)
+        if style == "reject":
+            send(id=q["id"],error=dict(code=-32602,message="declined"))
+            continue
+        if style == "unchanged":
+            current = "one"
+            send(id=q["id"], result=dict(configOptions=options()))
+            continue
+        send(method="session/update",params=dict(sessionId="session",update=dict(sessionUpdate="notice",title=current)))
+        r = {} if legacy else dict(configOptions=options())
+    elif m == "_audit":
+        r = dict(sets=sets)
+    else:
+        raise AssertionError(q)
+    send(id=q["id"], result=r)
+"#;
+
+async fn model_peer(tmp: &tempfile::TempDir, version: u8, style: &str, model: &str) -> Peer {
+    let mut config = catalog_with(tmp, MODEL_PEER);
+    let target = &mut config["targets"][0];
+    target["acp_version"] = json!(version);
+    target["command"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!(version.to_string()), json!(style)]);
+    std::fs::write(tmp.path().join("targets.json"), config.to_string()).unwrap();
+    let mut peer = spawn_peer(tmp, "acpx", &format!("py/{model}"));
+    peer.send(init_request()).await;
+    peer.until(|v| v["id"] == 7).await;
+    peer
+}
+
+#[tokio::test]
+async fn open_model_selects_before_setup_and_allows_reselection_and_switches() {
+    for (version, style, model) in [
+        (2, "select", "family/two"),
+        (1, "select", "family/two"),
+        (1, "legacy", "family/two"),
+        (1, "legacy-unlisted", "custom"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = model_peer(&tmp, version, style, model).await;
+        let key = if style.starts_with("legacy") {
+            "model"
+        } else {
+            "backend"
+        };
+        peer.send(
+            json!({"jsonrpc":"2.0","id":"setup","method":"session/new","params":{"cwd":"/tmp",
+            "configOptions":[{"configId":"mode","type":"id","value":"ask"}]}}),
+        )
+        .await;
+        let frames = peer.until(|v| v["id"] == "setup").await;
+        let new = &frames.last().unwrap()["result"];
+        assert_eq!(
+            new["configOptions"][0]["currentValue"], model,
+            "{version} {style}: {frames:?}"
+        );
+        assert_eq!(new["sessionId"], "session");
+        assert_eq!(new["_meta"]["kept"], true);
+        assert_eq!(frames[0]["params"]["update"]["title"], model);
+        assert_eq!(frames.len(), 2);
+        for (id, value) in [(9, model), (10, "three")] {
+            peer.send(
+                json!({"jsonrpc":"2.0","id":id,"method":"session/set_config_option",
+                "params":{"sessionId":"session","configId":key,"type":"id","value":value}}),
+            )
+            .await;
+            let frames = peer.until(|v| v["id"] == id).await;
+            assert_eq!(
+                frames.last().unwrap()["result"]["configOptions"][0]["currentValue"],
+                value
+            );
+        }
+        peer.send(json!({"jsonrpc":"2.0","id":11,"method":"_audit","params":{}}))
+            .await;
+        assert_eq!(
+            peer.until(|v| v["id"] == 11).await[0]["result"]["sets"],
+            json!([model, model, "three"])
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_model_skips_unavailable_current_and_explicit_choices() {
+    for version in [1, 2] {
+        for (style, model, extra, wanted) in [
+            ("none", "default", json!({}), None),
+            ("select", "missing", json!({}), Some("one")),
+            ("select", "one", json!({}), Some("one")),
+            (
+                "select",
+                "family/two",
+                json!({"model":"three"}),
+                Some("three"),
+            ),
+            (
+                "select",
+                "family/two",
+                json!({"configOptions":[{"configId":"backend","type":"id","value":"three"}]}),
+                Some("three"),
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut peer = model_peer(&tmp, version, style, model).await;
+            let mut params = extra;
+            params["cwd"] = json!("/tmp");
+            peer.send(json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":params}))
+                .await;
+            let frames = peer.until(|v| v["id"] == 8).await;
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            let new = &frames[0]["result"];
+            if let Some(value) = wanted {
+                assert_eq!(new["configOptions"][0]["currentValue"], value);
+            } else {
+                assert_eq!(new, &json!({"sessionId":"session","_meta":{"kept":true}}));
+            }
+            peer.send(json!({"jsonrpc":"2.0","id":9,"method":"_audit","params":{}}))
+                .await;
+            assert_eq!(
+                peer.until(|v| v["id"] == 9).await[0]["result"]["sets"],
+                json!([])
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn open_model_surfaces_setter_failure_instead_of_claiming_the_default() {
+    for (style, message) in [
+        ("reject", "declined"),
+        ("unchanged", "Model selection was not confirmed"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = model_peer(&tmp, 2, style, "family/two").await;
+        peer.send(json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/tmp"}}))
+            .await;
+        let frames = peer.until(|v| v["id"] == 8).await;
+        assert_eq!(frames[0]["error"]["message"], message);
+    }
+}
+
 #[tokio::test]
 async fn legacy_peer_exposes_selectors_and_metadata_over_stdio() {
     const LEGACY: &str = r#"
@@ -711,7 +901,7 @@ for line in sys.stdin:
         if method == "session/new":
             res["sessionId"] = "s1"
     elif method == "session/set_model":
-        assert p == dict(sessionId="s1", modelId="custom"), p
+        assert p in [dict(sessionId="s1", modelId=m) for m in ("m","custom")], p
         res = {}
     elif method == "session/set_mode":
         assert p == dict(sessionId="s1", modeId="plan"), p
@@ -739,7 +929,10 @@ for line in sys.stdin:
         let frames = peer.until(|v| v["id"] == id).await;
         let r = &frames.last().unwrap()["result"];
         assert_eq!(r["availableCommands"][0]["type"], "command");
-        assert_eq!(r["configOptions"][0]["currentValue"], "a");
+        assert_eq!(
+            r["configOptions"][0]["currentValue"],
+            if id == 1 { "m" } else { "a" }
+        );
         assert_eq!(r["configOptions"][1]["currentValue"], "ask");
         assert!(r.get("models").is_none() && r.get("modes").is_none());
     }

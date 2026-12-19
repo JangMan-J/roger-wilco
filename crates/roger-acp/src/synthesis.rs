@@ -1911,10 +1911,15 @@ impl Config {
                 .get(current)
                 .filter(|v| v.is_string())
                 .unwrap_or(&first["value"]);
-            self.legacy.push(json!({
+            let mut selector = json!({
                 "configId":key, "category":key, "name":name, "type":"select",
                 "currentValue":selected, "options":choices
-            }));
+            });
+            // Keep the opt-in when projecting away the legacy models object.
+            if key == "model" && self.unlisted_model {
+                selector["_meta"] = json!({"acceptsUnlistedModelIds":true});
+            }
+            self.legacy.push(selector);
         }
         if !self.legacy.is_empty() {
             r.insert("configOptions".into(), self.merged());
