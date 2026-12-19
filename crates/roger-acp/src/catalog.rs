@@ -164,18 +164,25 @@ impl TargetSpec {
     }
 
     fn fingerprint(&self) -> String {
-        let resolved_bin = match &self.route {
-            TargetRoute::Local { command, .. } => command
-                .first()
-                .and_then(|p| find_executable(p))
-                .map(|p| p.to_string_lossy().to_string()),
+        let resolved = match &self.route {
+            TargetRoute::Local { command, .. } => command.first().and_then(|p| find_executable(p)),
             TargetRoute::Remote { .. } => None,
         };
+        // An in-place rebuild or a swapped symlink keeps the path but changes the
+        // file it resolves to; either invalidates the cached models.
+        let meta = resolved.as_ref().and_then(|p| std::fs::metadata(p).ok());
+        let mtime_ns = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().to_string());
         let payload = json!({
             "id": self.id,
             "acp_version": self.acp_version,
             "route": self.route,
-            "resolved_bin": resolved_bin,
+            "resolved_bin": resolved.map(|p| p.to_string_lossy().to_string()),
+            "bin_len": meta.as_ref().map(std::fs::Metadata::len),
+            "bin_mtime_ns": mtime_ns,
         });
         roger::sha256_hex(payload.to_string().as_bytes())
     }
@@ -424,13 +431,30 @@ pub fn extract_session_models(session: &Json, version: u8) -> Vec<CatalogModel> 
     models
 }
 
+/// Catalog models for one probe: the `session/new` choices, or for ACP1 the
+/// `initialize` metadata list (`_meta.modelState.availableModels`) when the
+/// session offers none.
+pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<CatalogModel> {
+    let models = extract_session_models(session, version);
+    if !models.is_empty() || version != 1 {
+        return models;
+    }
+    let fallback =
+        json!({"models": {"availableModels": init["_meta"]["modelState"]["availableModels"]}});
+    extract_session_models(&fallback, version)
+}
+
 async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Vec<CatalogModel>, String> {
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
         return Ok(Vec::new());
     };
     let version = target.acp_version;
     let result = probe::catalog(&config, version, &target.id, refresh).await?;
-    Ok(extract_session_models(&result.session, version))
+    Ok(extract_catalog_models(
+        &result.init,
+        &result.session,
+        version,
+    ))
 }
 
 /// List all catalog models across configured/default targets, probing uncached local targets

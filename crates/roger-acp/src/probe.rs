@@ -372,10 +372,17 @@ impl Probe {
             .ok()
     }
 
+    /// The next JSON-RPC message. Other stdout output, such as a vendor status
+    /// line before the handshake, is skipped; only end of output stops the read.
     async fn next(&mut self) -> Option<Json> {
-        let line = self.lines.next_line().await.ok()??;
-        let message: Json = serde_json::from_str(&line).ok()?;
-        (message["jsonrpc"] == "2.0").then_some(message)
+        loop {
+            let line = self.lines.next_line().await.ok()??;
+            if let Ok(message) = serde_json::from_str::<Json>(&line)
+                && message["jsonrpc"] == "2.0"
+            {
+                return Some(message);
+            }
+        }
     }
 
     async fn request(&mut self, method: &str, params: Json) -> Result<Json, Outcome> {
@@ -504,5 +511,31 @@ mod tests {
         assert_eq!(result, native);
         assert!(!Capability::Sse.missing(&native, 2));
         assert!(!valid.applies(&native, 2));
+    }
+
+    /// A process may print a vendor status line and a JSON-RPC notification
+    /// before it answers `initialize`; neither is a reply to the probe.
+    #[tokio::test]
+    async fn probe_skips_output_before_the_initialize_reply() {
+        let peer = r#"
+import json, sys
+print(json.dumps({"type": "settings", "theme": "dark"}), flush=True)
+print("starting", flush=True)
+print(json.dumps({"jsonrpc": "2.0", "method": "vendor/settings", "params": {"ready": True}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif msg.get("method") == "session/new":
+        result = {"sessionId": "s", "configOptions": [{"id": "model", "type": "select",
+                  "currentValue": "m", "options": [{"value": "m", "name": "M"}]}]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+        let config = AcpAgentConfig::new("python3").args(["-c", peer]);
+        let result = inspect(&config, 1, Scope::Models).await.unwrap();
+        assert_eq!(result.init["protocolVersion"], 1);
+        assert_eq!(result.session["sessionId"], "s");
     }
 }

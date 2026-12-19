@@ -32,14 +32,17 @@ def handshake(name):
                                  "_meta": {"keep_me": True, "keepMe": False}}}
     result = {"protocolVersion": 1, "agentCapabilities": {
         "mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}, "close": {}}}}
-    if name == "unqualified":
+    if name in ("unqualified", "unresumable"):
         del result["agentCapabilities"]["sessionCapabilities"]["resume"]
+    if name == "nohttp":
+        result["agentCapabilities"]["mcpCapabilities"]["http"] = False
     if name == "native1":
         result["agentCapabilities"]["mcpCapabilities"]["acp"] = True
     if name == "bad":
         result.pop("protocolVersion")
     if name != "anonymous":
-        result["agentInfo"] = ({"name": "Antigravity ACP Server", "version": "1.5.32"}
+        # Bridging follows the advertised capabilities, never the agent's name or version.
+        result["agentInfo"] = ({"name": "Stateless ACP Server", "version": "1.5.32"}
                                if name == "stateless" else INFO)
     return result
 
@@ -82,6 +85,23 @@ def http_tools(server, legacy):
             assert reply["id"] == method, reply
             return reply["result"]
 
+    def status(method, headers):
+        request = urllib.request.Request(server["url"], method=method, headers=headers)
+        try:
+            with opener.open(request, timeout=5) as response:
+                return [response.status, response.headers.get("Allow")]
+        except urllib.error.HTTPError as error:
+            return [error.code, error.headers.get("Allow")]
+
+    versioned = {**auth, "MCP-Protocol-Version": VERSION, "Accept": "application/json, text/event-stream"}
+    probes = {
+        "get": status("GET", auth),
+        "delete": status("DELETE", auth),
+        "get_origin": status("GET", {**auth, "Origin": "http://example.invalid"}),
+        "get_anonymous": status("GET", {}),
+        "get_versioned": status("GET", versioned),
+        "delete_versioned": status("DELETE", versioned),
+    }
     if legacy:
         try:
             opener.open(urllib.request.Request(server["url"], b'{}', {"Content-Type": "application/json"}))
@@ -99,7 +119,7 @@ def http_tools(server, legacy):
     if not legacy:
         assert result["resultType"] == "input_required" and result["requestState"] == STATE
         result = post("tools/call", **args, requestState=result["requestState"], inputResponses=ANSWER)
-    return result["content"][0]["text"]
+    return result["content"][0]["text"], probes
 
 
 def peer(name):
@@ -117,8 +137,8 @@ def peer(name):
                     assert p["mcpServers"][1:] == [HTTP]
                     assert set(server) == {"name", "type", "url", "headers", "_meta"}
                     assert server["_meta"] == {"source": "client"}
-                    answer = http_tools(server, name in ("legacy", "anonymous"))
-                    result = {"sessionId": "s", "_meta": {"answer": answer}}
+                    answer, probes = http_tools(server, name in ("legacy", "anonymous"))
+                    result = {"sessionId": "s", "_meta": {"answer": answer, "probes": probes}}
                 else:
                     assert server["type"] == "acp"
         elif method == "session/prompt":
@@ -185,8 +205,9 @@ class Forward(unittest.TestCase):
         self.assertEqual(reply["id"], "init")
         self.assertEqual(reply.get("error", {}).get("code"), -32022, reply)
 
-    def test_unqualified(self):
-        for name in ("unqualified", "native1"):
+    def test_unbridged(self):
+        # An agent that already speaks MCP over ACP, or offers no HTTP MCP, keeps its handshake.
+        for name in ("native1", "nohttp"):
             self.assertEqual(self.start(name, 1)["result"], handshake(name))
 
     def test_missing_version(self):
@@ -195,12 +216,13 @@ class Forward(unittest.TestCase):
         self.assertEqual(reply["error"]["code"], -32600)
 
     def test_tools(self):
-        for name in ("stateless", "modern", "legacy", "anonymous"):
+        for name in ("stateless", "modern", "legacy", "anonymous", "unresumable"):
             with self.subTest(name=name):
                 caps = self.start(name, 1)["result"]["agentCapabilities"]["mcpCapabilities"]
                 self.assertIs(caps.get("acp"), True, caps)
                 seen = set()
-                for op in ("session/new", "session/resume"):
+                ops = ("session/new",) if name == "unresumable" else ("session/new", "session/resume")
+                for op in ops:
                     tool = {"type": "acp", "name": "tool", "serverId": op, "_meta": {"source": "client"}}
                     params = {"cwd": "/tmp", "mcpServers": [tool, HTTP]}
                     if op == "session/resume":
@@ -217,7 +239,7 @@ class Forward(unittest.TestCase):
                         seen.add(p["requestId"])
                         inner = p["params"]
                         self.assertEqual(inner["_meta"][PV], VERSION)
-                        self.assertEqual(inner["_meta"][CAPS], FORM if name in ("stateless", "modern") else {})
+                        self.assertEqual(inner["_meta"][CAPS], FORM if name not in ("legacy", "anonymous") else {})
                         calls.append(p["method"])
                         result = {"resultType": "complete", "_meta": {"io.modelcontextprotocol/serverInfo": INFO}}
                         if p["method"] == "server/discover":
@@ -230,18 +252,28 @@ class Forward(unittest.TestCase):
                             self.send(method="mcp/message", params={
                                 "serverId": op, "requestId": p["requestId"], "method": "notifications/progress",
                                 "params": {"progressToken": "stage", "progress": 1}})
-                            if name in ("stateless", "modern") and "requestState" not in inner:
+                            if name not in ("legacy", "anonymous") and "requestState" not in inner:
                                 result.update(resultType="input_required", requestState=STATE)
                             else:
-                                if name in ("stateless", "modern"):
+                                if name not in ("legacy", "anonymous"):
                                     self.assertEqual(inner["inputResponses"], ANSWER)
                                     self.assertEqual(inner["requestState"], STATE)
                                 result["content"] = [{"type": "text", "text": "worked"}]
                         self.send(id=msg["id"], result={"result": result})
                     self.assertEqual(calls, ["server/discover", "tools/list", "tools/call"] +
-                                     (["tools/call"] if name in ("stateless", "modern") else []))
+                                     (["tools/call"] if name not in ("legacy", "anonymous") else []))
                     self.assertEqual(msg["id"], op)
                     self.assertEqual(msg["result"]["_meta"]["answer"], "worked")
+                    probes = msg["result"]["_meta"]["probes"]
+                    # Refused locally, in this order: browser origin, missing key, then method.
+                    self.assertEqual(probes["get_origin"][0], 403, probes)
+                    self.assertEqual(probes["get_anonymous"][0], 401, probes)
+                    self.assertEqual(probes["get"], [405, "POST"], probes)
+                    self.assertEqual(probes["delete"], [405, "POST"], probes)
+                    # A 2026-07-28 request of any method passes the key check and reaches the
+                    # SDK listener, which answers it (see legacy.rs for the relay itself).
+                    for method in ("get_versioned", "delete_versioned"):
+                        self.assertNotIn(probes[method][0], (401, 403), probes)
 
 
 if __name__ == "__main__":

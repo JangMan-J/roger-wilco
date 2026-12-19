@@ -1,7 +1,8 @@
 //! A version adapter in front of the SDK's authenticated loopback listener.
-//! Native 2026 requests (including MRTR and streaming) pass through unchanged.
-//! For initialization-based clients translate just discovery and tools. No
-//! client URL is dialed; only the SDK's loopback socket can be the upstream.
+//! Native 2026 requests of any method (including MRTR and streaming) pass
+//! through unchanged. For initialization-based clients translate just
+//! discovery and tools; their other HTTP methods get 405. No client URL is
+//! dialed; only the SDK's loopback socket can be the upstream.
 
 use crate::acp_error;
 use agent_client_protocol::Error;
@@ -9,9 +10,9 @@ use axum::{
     Json, Router,
     body::{Body, to_bytes},
     extract::{Request, State},
-    http::{HeaderValue, StatusCode, Uri, header},
+    http::{HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::any,
 };
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -68,7 +69,7 @@ impl Adapter {
                 listener.local_addr().map_err(acp_error)?
             ));
             let app = Router::new()
-                .route("/{server}", post(handle))
+                .route("/{server}", any(handle))
                 .with_state(self.routes.clone());
             self.listener
                 .spawn(async move { axum::serve(listener, app).await });
@@ -102,6 +103,10 @@ async fn handle(State(routes): State<Routes>, request: Request) -> Result<Respon
         .is_some_and(|v| v == VERSION)
     {
         return relay(addr, request).await;
+    }
+    // A 2025-11-25 client may open a GET event stream; this dialect only posts.
+    if request.method() != Method::POST {
+        return Ok((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response());
     }
     let mut rpc: Value = serde_json::from_slice(
         &to_bytes(request.into_body(), 2 << 20)
@@ -208,4 +213,90 @@ async fn relay(addr: SocketAddr, mut request: Request) -> Result<Response, Statu
         .await
         .map(|r| r.map(Body::new))
         .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn upstream() -> SocketAddr {
+        // Distinct answers per method show what reached the upstream unchanged.
+        async fn answer(request: Request) -> Response {
+            match *request.method() {
+                Method::GET => (StatusCode::IM_A_TEAPOT, [("x-upstream", "get")]).into_response(),
+                Method::DELETE => StatusCode::NO_CONTENT.into_response(),
+                _ => {
+                    let header = request.headers().get("mcp-protocol-version").cloned();
+                    let body = to_bytes(request.into_body(), 1 << 16).await.unwrap();
+                    let mut response = Response::new(Body::from(body));
+                    if let Some(value) = header {
+                        response.headers_mut().insert("x-version", value);
+                    }
+                    response
+                }
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/{server}", any(answer));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    async fn send(
+        addr: SocketAddr,
+        method: Method,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Response {
+        let mut request = Request::builder().method(method).uri("/mcp");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        relay(addr, request.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_requests_of_any_method_pass_and_legacy_ones_only_post() {
+        let origin = upstream().await;
+        let mut adapter = Adapter::default();
+        let mut server = json!({"type":"http","url":format!("http://{origin}/mcp"),
+            "headers":[{"name":"Authorization","value":"Bearer key"}]});
+        adapter.wrap(&mut server).await.unwrap();
+        let url: Uri = server["url"].as_str().unwrap().parse().unwrap();
+        assert_eq!(url.path(), "/mcp");
+        let local: SocketAddr = url.authority().unwrap().as_str().parse().unwrap();
+        assert_ne!(local, origin);
+        let auth = ("authorization", "Bearer key");
+        let native = ("mcp-protocol-version", VERSION);
+
+        let got = send(local, Method::GET, &[auth, native], "").await;
+        assert_eq!(got.status(), StatusCode::IM_A_TEAPOT);
+        assert_eq!(got.headers()["x-upstream"], "get");
+        let got = send(local, Method::DELETE, &[auth, native], "").await;
+        assert_eq!(got.status(), StatusCode::NO_CONTENT);
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"resources/list"}"#;
+        let got = send(local, Method::POST, &[auth, native], body).await;
+        assert_eq!(got.headers()["x-version"], VERSION);
+        assert_eq!(to_bytes(got.into_body(), 1 << 16).await.unwrap(), body);
+
+        for method in [Method::GET, Method::DELETE, Method::PUT] {
+            let got = send(local, method, &[auth], "").await;
+            assert_eq!(got.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(got.headers()[header::ALLOW], "POST");
+        }
+        let origin_header = ("origin", "http://example.invalid");
+        let got = send(local, Method::GET, &[auth, native, origin_header], "").await;
+        assert_eq!(got.status(), StatusCode::FORBIDDEN);
+        for headers in [
+            &[][..],
+            &[("authorization", "Bearer other")][..],
+            &[native][..],
+        ] {
+            let got = send(local, Method::GET, headers, "").await;
+            assert_eq!(got.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
 }
