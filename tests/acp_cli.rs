@@ -172,7 +172,7 @@ async fn initialize_drops_snake_case_twins_only() {
         caps,
         &json!({
             "loadSession": true,
-            "mcpCapabilities": {"http": true},
+            "mcpCapabilities": {"http": true, "acp": true},
             "promptCapabilities": {"embeddedContext": true},
             "vendor_only": 1,
             "_meta": {"vendor/a_b": 1, "aB": 2, "a_b": 3},
@@ -289,7 +289,7 @@ async fn local_agent_and_client_speak_over_wilco_quic_via_home_peers() {
         if version == 1 {
             assert_eq!(
                 response["result"]["agentCapabilities"]["mcpCapabilities"],
-                json!({"http": true}),
+                json!({"http": true, "acp": true}),
                 "{response}"
             );
         } else {
