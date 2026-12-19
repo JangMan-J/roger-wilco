@@ -4,6 +4,7 @@
 mod mcp;
 
 use crate::AcpAgentConfig;
+use agent_client_protocol::schema::ProtocolVersion;
 use serde_json::{Value as Json, json};
 use std::path::Path;
 use std::process::Stdio;
@@ -71,6 +72,10 @@ struct Validation {
 }
 
 const VALIDATED: &[Validation] = &[];
+
+pub(super) fn negotiated(init: &Json) -> Option<ProtocolVersion> {
+    serde_json::from_value(init.get("protocolVersion")?.clone()).ok()
+}
 
 fn info(init: &Json, version: u8) -> &Json {
     &init[if version == 1 { "agentInfo" } else { "info" }]
@@ -246,8 +251,8 @@ impl Probe {
             .request("initialize", params)
             .await
             .map_err(|why| format!("ACP{version} initialize: {why}"))?;
-        let negotiated = init["protocolVersion"].as_u64().unwrap_or(0);
-        if negotiated != u64::from(version) {
+        let negotiated = negotiated(&init).ok_or("missing or invalid ACP protocolVersion")?;
+        if negotiated.as_u16() != u16::from(version) {
             return Err(format!("negotiated ACP{negotiated}, expected ACP{version}"));
         }
         let mut result = Inspection {

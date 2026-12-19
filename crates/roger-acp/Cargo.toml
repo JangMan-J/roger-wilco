@@ -13,6 +13,8 @@ agent-client-protocol-polyfill = { version = "5.9.0", features = ["unstable_prot
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 futures = { version = "0.3", default-features = false, features = ["std"] }
 getrandom.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 roger = { package = "roger-client", version = "0.1.10", path = "../roger" }
 serde = { version = "1", features = ["derive"] }
 sha2.workspace = true
