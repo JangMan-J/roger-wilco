@@ -424,7 +424,9 @@ class Forward(unittest.TestCase):
         config.write_text(json.dumps({"targets": [{
             "id": name, "harness_label": name, "transport": "local", "acp_version": 1 if name == "reports1" else version,
             "command": [sys.executable, "-I", __file__, "--peer", name]}]}))
-        child = subprocess.Popen([ROGER, "acp", "open", "--config", config, f"acp{version}/{name}/m"],
+        # Raw v1 exercises the configured agent relay, not a versioned picker route.
+        route = ["agent", "--target", name] if version == 1 else ["open", f"acpx/{name}/m"]
+        child = subprocess.Popen([ROGER, "acpx", *route, "--config", config],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                  env={**os.environ, "XDG_STATE_HOME": tmp.name})
         self.addCleanup(child.stdout.close)

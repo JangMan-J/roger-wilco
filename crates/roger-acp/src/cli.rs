@@ -2,7 +2,7 @@
 
 use crate::{
     AcpAgentConfig, HookSpec, ProcessLauncher, ServeMode, Stdio,
-    catalog::{self, ListOptions, LocalAdapter, RequestedFace, TargetRoute},
+    catalog::{self, ListOptions, LocalAdapter, TargetRoute},
     connect_peer_stdio,
     hooks::{self, HOOK_BODY_LIMIT, HookEndpoint},
     serve_connection, serve_local,
@@ -18,7 +18,7 @@ usage:
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
-                  [--env KEY=VALUE]... [--discoverable[=x|1|2]] [--discover-group GROUP]
+                  [--env KEY=VALUE]... [--discoverable[=acpx|x|2]] [--discover-group GROUP]
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
   roger acpx hook --endpoint PATH
@@ -26,14 +26,12 @@ usage:
 roger acp remains accepted as an alias for roger acpx.
 list/open work directly against local agents without wilco; remote entries
 in targets.json use peer/target routes on demand.
-Use <target>/<model> for open. Both acpx/<target>/<model> and acp2/<target>/<model>
-open the same normalized route. The deprecated acp1/<target>/<model> alias requires a v1 entry.
+Use <target>/<model> or acpx/<target>/<model> for open.
 --local routes to roger acpx serve on this peer.sock without pairing.
 agent and serve default to the local peer and `ROGER_ACP_AGENT`.
 Use --target ID [--config PATH] instead of a program to launch a configured local target.
---discoverable (x, acpx or 2) advertises ACP2 in lfg.acpx and lfg.acp2 for 5m,
-using native v2 or adapting a v1 agent. --discoverable=1 advertises legacy ACP1
-in lfg.acp1. --discover-group or ROGER_ACP_DISCOVERY_GROUP selects one group.";
+--discoverable advertises ACPx in lfg.acpx for 5m, using native v2 or adapting a v1 agent.
+--discover-group or ROGER_ACP_DISCOVERY_GROUP overrides the group.";
 
 struct HomeOptions {
     data_dir: Option<PathBuf>,
@@ -186,31 +184,12 @@ const DISCOVERY_TTL_MS: i64 = 300_000;
 struct ServeArgs {
     home: HomeOptions,
     launch: Launch,
-    discover: Option<DiscoveryArg>,
+    discover_group: Option<String>,
     mode: ServeMode,
 }
 
-struct DiscoveryArg {
-    acp_version: i64,
-    group: Option<String>,
-}
-
-struct Discovery {
-    acp_version: i64,
-    models: Vec<(String, String, catalog::ModelCapabilities)>,
-}
-
-fn parse_acp_version(raw: &str) -> Option<i64> {
-    match raw
-        .trim()
-        .trim_start_matches('=')
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "1" | "v1" | "acp1" => Some(1),
-        "2" | "v2" | "acp2" | "x" | "acpx" => Some(2),
-        _ => None,
-    }
+fn is_acpx(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "acpx" | "x" | "2")
 }
 
 fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
@@ -218,7 +197,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
     let mut agent_args = Vec::new();
     let mut discover = false;
     let mut synthesize = false;
-    let mut acp_version: Option<i64> = None;
+    let mut wire_version = None;
     let mut explicit_group: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -230,27 +209,25 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
             "--id" => home.id = Some(next_value(&mut it, "--id")?),
             "--discoverable" => {
                 discover = true;
-                if let Some(next) = it.clone().next()
-                    && let Some(v) = parse_acp_version(next)
-                {
-                    acp_version = Some(v);
+                if it.as_slice().first().is_some_and(|v| is_acpx(v)) {
                     it.next();
                 }
             }
             arg if arg.starts_with("--discoverable=") => {
+                let raw = &arg["--discoverable=".len()..];
+                if !is_acpx(raw) {
+                    return Err(format!("--discoverable expects acpx, x or 2, got {raw:?}"));
+                }
                 discover = true;
-                let raw = arg.split_once('=').map(|(_, v)| v).unwrap_or("");
-                acp_version = Some(
-                    parse_acp_version(raw)
-                        .ok_or_else(|| format!("--discoverable expects x, 1 or 2, got {raw:?}"))?,
-                );
             }
             "--acp-version" => {
-                let raw = next_value(&mut it, "--acp-version")?;
-                acp_version = Some(
-                    parse_acp_version(&raw)
-                        .ok_or_else(|| format!("--acp-version expects x, 1 or 2, got {raw:?}"))?,
-                );
+                let raw = next_value(&mut it, arg)?;
+                wire_version = Some(match raw.as_str() {
+                    "1" | "v1" => 1,
+                    "v2" => 2,
+                    _ if is_acpx(&raw) => 2,
+                    _ => return Err(format!("--acp-version expects 1 or 2, got {raw:?}")),
+                });
             }
             "--discover-group" => {
                 explicit_group = Some(next_value(&mut it, "--discover-group")?);
@@ -270,21 +247,29 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
         }
     }
     let (launch, agent_synthesize) = parse_agent(&agent_args)?;
-    // The advertised protocol describes the client connection, not the probe.
-    let (mode, acp_version) = if synthesize || agent_synthesize {
-        (ServeMode::SynthesizeV2, 2)
-    } else if acp_version == Some(2) || (discover && acp_version.is_none()) {
-        (ServeMode::AdaptiveV2, 2)
+    if discover && wire_version == Some(1) {
+        return Err("ACPx discovery requires a v2 client connection".into());
+    }
+    let mode = if synthesize || agent_synthesize {
+        ServeMode::SynthesizeV2
+    } else if discover || wire_version == Some(2) {
+        ServeMode::AdaptiveV2
     } else {
-        (ServeMode::Auto, 1)
+        ServeMode::Auto
     };
+    let discover_group = discover.then(|| {
+        explicit_group
+            .or_else(|| {
+                std::env::var("ROGER_ACP_DISCOVERY_GROUP")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "lfg.acpx".into())
+    });
     Ok(ServeArgs {
         home,
         launch,
-        discover: discover.then_some(DiscoveryArg {
-            acp_version,
-            group: explicit_group,
-        }),
+        discover_group,
         mode,
     })
 }
@@ -430,25 +415,25 @@ fn json_to_value(json: &serde_json::Value) -> Value {
 }
 
 fn discovery_body(
-    discovery: &Discovery,
+    models: &[(String, String, catalog::ModelCapabilities)],
     host: &str,
     id: &str,
     nick: Option<&str>,
     expires_ms: i64,
 ) -> Result<String, String> {
     let mut pairs = vec![
-        ("acp".to_string(), Value::Int(discovery.acp_version)),
+        // The advertised version describes the client connection, not the upstream probe.
+        ("acp".to_string(), Value::Int(2)),
         ("peer".to_string(), Value::str(host)),
         ("id".to_string(), Value::str(id)),
         ("nick".to_string(), nick.map_or(Value::Null, Value::str)),
         ("expires_ms".to_string(), Value::Int(expires_ms)),
     ];
-    if !discovery.models.is_empty() {
+    if !models.is_empty() {
         pairs.push((
             "models".to_string(),
             Value::Arr(
-                discovery
-                    .models
+                models
                     .iter()
                     .map(|(model_id, name, caps)| {
                         let mut fields = vec![
@@ -489,7 +474,7 @@ async fn open_discovery_offer(client: &Client, group: &str, body: &str) -> Resul
     if let Some(pub_res) = &outcome.publication
         && let Err((code, reason)) = &pub_res.result
     {
-        eprintln!("roger acp: discovery publication failed: {code}: {reason}");
+        eprintln!("roger acpx: discovery publication failed: {code}: {reason}");
     }
     outcome
         .opening
@@ -510,11 +495,11 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
             hooks,
             auth,
         },
-        discover,
+        discover_group,
         mode,
     } = parse_serve(args)?;
     let client = open_home_client(home).await?;
-    let Some(DiscoveryArg { acp_version, group }) = discover else {
+    let Some(group) = discover_group else {
         return until_shutdown(async {
             serve_local(&client, ProcessLauncher::new(config), mode, auth, hooks)
                 .await
@@ -524,38 +509,20 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
     };
     let stop = shutdown_signal();
     tokio::pin!(stop);
-    let discovery = Discovery {
-        acp_version,
-        models: tokio::select! {
-            biased;
-            result = &mut stop => return result,
-            models = probe_offer_models(&config) => models,
-        },
-    };
-    let group = group.or_else(|| {
-        std::env::var("ROGER_ACP_DISCOVERY_GROUP")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
-    let groups: &[&str] = match group.as_deref() {
-        Some(name) => &[name],
-        None if acp_version == 2 => &["lfg.acpx", "lfg.acp2"],
-        None => &["lfg.acp1"],
+    let models = tokio::select! {
+        biased;
+        result = &mut stop => return result,
+        models = probe_offer_models(&config) => models,
     };
     let host = client.home_peer().to_string();
-    let mut offers = Vec::new();
-    for group in groups {
-        let qualified = qualify_group(group, &host);
-        let local = qualified
-            .strip_prefix(&format!("{host}."))
-            .unwrap_or(&qualified);
-        if let Err(e) = client.create_group(local, None).await
-            && e.code() != Some("conflict")
-        {
-            eprintln!("roger acp: discovery group: {e}");
-        }
-        offers.push((qualified, None));
+    let group = qualify_group(&group, &host);
+    let local = group.strip_prefix(&format!("{host}.")).unwrap_or(&group);
+    if let Err(e) = client.create_group(local, None).await
+        && e.code() != Some("conflict")
+    {
+        eprintln!("roger acpx: discovery group: {e}");
     }
+    let mut offer = None;
     let mut serve = Box::pin(serve_local(
         &client,
         ProcessLauncher::new(config),
@@ -575,29 +542,25 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
                     Err(e) => break Err(e.to_string()),
                 };
                 let nick = local_nick(&client).await;
-                let body = match discovery_body(&discovery, &host, client.id(), nick.as_deref(), expires) {
+                let body = match discovery_body(&models, &host, client.id(), nick.as_deref(), expires) {
                     Ok(body) => body,
                     Err(e) => break Err(e),
                 };
-                for (group, offer) in &mut offers {
-                    match open_discovery_offer(&client, group, &body).await {
-                        Ok(id) => {
-                            if let Some(old) = offer.replace(id) {
-                                let _ = client.close(&host, &old, None).await;
-                            }
+                match open_discovery_offer(&client, &group, &body).await {
+                    Ok(id) => {
+                        if let Some(old) = offer.replace(id) {
+                            let _ = client.close(&host, &old, None).await;
                         }
-                        Err(e) => eprintln!("roger acp: discovery {group}: {e}"),
                     }
+                    Err(e) => eprintln!("roger acpx: discovery {group}: {e}"),
                 }
             }
         }
     };
     // Stop the targets before awaiting any network cleanup.
     drop(serve);
-    for (_, offer) in offers {
-        if let Some(old) = offer {
-            let _ = client.close(&host, &old, None).await;
-        }
+    if let Some(old) = offer {
+        let _ = client.close(&host, &old, None).await;
     }
     result
 }
@@ -631,8 +594,8 @@ async fn run_list(args: &[String]) -> Result<(), String> {
     } else {
         for row in &listing.models {
             println!(
-                "{}\tACP{}\t{}\t{}\t{}",
-                row.key, row.acp_version, row.harness_label, row.display_name, row.transport
+                "{}\tACPx\t{}\t{}\t{}",
+                row.key, row.harness_label, row.display_name, row.transport
             );
         }
     }
@@ -672,11 +635,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 .local_config()
                 .ok_or_else(|| format!("target {:?} has no local command", plan.target.id))?;
             let mode = match adapter {
-                LocalAdapter::Acp
-                    if plan.face == RequestedFace::NormalizedV2 && plan.target.acp_version == 1 =>
-                {
-                    ServeMode::AdaptiveV2
-                }
+                LocalAdapter::Acp if plan.target.acp_version == 1 => ServeMode::AdaptiveV2,
                 LocalAdapter::Acp => ServeMode::Pinned(plan.target.acp_version),
             };
             serve_connection(
@@ -825,7 +784,7 @@ pub fn run(args: &[String]) -> i32 {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("roger acp: runtime: {e}");
+            eprintln!("roger acpx: runtime: {e}");
             return 1;
         }
     };
@@ -854,52 +813,67 @@ mod tests {
     use roger::parse_json_value;
 
     #[test]
-    fn discovery_defaults_do_not_override_explicit_modes() {
-        for (args, mode, advertised) in [
-            (vec![], ServeMode::Auto, None),
-            (vec!["--acp-version", "2"], ServeMode::AdaptiveV2, None),
-            (vec!["--discoverable"], ServeMode::AdaptiveV2, Some(2)),
-            (vec!["--discoverable=x"], ServeMode::AdaptiveV2, Some(2)),
-            (vec!["--discoverable=acpx"], ServeMode::AdaptiveV2, Some(2)),
-            (
-                vec!["--discover-group", "custom"],
-                ServeMode::AdaptiveV2,
-                Some(2),
-            ),
-            (vec!["--discoverable", "1"], ServeMode::Auto, Some(1)),
-            (
-                vec!["--discoverable=1", "--synthesize"],
-                ServeMode::SynthesizeV2,
-                Some(2),
-            ),
-        ] {
-            let args: Vec<_> = args.into_iter().map(String::from).collect();
-            let serve = parse_serve(&args).unwrap();
-            assert_eq!(serve.mode, mode, "{args:?}");
-            assert_eq!(
-                serve.discover.map(|d| d.acp_version),
-                advertised,
-                "{args:?}"
+    fn discovery_rejects_retired_faces() {
+        for value in ["acp1", "acp2", "1", "v1", "v2"] {
+            assert!(
+                parse_serve(&[format!("--discoverable={value}")]).is_err(),
+                "{value}"
+            );
+            assert!(
+                parse_serve(&["--discoverable".into(), value.into()]).is_err(),
+                "{value}"
+            );
+        }
+        for value in ["acp1", "acp2", "1"] {
+            assert!(
+                parse_serve(&[
+                    "--discoverable".into(),
+                    "--acp-version".into(),
+                    value.into()
+                ])
+                .is_err(),
+                "{value}"
             );
         }
     }
 
     #[test]
+    fn discovery_defaults_do_not_override_explicit_modes() {
+        for (args, mode, advertised) in [
+            (vec![], ServeMode::Auto, false),
+            (vec!["--acp-version", "1"], ServeMode::Auto, false),
+            (vec!["--acp-version", "2"], ServeMode::AdaptiveV2, false),
+            (vec!["--discoverable"], ServeMode::AdaptiveV2, true),
+            (vec!["--discoverable=x"], ServeMode::AdaptiveV2, true),
+            (vec!["--discoverable", "acpx"], ServeMode::AdaptiveV2, true),
+            (vec!["--discoverable=2"], ServeMode::AdaptiveV2, true),
+            (
+                vec!["--discoverable", "--synthesize"],
+                ServeMode::SynthesizeV2,
+                true,
+            ),
+        ] {
+            let args: Vec<_> = args.into_iter().map(String::from).collect();
+            let serve = parse_serve(&args).unwrap();
+            assert_eq!(serve.mode, mode, "{args:?}");
+            assert_eq!(serve.discover_group.is_some(), advertised, "{args:?}");
+        }
+        let custom = parse_serve(&["--discover-group".into(), "custom".into()]).unwrap();
+        assert_eq!(custom.discover_group.as_deref(), Some("custom"));
+        assert_eq!(custom.mode, ServeMode::AdaptiveV2);
+    }
+
+    #[test]
     fn discovery_body_renders_models_only_when_probed() {
-        let mut discovery = Discovery {
-            acp_version: 2,
-            models: Vec::new(),
-        };
-        let empty =
-            parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
+        let empty = parse_json_value(&discovery_body(&[], "host", "id", None, 1).unwrap()).unwrap();
         assert!(empty.get("models").is_none());
-        discovery.models = vec![(
+        let advertised = [(
             "family/one".to_string(),
             "One".to_string(),
             catalog::ModelCapabilities::default(),
         )];
         let full =
-            parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
+            parse_json_value(&discovery_body(&advertised, "host", "id", None, 1).unwrap()).unwrap();
         let models = full.get("models").and_then(Value::as_arr).unwrap();
         assert_eq!(
             models[0].get("id").and_then(Value::as_str),

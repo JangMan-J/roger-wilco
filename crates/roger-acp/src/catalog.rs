@@ -160,6 +160,13 @@ fn minimum_version() -> u8 {
     1
 }
 
+// Reserve retired prefixes too: an old picker key must not select an unrelated target.
+fn reserved_target(id: &str) -> bool {
+    ["acp1", "acp2", "acpx"]
+        .iter()
+        .any(|name| id.eq_ignore_ascii_case(name))
+}
+
 impl TargetSpec {
     /// Parameters shared by catalog inspection and the live connection.
     pub fn auth_request(&self) -> Option<Json> {
@@ -199,13 +206,9 @@ impl TargetSpec {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        // A target named after an alias would produce ambiguous picker keys.
-        if ["acp1", "acp2", "acpx"]
-            .iter()
-            .any(|alias| self.id.eq_ignore_ascii_case(alias))
-        {
+        if reserved_target(&self.id) {
             return Err(format!(
-                "target id {:?} is reserved for route aliases",
+                "target id {:?} is a reserved route prefix",
                 self.id
             ));
         }
@@ -347,17 +350,9 @@ pub struct ListOptions {
     pub no_probe: bool,
 }
 
-/// The host protocol requested by the route, independent of the upstream pin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestedFace {
-    NormalizedV2,
-    LegacyV1,
-}
-
 /// Resolved target plan for `roger acpx open <key>`.
 #[derive(Clone, Debug)]
 pub struct OpenPlan {
-    pub face: RequestedFace,
     pub target: TargetSpec,
     pub model_id: String,
 }
@@ -473,46 +468,30 @@ pub fn load_targets(config_path: Option<&Path>) -> Result<Vec<TargetSpec>, Strin
     Ok(merged)
 }
 
-/// Parse a target/model key. The first tuple field is the host face, not a pin.
-/// Keep the model suffix intact: model ids can contain slashes.
-pub fn parse_key(key: &str) -> Result<(u8, String, String), String> {
-    let (version, route) = match key.strip_prefix("acp1/") {
-        Some(route) => (1, route),
-        None => (
-            2,
-            key.strip_prefix("acpx/")
-                .or_else(|| key.strip_prefix("acp2/"))
-                .unwrap_or(key),
-        ),
-    };
-    let (target, model) = route
+/// The optional ACPx prefix does not select a wire version. Model IDs may contain slashes.
+pub fn parse_key(key: &str) -> Result<(&str, &str), String> {
+    key.strip_prefix("acpx/")
+        .unwrap_or(key)
         .split_once('/')
-        .filter(|(target, model)| !target.is_empty() && !model.is_empty())
-        .ok_or_else(|| format!("invalid key {key:?}: expected <target>/<model>"))?;
-    Ok((version, target.to_owned(), model.to_owned()))
+        .filter(|(target, model)| {
+            !target.is_empty() && !reserved_target(target) && !model.is_empty()
+        })
+        .ok_or_else(|| {
+            format!("invalid key {key:?}: expected <target>/<model> or acpx/<target>/<model>")
+        })
 }
 
-/// Resolve without probing. Only the legacy alias requires a v1 entry.
+/// Prefer a native v2 entry when both upstream versions are configured.
 pub fn resolve_open(key: &str, config_path: Option<&Path>) -> Result<OpenPlan, String> {
-    let (version, target_id, model_id) = parse_key(key)?;
-    let face = if version == 1 {
-        RequestedFace::LegacyV1
-    } else {
-        RequestedFace::NormalizedV2
-    };
+    let (target_id, model_id) = parse_key(key)?;
     let target = load_targets(config_path)?
         .into_iter()
-        .filter(|t| {
-            t.id == target_id && (face == RequestedFace::NormalizedV2 || t.acp_version == 1)
-        })
+        .filter(|t| t.id == target_id)
         .max_by_key(|t| t.acp_version)
-        .ok_or_else(|| {
-            format!("no ACP{version} target named {target_id:?} in catalog (key {key:?})")
-        })?;
+        .ok_or_else(|| format!("no ACPx target named {target_id:?} in catalog (key {key:?})"))?;
     Ok(OpenPlan {
-        face,
         target,
-        model_id,
+        model_id: model_id.to_owned(),
     })
 }
 
@@ -589,7 +568,7 @@ pub fn extract_session_models(session: &Json, version: u8) -> Vec<CatalogModel> 
     models
 }
 
-/// Catalog models for one probe: the `session/new` choices, or for ACP1 the
+/// Catalog models for one probe: the `session/new` choices, or for wire v1 the
 /// `initialize` metadata list (`_meta.modelState.availableModels`) when the
 /// session offers none.
 pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<CatalogModel> {
@@ -769,8 +748,8 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                 }
                 Err(err) => {
                     eprintln!(
-                        "roger acp: probe acp{}/{} failed: {err}",
-                        target.acp_version, target.id
+                        "roger acpx: probe {} (minimum wire v{}) failed: {err}",
+                        target.id, target.acp_version
                     );
                 }
             }

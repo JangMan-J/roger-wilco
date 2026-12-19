@@ -1,4 +1,4 @@
-//! Present an ACP1 agent to an ACP2 client.
+//! Present a wire v1 agent to an ACPx client speaking v2.
 //!
 //! A v1 agent answers `session/prompt` when the foreground work it started ends; a v2 client expects
 //! an insertion receipt, a `user_message` echo and `state_update`s. [`Synth`]

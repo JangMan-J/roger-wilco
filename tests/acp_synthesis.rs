@@ -1,4 +1,4 @@
-//! `roger acp open acp2/<v1 target>/<model>`: a v2 client in front of a v1
+//! `roger acpx open acpx/<v1 target>/<model>`: a v2 client in front of a v1
 //! agent process, through the real `roger` binary.
 
 use serde_json::{Value, json};
@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{ChildStdin, ChildStdout, Command};
 
-/// Controlled ACP1 agent. Prompt text selects the behaviour; every agent
+/// Controlled wire v1 agent. Prompt text selects the behaviour; every agent
 /// message carries a running count of v1 prompts the agent received.
 const V1_AGENT: &str = r#"
 import json, sys, pathlib
@@ -427,7 +427,7 @@ async fn acpx_opens_the_normalized_route() {
 }
 
 async fn connect(tmp: &tempfile::TempDir) -> Peer {
-    let mut peer = spawn_peer(tmp, "acp", "acp2/py/m");
+    let mut peer = spawn_peer(tmp, "acpx", "py/m");
     // Handshake: v2 in, v2 out, v1 behind.
     peer.send(
         json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
@@ -462,7 +462,7 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
     let tmp = tempfile::tempdir().unwrap();
     let catalog = catalog(&tmp);
 
-    // The listing uses one normalized key; the previous v2 alias still opens it.
+    // The bare listing key opens the same ACPx route as the prefixed key.
     let pinned = tmp.path().join("pinned.json");
     let mut with_models = catalog.clone();
     with_models["targets"][0]["models"] = json!([{"id": "m", "name": "M"}]);

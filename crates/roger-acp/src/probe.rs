@@ -245,7 +245,7 @@ async fn inspect(
                 drop(probe);
                 continue;
             }
-            Err(why) => Err(format!("ACP{} initialize: {why}", offers[0])),
+            Err(why) => Err(format!("wire v{} initialize: {why}", offers[0])),
             Ok(init) => probe.inspect(init, offers, cwd.path(), scope, auth).await,
         };
         drop(probe);
@@ -280,7 +280,7 @@ impl Probe {
             .find(|&v| u16::from(v) == negotiated.as_u16())
             .ok_or_else(|| {
                 format!(
-                    "unexpected ACP{negotiated} reply to ACP{} initialize",
+                    "unexpected protocolVersion {negotiated} reply to wire v{} initialize",
                     offers[0]
                 )
             })?;
@@ -349,7 +349,7 @@ impl Probe {
                     "control"
                 };
                 eprintln!(
-                    "roger acp: acp{version}/{target} {kind} {}: {outcome}",
+                    "roger acpx: {target} (wire v{version}) {kind} {}: {outcome}",
                     feature.path(version)
                 );
             }

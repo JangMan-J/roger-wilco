@@ -130,6 +130,16 @@ fn check_catalog_command(command: &str) {
     assert_eq!(keys, [json!("home/family/model")]);
     assert_eq!(result["models"][0]["acp_version"], 1);
 
+    let plain = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args([command, "list", "--no-probe", "--config"])
+        .arg(&config)
+        .env("ROGER_ACP_CACHE", tmp.path().join("cache.json"))
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "{plain:?}");
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert_eq!(text.split('\t').nth(1), Some("ACPx"));
+
     // An unknown target fails before any peer connection.
     let open = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
         .args([command, "open", "--config"])
@@ -585,17 +595,17 @@ async fn connect_local(dir: &std::path::Path, socket: &std::path::Path) -> tokio
 
 #[tokio::test(flavor = "multi_thread")]
 async fn default_discovery_advertises_and_serves_v2_over_v1() {
-    check_v1_discovery("--discoverable", 2).await;
+    check_v1_discovery("--discoverable").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn legacy_discovery_advertises_and_serves_v1() {
-    check_v1_discovery("--discoverable=1", 1).await;
+async fn explicit_acpx_discovery_adapts_a_v1_peer() {
+    check_v1_discovery("--discoverable=acpx").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
-    check_v1_discovery("--discoverable=2", 2).await;
+    check_v1_discovery("--discoverable=2").await;
 }
 
 async fn signed_body(client: &Client, group: &str) -> serde_json::Value {
@@ -644,21 +654,25 @@ async fn signed_body(client: &Client, group: &str) -> serde_json::Value {
     .expect("discovery offer deadline")
 }
 
-async fn check_v1_discovery(flag: &str, version: u8) {
+async fn check_v1_discovery(flag: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let socket = dir.join("peer.sock");
     let node = start_node(dir, &socket).await;
     let client = Client::create(dir, &socket).await.unwrap();
     let mut serve = spawn_serve(dir, &socket, &[flag], NOTIFY_FIRST_V1_AGENT).await;
-    let group = format!("{}.lfg.acp{version}", node.id32());
+    let group = format!("{}.lfg.acpx", node.id32());
     let body = signed_body(&client, &group).await;
-    assert_eq!(body["acp"], version, "{body}");
-    if version == 2 {
-        let other = signed_body(&client, &format!("{}.lfg.acpx", node.id32())).await;
-        assert_eq!(other["acp"], 2);
-        assert_eq!(other["models"], body["models"]);
-    }
+    assert_eq!(body["acp"], 2, "{body}");
+    let groups = client.groups_for_peer(None, Some("lfg.")).await.unwrap();
+    let names: Vec<_> = groups
+        .get("groups")
+        .and_then(Value::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(|row| row.get("group").and_then(Value::as_str))
+        .collect();
+    assert_eq!(names, [group.as_str()]);
     let models: Vec<_> = body["models"]
         .as_array()
         .expect("models advertised")
@@ -675,10 +689,10 @@ async fn check_v1_discovery(flag: &str, version: u8) {
         &mut stdout,
         1,
         "initialize",
-        initialize_params(version),
+        initialize_params(2),
     )
     .await;
-    assert_eq!(init["result"]["protocolVersion"], version, "{init}");
+    assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
     let (_, new) = exchange(
         &mut stdin,
         &mut stdout,
@@ -697,18 +711,14 @@ async fn check_v1_discovery(flag: &str, version: u8) {
         "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]}),
     )
     .await;
-    if version == 1 {
-        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
-    } else {
-        assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
-        assert!(
-            updates
-                .iter()
-                .any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"),
-            "{updates:?}"
-        );
-        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n").await.unwrap();
-    }
+    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
+    assert!(
+        updates
+            .iter()
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"),
+        "{updates:?}"
+    );
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n").await.unwrap();
     drop(stdin);
     let _ = connect.kill().await;
     let _ = serve.kill().await;
@@ -1148,7 +1158,7 @@ async fn adaptive_v2_sends_exactly_one_initialize_to_a_strict_v1_peer() {
         .arg("open")
         .arg("--config")
         .arg(&config)
-        .arg("acp2/local/family/model")
+        .arg("acpx/local/family/model")
         .env("PEER_COUNT_FILE", &count)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1440,7 +1450,7 @@ async fn read_offer_models(
         .output()
         .await
         .unwrap();
-    let group = format!("{home}.lfg.acp2");
+    let group = format!("{home}.lfg.acpx");
     for _ in 0..40 {
         let out = Command::new(env!("CARGO_BIN_EXE_roger"))
             .arg("--data-dir")

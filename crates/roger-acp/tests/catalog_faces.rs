@@ -1,6 +1,4 @@
-use roger_acp::catalog::{
-    ListOptions, RequestedFace, list_catalog, list_with_synthesis, parse_key, resolve_open,
-};
+use roger_acp::catalog::{ListOptions, list_catalog, list_with_synthesis, parse_key, resolve_open};
 use serde_json::json;
 
 #[tokio::test]
@@ -49,16 +47,12 @@ async fn normalized_listing_preserves_filters_and_native_target_ownership() {
 }
 
 #[test]
-fn route_aliases_preserve_model_suffix_and_select_the_configured_pin() {
+fn acpx_and_bare_routes_preserve_model_suffix_and_prefer_native_v2() {
     let peer = Peer::new("session");
     let config = peer.options.config_path.as_deref();
-    for key in [
-        "local/family/a",
-        "acp2/local/family/a",
-        "acpx/local/family/a",
-    ] {
+    let keys = ["local/family/a", "acpx/local/family/a"];
+    for key in keys {
         let plan = resolve_open(key, config).unwrap();
-        assert_eq!(plan.face, RequestedFace::NormalizedV2);
         assert_eq!(plan.target.acp_version, 1);
         assert_eq!(plan.model_id, "family/a");
     }
@@ -67,32 +61,41 @@ fn route_aliases_preserve_model_suffix_and_select_the_configured_pin() {
         native["acp_version"] = json!(2);
         c["targets"].as_array_mut().unwrap().push(native);
     });
-    for (key, face, pin) in [
-        ("local/family/a", RequestedFace::NormalizedV2, 2),
-        ("acp2/local/family/a", RequestedFace::NormalizedV2, 2),
-        ("acpx/local/family/a", RequestedFace::NormalizedV2, 2),
-        ("acp1/local/family/a", RequestedFace::LegacyV1, 1),
-    ] {
+    for key in keys {
         let plan = resolve_open(key, config).unwrap();
-        assert_eq!(plan.face, face);
         assert_eq!(plan.target.id, "local");
         assert_eq!(plan.model_id, "family/a");
-        assert_eq!(plan.target.acp_version, pin);
+        assert_eq!(plan.target.acp_version, 2);
     }
-    peer.configure(|c| {
-        c["targets"].as_array_mut().unwrap().remove(0);
-    });
-    assert!(resolve_open("acp1/local/family/a", config).is_err());
     assert_eq!(peer.launches(), 0);
 }
 
 #[tokio::test]
-async fn target_ids_cannot_shadow_transition_aliases() {
+async fn target_ids_cannot_shadow_active_or_retired_prefixes() {
     let peer = Peer::new("session");
     for id in ["acp1", "acp2", "ACP1", "Acp2", "acpx", "AcPX"] {
         peer.configure(|c| c["targets"][0]["id"] = json!(id));
         let err = list_catalog(&peer.options).await.unwrap_err();
         assert!(err.contains(id), "{err}");
+    }
+    assert_eq!(peer.launches(), 0);
+}
+
+#[test]
+fn retired_prefixes_cannot_select_a_target_or_become_target_ids() {
+    let peer = Peer::new("session");
+    for key in [
+        "acp1/local/family/a",
+        "acp2/local/family/a",
+        "ACP1/local/m",
+        "acpx/acp2/m",
+        "acpx/acpx/m",
+    ] {
+        assert!(parse_key(key).is_err(), "{key}");
+        assert!(
+            resolve_open(key, peer.options.config_path.as_deref()).is_err(),
+            "{key}"
+        );
     }
     assert_eq!(peer.launches(), 0);
 }

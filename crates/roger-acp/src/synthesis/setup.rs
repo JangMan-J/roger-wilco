@@ -72,7 +72,7 @@ pub(crate) fn lower_setup(negotiated: &Value, params: &mut Value) -> Option<Stri
     if !text.is_empty()
         && let Some(meta) = object_entry(params, "_meta")
     {
-        // The unscoped ACP1 append slot is the existing compatibility fallback.
+        // The unscoped v1 append slot is the existing compatibility fallback.
         let mut lowered = legacy && append_prompt(meta, &text);
         for (ns, _) in append {
             if let Some(ext) = object_entry(meta, ns) {

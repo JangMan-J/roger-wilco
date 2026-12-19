@@ -1196,7 +1196,7 @@ async fn serve_local(
             let config = match launcher.launch(&peer).await {
                 Ok(config) => config,
                 Err(e) => {
-                    eprintln!("roger acp: launch for peer {peer}: {e}");
+                    eprintln!("roger acpx: launch for peer {peer}: {e}");
                     return;
                 }
             };
@@ -1209,7 +1209,7 @@ async fn serve_local(
             )
             .await;
             if let Err(e) = outcome {
-                eprintln!("roger acp: peer {peer}: {e}");
+                eprintln!("roger acpx: peer {peer}: {e}");
             }
         });
     }
