@@ -81,7 +81,7 @@ pub enum HookReplyStyle {
     InjectSystemSteps,
     /// `{"additional_context": text}`
     AdditionalContext,
-    /// `{"hookSpecificOutput":{"additionalContext": text}}`
+    /// `{"hookSpecificOutput":{"hookEventName": event, "additionalContext": text}}`
     NestedAdditionalContext,
 }
 
@@ -430,8 +430,7 @@ fn bound_handler(
     )
 }
 
-/// Tool events are rules with an optional matcher and a handler list; other
-/// events list handlers directly. Either way an event holds an array.
+/// Only named groups allow direct handlers outside tool events.
 fn binding_entry(
     spec: &HookSpec,
     endpoint: &HookEndpoint,
@@ -440,17 +439,19 @@ fn binding_entry(
     binding: &HookBinding,
 ) -> Value {
     let handler = bound_handler(spec, endpoint, hook_exe, endpoint_path, binding);
-    match binding.kind {
-        HookEventKind::ToolBefore | HookEventKind::ToolAfter => {
-            let mut rule = Map::new();
-            if let Some(matcher) = &binding.matcher {
-                rule.insert("matcher".into(), json!(matcher));
-            }
-            rule.insert("hooks".into(), json!([handler]));
-            json!([Value::Object(rule)])
-        }
-        _ => json!([handler]),
+    if spec.format == HookConfigFormat::NamedEventGroups
+        && !matches!(
+            binding.kind,
+            HookEventKind::ToolBefore | HookEventKind::ToolAfter
+        )
+    {
+        return json!([handler]);
     }
+    let mut rule = json!({"hooks":[handler]});
+    if let Some(matcher) = &binding.matcher {
+        rule["matcher"] = json!(matcher);
+    }
+    json!([rule])
 }
 
 /// Append to an event's existing list, keeping every earlier entry.
@@ -684,7 +685,7 @@ impl PendingHookCalls {
 fn call_keys(call: &PendingHookCall) -> std::collections::BTreeSet<String> {
     let mut keys = name_keys(&call.tool_name);
     if let Some(input) = call.tool_input.as_ref().and_then(inner_arguments_raw) {
-        for key in ["ToolName", "toolName", "tool_name"] {
+        for key in ["ToolName", "toolName", "tool_name", "name"] {
             if let Some(name) = input.get(key).and_then(Value::as_str) {
                 keys.extend(name_keys(name));
             }
@@ -693,13 +694,13 @@ fn call_keys(call: &PendingHookCall) -> std::collections::BTreeSet<String> {
     keys
 }
 
+const ARGUMENT_KEYS: [&str; 5] = ["Arguments", "arguments", "tool_input", "input", "args"];
+
 /// The wrapper object itself, when the input is one.
 fn inner_arguments_raw(value: &Value) -> Option<&Map<String, Value>> {
-    value.as_object().filter(|object| {
-        ["Arguments", "arguments", "tool_input"]
-            .iter()
-            .any(|key| object.contains_key(*key))
-    })
+    value
+        .as_object()
+        .filter(|object| ARGUMENT_KEYS.iter().any(|key| object.contains_key(*key)))
 }
 
 /// Every spelling a tool name may be addressed by: the bare name and the suffix
@@ -717,7 +718,7 @@ fn name_keys(name: &str) -> std::collections::BTreeSet<String> {
 /// The inner arguments of a wrapper call, when the value is one.
 fn inner_arguments(value: &Value) -> Option<&Value> {
     value.as_object().and_then(|object| {
-        ["Arguments", "arguments", "tool_input"]
+        ARGUMENT_KEYS
             .iter()
             .find_map(|key| object.get(*key))
             .filter(|inner| inner.is_object() || inner.is_array())
@@ -941,9 +942,15 @@ fn usage_of(payload: &Value) -> Option<Usage> {
 }
 
 /// Normalize a payload against the spec; `None` when its event is not bound.
-pub fn extract_event(spec: &HookSpec, payload: &Value) -> Option<HookEvent> {
-    let event = text(payload, &["hookEventName", "hook_event_name", "event"])?;
-    let binding = spec.binding(&event)?;
+fn bound_event<'a>(spec: &'a HookSpec, payload: &Value) -> Option<(&'a HookBinding, HookEvent)> {
+    let binding = ["hookEventName", "hook_event_name", "event"]
+        .into_iter()
+        .filter_map(|key| payload.get(key)?.as_str())
+        .find_map(|name| spec.binding(name))?;
+    Some((binding, normalize_event(binding, payload)))
+}
+
+fn normalize_event(binding: &HookBinding, payload: &Value) -> HookEvent {
     let session_id = text(
         payload,
         &[
@@ -980,7 +987,7 @@ pub fn extract_event(spec: &HookSpec, payload: &Value) -> Option<HookEvent> {
         )
     {
         let active = binding.kind == HookEventKind::SessionStart;
-        return Some(HookEvent::Subagent {
+        return HookEvent::Subagent {
             parent_session_id,
             child_session_id: session_id,
             title: text(
@@ -1000,7 +1007,7 @@ pub fn extract_event(spec: &HookSpec, payload: &Value) -> Option<HookEvent> {
             ),
             active,
             stop_reason: if active { None } else { stop_reason() },
-        });
+        };
     }
     let error = text(payload, &["error"]);
     let call = value(payload, &["toolCall", "tool_call"]);
@@ -1043,7 +1050,7 @@ pub fn extract_event(spec: &HookSpec, payload: &Value) -> Option<HookEvent> {
         ],
     )
     .cloned();
-    Some(match binding.kind {
+    match binding.kind {
         HookEventKind::SessionStart => HookEvent::SessionStart { session_id },
         HookEventKind::ToolBefore => HookEvent::ToolBefore {
             session_id,
@@ -1106,12 +1113,12 @@ pub fn extract_event(spec: &HookSpec, payload: &Value) -> Option<HookEvent> {
                 size: usage.size,
             }
         }
-    })
+    }
 }
 
 /// The reply body for an optional injected text, in the target's accepted shape.
 /// No text always answers `{}`: closed schemas reject unknown keys.
-pub fn format_reply(style: HookReplyStyle, text: Option<&str>) -> Value {
+fn format_reply(style: HookReplyStyle, wire_event: &str, text: Option<&str>) -> Value {
     let Some(text) = text else { return json!({}) };
     match style {
         HookReplyStyle::Empty => json!({}),
@@ -1120,7 +1127,7 @@ pub fn format_reply(style: HookReplyStyle, text: Option<&str>) -> Value {
         }
         HookReplyStyle::AdditionalContext => json!({"additional_context": text}),
         HookReplyStyle::NestedAdditionalContext => {
-            json!({"hookSpecificOutput": {"additionalContext": text}})
+            json!({"hookSpecificOutput": {"hookEventName":wire_event, "additionalContext": text}})
         }
     }
 }
@@ -1261,7 +1268,7 @@ async fn handle_hook(State(state): State<HookState>, request: Request) -> Respon
     let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
         return Json(json!({})).into_response();
     };
-    let Some(event) = extract_event(&state.spec, &payload) else {
+    let Some((binding, event)) = bound_event(&state.spec, &payload) else {
         return Json(json!({})).into_response();
     };
     match &event {
@@ -1300,7 +1307,7 @@ async fn handle_hook(State(state): State<HookState>, request: Request) -> Respon
     });
     let body = match timeout(HOOK_REPLY_WAIT, inbox).await {
         Ok(Ok(HookOutcome::InjectContext(text))) => {
-            format_reply(state.spec.reply_style, Some(&text))
+            format_reply(state.spec.reply_style, &binding.wire_event, Some(&text))
         }
         Ok(Ok(HookOutcome::Decision(value))) if value.is_object() => value,
         _ => json!({}),
@@ -1352,6 +1359,10 @@ pub async fn post_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract_event(spec: &HookSpec, payload: &Value) -> Option<HookEvent> {
+        bound_event(spec, payload).map(|(_, event)| event)
+    }
 
     fn spec(format: HookConfigFormat, transport: HookTransport) -> HookSpec {
         HookSpec {
@@ -1502,12 +1513,14 @@ mod tests {
         assert_eq!(config["untouched"], 1);
         assert_eq!(hooks["Start"].as_array().unwrap().len(), 2);
         assert_eq!(hooks["Start"][0], "keep");
-        assert_eq!(hooks["Start"][1]["type"], "command");
-        assert_eq!(hooks["Start"][1]["timeout"], 5);
+        assert!(hooks["Start"][1].get("matcher").is_none());
+        let start = &hooks["Start"][1]["hooks"][0];
+        assert_eq!(start["type"], "command");
+        assert_eq!(start["timeout"], 5);
         assert_eq!(hooks["PreToolUse"][0]["matcher"], "Read");
         assert_eq!(hooks["PreToolUse"][0]["hooks"][0]["timeout"], 60);
         assert_eq!(hooks["PostToolUse"][0]["hooks"][0]["timeout"], 60);
-        let command = hooks["Start"][1]["command"].as_str().unwrap();
+        let command = start["command"].as_str().unwrap();
         assert!(command.contains(" acpx hook --endpoint '") && command.contains("endpoint.json'"));
         assert!(
             !command.contains(&endpoint().token),
@@ -1577,6 +1590,46 @@ mod tests {
     }
 
     #[test]
+    fn json_groups_follow_the_format_for_all_event_kinds() {
+        use HookConfigFormat::*;
+        use HookEventKind::*;
+        for format in [NamedEventGroups, NestedHooksMap, SettingsManagedFile] {
+            let spec = spec(format, HookTransport::Command);
+            for kind in [
+                SessionStart,
+                ToolBefore,
+                ToolAfter,
+                SubagentBegin,
+                SubagentFinish,
+                CompactionBegin,
+                CompactionFinish,
+                Notice,
+                WorkComplete,
+            ] {
+                let binding = HookBinding {
+                    kind,
+                    ..spec.events[0].clone()
+                };
+                let entries = binding_entry(
+                    &spec,
+                    &endpoint(),
+                    Path::new("tool"),
+                    Path::new("endpoint"),
+                    &binding,
+                );
+                let entry = &entries[0];
+                assert!(entry.get("matcher").is_none());
+                if format == NamedEventGroups && !matches!(kind, ToolBefore | ToolAfter) {
+                    assert_eq!(entry["type"], "command");
+                } else {
+                    assert_eq!(entry["hooks"][0]["type"], "command");
+                    assert!(entry.get("type").is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn named_groups_merge_into_the_existing_object() {
         let temp = tempfile::tempdir().unwrap();
         let (_mount, overlay) = stage(temp.path(), HookConfigFormat::NamedEventGroups);
@@ -1628,7 +1681,11 @@ mod tests {
         assert_eq!(settings["schema_version"], 1);
         assert_eq!(settings["hooks"]["Start"][0], "keep");
         let document: Value = serde_json::from_slice(&fs::read(managed).unwrap()).unwrap();
-        assert_eq!(document["hooks"]["Start"][0]["type"], "command");
+        for event in ["Start", "PreToolUse", "PostToolUse"] {
+            let group = &document["hooks"][event][0];
+            assert_eq!(group["hooks"][0]["type"], "command");
+            assert_eq!(group.get("matcher").is_some(), event == "PreToolUse");
+        }
     }
 
     async fn send(url: &str, headers: &[(&str, &str)], body: Vec<u8>) -> (StatusCode, Value) {
@@ -1756,7 +1813,7 @@ mod tests {
             ),
             (
                 HookReplyStyle::NestedAdditionalContext,
-                json!({"hookSpecificOutput":{"additionalContext":"hello"}}),
+                json!({"hookSpecificOutput":{"hookEventName":"Start","additionalContext":"hello"}}),
             ),
         ] {
             let mut styled = spec.clone();
@@ -1774,7 +1831,8 @@ mod tests {
             let (status, reply) = send(
                 &styled_server.url,
                 &[("authorization", styled_bearer.as_str())],
-                br#"{"hookEventName":"Start","sessionId":"s-1"}"#.to_vec(),
+                br#"{"hookEventName":"unknown","hook_event_name":"Start","sessionId":"s-1"}"#
+                    .to_vec(),
             )
             .await;
             assert_eq!((status, reply), (StatusCode::OK, expected));
@@ -1849,6 +1907,48 @@ mod tests {
             (u.input, u.output, u.used, u.size),
             (Some(4), Some(5), Some(11), Some(20))
         );
+    }
+
+    #[test]
+    fn event_selection_uses_the_first_bound_string() {
+        let spec = spec(HookConfigFormat::NestedHooksMap, HookTransport::Command);
+        assert_eq!(
+            format_reply(HookReplyStyle::NestedAdditionalContext, "Start", None),
+            json!({})
+        );
+        let mut p = json!({"hookEventName":"pre_tool_use","hook_event_name":"PreToolUse","event":"Start","toolUseId":"part1"});
+        assert!(
+            matches!(extract_event(&spec,&p), Some(HookEvent::ToolBefore{tool_call_id:Some(id),..}) if id=="part1")
+        );
+        p["hookEventName"] = json!("PostToolUse");
+        assert!(matches!(
+            extract_event(&spec, &p),
+            Some(HookEvent::ToolAfter { .. })
+        ));
+        p["hookEventName"] = Value::Null;
+        p["hook_event_name"] = json!("unknown");
+        assert!(matches!(
+            extract_event(&spec, &p),
+            Some(HookEvent::SessionStart { .. })
+        ));
+    }
+
+    #[test]
+    fn wrapper_input_and_args_match_inner_tool() {
+        let pending = PendingHookCalls::default();
+        for key in ["input", "args"] {
+            pending.record(PendingHookCall {
+                tool_call_id: "c".into(),
+                tool_name: "wrapper".into(),
+                tool_input: Some(json!({"name":"lab__read",key:{"n":1}})),
+                recorded: std::time::Instant::now(),
+            });
+            assert!(pending.take_unambiguous("read", &json!({"n":2})).is_none());
+            assert_eq!(
+                pending.take_unambiguous("read", &json!({"n":1})).as_deref(),
+                Some("c")
+            );
+        }
     }
 
     #[test]

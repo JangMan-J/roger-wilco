@@ -261,8 +261,14 @@ def hook_peer(native):
         data = {"event": event, "conversationId": "s", **payload}
         return json.loads(subprocess.check_output(args, input=json.dumps(data).encode(), timeout=5))
 
+    alias = "--alias" in sys.argv
+
     def before_call(name, arguments):
-        assert hook("PreToolUse", toolCall={"id": "call", "name": name, "args": arguments}) == {}
+        if alias:
+            assert hook("PreToolUse", hookEventName="pre_tool_use", hook_event_name="PreToolUse",
+                        toolUseId="part1", toolName="wrapper", toolInput={"name": name, "input": arguments}) == {}
+        else:
+            assert hook("PreToolUse", toolCall={"id": "call", "name": name, "args": arguments}) == {}
 
     for line in sys.stdin:
         msg = json.loads(line)
@@ -280,6 +286,10 @@ def hook_peer(native):
             assert hook("Start") == {}
             result = {"sessionId": "s", "_meta": {"context": context, "overlay": str(home)}}
         elif op == "session/prompt":
+            if alias:
+                for kind, counts in [("response_completed", {"inputTokens": 0, "outputTokens": 0}),
+                                     ("turn_completed", {**COUNTS, "cacheCreationTokens": 1, "reasoningTokens": 2})]:
+                    emit(method="_event", params={"sessionId": "s", "update": {"sessionUpdate": kind, "usage": counts}})
             if native:
                 emit(id=msg["id"], result={"messageId": "m"})
             emit(**report("agent_message_chunk", content={"type": "text", "text": "begin"}, messageId="a"))
@@ -288,16 +298,19 @@ def hook_peer(native):
             assert hook("Finish", summary="short", estimatedTokenCount=12) == {}
             assert hook("Notify", message="ready") == {}
             assert hook("Stop") == {}
-            call = report("tool_call_update" if native else "tool_call", toolCallId="call",
+            canonical = ("item" if native else "part1\npart2") if alias else "call"
+            call = report("tool_call_update" if native else "tool_call", toolCallId=canonical,
+                          _meta={"ns": {"providerToolCallId": "part1"}} if native and alias else {},
                           name="a_b:demo", title="a_b:demo", kind="read", status="completed")
             if "--report-first" in sys.argv:
                 emit(**call)
             answer, _ = http_tools(server, True, before_call)
             assert answer == "worked"
-            assert hook("PostToolUse", toolCallId="call") == {}
+            assert hook("PostToolUse", toolCallId="part1" if alias else "call") == {}
             if "--report-first" not in sys.argv:
                 emit(**call)
-            assert hook("Stop", usage=COUNTS) == {}
+            if not alias:
+                assert hook("Stop", usage=COUNTS) == {}
             assert hook("Notify", message="done") == {}
             if native:
                 emit(**report("state_update", state=STOP_STATE, stopReason="end_turn"))
@@ -725,8 +738,10 @@ class Forward(unittest.TestCase):
         self.assertNotIn("usage", repeated)
 
     def test_live_hooks(self):
-        for route, native, first in itertools.product(("open", "agent"), (False, True), (False, True)):
-            with self.subTest(route=route, native=native, report_first=first), tempfile.TemporaryDirectory() as tmp:
+        flags = (False, True)
+        for route, native, first, alias in itertools.product(("open", "agent"), flags, flags, flags):
+            with self.subTest(route=route, native=native, report_first=first, alias=alias), tempfile.TemporaryDirectory() as tmp:
+                canonical = ("item" if native else "part1\npart2") if alias else "call"
                 base = pathlib.Path(tmp) / "base"
                 base.mkdir()
                 events = {"Start": "session_start", "Stop": "work_complete", "Notify": "notice",
@@ -739,6 +754,8 @@ class Forward(unittest.TestCase):
                           "command": [sys.executable, "-I", __file__, "--peer", "hook2" if native else "hook1"], "hooks": hooks}
                 if first:
                     target["command"].append("--report-first")
+                if alias:
+                    target["command"].append("--alias")
                 config = pathlib.Path(tmp) / "targets.json"
                 config.write_text(json.dumps({"targets": [target]}))
                 args = ["local/m"] if route == "open" else ["--target", "local"]
@@ -777,7 +794,7 @@ class Forward(unittest.TestCase):
                                 result["tools"] = [{"name": "demo", "inputSchema": {"type": "object"}}]
                             else:
                                 envelope = p
-                                saw_report = any(u.get("toolCallId") == "call" for u in updates)
+                                saw_report = any(u.get("toolCallId") == canonical for u in updates)
                                 self.assertEqual(p["params"]["_meta"]["progressToken"], "stage")
                                 linked = p["requestId"]
                                 self.send(method="mcp/message", params={"serverId": "one", "requestId": linked,
@@ -786,14 +803,19 @@ class Forward(unittest.TestCase):
                             self.send(id=msg["id"], result={"result": result})
                             continue
                         self.assertEqual(p["sessionId"], "s")
+                        if msg["method"] == "_event":
+                            continue
+                        self.assertEqual(msg["method"], "session/update")
                         updates.append(p["update"])
                         if p["update"].get("state") == STOP_STATE:
                             break
                     self.assertIsNotNone(linked)
                     self.assertEqual(saw_report, first)
-                    self.assertEqual((envelope.get("sessionId"), envelope.get("toolCallId")), ("s", "call"))
+                    expected = "part1" if alias and not first else canonical
+                    self.assertEqual((envelope.get("sessionId"), envelope.get("toolCallId")), ("s", expected))
                     self.assertNotIn("roger/toolCallId", envelope["params"]["_meta"])
-                    self.assertTrue(any(u.get("_meta", {}).get(CLAIM, {}).get("requestId") == linked for u in updates))
+                    linked_calls = [u["toolCallId"] for u in updates if u.get("_meta", {}).get(CLAIM, {}).get("requestId") == linked]
+                    self.assertEqual(linked_calls, [canonical])
                     def by(kind):
                         return [u for u in updates if u["sessionUpdate"] == kind]
                     children = by("subagent_update")
@@ -806,7 +828,8 @@ class Forward(unittest.TestCase):
                     usage = by("usage_update")
                     self.assertEqual(usage[0]["used"], 12)
                     self.assertTrue(all(len(u) > 1 for u in usage))
-                    self.assertEqual([u["_meta"]["roger/workUsage"]["usage"] for u in usage if "roger/workUsage" in u.get("_meta", {})], [COUNTS])
+                    expected_usage = {**COUNTS, "cachedWriteTokens": 1, "thoughtTokens": 2} if alias else COUNTS
+                    self.assertEqual([u["_meta"]["roger/workUsage"]["usage"] for u in usage if "roger/workUsage" in u.get("_meta", {})], [expected_usage])
                 self.assertEqual(child.returncode, 0)
                 self.assertFalse(pathlib.Path(meta["overlay"]).exists())
                 self.assertFalse(list(base.iterdir()))

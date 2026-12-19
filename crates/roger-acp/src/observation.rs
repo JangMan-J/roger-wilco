@@ -81,7 +81,13 @@ struct Server {
     page: Option<(Id, String)>,
     eager_session: Option<String>,
     next: Option<String>,
-    links: HashMap<String, (String, String)>,
+    links: HashMap<String, Link>,
+}
+
+struct Link {
+    tool: String,
+    request: String,
+    original_id: String,
 }
 
 fn text(v: &Value) -> Option<&str> {
@@ -387,13 +393,17 @@ impl Tools {
         if matches.next().is_some() || !active.listed(tool) {
             return None;
         }
+        let original_id = call;
+        let canonical = session.resolve_call(original_id)?;
+        let call = canonical.as_str();
         // A first link can arrive after the last patch. Only a different
         // request for an already linked terminal call proves reuse here.
         if session.calls.get(call).is_some_and(terminal)
-            && session
-                .servers
-                .iter()
-                .any(|s| s.links.get(call).is_some_and(|(_, old)| old != request))
+            && session.servers.iter().any(|s| {
+                s.links
+                    .get(call)
+                    .is_some_and(|link| link.request != request)
+            })
         {
             session.calls.remove(call);
             session.attributed.remove(call);
@@ -401,16 +411,23 @@ impl Tools {
                 server.links.remove(call);
             }
         }
-        session.servers[index]
-            .links
-            .insert(call.into(), (tool.into(), request.into()));
+        session.servers[index].links.insert(
+            call.into(),
+            Link {
+                tool: tool.into(),
+                request: request.into(),
+                original_id: original_id.into(),
+            },
+        );
         // The provider reads the envelope, not the bridge's private metadata.
         // Publish the verified pair even when the report has not arrived yet.
-        let (sid, call) = (sid.to_owned(), call.to_owned());
-        for (key, value) in [("sessionId", &sid), ("toolCallId", &call)] {
-            if p.get(key).is_none_or(Value::is_null) {
-                p.insert(key.into(), Value::String(value.clone()));
-            }
+        let sid = sid.to_owned();
+        let replace_id = call != original_id || p.get("toolCallId").is_none_or(Value::is_null);
+        if p.get("sessionId").is_none_or(Value::is_null) {
+            p.insert("sessionId".into(), Value::String(sid.clone()));
+        }
+        if replace_id {
+            p.insert("toolCallId".into(), Value::String(canonical.clone()));
         }
         if let Some(meta) = p
             .get_mut("params")
@@ -419,10 +436,10 @@ impl Tools {
         {
             meta.remove("roger/toolCallId");
         }
-        let fields = session.calls.get(&call)?;
+        let fields = session.calls.get(call)?;
         let claim = attribution(&session.servers, fields, false)?;
         claim.get("requestId")?;
-        session.attributed.insert(call);
+        session.attributed.insert(canonical);
         let mut snapshot = fields.clone();
         snapshot.insert("sessionUpdate".into(), "tool_call_update".into());
         stamp(&mut snapshot, claim);
@@ -592,7 +609,7 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
         Some(())
     };
     let id = call.get("toolCallId").and_then(text)?;
-    let mut request = None;
+    let mut linked = None;
     let approval = approval || meta["is_mcp_tool_approval"] == true;
     let input = call.get("rawInput").unwrap_or(&Value::Null);
     let tool = input.get("toolName").or_else(|| input.get("ToolName"));
@@ -676,9 +693,9 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
         }
     }
     for server in servers {
-        if let Some((tool, inner)) = server.links.get(id) {
-            select(server, Some(tool))?;
-            request = Some(inner);
+        if let Some(link) = server.links.get(id) {
+            select(server, Some(&link.tool))?;
+            linked = Some(link);
         }
     }
     let mut claim = found?;
@@ -686,7 +703,9 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
     if servers.iter().filter(|s| s.id == *expected).count() != 1 {
         return None;
     }
-    if call.get("serverId").is_some_and(|v| v != expected) {
+    if call.get("serverId").is_some_and(|v| v != expected)
+        || input.get("toolCallId").is_some_and(|v| v != id)
+    {
         return None;
     }
     for (obj, namespace) in [(input, false), (meta, false)].into_iter().chain(
@@ -696,7 +715,9 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
             .map(|v| (v, true)),
     ) {
         if obj.get("serverId").is_some_and(|v| v != expected)
-            || obj.get("toolCallId").is_some_and(|v| v != id)
+            || obj
+                .get("toolCallId")
+                .is_some_and(|v| v != id && linked.is_none_or(|link| v != &link.original_id))
             || ["serverName", "ServerName"]
                 .iter()
                 .any(|key| obj.get(key).is_some_and(|v| v != &claim["serverName"]))
@@ -723,8 +744,8 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
             }
         }
     }
-    if let Some(request) = request {
-        claim["requestId"] = json!(request);
+    if let Some(link) = linked {
+        claim["requestId"] = json!(link.request);
     }
     Some(claim)
 }
@@ -736,7 +757,73 @@ fn terminal(call: &Fields) -> bool {
     )
 }
 
+// Look only in metadata and its immediate namespaces, not tool arguments.
+fn secondary_call_ids<'a>(id: &'a str, fields: &'a Fields) -> impl Iterator<Item = &'a str> {
+    let meta = fields.get("_meta").unwrap_or(&Value::Null);
+    let names = std::iter::once(meta)
+        .chain(meta.as_object().into_iter().flat_map(|m| m.values()))
+        .flat_map(|obj| {
+            ["providerToolCallId", "toolCallId", "toolUseId", "callId"]
+                .into_iter()
+                .filter_map(move |key| obj.get(key).and_then(text))
+        });
+    names
+        .chain(id.lines().filter(|part| !part.is_empty()))
+        .filter(move |alias| *alias != id)
+}
+
 impl Session {
+    // Exact IDs win. A unique unfinished report takes precedence over a late
+    // terminal snapshot. No report yet is normal for an HTTP-first request.
+    fn resolve_call(&self, alias: &str) -> Option<String> {
+        if !self.calls.contains_key(alias) {
+            for done in [false, true] {
+                let mut matches = self.calls.iter().filter(|(id, fields)| {
+                    terminal(fields) == done
+                        && secondary_call_ids(id, fields).any(|candidate| candidate == alias)
+                });
+                if let Some((id, _)) = matches.next() {
+                    return matches.next().is_none().then(|| id.clone());
+                }
+            }
+        }
+        Some(alias.to_owned())
+    }
+
+    // HTTP-first: move a single outstanding link, without sharing it across
+    // reports or guessing between multiple matching aliases.
+    fn promote_link(&mut self, id: &str) {
+        if self.servers.iter().any(|s| s.links.contains_key(id)) {
+            return;
+        }
+        let aliases: HashSet<_> = secondary_call_ids(id, &self.calls[id]).collect();
+        if aliases.is_empty() {
+            return;
+        }
+        let mut hit = None;
+        for (index, server) in self.servers.iter().enumerate() {
+            for &alias in &aliases {
+                if server.links.contains_key(alias) && hit.replace((index, alias)).is_some() {
+                    return;
+                }
+            }
+        }
+        let Some((index, alias)) = hit else {
+            return;
+        };
+        if self.calls.iter().any(|(other, fields)| {
+            other != id
+                && (other == alias
+                    || secondary_call_ids(other, fields).any(|candidate| candidate == alias))
+        }) {
+            return;
+        }
+        let links = &mut self.servers[index].links;
+        if let Some(link) = links.remove(alias) {
+            links.insert(id.to_owned(), link);
+        }
+    }
+
     fn finish_work(&mut self) {
         self.calls.retain(|id, call| {
             if !terminal(call) {
@@ -838,6 +925,8 @@ impl Session {
         {
             meta.extend(patch);
         }
+        self.promote_link(&id);
+        let previous = self.calls.get_mut(&id).expect("retained report");
         if let Some(claim) = attribution(&self.servers, previous, false) {
             stamp(fields, claim);
             self.attributed.insert(id);
@@ -911,28 +1000,62 @@ pub(super) fn token_counts(
 }
 
 fn extension_counts(p: &Fields) -> Option<Value> {
-    let fields = match p
-        .get("usage")
-        .or_else(|| p.get("token_usage"))
-        .or_else(|| p.get("tokenUsage"))
-    {
-        Some(v) => v.as_object()?,
-        None => p,
-    };
-    let count = |key: &str, alias: &str| {
-        fields
-            .get(key)
-            .or_else(|| fields.get(alias))
-            .and_then(Value::as_u64)
-    };
-    token_counts(
-        count("inputTokens", "input_tokens"),
-        count("outputTokens", "output_tokens"),
-        count("totalTokens", "total_tokens"),
-        count("cachedReadTokens", "cached_read_tokens"),
-        count("cachedWriteTokens", "cached_write_tokens"),
-        count("thoughtTokens", "thought_tokens"),
-    )
+    let nested = ["update", "notification"]
+        .into_iter()
+        .filter_map(|key| p.get(key)?.as_object());
+    std::iter::once(p)
+        .chain(nested)
+        .flat_map(|obj| {
+            ["usage", "token_usage", "tokenUsage"]
+                .into_iter()
+                .filter_map(move |key| obj.get(key)?.as_object())
+        })
+        .chain(std::iter::once(p))
+        .find_map(|fields| {
+            let count = |keys: &[&str]| {
+                keys.iter()
+                    .find_map(|key| fields.get(*key))
+                    .and_then(Value::as_u64)
+            };
+            let input = count(&[
+                "inputTokens",
+                "input_tokens",
+                "promptTokens",
+                "prompt_tokens",
+            ])?;
+            let output = count(&[
+                "outputTokens",
+                "output_tokens",
+                "completionTokens",
+                "completion_tokens",
+            ])?;
+            let total = count(&["totalTokens", "total_tokens"]);
+            if input == 0 && output == 0 && total.unwrap_or_default() == 0 {
+                return None;
+            }
+            token_counts(
+                Some(input),
+                Some(output),
+                total,
+                count(&[
+                    "cachedReadTokens",
+                    "cached_read_tokens",
+                    "cache_read_input_tokens",
+                ]),
+                count(&[
+                    "cachedWriteTokens",
+                    "cached_write_tokens",
+                    "cacheCreationTokens",
+                    "cache_creation_input_tokens",
+                ]),
+                count(&[
+                    "thoughtTokens",
+                    "thought_tokens",
+                    "reasoningTokens",
+                    "reasoning_tokens",
+                ]),
+            )
+        })
 }
 
 pub(crate) fn completed_usage(result: &Value) -> Option<Value> {
@@ -1286,6 +1409,141 @@ mod tests {
         assert_eq!(params["sessionId"], "s");
         assert_eq!(params["toolCallId"], "c");
         assert_eq!(params["params"]["_meta"], json!({"progressToken":7}));
+    }
+
+    #[test]
+    fn secondary_ids_link_in_both_orders() {
+        for (id, meta) in [
+            ("item", json!({"ns":{"providerToolCallId":"part1"}})),
+            ("part1\npart2", json!({})),
+            ("item", json!({"toolCallId":"part1"})),
+            ("item", json!({"ns":{"toolUseId":"part1"},"callId":"part1"})),
+        ] {
+            for first in [true, false] {
+                let mut tools = registered();
+                let mut call = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":"completed","_meta":meta});
+                let mut params = json!({"sessionId":"s","serverId":"one","method":"tools/call","requestId":"r",
+                    "params":{"name":"check","_meta":{"roger/toolCallId":"part1"}}});
+                if first {
+                    tools.sessions.get_mut("s").unwrap().report(&mut call);
+                }
+                let late = tools.reverse(&Id::from(9), params.as_object_mut().unwrap());
+                if first {
+                    assert_eq!(params["toolCallId"], id);
+                    let Single(message) = late.unwrap() else {
+                        panic!("expected one update")
+                    };
+                    call = serde_json::to_value(message).unwrap()["params"]["update"].clone();
+                } else {
+                    assert!(late.is_none());
+                    tools.sessions.get_mut("s").unwrap().report(&mut call);
+                }
+                assert_eq!(call["toolCallId"], id);
+                assert_eq!(call["_meta"][MCP]["requestId"], "r");
+                assert!(!tools.sessions["s"].servers[0].links.contains_key("part1"));
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_secondary_ids_are_not_links() {
+        let mut tools = registered();
+        for id in ["one", "two"] {
+            let mut call =
+                json!({"sessionUpdate":"tool_call","toolCallId":id,"_meta":{"callId":"alias"}});
+            tools.sessions.get_mut("s").unwrap().report(&mut call);
+        }
+        assert!(link(&mut tools, "alias", "r").is_none());
+        assert!(tools.sessions["s"].servers[0].links.is_empty());
+        let mut done =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"one","status":"completed"});
+        tools.sessions.get_mut("s").unwrap().report(&mut done);
+        let Some(Single(snapshot)) = link(&mut tools, "alias", "active") else {
+            panic!("unique active call")
+        };
+        assert_eq!(
+            serde_json::to_value(snapshot).unwrap()["params"]["update"]["toolCallId"],
+            "two"
+        );
+        let mut tools = registered();
+        for part in ["p", "q"] {
+            assert!(link(&mut tools, part, part).is_none());
+        }
+        let mut call = json!({"sessionUpdate":"tool_call","toolCallId":"p\nq"});
+        tools.sessions.get_mut("s").unwrap().report(&mut call);
+        assert!(call["_meta"][MCP]["requestId"].is_null());
+    }
+
+    #[test]
+    fn secondary_ids_cannot_take_another_reports_link() {
+        let mut tools = registered();
+        assert!(link(&mut tools, "p", "r").is_none());
+        let mut direct = json!({"sessionUpdate":"tool_call","toolCallId":"p"});
+        let mut other = json!({"sessionUpdate":"tool_call","toolCallId":"q","_meta":{"ns":{"providerToolCallId":"p"}}});
+        let session = tools.sessions.get_mut("s").unwrap();
+        session.report(&mut direct);
+        session.report(&mut other);
+        assert_eq!(direct["_meta"][MCP]["requestId"], "r");
+        assert!(other["_meta"][MCP]["requestId"].is_null());
+        assert!(session.servers[0].links.contains_key("p"));
+    }
+
+    #[test]
+    fn nested_extension_usage_ignores_placeholders_around_a_positive_snapshot() {
+        let mut accounting = Accounting::default();
+        let (host, mut reader) = Channel::duplex();
+        let frame = |v| crate::synthesis::to_frame(v).unwrap();
+        let zero = json!({"inputTokens":0,"outputTokens":0,"totalTokens":0});
+        let usage = json!({"inputTokens":7,"outputTokens":2,"totalTokens":9,"cachedReadTokens":3,"cacheCreationTokens":1,"reasoningTokens":2});
+        for (id, positive) in [(1, false), (2, true)] {
+            accounting.client(&frame(json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{"sessionId":"s"}})));
+            let mut deliver = |v| accounting.deliver(&host, frame(v)).unwrap();
+            for counts in [&zero, if positive { &usage } else { &zero }, &zero] {
+                deliver(
+                    json!({"jsonrpc":"2.0","method":"_event","params":{"sessionId":"s","update":{"usage":counts}}}),
+                );
+            }
+            deliver(json!({"jsonrpc":"2.0","id":id,"result":{"messageId":id.to_string()}}));
+            deliver(
+                // vocab-allow: ACP state_update wire value
+                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"idle"}}}),
+            );
+        }
+        let mut charges = vec![];
+        while let Ok(Single(message)) = reader.rx.try_recv() {
+            let v = serde_json::to_value(message).unwrap();
+            if let Some(charge) = v["params"]["update"]["_meta"].get(WORK) {
+                charges.push(charge.clone());
+            }
+        }
+        assert_eq!(
+            charges,
+            [
+                json!({"messageId":"2","usage":{"inputTokens":7,"outputTokens":2,"totalTokens":9,"cachedReadTokens":3,"cachedWriteTokens":1,"thoughtTokens":2}})
+            ]
+        );
+    }
+
+    #[test]
+    fn extension_count_spellings_and_nested_notification() {
+        for usage in [
+            json!({"promptTokens":3,"completionTokens":4}),
+            json!({"prompt_tokens":3,"completion_tokens":4}),
+        ] {
+            let mut u = usage;
+            u["cache_read_input_tokens"] = json!(2);
+            u["cache_creation_input_tokens"] = json!(1);
+            u["reasoning_tokens"] = json!(4);
+            let p = json!({"notification":{"token_usage":u}});
+            assert_eq!(
+                extension_counts(p.as_object().unwrap()),
+                Some(
+                    json!({"inputTokens":3,"outputTokens":4,"totalTokens":7,"cachedReadTokens":2,"cachedWriteTokens":1,"thoughtTokens":4})
+                )
+            );
+        }
+        let p = json!({"usage":{"inputTokens":0,"outputTokens":0}});
+        assert!(extension_counts(p.as_object().unwrap()).is_none());
     }
 
     #[test]
