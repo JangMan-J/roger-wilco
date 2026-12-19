@@ -22,13 +22,61 @@ use agent_client_protocol::{Channel, Error, RawJsonRpcMessage, TransportFrame};
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 mod setup;
 pub(crate) use setup::lower_setup;
+
+pub(crate) struct HookRequest {
+    pub event: HookSignal,
+    pub reply: Option<tokio::sync::oneshot::Sender<Option<String>>>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "constructed by the separate hook transport")
+)]
+pub(crate) enum HookSignal {
+    SessionStart {
+        session_id: Option<String>,
+    },
+    Subagent {
+        parent_session_id: Option<String>,
+        child_session_id: Option<String>,
+        title: Option<String>,
+        description: Option<String>,
+        active: bool,
+        stop_reason: Option<String>,
+    },
+    Compaction {
+        session_id: Option<String>,
+        active: bool,
+        summary: Option<String>,
+        error: Option<String>,
+        used: Option<u64>,
+        size: Option<u64>,
+    },
+    Notice {
+        session_id: Option<String>,
+        severity: String,
+        title: String,
+        description: Option<String>,
+    },
+    Usage {
+        session_id: Option<String>,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+        cached_read_tokens: Option<u64>,
+        cached_write_tokens: Option<u64>,
+        thought_tokens: Option<u64>,
+        used: Option<u64>,
+        size: Option<u64>,
+    },
+}
 
 /// One frame to send, tagged with its destination.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,6 +90,21 @@ enum State {
     Stopped,
     Running,
     RequiresAction,
+}
+
+impl State {
+    fn snapshot(self) -> Value {
+        json!({"sessionUpdate":"state_update","state":match self {
+            // vocab-allow: ACP state_update wire value
+            State::Stopped => "idle",
+            State::Running => "running",
+            State::RequiresAction => "requires_action",
+        }})
+    }
+}
+
+pub(super) fn initial_state() -> Value {
+    State::Stopped.snapshot()
 }
 
 /// A submission waiting for insertion. Retries with the same key share it.
@@ -245,6 +308,8 @@ struct Session {
     closing: Option<(Value, Value)>,
     chunk: Option<(&'static str, String)>,
     commands: Option<Value>,
+    pending_system_append: Option<String>,
+    compaction_id: Option<String>,
     config: Config,
     /// Drop replayed updates of a resume served by v1 `session/load`.
     suppress: bool,
@@ -265,7 +330,11 @@ impl Session {
 #[derive(Debug)]
 enum Pending {
     Initialize,
+    List {
+        filter_cwd: Option<String>,
+    },
     New {
+        append: Option<String>,
         cwd: Option<Value>,
     },
     Resume {
@@ -330,6 +399,8 @@ struct Native {
     load: bool,
     close: bool,
     list: bool,
+    options: bool,
+    status: bool,
 }
 
 impl Default for Native {
@@ -339,6 +410,8 @@ impl Default for Native {
             load: true,
             close: true,
             list: true,
+            options: true,
+            status: true,
         }
     }
 }
@@ -357,6 +430,30 @@ fn notification(method: &str, params: Value) -> Value {
 
 fn result(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn usage_update(used: Option<u64>, size: Option<u64>, counts: Option<Value>) -> Option<Value> {
+    let size = size.filter(|n| *n > 0);
+    if used.is_none() && size.is_none() && counts.is_none() {
+        return None;
+    }
+    let mut body = json!({"sessionUpdate":"usage_update"});
+    if let Some(used) = used {
+        body["used"] = json!(used);
+    }
+    if let Some(size) = size {
+        body["size"] = json!(size);
+    }
+    if let Some(counts) = counts {
+        body["_meta"] = json!({"usage":counts});
+    }
+    Some(body)
+}
+
+fn missing(id: Value, sid: &str) -> Value {
+    let mut e = error(id, -32002, "Resource not found");
+    e["error"]["data"] = json!({"sessionId":sid});
+    e
 }
 
 fn error(id: Value, code: i64, message: &str) -> Value {
@@ -416,6 +513,166 @@ impl Synth {
         }
     }
 
+    // A peer can synchronously request its start context while session/new
+    // is still outstanding. Do not guess between concurrent setup requests.
+    fn start_context(&mut self, sid: Option<&str>) -> Option<String> {
+        if let Some(sid) = sid
+            && let Some(s) = self.sessions.get_mut(sid)
+        {
+            return s.pending_system_append.take();
+        }
+        let mut pending = self.pending.values_mut().filter_map(|p| match p {
+            Pending::New { append, .. } => Some(append),
+            _ => None,
+        });
+        if let Some(append) = pending.next() {
+            if pending.next().is_some() || (sid.is_none() && !self.sessions.is_empty()) {
+                return None;
+            }
+            return append.take();
+        }
+        if sid.is_none() && self.sessions.len() == 1 {
+            return self
+                .sessions
+                .values_mut()
+                .next()?
+                .pending_system_append
+                .take();
+        }
+        None
+    }
+
+    pub(crate) fn hook(&mut self, event: HookSignal) -> (Option<String>, Vec<Out>) {
+        use HookSignal::*;
+        let id = match &event {
+            SessionStart { session_id } => {
+                return (self.start_context(session_id.as_deref()), vec![]);
+            }
+            Subagent {
+                parent_session_id, ..
+            } => parent_session_id,
+            Compaction { session_id, .. }
+            | Notice { session_id, .. }
+            | Usage { session_id, .. } => session_id,
+        };
+        let mut active = self.sessions.iter().filter(|(_, s)| s.active);
+        let sid = match id {
+            Some(id) if self.sessions.get(id).is_some_and(|s| s.active) => id.clone(),
+            None if let Some((id, _)) = active.next()
+                && active.next().is_none() =>
+            {
+                id.clone()
+            }
+            _ => return (None, vec![]),
+        };
+        let mut out = Vec::new();
+        let mut emit = |body: Value| out.push(Out::Client(update(&sid, body)));
+        match event {
+            SessionStart { .. } => unreachable!(),
+            Subagent {
+                child_session_id: Some(child),
+                title,
+                description,
+                active,
+                stop_reason,
+                ..
+            } if child != sid => {
+                let mut state = if active {
+                    State::Running
+                } else {
+                    State::Stopped
+                }
+                .snapshot();
+                state.as_object_mut().unwrap().remove("sessionUpdate");
+                if !active && let Some(reason) = stop_reason {
+                    state["stopReason"] = json!(reason);
+                }
+                let mut body =
+                    json!({"sessionUpdate":"subagent_update","sessionId":child,"state":state});
+                if let Some(title) = title {
+                    body["title"] = json!(title);
+                }
+                if let Some(description) = description {
+                    body["description"] = json!(description);
+                }
+                emit(body);
+            }
+            Subagent { .. } => {}
+            Compaction {
+                active,
+                summary,
+                error,
+                used,
+                size,
+                ..
+            } => {
+                let id = self
+                    .sessions
+                    .get_mut(&sid)
+                    .unwrap()
+                    .compaction_id
+                    .take()
+                    .unwrap_or_else(|| self.next("compact"));
+                let status = if active {
+                    self.sessions.get_mut(&sid).unwrap().compaction_id = Some(id.clone());
+                    "in_progress"
+                } else if error.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                let mut body =
+                    json!({"sessionUpdate":"compaction_update","compactionId":id,"status":status});
+                if let Some(text) = summary {
+                    body["summary"] = json!([{"type":"text","text":text}]);
+                }
+                if let Some(error) = error {
+                    body["error"] = json!(error);
+                }
+                emit(body);
+                if let Some(body) = usage_update(used, size, None) {
+                    emit(body);
+                }
+            }
+            Notice {
+                severity,
+                title,
+                description,
+                ..
+            } => {
+                let mut body = json!({"sessionUpdate":"notice","severity":severity,"title":title});
+                if let Some(description) = description {
+                    body["description"] = json!(description);
+                }
+                emit(body);
+            }
+            Usage {
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                cached_read_tokens,
+                cached_write_tokens,
+                thought_tokens,
+                used,
+                size,
+                ..
+            } => {
+                let counts = crate::observation::token_counts(
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    cached_read_tokens,
+                    cached_write_tokens,
+                    thought_tokens,
+                );
+                if let Some(body) = usage_update(used, size, counts) {
+                    emit(body);
+                }
+            }
+        }
+        (None, out)
+    }
+
     fn next(&mut self, prefix: &str) -> String {
         self.counter += 1;
         format!("{prefix}-{}-{}", self.nonce, self.counter)
@@ -437,6 +694,84 @@ impl Synth {
             s.history = History::open(dir, &self.agent_name, session, fresh)?;
         }
         Ok(s)
+    }
+
+    fn saved(&self, path: &Path) -> Option<Value> {
+        if path.extension()? != "json" || !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let info: Value = serde_json::from_reader(File::open(path).ok()?).ok()?;
+        if info["agent_name"] != self.agent_name {
+            return None;
+        }
+        let sid = info["session_id"].as_str()?;
+        Some(json!({"sessionId":sid,"cwd":info["cwd"].as_str().unwrap_or_default()}))
+    }
+
+    fn status(&self, id: Value, sid: &str) -> Value {
+        if let Some(s) = self.sessions.get(sid).filter(|s| s.active) {
+            return result(
+                id,
+                json!({"status":"open","state":s.state.unwrap_or(State::Stopped).snapshot()}),
+            );
+        }
+        if let Some(dir) = &self.state_dir
+            && let Some(saved) = self.saved(
+                &dir.join("sessions")
+                    .join(format!("{}.json", session_key(sid))),
+            )
+            && saved["sessionId"] == sid
+        {
+            return result(id, json!({"status":"saved"}));
+        }
+        missing(id, sid)
+    }
+
+    fn list(&self, mut reply: Value, filter: Option<&str>) -> Value {
+        let mut local = BTreeMap::new();
+        if let Some(dir) = &self.state_dir
+            && let Ok(files) = std::fs::read_dir(dir.join("sessions"))
+        {
+            for info in files.flatten().filter_map(|f| self.saved(&f.path())) {
+                local.insert(session_of(&info).unwrap(), info);
+            }
+        }
+        for (sid, s) in self.sessions.iter().filter(|(_, s)| s.active) {
+            let cwd = s
+                .history
+                .cwd
+                .as_ref()
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            local.insert(sid.clone(), json!({"sessionId":sid,"cwd":cwd}));
+        }
+        // Keep the peer's order and pagination fields. Fill missing paths before filtering.
+        let mut sessions = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for mut info in reply
+            .get_mut("sessions")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default()
+        {
+            let Some(sid) = session_of(&info) else {
+                continue;
+            };
+            let known = local.remove(&sid);
+            if !seen.insert(sid) {
+                continue;
+            }
+            if !info["cwd"].is_string() {
+                info["cwd"] = known.map(|mut row| row["cwd"].take()).unwrap_or(json!(""));
+            }
+            sessions.push(info);
+        }
+        sessions.extend(local.into_values());
+        if let Some(cwd) = filter {
+            sessions.retain(|s| s["cwd"] == cwd);
+        }
+        reply["sessions"] = Value::Array(sessions);
+        reply
     }
 
     // ---- client -> agent -------------------------------------------------
@@ -470,12 +805,8 @@ impl Synth {
             ),
             "session/new" => {
                 let cwd = params.get("cwd").cloned();
-                forward(
-                    self,
-                    Pending::New { cwd },
-                    method,
-                    environment(params, &self.negotiated),
-                )
+                let (v1, append) = environment(params, &self.negotiated);
+                forward(self, Pending::New { cwd, append }, method, v1)
             }
             "session/resume" | "session/load" => {
                 let Some(session) = session_of(&params) else {
@@ -493,15 +824,13 @@ impl Synth {
                     }
                 };
                 let cwd = params.get("cwd").cloned();
-                let mut v1 = environment(params, &self.negotiated);
+                let (mut v1, append) = environment(params, &self.negotiated);
                 v1["sessionId"] = json!(session);
                 let v1_method = match (replay, self.native.resume, self.native.load) {
                     (false, true, _) => "session/resume",
                     (_, _, true) => "session/load",
                     _ => {
-                        let mut e = error(id, -32002, "Resource not found");
-                        e["error"]["data"] = json!({"sessionId": session});
-                        return vec![Out::Client(e)];
+                        return vec![Out::Client(missing(id, &session))];
                     }
                 };
                 let Ok(s) = self.attach(&session, false) else {
@@ -511,6 +840,7 @@ impl Synth {
                         "Cannot open session receipts",
                     ))];
                 };
+                s.pending_system_append = append;
                 s.suppress = !replay && v1_method == "session/load";
                 s.replay = replay.then(Replay::default);
                 s.chunk = None;
@@ -593,20 +923,52 @@ impl Synth {
                 }
                 out
             }
-            "session/list" if !self.native.list => {
-                let mut sessions: Vec<Value> = self
-                    .sessions
-                    .iter()
-                    .map(|(id, s)| {
-                        let mut info = json!({"sessionId": id});
-                        if let Some(cwd) = &s.history.cwd {
-                            info["cwd"] = cwd.clone();
-                        }
-                        info
-                    })
-                    .collect();
-                sessions.sort_by_key(|s| s["sessionId"].to_string());
-                vec![Out::Client(result(id, json!({"sessions": sessions})))]
+            "session/list" => {
+                let filter_cwd = params["cwd"].as_str().map(str::to_owned);
+                if self.native.list {
+                    forward(self, Pending::List { filter_cwd }, method, params)
+                } else {
+                    vec![Out::Client(result(
+                        id,
+                        self.list(json!({}), filter_cwd.as_deref()),
+                    ))]
+                }
+            }
+            "session/options" if !self.native.options => {
+                if params["sessionId"].is_null() {
+                    return vec![Out::Client(result(id, json!({"configOptions":[]})))];
+                }
+                let Some(sid) = params["sessionId"].as_str() else {
+                    return vec![Out::Client(error(id, -32602, "Invalid params"))];
+                };
+                let Some(s) = self.sessions.get(sid) else {
+                    return vec![Out::Client(missing(id, sid))];
+                };
+                let mut options = json!({"configOptions":s.config.merged()});
+                if let Some(commands) = s
+                    .commands
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .filter(|c| !c.is_empty())
+                {
+                    options["availableCommands"] = json!(commands);
+                }
+                vec![Out::Client(result(id, options))]
+            }
+            "session/status" if !self.native.status => {
+                let Some(sid) = params["sessionId"].as_str() else {
+                    return vec![Out::Client(error(id, -32602, "Invalid params"))];
+                };
+                vec![Out::Client(self.status(id, sid))]
+            }
+            "session/cancel" => {
+                let Some(session) = session_of(&params) else {
+                    return vec![Out::Client(error(id, -32602, "Invalid params"))];
+                };
+                let p = json!({"sessionId":session});
+                let mut out = self.client_notification(method, p.clone(), notification(method, p));
+                out.push(Out::Client(result(id, json!({}))));
+                out
             }
             "auth/login" => forward(self, Pending::Other, "authenticate", params),
             "auth/logout" => forward(self, Pending::Other, "logout", params),
@@ -792,12 +1154,7 @@ impl Synth {
             return Vec::new();
         }
         s.state = Some(state);
-        let mut u = json!({"sessionUpdate": "state_update", "state": match state {
-            // vocab-allow: ACP state_update wire value
-            State::Stopped => "idle",
-            State::Running => "running",
-            State::RequiresAction => "requires_action",
-        }});
+        let mut u = state.snapshot();
         if let Some(Value::Object(extra)) = stop {
             for (k, v) in extra {
                 u[k] = v;
@@ -1166,6 +1523,10 @@ impl Synth {
             } else if let Some(commands) = &self.default_commands {
                 res["availableCommands"] = commands.clone();
             }
+            s.commands = res
+                .get("availableCommands")
+                .filter(|v| v.is_array())
+                .cloned();
         }
         res
     }
@@ -1188,6 +1549,7 @@ impl Synth {
             {
                 s.suppress = false;
                 s.replay = None;
+                s.pending_system_append = None;
                 if !s.active {
                     self.sessions.remove(&session);
                 }
@@ -1216,7 +1578,11 @@ impl Synth {
                 self.negotiated = res;
                 vec![Out::Client(result(id, v2))]
             }
-            Pending::New { cwd } => {
+            Pending::List { filter_cwd } => vec![Out::Client(result(
+                id,
+                self.list(res, filter_cwd.as_deref()),
+            ))],
+            Pending::New { cwd, append } => {
                 let session = res
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -1229,6 +1595,7 @@ impl Synth {
                             "Cannot create session receipts",
                         ))]);
                     };
+                    s.pending_system_append = append;
                     s.activate(cwd)?;
                 }
                 vec![Out::Client(result(
@@ -1372,6 +1739,8 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
         load: caps.get("loadSession") == Some(&json!(true)),
         close: marker(sc.get("close")).is_some(),
         list: marker(sc.get("list")).is_some(),
+        options: marker(sc.get("options")).is_some(),
+        status: marker(sc.get("status")).is_some(),
     };
     let mut synthesized = Vec::new();
     if !native.resume {
@@ -1384,8 +1753,17 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
     if !native.close {
         synthesized.push("session/close");
     }
+    session.insert("list".into(), json!({}));
     if !native.list {
-        synthesized.push("session/list (this connection)");
+        synthesized.push("session/list");
+    }
+    if !native.options {
+        session.insert("options".into(), json!({}));
+        synthesized.push("session/options");
+    }
+    if !native.status {
+        session.insert("status".into(), json!({}));
+        synthesized.push("session/status");
     }
     let mut v2caps = Map::new();
     v2caps.insert("session".into(), Value::Object(session));
@@ -1437,8 +1815,8 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
 
 /// v2 `session/new|resume` params -> v1: stdio servers lose `type`, required
 /// empty arrays come back, `replayFrom` is not a v1 field.
-fn environment(mut params: Value, negotiated: &Value) -> Value {
-    lower_setup(negotiated, &mut params);
+fn environment(mut params: Value, negotiated: &Value) -> (Value, Option<String>) {
+    let append = lower_setup(negotiated, &mut params);
     let mut v1 = match params {
         Value::Object(params) => params,
         _ => Map::new(),
@@ -1462,7 +1840,7 @@ fn environment(mut params: Value, negotiated: &Value) -> Value {
         })
         .collect();
     v1.insert("mcpServers".into(), Value::Array(servers));
-    Value::Object(v1)
+    (Value::Object(v1), append)
 }
 
 /// Native snapshots replace one another. Selectors backed by separate v1
@@ -1656,11 +2034,24 @@ fn to_frame(value: Value) -> Result<TransportFrame, Error> {
 }
 
 /// Run the synthesis between a v2 `client` and a v1 `agent` channel.
-pub(crate) async fn run(mut client: Channel, mut agent: Channel) -> Result<(), Error> {
-    let mut synth = Synth {
+pub(crate) async fn run(
+    client: Channel,
+    agent: Channel,
+    hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
+) -> Result<(), Error> {
+    let synth = Synth {
         state_dir: Some(state_dir()?),
         ..Synth::default()
     };
+    pump(synth, client, agent, hooks).await
+}
+
+async fn pump(
+    mut synth: Synth,
+    mut client: Channel,
+    mut agent: Channel,
+    mut hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
+) -> Result<(), Error> {
     let send = |client: &Channel, agent: &Channel, outs: Vec<Out>| -> Result<(), Error> {
         for out in outs {
             let (tx, value) = match out {
@@ -1674,6 +2065,12 @@ pub(crate) async fn run(mut client: Channel, mut agent: Channel) -> Result<(), E
     };
     loop {
         tokio::select! {
+            request=async {hooks.as_mut()?.recv().await}, if hooks.is_some()=>{
+                let Some(request)=request else {hooks=None;continue};
+                let (context,frames)=synth.hook(request.event);
+                if let Some(reply)=request.reply {let _=reply.send(context);}
+                send(&client,&agent,frames)?;
+            }
             frame = client.rx.next() => {
                 let Some(frame) = frame else { break };
                 match to_value(&frame) {

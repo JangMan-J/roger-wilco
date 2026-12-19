@@ -271,7 +271,7 @@ async fn serve_adaptive_endpoint(
             };
             tokio::try_join!(
                 async { connect.await.map_err(acp_error)? },
-                synthesis::run(client_wrap, outer),
+                synthesis::run(client_wrap, outer, None),
                 negotiate(
                     inner,
                     agent,
@@ -368,7 +368,7 @@ async fn serve_endpoint(
             let (outer, inner) = Channel::duplex();
             tokio::try_join!(
                 ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
-                synthesis::run(client, outer),
+                synthesis::run(client, outer, None),
                 negotiate(inner, agent, versions, &config, Ingress::default(), auth)
             )?;
         } else {
@@ -398,7 +398,9 @@ async fn serve_endpoint(
 enum Pending {
     Initialize(Option<RawJsonRpcRequest>),
     List(String),
-    Restore(String),
+    New,
+    Close(String),
+    Restore(String, Option<Value>),
 }
 
 #[derive(Default)]
@@ -409,6 +411,8 @@ struct Ingress {
     tools: observation::Tools,
     // Only native ingress uses this slot. Synthesis lowers its own setup.
     setup_init: Option<Value>,
+    // Only populated for v2 peers without status. None rows are closed sessions.
+    local_status: Option<HashMap<String, Option<Value>>>,
 }
 
 impl Ingress {
@@ -417,6 +421,33 @@ impl Ingress {
             setup_init: Some(Value::Null),
             ..Self::default()
         }
+    }
+
+    fn status(&self, frame: &TransportFrame) -> Option<RawJsonRpcResponse> {
+        let sessions = self.local_status.as_ref()?;
+        let TransportFrame::Single(RawJsonRpcMessage::Request(r)) = frame else {
+            return None;
+        };
+        if r.method.as_ref() != "session/status" {
+            return None;
+        }
+        let sid = match &r.params {
+            Some(RawJsonRpcParams::Object(p)) => p.get("sessionId").and_then(Value::as_str),
+            _ => None,
+        };
+        let answer = match sid {
+            None => Err(RawJsonRpcError::new(-32602, "Invalid params")),
+            Some(sid) => match sessions.get(sid) {
+                Some(Some(state)) => Ok(json!({"status":"open","state":state})),
+                Some(None) => Ok(json!({"status":"saved"})),
+                None => Err(RawJsonRpcError::new(-32002, "Resource not found")
+                    .data(json!({"sessionId":sid}))),
+            },
+        };
+        Some(RawJsonRpcResponse::new(
+            r.id.clone(),
+            answer.map_err(Box::new),
+        ))
     }
 
     fn lower_setup(&self, frame: &mut TransportFrame) {
@@ -460,6 +491,11 @@ impl Ingress {
                 return Ok(());
             };
             let tracked = match request.method.as_ref() {
+                "session/new" if self.local_status.is_some() => Some(Pending::New),
+                "session/close" if self.local_status.is_some() => params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(|s| Pending::Close(s.into())),
                 "session/list" => params
                     .get("cursor")
                     .and_then(|v| v.as_str())
@@ -467,7 +503,7 @@ impl Ingress {
                 "session/load" | "session/resume" if matches!(self.version, Some(1 | 2)) => params
                     .get("sessionId")
                     .and_then(|v| v.as_str())
-                    .map(|s| Pending::Restore(s.to_owned())),
+                    .map(|s| Pending::Restore(s.to_owned(), None)),
                 _ => None,
             };
             let Some(pending) = tracked else {
@@ -485,6 +521,36 @@ impl Ingress {
         config: &AcpAgentConfig,
         versions: Option<&[ProtocolVersion]>,
     ) -> Option<http_mcp::Handshake> {
+        if let Some(sessions) = &mut self.local_status
+            && let TransportFrame::Single(RawJsonRpcMessage::Notification(n)) = &*frame
+            && let Some(RawJsonRpcParams::Object(p)) = &n.params
+            && let Some(sid) = p.get("sessionId").and_then(Value::as_str)
+        {
+            match n.method.as_ref() {
+                "session/close" => {
+                    if let Some(row) = sessions.get_mut(sid) {
+                        *row = None;
+                    }
+                }
+                "session/update"
+                    if p.get("update")
+                        .is_some_and(|u| u["sessionUpdate"] == "state_update") =>
+                {
+                    // Resume may send its snapshot before it acknowledges the request.
+                    // Commit that state only on success.
+                    if let Some(Pending::Restore(_, snapshot)) = self
+                        .pending
+                        .values_mut()
+                        .find(|item| matches!(item, Pending::Restore(id,_) if id==sid))
+                    {
+                        *snapshot = Some(p["update"].clone());
+                    } else if let Some(Some(state)) = sessions.get_mut(sid) {
+                        state.clone_from(&p["update"]);
+                    }
+                }
+                _ => {}
+            }
+        }
         let TransportFrame::Single(RawJsonRpcMessage::Response(reply)) = frame else {
             return None;
         };
@@ -512,6 +578,17 @@ impl Ingress {
                 }
                 drop_snake_case_twins(result);
                 self.version = result["protocolVersion"].as_u64();
+                if self.version == Some(2)
+                    && result["capabilities"]["session"]["status"].is_null()
+                    && (result["capabilities"].is_null() || result["capabilities"].is_object())
+                    && (result["capabilities"]["session"].is_null()
+                        || result["capabilities"]["session"].is_object())
+                {
+                    result["capabilities"]["session"]["status"] = json!({});
+                    self.local_status = Some(HashMap::new());
+                } else {
+                    self.local_status = None;
+                }
                 if self.pending.is_empty()
                     && let Some(request) = offer
                     && let Some(bridge) = http_mcp::Handshake::capture(request, result)
@@ -520,9 +597,32 @@ impl Ingress {
                 }
                 probe::expand_advertisement(config, result).await;
             }
+            (request, RawJsonRpcResponse::Result { result, .. }) => {
+                if let Some(sessions) = &mut self.local_status {
+                    match request {
+                        Pending::New => {
+                            if let Some(sid) = result["sessionId"].as_str() {
+                                sessions.insert(sid.into(), Some(synthesis::initial_state()));
+                            }
+                        }
+                        Pending::Restore(sid, snapshot) => {
+                            sessions.insert(
+                                sid,
+                                Some(snapshot.unwrap_or_else(synthesis::initial_state)),
+                            );
+                        }
+                        Pending::Close(sid) => {
+                            if let Some(row) = sessions.get_mut(&sid) {
+                                *row = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             (request, RawJsonRpcResponse::Error { error, .. })
                 if error.code == -32603
-                    || (error.code == -32602 && matches!(request, Pending::Restore(_))) =>
+                    || (error.code == -32602 && matches!(request, Pending::Restore(..))) =>
             {
                 request.repair(error);
             }
@@ -566,7 +666,7 @@ impl Pending {
                 error.code = -32602;
                 error.message = "Invalid params".into();
             }
-            Self::Restore(id)
+            Self::Restore(id, _)
                 if !id.is_empty()
                     && existing
                         .as_ref()
@@ -761,6 +861,10 @@ async fn negotiate(
                     }
                     break;
                 };
+                if let Some(reply)=ingress.status(&frame) {
+                    client.tx.unbounded_send(TransportFrame::Single(reply.into())).map_err(acp_error)?;
+                    continue;
+                }
                 if let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = &mut frame
                     && let Err(error) = ingress.request(request, versions)
                 {

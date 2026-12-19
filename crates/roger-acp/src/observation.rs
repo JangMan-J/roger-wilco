@@ -835,6 +835,54 @@ fn counts(value: &Value, prior: Option<&Value>) -> Option<Value> {
         .then_some(Value::Object(result))
 }
 
+pub(super) fn token_counts(
+    input: Option<u64>,
+    output: Option<u64>,
+    total: Option<u64>,
+    read: Option<u64>,
+    write: Option<u64>,
+    thought: Option<u64>,
+) -> Option<Value> {
+    let (input, output) = (input?, output?);
+    let total = total.or_else(|| input.checked_add(output))?;
+    let mut counts = json!({"inputTokens":input,"outputTokens":output,"totalTokens":total});
+    for (name, value) in [
+        ("cachedReadTokens", read),
+        ("cachedWriteTokens", write),
+        ("thoughtTokens", thought),
+    ] {
+        if let Some(n) = value {
+            counts[name] = json!(n);
+        }
+    }
+    Some(counts)
+}
+
+fn extension_counts(p: &Fields) -> Option<Value> {
+    let fields = match p
+        .get("usage")
+        .or_else(|| p.get("token_usage"))
+        .or_else(|| p.get("tokenUsage"))
+    {
+        Some(v) => v.as_object()?,
+        None => p,
+    };
+    let count = |key: &str, alias: &str| {
+        fields
+            .get(key)
+            .or_else(|| fields.get(alias))
+            .and_then(Value::as_u64)
+    };
+    token_counts(
+        count("inputTokens", "input_tokens"),
+        count("outputTokens", "output_tokens"),
+        count("totalTokens", "total_tokens"),
+        count("cachedReadTokens", "cached_read_tokens"),
+        count("cachedWriteTokens", "cached_write_tokens"),
+        count("thoughtTokens", "thought_tokens"),
+    )
+}
+
 pub(crate) fn completed_usage(result: &Value) -> Option<Value> {
     counts(result, None)
 }
@@ -842,7 +890,7 @@ pub(crate) fn completed_usage(result: &Value) -> Option<Value> {
 // A prompt result and a reverse request can share an ID. Only client requests
 // enter this table. Do not book historical completions during a restore.
 #[derive(Default)]
-struct Accounting {
+pub(crate) struct Accounting {
     pending: HashMap<Id, Pending>,
     sessions: HashMap<String, Usage>,
 }
@@ -850,11 +898,11 @@ struct Accounting {
 enum Pending {
     New,
     Restore(String),
-    Prompt(String),
+    Prompt(String, Option<Value>),
 }
 
 impl Accounting {
-    fn client(&mut self, frame: &TransportFrame) {
+    pub(crate) fn client(&mut self, frame: &TransportFrame) {
         let Single(Message::Request(r)) = frame else {
             return;
         };
@@ -866,7 +914,7 @@ impl Accounting {
         let request = match (r.method.as_ref(), sid) {
             ("session/new", _) => Pending::New,
             ("session/load" | "session/resume", Some(id)) => Pending::Restore(id.into()),
-            ("session/prompt", Some(id)) => Pending::Prompt(id.into()),
+            ("session/prompt", Some(id)) => Pending::Prompt(id.into(), None),
             ("session/close", Some(id)) => {
                 self.close(id);
                 return;
@@ -879,7 +927,7 @@ impl Accounting {
     fn close(&mut self, sid: &str) {
         self.sessions.remove(sid);
         self.pending
-            .retain(|_, p| !matches!(p, Pending::Restore(id)|Pending::Prompt(id) if id==sid));
+            .retain(|_, p| !matches!(p, Pending::Restore(id)|Pending::Prompt(id,_) if id==sid));
     }
 
     fn reply(&mut self, reply: &Reply) -> Option<TransportFrame> {
@@ -889,7 +937,7 @@ impl Accounting {
         };
         let sid = match &pending {
             Pending::New => text(&result["sessionId"])?,
-            Pending::Restore(id) | Pending::Prompt(id) => id,
+            Pending::Restore(id) | Pending::Prompt(id, _) => id,
         };
         let usage = self.sessions.entry(sid.to_owned()).or_default();
         match pending {
@@ -897,19 +945,29 @@ impl Accounting {
             Pending::Restore(_) => {
                 usage.receipt = None;
                 usage.work = None;
+                usage.extension = None;
                 usage.counts_only = false;
             }
-            Pending::Prompt(_) => usage.receipt(text(&result["messageId"])),
+            Pending::Prompt(_, ref extension) => {
+                usage.receipt(text(&result["messageId"]));
+                if extension.is_some() {
+                    usage.extension.clone_from(extension);
+                }
+            }
         }
         let event = usage.observe(result);
         // A setup snapshot describes existing state, not the next prompt.
-        if !matches!(pending, Pending::Prompt(_)) {
+        if !matches!(pending, Pending::Prompt(..)) {
             usage.work = None;
         }
         event.map(|event| update(sid, event))
     }
 
-    fn deliver(&mut self, host: &Channel, mut frame: TransportFrame) -> Result<(), Error> {
+    pub(crate) fn deliver(
+        &mut self,
+        host: &Channel,
+        mut frame: TransportFrame,
+    ) -> Result<(), Error> {
         let send = |frame| host.tx.unbounded_send(frame).map_err(acp_error);
         match &mut frame {
             Single(Message::Response(r)) => {
@@ -918,6 +976,39 @@ impl Accounting {
                 }
             }
             Single(Message::Notification(n)) => {
+                if n.method.starts_with('_')
+                    && let Some(Object(p)) = &n.params
+                    && let Some(sid) = p
+                        .get("sessionId")
+                        .or_else(|| p.get("session_id"))
+                        .and_then(text)
+                    && let Some(counts) = extension_counts(p)
+                    && !self
+                        .pending
+                        .values()
+                        .any(|p| matches!(p,Pending::Restore(id) if id==sid))
+                {
+                    if let Some(usage) = self.sessions.get_mut(sid)
+                        && usage
+                            .receipt
+                            .as_ref()
+                            .is_some_and(|id| !usage.completed.contains(id))
+                    {
+                        usage.extension = Some(counts);
+                    } else {
+                        // A pre-insertion snapshot belongs to one pending request.
+                        // A rejected submission must not charge its successor.
+                        let mut slots = self.pending.values_mut().filter_map(|p| match p {
+                            Pending::Prompt(id, slot) if id == sid => Some(slot),
+                            _ => None,
+                        });
+                        if let Some(slot) = slots.next()
+                            && slots.next().is_none()
+                        {
+                            *slot = Some(counts);
+                        }
+                    }
+                }
                 if let Some(Object(p)) = &mut n.params
                     && let Some(sid) = p.get("sessionId").and_then(text).map(str::to_owned)
                 {
@@ -959,6 +1050,8 @@ struct Usage {
     receipt: Option<String>,
     completed: HashSet<String>,
     work: Option<Value>,
+    // Only a fallback: a standard snapshot or native completion supersedes it.
+    extension: Option<Value>,
     counts_only: bool,
 }
 
@@ -1056,6 +1149,15 @@ impl Usage {
         }
         // vocab-allow: ACP state_update wire value
         if kind == "state_update" && body["state"] == "idle" {
+            let fallback = self.extension.take();
+            if self.work.is_none()
+                && body.get("usage").is_none()
+                && self.receipt.is_some()
+                && fallback.is_some()
+            {
+                self.work = fallback;
+                self.counts_only = true;
+            }
             let duplicate = self
                 .receipt
                 .as_ref()

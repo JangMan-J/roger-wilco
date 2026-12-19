@@ -7,10 +7,9 @@ use serde_json::{Map, Value, json};
 /// Lower setup against the target's original `initialize` result, not the
 /// synthesized capabilities sent to the client. Declarations stay intact for
 /// downstream transport handling; explicit metadata slots take precedence.
-pub(crate) fn lower_setup(negotiated: &Value, params: &mut Value) {
-    let Some(params) = params.as_object_mut() else {
-        return;
-    };
+/// Return unhandled append text for a start hook, not for native append peers.
+pub(crate) fn lower_setup(negotiated: &Value, params: &mut Value) -> Option<String> {
+    let params = params.as_object_mut()?;
     let legacy =
         negotiated["protocolVersion"] == 1 || negotiated.get("agentCapabilities").is_some();
     let (caps, session) = if legacy {
@@ -56,11 +55,12 @@ pub(crate) fn lower_setup(negotiated: &Value, params: &mut Value) {
     }
 
     if advertised(session.get("systemPrompt")) || (!legacy && append.clone().next().is_none()) {
-        return;
+        return None;
     }
-    let Some(prompt) = params.get("systemPrompt").filter(|p| p["mode"] == "append") else {
-        return;
-    };
+    let fallback = legacy && append.clone().next().is_none();
+    let prompt = params
+        .get("systemPrompt")
+        .filter(|p| p["mode"] == "append")?;
     let text = prompt["content"]
         .as_array()
         .into_iter()
@@ -83,6 +83,11 @@ pub(crate) fn lower_setup(negotiated: &Value, params: &mut Value) {
             params.remove("systemPrompt");
         }
     }
+    if fallback && !text.is_empty() {
+        params.remove("systemPrompt");
+        return Some(text);
+    }
+    None
 }
 
 fn object_entry<'a>(

@@ -24,5 +24,9 @@ for (const k of keys) {
   if (!row && m.startsWith("proxy/")) row = proxy;
   if (!row) { const o = obs[k] ?? []; const bad = o.filter(([, same]) => !same); const what = kind === "upd" ? "session/update payload" : kind === "req" ? "request + reply" : "notification";
     row = bad.length ? ["DIFFERS", relay, bad.map(([n, , x]) => `${n}: ${x}`).join("; ")] : ["PASS", relay, `${what} relayed unchanged on ${o.map(([n]) => n).join(", ")} (identical to direct)${kind === "upd" ? "; conductor does not validate session/update (an unknown kind also passed)" : ""}`]; }
+  // The mirror compares success/error, not whether the request reached the peer.
+  if (k === "v2 C>A req session/status" && row[0] === "PASS") {
+    row = ["MODIFIES", "lib.rs:426,582,864; synthesis.rs:711,958", "Relays advertised status. Otherwise answers locally from tracked sessions: open with state, saved, or -32002 for an unknown ID"];
+  }
   console.log([k, ...row].join("\t").replace(/\|/g, "/"));
 }

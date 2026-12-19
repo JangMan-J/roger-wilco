@@ -618,7 +618,9 @@ class Forward(unittest.TestCase):
 
     def test_native(self):
         name = "native"
-        self.assertEqual(self.start(name, 2)["result"], handshake(name))
+        expected = handshake(name)
+        expected["capabilities"]["session"]["status"] = {}
+        self.assertEqual(self.start(name, 2)["result"], expected)
         self.send(id=2, method="session/new", params={"cwd": "/tmp", "mcpServers": [
             {"type": "acp", "name": "tool", "serverId": "one"}]})
         self.assertEqual(self.recv()["result"]["configOptions"], [MODEL])
@@ -654,6 +656,7 @@ class Forward(unittest.TestCase):
                 if version == 2:
                     expected = handshake(name if name == "setup2" else "native")
                     expected["capabilities"]["session"]["mcp"]["acp"] = {}
+                    expected["capabilities"]["session"]["status"] = {}
                     self.assertEqual(init, expected)
                 else:
                     self.assertIs(init["agentCapabilities"]["mcpCapabilities"].get("acp"), True, init)

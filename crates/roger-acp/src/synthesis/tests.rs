@@ -192,6 +192,489 @@ fn init_with(s: &mut Synth, caps: Value) -> Value {
     client(&out)[0]["result"].clone()
 }
 
+fn open(s: &mut Synth, sid: &str, cwd: &str) {
+    s.on_client(request(json!(1), "session/new", json!({"cwd":cwd})));
+    s.on_agent(ok(json!(1), json!({"sessionId":sid})));
+}
+
+fn local(s: &mut Synth, method: &str, params: Value) -> Value {
+    let out = s.on_client(request(json!(7), method, params));
+    assert!(agent(&out).is_empty(), "{method} unexpectedly forwarded");
+    client(&out).pop().unwrap()
+}
+
+#[test]
+fn options_follow_session_selectors_and_commands() {
+    let mut s = synth();
+    let init = init_with(&mut s, json!({}));
+    for key in ["options", "status", "list"] {
+        assert_eq!(init["capabilities"]["session"][key], json!({}));
+    }
+    let method = "session/options";
+    assert_eq!(
+        local(&mut s, method, json!({}))["result"],
+        json!({"configOptions":[]})
+    );
+    let params = json!({"sessionId":S});
+    assert_eq!(
+        local(&mut s, method, params.clone())["error"]["data"],
+        params
+    );
+    s.on_client(request(json!(1), "session/new", json!({})));
+    let mut reply = legacy_state();
+    reply["sessionId"] = json!(S);
+    reply["availableCommands"] = json!([{"name":"show","description":"Show"}]);
+    let snapshot = client(&s.on_agent(ok(json!(1), reply)));
+    let options = local(&mut s, method, params.clone());
+    assert_eq!(
+        options["result"]["configOptions"],
+        snapshot[0]["result"]["configOptions"]
+    );
+    assert_eq!(options["result"]["availableCommands"][0]["name"], "show");
+    s.on_agent(agent_update(
+        json!({"sessionUpdate":"available_commands_update","availableCommands":[]}),
+    ));
+    assert!(
+        local(&mut s, method, params)["result"]
+            .get("availableCommands")
+            .is_none()
+    );
+    init_with(
+        &mut s,
+        json!({"sessionCapabilities":{"status":{},"options":{}}}),
+    );
+    for name in ["session/options", "session/status"] {
+        let req = request(json!(4), name, json!({"sessionId":S}));
+        assert_eq!(agent(&s.on_client(req.clone())), [req]);
+    }
+}
+
+#[test]
+fn status_checks_active_then_saved_for_this_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = synth();
+    s.state_dir = Some(dir.path().into());
+    init_with(&mut s, json!({}));
+    let status = |s: &mut Synth| local(s, "session/status", json!({"sessionId":S}));
+    assert_eq!(
+        local(&mut s, "session/status", json!({}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(status(&mut s)["error"]["code"], -32002);
+    open(&mut s, S, "/w");
+    let initial = status(&mut s);
+    assert_eq!(initial["result"]["status"], "open");
+    assert_eq!(state_label(&initial["result"]["state"]), "stopped");
+    let id = v1_id(&s.on_client(prompt(3, "a", None)));
+    s.on_agent(agent_update(
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}),
+    ));
+    assert_eq!(
+        status(&mut s)["result"]["state"],
+        json!({"sessionUpdate":"state_update","state":"running"})
+    );
+    s.on_agent(ok(id, json!({})));
+    local(&mut s, "session/close", json!({"sessionId":S}));
+    assert_eq!(status(&mut s)["result"], json!({"status":"saved"}));
+    s.agent_name = "other".into();
+    assert_eq!(status(&mut s)["error"]["data"], json!({"sessionId":S}));
+}
+
+#[test]
+fn list_merges_saved_live_and_upstream_by_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = synth();
+    s.state_dir = Some(dir.path().into());
+    init_with(&mut s, json!({}));
+    open(&mut s, "archived", "/w");
+    local(&mut s, "session/close", json!({"sessionId":"archived"}));
+    open(&mut s, "live", "/w");
+    open(&mut s, "other", "/else");
+    let query = json!({"cwd":"/w"});
+    let listed = local(&mut s, "session/list", query.clone());
+    assert_eq!(
+        listed["result"]["sessions"],
+        json!([{"sessionId":"archived","cwd":"/w"},{"sessionId":"live","cwd":"/w"}])
+    );
+    s.agent_name = "unrelated".into();
+    assert_eq!(
+        local(&mut s, "session/list", query)["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn upstream_list_retains_new_session_and_metadata() {
+    let mut s = synth();
+    init_with(&mut s, json!({"sessionCapabilities":{"list":{}}}));
+    open(&mut s, "a", "/w");
+    open(&mut s, "b", "/w");
+    open(&mut s, "c", "/else");
+    let req = request(json!(2), "session/list", json!({"cwd":"/w"}));
+    assert_eq!(agent(&s.on_client(req.clone())), [req]);
+    let out = s.on_agent(ok(
+        json!(2),
+        json!({"sessions":[{"sessionId":"a","title":"named"}],"nextCursor":"n"}),
+    ));
+    assert_eq!(
+        client(&out)[0]["result"],
+        json!({"sessions":[{"sessionId":"a","cwd":"/w","title":"named"},{"sessionId":"b","cwd":"/w"}],"nextCursor":"n"})
+    );
+}
+
+#[test]
+fn cancel_request_drops_queue_and_forwards_only_notification() {
+    let mut s = synth();
+    s.on_client(prompt(1, "a", None));
+    s.on_client(prompt(2, "b", None));
+    let p = json!({"sessionId":S});
+    let out = s.on_client(request(json!(3), "session/cancel", p.clone()));
+    assert_eq!(agent(&out), [notification("session/cancel", p)]);
+    assert_eq!(labels(&out), ["err2:-32800", "ok3"]);
+    assert_eq!(
+        local(&mut s, "session/cancel", json!({}))["error"]["code"],
+        -32602
+    );
+}
+
+#[test]
+fn hook_start_consumes_only_unhandled_append_once() {
+    for caps in [
+        json!({}),
+        json!({"systemPrompt":{}}),
+        json!({"_meta":{"x":{"systemPrompt":{"append":true}}}}),
+    ] {
+        let mut s = synth();
+        let init = json!({"sessionCapabilities":{"resume":{},"systemPrompt":caps["systemPrompt"]},"_meta":caps["_meta"]});
+        init_with(&mut s, init);
+        for method in ["session/new", "session/resume"] {
+            let mut p = json!({"systemPrompt":{"mode":"append","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}});
+            if method == "session/resume" {
+                p["sessionId"] = json!(S);
+            }
+            let sent = agent(&s.on_client(request(json!(3), method, p)));
+            assert_eq!(
+                sent[0]["params"].get("systemPrompt").is_some(),
+                caps["systemPrompt"].is_object()
+            );
+            s.on_agent(ok(json!(3), json!({"sessionId":S})));
+            let start = || HookSignal::SessionStart {
+                session_id: Some(S.into()),
+            };
+            assert_eq!(
+                s.hook(start()).0,
+                (caps == json!({})).then(|| "one\n\ntwo".into())
+            );
+            assert_eq!(s.hook(start()).0, None);
+        }
+    }
+}
+
+#[test]
+fn hook_start_can_precede_setup_reply_without_crossing_sessions() {
+    let mut s = synth();
+    init_with(&mut s, json!({}));
+    s.on_client(request(
+        json!(1),
+        "session/new",
+        json!({"systemPrompt":{"mode":"append","content":[{"type":"text","text":"first"}]}}),
+    ));
+    let start = || HookSignal::SessionStart {
+        session_id: Some(S.into()),
+    };
+    assert_eq!(s.hook(start()).0.as_deref(), Some("first"));
+    s.on_agent(ok(json!(1), json!({"sessionId":S})));
+    assert_eq!(s.hook(start()).0, None);
+}
+
+#[tokio::test]
+async fn hook_channel_replies_during_open_and_emits_on_the_host_leg() {
+    let (mut host, client) = Channel::duplex();
+    let (mut peer, agent) = Channel::duplex();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut s = synth();
+    init_with(&mut s, json!({}));
+    let wire = async {
+        let params =
+            json!({"systemPrompt":{"mode":"append","content":[{"type":"text","text":"context"}]}});
+        host.tx
+            .unbounded_send(to_frame(request(json!(1), "session/new", params)).unwrap())
+            .unwrap();
+        let setup = to_value(&peer.rx.next().await.unwrap()).unwrap();
+        assert!(setup["params"].get("systemPrompt").is_none());
+        let (reply, received) = tokio::sync::oneshot::channel();
+        tx.send(HookRequest {
+            event: HookSignal::SessionStart {
+                session_id: Some(S.into()),
+            },
+            reply: Some(reply),
+        })
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), received)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_deref(),
+            Some("context")
+        );
+        peer.tx
+            .unbounded_send(to_frame(ok(json!(1), json!({"sessionId":S}))).unwrap())
+            .unwrap();
+        host.rx.next().await.unwrap();
+        tx.send(HookRequest {
+            event: HookSignal::Notice {
+                session_id: Some(S.into()),
+                severity: "info".into(),
+                title: "ready".into(),
+                description: None,
+            },
+            reply: None,
+        })
+        .unwrap();
+        let notice = to_value(&host.rx.next().await.unwrap()).unwrap();
+        assert_eq!(notice["params"]["update"]["title"], "ready");
+        drop(host);
+        drop(peer);
+    };
+    let (result, ()) = tokio::join!(pump(s, client, agent, Some(rx)), wire);
+    result.unwrap();
+}
+
+#[test]
+fn hook_reports_child_notice_and_compaction_lifecycle() {
+    let mut s = synth();
+    open(&mut s, S, "/w");
+    let mut emit = |signal| {
+        client(&s.hook(signal).1)
+            .into_iter()
+            .map(|v| {
+                assert_eq!(v["params"]["sessionId"], S);
+                v["params"]["update"].clone()
+            })
+            .collect::<Vec<_>>()
+    };
+    let child = emit(HookSignal::Subagent {
+        parent_session_id: Some(S.into()),
+        child_session_id: Some("kid".into()),
+        title: Some("read".into()),
+        description: None,
+        active: true,
+        stop_reason: None,
+    });
+    assert_eq!(
+        child[0],
+        json!({"sessionUpdate":"subagent_update","sessionId":"kid","title":"read","state":{"state":"running"}})
+    );
+    let compact = |active, error| HookSignal::Compaction {
+        session_id: Some(S.into()),
+        active,
+        summary: (!active).then(|| "done".into()),
+        error,
+        used: Some(2),
+        size: Some(50),
+    };
+    let begin = emit(compact(true, None));
+    let end = emit(compact(false, None));
+    assert_eq!(begin[0]["sessionUpdate"], "compaction_update");
+    assert_eq!(begin[0]["status"], "in_progress");
+    assert_eq!(begin[0]["compactionId"], end[0]["compactionId"]);
+    assert_eq!(end[0]["status"], "completed");
+    assert_eq!(end[0]["summary"][0]["text"], "done");
+    assert_eq!(
+        end[1],
+        json!({"sessionUpdate":"usage_update","used":2,"size":50})
+    );
+    let failed = emit(compact(false, Some("failed".into())));
+    assert_eq!(failed[0]["status"], "failed");
+    assert_ne!(failed[0]["compactionId"], begin[0]["compactionId"]);
+    let notice = emit(HookSignal::Notice {
+        session_id: None,
+        severity: "info".into(),
+        title: "event".into(),
+        description: None,
+    });
+    assert_eq!(
+        notice[0],
+        json!({"sessionUpdate":"notice","severity":"info","title":"event"})
+    );
+    let usage = emit(HookSignal::Usage {
+        session_id: Some(S.into()),
+        input_tokens: Some(4),
+        output_tokens: Some(5),
+        total_tokens: None,
+        cached_read_tokens: Some(1),
+        cached_write_tokens: None,
+        thought_tokens: None,
+        used: Some(6),
+        size: Some(80),
+    });
+    assert_eq!(
+        usage[0],
+        json!({"sessionUpdate":"usage_update","used":6,"size":80,"_meta":{"usage":{"inputTokens":4,"outputTokens":5,"totalTokens":9,"cachedReadTokens":1}}})
+    );
+}
+
+#[test]
+fn extension_usage_is_receipt_scoped_and_native_counts_win() {
+    let (host, mut reader) = Channel::duplex();
+    let mut accounting = crate::observation::Accounting::default();
+    for (n, usage) in [
+        (1, json!({"input_tokens":3,"output_tokens":4})),
+        (2, json!({"inputTokens":3,"outputTokens":4})),
+    ] {
+        accounting.client(&to_frame(prompt(n, "a", None)).unwrap());
+        let mut deliver = |value| accounting.deliver(&host, to_frame(value).unwrap()).unwrap();
+        deliver(ok(json!(n), json!({"messageId":format!("m{n}")})));
+        let ext = notification("_report", json!({"session_id":S,"usage":usage}));
+        deliver(ext.clone());
+        deliver(ext);
+        // vocab-allow: ACP state_update wire value
+        let mut stop = json!({"sessionUpdate":"state_update","state":"idle"});
+        if n == 2 {
+            stop["usage"] = json!({"inputTokens":6,"outputTokens":7,"totalTokens":13});
+        }
+        deliver(agent_update(stop.clone()));
+        deliver(agent_update(stop));
+        let mut charges = vec![];
+        while let Ok(frame) = reader.rx.try_recv() {
+            let v = to_value(&frame).unwrap();
+            let u = &v["params"]["update"];
+            if let Some(work) = u["_meta"].get("roger/workUsage") {
+                assert_eq!(work["messageId"], format!("m{n}"));
+                charges.push(work["usage"]["totalTokens"].clone());
+            }
+            if let Some(work) = u.get("usage") {
+                charges.push(work["totalTokens"].clone());
+            }
+        }
+        assert_eq!(charges, [if n == 1 { json!(7) } else { json!(13) }]);
+    }
+}
+
+#[test]
+fn rejected_extension_usage_does_not_leak_to_the_next_receipt() {
+    let (host, mut reader) = Channel::duplex();
+    let mut a = crate::observation::Accounting::default();
+    a.client(&to_frame(prompt(1, "a", None)).unwrap());
+    a.deliver(
+        &host,
+        to_frame(notification(
+            "_stats",
+            json!({"sessionId":S,"inputTokens":11,"outputTokens":20}),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    a.deliver(
+        &host,
+        to_frame(error(json!(1), -32602, "Invalid params")).unwrap(),
+    )
+    .unwrap();
+    a.client(&to_frame(prompt(2, "b", None)).unwrap());
+    a.deliver(
+        &host,
+        to_frame(ok(json!(2), json!({"messageId":"m2"}))).unwrap(),
+    )
+    .unwrap();
+    // vocab-allow: ACP state_update wire value
+    let stop = agent_update(json!({"sessionUpdate":"state_update","state":"idle"}));
+    a.deliver(&host, to_frame(stop).unwrap()).unwrap();
+    while let Ok(frame) = reader.rx.try_recv() {
+        let value = to_value(&frame).unwrap();
+        let body = &value["params"]["update"];
+        assert!(body["_meta"].get("roger/workUsage").is_none() && body.get("usage").is_none());
+    }
+}
+
+#[tokio::test]
+async fn native_ingress_answers_only_missing_status() {
+    use crate::{AcpAgentConfig, Ingress, negotiate};
+    let (mut host, client) = Channel::duplex();
+    let (mut peer, agent) = Channel::duplex();
+    let run = async {
+        negotiate(
+            client,
+            agent,
+            None,
+            &AcpAgentConfig::new("unused"),
+            Ingress::native(),
+            None,
+        )
+        .await
+        .unwrap();
+    };
+    async fn recv(c: &mut Channel) -> Value {
+        to_value(&c.rx.next().await.unwrap()).unwrap()
+    }
+    let send = |c: &Channel, v| c.tx.unbounded_send(to_frame(v).unwrap()).unwrap();
+    let wire = async {
+        let p = json!({"sessionId":S});
+        for (id, method, params, response) in [
+            (
+                0,
+                "initialize",
+                json!({"protocolVersion":2}),
+                json!({"protocolVersion":2,"capabilities":{"session":{}}}),
+            ),
+            (1, "session/new", json!({"cwd":"/w"}), p.clone()),
+            (2, "session/close", p.clone(), json!({})),
+            (3, "session/resume", p.clone(), json!({})),
+        ] {
+            send(&host, request(json!(id), method, params));
+            assert_eq!(recv(&mut peer).await["method"], method);
+            if id == 3 {
+                send(
+                    &peer,
+                    agent_update(json!({"sessionUpdate":"state_update","state":"requires_action"})),
+                );
+                recv(&mut host).await;
+            }
+            send(&peer, ok(json!(id), response));
+            let reply = recv(&mut host).await;
+            if id == 0 {
+                assert_eq!(
+                    reply["result"]["capabilities"]["session"]["status"],
+                    json!({})
+                );
+            }
+            if id == 1 {
+                send(
+                    &peer,
+                    agent_update(
+                        json!({"sessionUpdate":"state_update","state":"running","background":[]}),
+                    ),
+                );
+                recv(&mut host).await;
+            }
+            send(&host, request(json!(9), "session/status", p.clone()));
+            let answer =
+                tokio::select! {v=recv(&mut host)=>v,v=recv(&mut peer)=>panic!("forwarded {v}")};
+            match id {
+                0 => {
+                    assert_eq!(answer["error"]["code"], -32002);
+                    assert_eq!(answer["error"]["data"], p);
+                }
+                1 => assert_eq!(
+                    answer["result"]["state"],
+                    json!({"sessionUpdate":"state_update","state":"running","background":[]})
+                ),
+                2 => assert_eq!(answer["result"], json!({"status":"saved"})),
+                _ => {
+                    assert_eq!(answer["result"]["status"], "open");
+                    assert_eq!(answer["result"]["state"]["state"], "requires_action");
+                }
+            }
+        }
+        drop(host);
+        drop(peer);
+    };
+    tokio::join!(run, wire);
+}
+
 #[test]
 fn missing_baseline_methods_are_synthesized_per_primitive() {
     let mut s = synth();
@@ -208,7 +691,9 @@ fn missing_baseline_methods_are_synthesized_per_primitive() {
         json!([
             "session/resume via session/load",
             "session/close",
-            "session/list (this connection)"
+            "session/list",
+            "session/options",
+            "session/status"
         ])
     );
 
