@@ -1249,3 +1249,94 @@ async fn message_only_missing_session_diagnostic_repairs_id_anchored() {
     let _ = connect.kill().await;
     let _ = serve.kill().await;
 }
+
+const UNKNOWN_SESSION_V2_PEER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 2, "info": {"name": "unknown-session", "version": "1"},
+            "capabilities": {"session": {}}}}), flush=True)
+    elif m == "session/resume":
+        sid = msg["params"]["sessionId"]
+        if sid == "gone":
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32602,
+                "message": "Invalid params: Unknown sessionId: gone",
+                "data": {"sessionId": "gone"}}}), flush=True)
+        elif sid == "other":
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32602,
+                "message": "Invalid params: Unknown sessionId: third",
+                "data": {"sessionId": "third"}}}), flush=True)
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
+                "code": -32602, "message": "Invalid params: missing cwd"}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_session_invalid_params_repairs_id_anchored_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let _node = start_node(dir, &socket).await;
+    let mut serve = spawn_serve(dir, &socket, &[], UNKNOWN_SESSION_V2_PEER).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut connect = connect_local(dir, &socket).await;
+    let mut stdin = connect.stdin.take().unwrap();
+    let mut stdout = BufReader::new(connect.stdout.take().unwrap());
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    let (_, missing) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/resume",
+        json!({"sessionId": "gone", "cwd": dir}),
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], json!(-32002), "{missing}");
+    assert_eq!(
+        missing["error"]["data"]["sessionId"],
+        json!("gone"),
+        "{missing}"
+    );
+    assert_eq!(
+        missing["error"]["data"]["details"],
+        json!("Invalid params: Unknown sessionId: gone"),
+        "{missing}"
+    );
+    let (_, foreign) = exchange(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "session/resume",
+        json!({"sessionId": "other", "cwd": dir}),
+    )
+    .await;
+    assert_eq!(foreign["error"]["code"], json!(-32602), "{foreign}");
+    let (_, unrelated) = exchange(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "session/resume",
+        json!({"sessionId": "plain", "cwd": dir}),
+    )
+    .await;
+    assert_eq!(unrelated["error"]["code"], json!(-32602), "{unrelated}");
+    drop(stdin);
+    let _ = connect.kill().await;
+    let _ = serve.kill().await;
+}

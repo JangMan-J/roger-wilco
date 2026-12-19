@@ -554,7 +554,10 @@ impl Ingress {
                 }
                 probe::expand_advertisement(config, result).await;
             }
-            (request, RawJsonRpcResponse::Error { error, .. }) if error.code == -32603 => {
+            (request, RawJsonRpcResponse::Error { error, .. })
+                if error.code == -32603
+                    || (error.code == -32602 && matches!(request, Pending::Restore(_))) =>
+            {
                 request.repair(error);
             }
             _ => {}
@@ -661,6 +664,9 @@ fn snake_to_camel(key: &str) -> String {
 }
 
 fn missing_session(details: &str, id: &str) -> bool {
+    if details.strip_prefix("Invalid params: Unknown sessionId: ") == Some(id) {
+        return true;
+    }
     if details
         .strip_prefix("Failed to read session ")
         .and_then(|rest| rest.strip_suffix("; retry, or load it with session/load"))
