@@ -102,6 +102,9 @@ pub struct OverlaySpec {
     /// Files written into the overlay before the target starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged_files: Vec<StagedFile>,
+    /// Files keyed by `{session_id}`, written when a session opens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_files: Vec<StagedFile>,
 }
 
 /// A declarative file that exists only inside one connection's overlay.
@@ -159,6 +162,39 @@ fn overlay_rel(path: &str) -> &Path {
     path.strip_prefix(".").unwrap_or(path)
 }
 
+/// Validate a static or `{session_id}`-expanded staged file entry against taken overlay paths.
+fn validate_overlay_file(
+    label: &str,
+    declared_path: &str,
+    check_path: &str,
+    mode: Option<u32>,
+    taken: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    relative(label, declared_path)?;
+    relative(label, check_path)?;
+    let rel = overlay_rel(check_path);
+    if rel.file_name().is_none() || rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(format!(
+            "hooks: {label} {declared_path:?} must name a relative file"
+        ));
+    }
+    if taken
+        .iter()
+        .any(|other| rel.starts_with(other) || other.starts_with(rel))
+    {
+        return Err(format!(
+            "hooks: {label} {declared_path:?} collides with another overlay path"
+        ));
+    }
+    taken.push(rel.to_path_buf());
+    if mode.is_some_and(|mode| mode == 0 || mode > 0o777) {
+        return Err(format!(
+            "hooks: {label} {declared_path:?} mode must be within 0o001..=0o777"
+        ));
+    }
+    Ok(())
+}
+
 impl HookSpec {
     pub fn validate(&self) -> Result<(), String> {
         if self.overlay.env_key.trim().is_empty() || self.overlay.base_dir.trim().is_empty() {
@@ -168,38 +204,35 @@ impl HookSpec {
             relative("overlay.preserve_subdirs", path)?;
         }
         relative("overlay.config_rel_path", &self.overlay.config_rel_path)?;
-        let mut taken = vec![overlay_rel(&self.overlay.config_rel_path)];
+        let mut taken = vec![overlay_rel(&self.overlay.config_rel_path).to_path_buf()];
         if let Some(managed) = &self.overlay.managed_rel_path {
             relative("overlay.managed_rel_path", managed)?;
-            taken.push(overlay_rel(managed));
+            taken.push(overlay_rel(managed).to_path_buf());
         }
         for file in &self.overlay.staged_files {
-            relative("overlay.staged_files", &file.rel_path)?;
-            let rel = overlay_rel(&file.rel_path);
-            if rel.file_name().is_none()
-                || rel.components().any(|c| !matches!(c, Component::Normal(_)))
-            {
+            validate_overlay_file(
+                "overlay.staged_files",
+                &file.rel_path,
+                &file.rel_path,
+                file.mode,
+                &mut taken,
+            )?;
+        }
+        for file in &self.overlay.session_files {
+            if !file.rel_path.contains("{session_id}") {
                 return Err(format!(
-                    "hooks: overlay.staged_files {:?} must name a relative file",
+                    "hooks: overlay.session_files {:?} must contain {{session_id}}",
                     file.rel_path
                 ));
             }
-            if taken
-                .iter()
-                .any(|other| rel.starts_with(other) || other.starts_with(rel))
-            {
-                return Err(format!(
-                    "hooks: overlay.staged_files {:?} collides with another overlay path",
-                    file.rel_path
-                ));
-            }
-            taken.push(rel);
-            if file.mode.is_some_and(|mode| mode == 0 || mode > 0o777) {
-                return Err(format!(
-                    "hooks: overlay.staged_files {:?} mode must be within 0o001..=0o777",
-                    file.rel_path
-                ));
-            }
+            let expanded = file.rel_path.replace("{session_id}", "session");
+            validate_overlay_file(
+                "overlay.session_files",
+                &file.rel_path,
+                &expanded,
+                file.mode,
+                &mut taken,
+            )?;
         }
         if self.events.is_empty() {
             return Err("hooks: at least one event binding is required".into());
@@ -231,12 +264,52 @@ pub struct HookEndpoint {
     pub token: String,
 }
 
+/// Cloneable handle that stages declared `session_files` inside an active overlay.
+#[derive(Debug, Clone)]
+pub struct SessionStager {
+    base_dir: PathBuf,
+    overlay: PathBuf,
+    session_files: Arc<[StagedFile]>,
+    gate: Arc<std::sync::Mutex<()>>,
+}
+
+impl SessionStager {
+    /// Stage all declared `session_files` for `session_id` without clobbering existing files.
+    pub fn stage_session(&self, session_id: &str) -> Result<(), Error> {
+        validate_session_id(session_id)?;
+        if self.session_files.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+        for template in self.session_files.iter() {
+            let rel_path = template.rel_path.replace("{session_id}", session_id);
+            let rel = overlay_rel(&rel_path);
+            if rel.file_name().is_none()
+                || rel.components().any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(Error::invalid_params());
+            }
+            let parent = rel.parent().ok_or_else(Error::invalid_params)?;
+            ensure_real_dirs(&self.base_dir, &self.overlay, parent)?;
+            let path = self.overlay.join(rel);
+            // Leave existing files (including mirrored resumed sessions) intact.
+            if fs::symlink_metadata(&path).is_ok() {
+                continue;
+            }
+            let content = template.content.replace("{session_id}", session_id);
+            write_staged_file(&self.overlay, parent, &path, &content, template.mode, false)?;
+        }
+        Ok(())
+    }
+}
+
 /// A private `0700` directory holding the endpoint file and the overlay. It is
 /// removed when the mount is dropped.
 pub struct HookMount {
     dir: tempfile::TempDir,
     env_key: String,
     extra_args: Vec<String>,
+    stager: SessionStager,
 }
 
 impl HookMount {
@@ -324,11 +397,29 @@ impl HookMount {
                 )
             }
         }?;
+        let extra_args = expand_overlay_args(&spec.extra_args, &overlay);
+        let stager = SessionStager {
+            base_dir,
+            overlay,
+            session_files: Arc::from(spec.overlay.session_files.clone()),
+            gate: Arc::new(std::sync::Mutex::new(())),
+        };
         Ok(Self {
             dir,
             env_key: spec.overlay.env_key.clone(),
-            extra_args: expand_overlay_args(&spec.extra_args, &overlay),
+            extra_args,
+            stager,
         })
+    }
+
+    /// Stage declared `session_files` inside the private overlay for `session_id`.
+    pub fn stage_session(&self, session_id: &str) -> Result<(), Error> {
+        self.stager.stage_session(session_id)
+    }
+
+    /// Return a cloneable stager handle when `session_files` are declared.
+    pub fn session_stager(&self) -> Option<SessionStager> {
+        (!self.stager.session_files.is_empty()).then(|| self.stager.clone())
     }
 
     /// The environment assignment for the target process.
@@ -358,6 +449,48 @@ fn expand_overlay_args(args: &[String], overlay: &Path) -> Vec<String> {
         .collect()
 }
 
+fn validate_session_id(session_id: &str) -> Result<(), Error> {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || session_id.contains(['/', '\\', '\0'])
+    {
+        return Err(Error::invalid_params());
+    }
+    let mut components = Path::new(session_id).components();
+    if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
+        return Err(Error::invalid_params());
+    }
+    Ok(())
+}
+
+/// Write into a real overlay directory, then persist cleanly (atomically
+/// replacing symlinks when `overwrite` is true, or skipping when false).
+fn write_staged_file(
+    overlay: &Path,
+    parent: &Path,
+    path: &Path,
+    content: &str,
+    mode: Option<u32>,
+    overwrite: bool,
+) -> Result<(), Error> {
+    let mut staged = tempfile::NamedTempFile::new_in(overlay.join(parent)).map_err(acp_error)?;
+    staged.write_all(content.as_bytes()).map_err(acp_error)?;
+    chmod(staged.path(), mode.unwrap_or(0o600)).map_err(acp_error)?;
+    if overwrite {
+        staged
+            .persist(path)
+            .map_err(|error| acp_error(error.error))?;
+    } else {
+        match staged.persist_noclobber(path) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(acp_error(error.error)),
+        }
+    }
+    Ok(())
+}
+
 /// Write into a real overlay directory, then replace any linked destination
 /// by renaming over the link itself.
 fn stage_file(base_dir: &Path, overlay: &Path, file: &StagedFile) -> Result<(), Error> {
@@ -365,15 +498,7 @@ fn stage_file(base_dir: &Path, overlay: &Path, file: &StagedFile) -> Result<(), 
     let parent = rel.parent().ok_or_else(Error::invalid_params)?;
     ensure_real_dirs(base_dir, overlay, parent)?;
     let path = overlay.join(rel);
-    let mut staged = tempfile::NamedTempFile::new_in(overlay.join(parent)).map_err(acp_error)?;
-    staged
-        .write_all(file.content.as_bytes())
-        .map_err(acp_error)?;
-    chmod(staged.path(), file.mode.unwrap_or(0o600)).map_err(acp_error)?;
-    staged
-        .persist(&path)
-        .map_err(|error| acp_error(error.error))?;
-    Ok(())
+    write_staged_file(overlay, parent, &path, &file.content, file.mode, true)
 }
 
 /// Materialize each ancestor before creating a child. Otherwise a missing
@@ -1502,6 +1627,7 @@ mod tests {
                 config_rel_path: "cfg/settings.json".into(),
                 managed_rel_path: Some("cfg/managed-hooks.json".into()),
                 staged_files: vec![],
+                session_files: vec![],
             },
             extra_args: vec!["--extra".into()],
             events: vec![
