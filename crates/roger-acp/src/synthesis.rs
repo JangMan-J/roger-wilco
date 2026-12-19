@@ -27,6 +27,9 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+mod setup;
+pub(crate) use setup::lower_setup;
+
 /// One frame to send, tagged with its destination.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Out {
@@ -334,6 +337,7 @@ pub(crate) struct Synth {
     default_commands: Option<Value>,
     unlisted_model: bool,
     native: Native,
+    negotiated: Value,
     nonce: String,
     counter: u64,
 }
@@ -349,15 +353,13 @@ const EVIDENCE: &[&str] = &[
     "plan",
 ];
 
-/// Methods and setup features advertised by the v1 agent.
+/// Session methods advertised by the v1 agent.
 #[derive(Debug)]
 struct Native {
     resume: bool,
     load: bool,
     close: bool,
     list: bool,
-    system_prompt: bool,
-    prompt_append_namespaces: Vec<String>,
 }
 
 impl Default for Native {
@@ -367,8 +369,6 @@ impl Default for Native {
             load: true,
             close: true,
             list: true,
-            system_prompt: false,
-            prompt_append_namespaces: Vec::new(),
         }
     }
 }
@@ -440,6 +440,7 @@ impl Synth {
             default_commands: None,
             unlisted_model: false,
             native: Native::default(),
+            negotiated: Value::Null,
             nonce: nonce.to_owned(),
             counter: 0,
         }
@@ -503,7 +504,7 @@ impl Synth {
                     self,
                     Pending::New { cwd },
                     method,
-                    environment(&params, &self.native),
+                    environment(params, &self.negotiated),
                 )
             }
             "session/resume" | "session/load" => {
@@ -521,7 +522,8 @@ impl Synth {
                         ))];
                     }
                 };
-                let mut v1 = environment(&params, &self.native);
+                let cwd = params.get("cwd").cloned();
+                let mut v1 = environment(params, &self.negotiated);
                 v1["sessionId"] = json!(session);
                 let v1_method = match (replay, self.native.resume, self.native.load) {
                     (false, true, _) => "session/resume",
@@ -542,7 +544,6 @@ impl Synth {
                 s.suppress = !replay && v1_method == "session/load";
                 s.replay = replay.then(Replay::default);
                 s.chunk = None;
-                let cwd = params.get("cwd").cloned();
                 forward(
                     self,
                     Pending::Resume {
@@ -884,11 +885,21 @@ impl Synth {
                     .get("stopReason")
                     .cloned()
                     .unwrap_or(json!("end_turn"));
-                out.extend(self.set_state(
-                    session,
-                    State::Stopped,
-                    Some(json!({"stopReason": stop})),
-                ));
+                let mut completion = json!({"stopReason": stop});
+                // Carry structural v1 result data here, without reinterpreting
+                // v1 token counts as the completed-work counts in v2.
+                let mut meta = result
+                    .get("_meta")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(usage) = result.get("usage").filter(|v| v.is_object()) {
+                    meta.insert("roger/v1Usage".into(), usage.clone());
+                }
+                if !meta.is_empty() {
+                    completion["_meta"] = Value::Object(meta);
+                }
+                out.extend(self.set_state(session, State::Stopped, Some(completion)));
             }
             Err(err) if inserted => {
                 out.extend(self.set_state(
@@ -1236,6 +1247,7 @@ impl Synth {
                     .pointer("/_meta/modelState/_meta/acceptsUnlistedModelIds")
                     == Some(&Value::Bool(true));
                 self.native = native;
+                self.negotiated = res;
                 vec![Out::Client(result(id, v2))]
             }
             Pending::New { cwd } => {
@@ -1322,13 +1334,27 @@ impl Synth {
 // ---- shape translations -------------------------------------------------
 
 fn initialize_params(v2: &Value) -> Value {
-    let caps = v2.get("capabilities").cloned().unwrap_or(json!({}));
-    let mut client = Map::new();
-    if let Some(e) = caps.get("elicitation") {
-        client.insert("elicitation".into(), e.clone());
+    let mut client = v2
+        .get("clientCapabilities")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(caps) = v2.get("capabilities").and_then(Value::as_object) {
+        client.extend(caps.clone());
     }
-    if caps.pointer("/auth/terminal").is_some_and(|t| !t.is_null()) {
-        client.insert("auth".into(), json!({"terminal": true}));
+    if let Some(terminal) = client.get_mut("auth").and_then(|a| a.get_mut("terminal"))
+        && terminal.is_object()
+    {
+        *terminal = Value::Bool(true);
+    }
+    // Before the v1 peer publishes capabilities, offer the structured notices
+    // synthesis can relay. Preserve values explicitly supplied by the client.
+    if let Some(session) = client
+        .entry("session")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    {
+        session.entry("notices").or_insert_with(|| json!({}));
     }
     let mut v1 = json!({"protocolVersion": 1, "clientCapabilities": client});
     if let Some(info) = v2.get("info") {
@@ -1380,16 +1406,6 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
         load: caps.get("loadSession") == Some(&json!(true)),
         close: marker(sc.get("close")).is_some(),
         list: marker(sc.get("list")).is_some(),
-        // Reuse the systemPrompt marker check above.
-        system_prompt: session.contains_key("systemPrompt"),
-        prompt_append_namespaces: caps
-            .get("_meta")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter(|(_, v)| v.pointer("/systemPrompt/append") == Some(&Value::Bool(true)))
-            .map(|(ns, _)| ns.clone())
-            .collect(),
     };
     let mut synthesized = Vec::new();
     if !native.resume {
@@ -1455,31 +1471,13 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
 
 /// v2 `session/new|resume` params -> v1: stdio servers lose `type`, required
 /// empty arrays come back, `replayFrom` is not a v1 field.
-fn environment(v2: &Value, native: &Native) -> Value {
-    let mut v1 = v2.as_object().cloned().unwrap_or_default();
+fn environment(mut params: Value, negotiated: &Value) -> Value {
+    lower_setup(negotiated, &mut params);
+    let mut v1 = match params {
+        Value::Object(params) => params,
+        _ => Map::new(),
+    };
     v1.remove("replayFrom");
-    let prompt = &v2["systemPrompt"];
-    if !native.system_prompt
-        && prompt["mode"] == "append"
-        && let Some(blocks) = prompt["content"].as_array()
-    {
-        let text = blocks
-            .iter()
-            .filter(|b| b["type"] == "text")
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        if !text.is_empty() {
-            v1.remove("systemPrompt");
-            let meta = v1.entry("_meta").or_insert_with(|| json!({}));
-            append_prompt(meta, &text);
-            if let Some(meta) = meta.as_object_mut() {
-                for ns in &native.prompt_append_namespaces {
-                    append_prompt(meta.entry(ns).or_insert_with(|| json!({})), &text);
-                }
-            }
-        }
-    }
     let servers: Vec<Value> = v1
         .get("mcpServers")
         .and_then(Value::as_array)
@@ -1499,17 +1497,6 @@ fn environment(v2: &Value, native: &Native) -> Value {
         .collect();
     v1.insert("mcpServers".into(), Value::Array(servers));
     Value::Object(v1)
-}
-
-fn append_prompt(meta: &mut Value, text: &str) {
-    if let Some(meta) = meta.as_object_mut()
-        && let Some(prompt) = meta
-            .entry("systemPrompt")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-    {
-        prompt.entry("append").or_insert_with(|| json!(text));
-    }
 }
 
 /// Native snapshots replace one another. Selectors backed by separate v1
