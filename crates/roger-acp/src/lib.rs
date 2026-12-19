@@ -14,7 +14,6 @@ mod probe;
 mod synthesis;
 
 pub use agent_client_protocol::AcpAgentConfig;
-pub use hooks::{HookBinding, HookConfigFormat, HookEndpoint, HookEvent, HookEventKind, HookMount, HookReplyStyle, HookRequest, HookServer, HookSpec, HookTransport, OverlaySpec, PendingHookCall, PendingHookCalls};
 use agent_client_protocol::{
     AcpAgent, Agent, BoxFuture, ByteStreams, Channel, ConnectTo, Error, RawJsonRpcError,
     RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcRequest, RawJsonRpcResponse, Role,
@@ -24,6 +23,11 @@ use agent_client_protocol::{
 };
 pub use cli::run;
 use futures::StreamExt;
+pub use hooks::{
+    HookBinding, HookConfigFormat, HookEndpoint, HookEvent, HookEventKind, HookMount,
+    HookReplyStyle, HookRequest, HookServer, HookSpec, HookTransport, OverlaySpec, PendingHookCall,
+    PendingHookCalls,
+};
 use roger::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;

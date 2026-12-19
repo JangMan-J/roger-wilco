@@ -8,13 +8,6 @@
 
 use crate::acp_error;
 use agent_client_protocol::Error;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use std::{
-    collections::VecDeque,
-    fs,
-    path::{Component, Path, PathBuf},
-};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -25,7 +18,14 @@ use axum::{
 };
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    fs,
+    path::{Component, Path, PathBuf},
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
@@ -130,7 +130,9 @@ fn relative(label: &str, value: &str) -> Result<(), String> {
     } else if path.is_absolute() {
         Err(format!("hooks: {label} {value:?} must be relative"))
     } else if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        Err(format!("hooks: {label} {value:?} must not contain parent segments"))
+        Err(format!(
+            "hooks: {label} {value:?} must not contain parent segments"
+        ))
     } else {
         Ok(())
     }
@@ -151,10 +153,13 @@ impl HookSpec {
         if self.events.iter().any(|b| b.wire_event.trim().is_empty()) {
             return Err("hooks: every event binding needs a wire_event".into());
         }
-        if self.format == HookConfigFormat::SettingsManagedFile && self.overlay.managed_rel_path.is_none() {
+        if self.format == HookConfigFormat::SettingsManagedFile
+            && self.overlay.managed_rel_path.is_none()
+        {
             return Err("hooks: settings_managed_file requires overlay.managed_rel_path".into());
         }
-        if self.transport == HookTransport::Http && self.format != HookConfigFormat::NestedHooksMap {
+        if self.transport == HookTransport::Http && self.format != HookConfigFormat::NestedHooksMap
+        {
             return Err("hooks: http transport requires nested_hooks_map".into());
         }
         Ok(())
@@ -189,12 +194,16 @@ impl HookMount {
             .map(|value| PathBuf::from(value).join("roger-acp"))
             .unwrap_or_else(std::env::temp_dir);
         fs::create_dir_all(&root).map_err(acp_error)?;
-        let dir = tempfile::Builder::new().prefix("hooks-").tempdir_in(root).map_err(acp_error)?;
+        let dir = tempfile::Builder::new()
+            .prefix("hooks-")
+            .tempdir_in(root)
+            .map_err(acp_error)?;
         let dir_path = dir.path().to_path_buf();
         let endpoint_path = dir_path.join("endpoint.json");
         fs::write(
             &endpoint_path,
-            serde_json::to_vec(&json!({"url": endpoint.url, "token": endpoint.token})).map_err(acp_error)?,
+            serde_json::to_vec(&json!({"url": endpoint.url, "token": endpoint.token}))
+                .map_err(acp_error)?,
         )
         .map_err(acp_error)?;
         chmod(&endpoint_path, 0o600).map_err(acp_error)?;
@@ -211,29 +220,56 @@ impl HookMount {
         }
         // A file written into the overlay must land in a real directory of the overlay, never
         // through a link into the live tree: materialize its parent directories first.
-        ensure_real_dirs(&base_dir, &overlay, Path::new(&spec.overlay.config_rel_path));
+        ensure_real_dirs(
+            &base_dir,
+            &overlay,
+            Path::new(&spec.overlay.config_rel_path),
+        );
         if let Some(managed) = &spec.overlay.managed_rel_path {
             ensure_real_dirs(&base_dir, &overlay, Path::new(managed));
         }
         let config = overlay.join(&spec.overlay.config_rel_path);
         match spec.format {
-            HookConfigFormat::NamedEventGroups => write_merged(&base_dir, &spec.overlay.config_rel_path, &config, |existing| {
-                named_event_groups(existing, spec, endpoint, hook_exe, &endpoint_path)
-            }),
-            HookConfigFormat::NestedHooksMap => write_merged(&base_dir, &spec.overlay.config_rel_path, &config, |existing| {
-                merged_nested_hooks_map(existing, spec, endpoint, hook_exe, &endpoint_path)
-            }),
+            HookConfigFormat::NamedEventGroups => write_merged(
+                &base_dir,
+                &spec.overlay.config_rel_path,
+                &config,
+                |existing| named_event_groups(existing, spec, endpoint, hook_exe, &endpoint_path),
+            ),
+            HookConfigFormat::NestedHooksMap => write_merged(
+                &base_dir,
+                &spec.overlay.config_rel_path,
+                &config,
+                |existing| {
+                    merged_nested_hooks_map(existing, spec, endpoint, hook_exe, &endpoint_path)
+                },
+            ),
             HookConfigFormat::SettingsManagedFile => {
-                let managed = overlay.join(spec.overlay.managed_rel_path.as_deref().unwrap_or(&spec.overlay.config_rel_path));
-                write_file(&managed, &merged_nested_hooks_map(None, spec, endpoint, hook_exe, &endpoint_path))?;
+                let managed = overlay.join(
+                    spec.overlay
+                        .managed_rel_path
+                        .as_deref()
+                        .unwrap_or(&spec.overlay.config_rel_path),
+                );
+                write_file(
+                    &managed,
+                    &merged_nested_hooks_map(None, spec, endpoint, hook_exe, &endpoint_path),
+                )?;
                 let managed = managed.canonicalize().map_err(acp_error)?;
-                write_merged(&base_dir, &spec.overlay.config_rel_path, &config, |existing| {
-                    settings_with_managed_path(existing, &managed.to_string_lossy())
-                })
+                write_merged(
+                    &base_dir,
+                    &spec.overlay.config_rel_path,
+                    &config,
+                    |existing| settings_with_managed_path(existing, &managed.to_string_lossy()),
+                )
             }
             HookConfigFormat::TomlRulesArray => {
-                let existing = fs::read_to_string(base_dir.join(&spec.overlay.config_rel_path)).unwrap_or_default();
-                write_text(&config, &toml_rules_array(&existing, spec, endpoint, hook_exe, &endpoint_path))
+                let existing = fs::read_to_string(base_dir.join(&spec.overlay.config_rel_path))
+                    .unwrap_or_default();
+                write_text(
+                    &config,
+                    &toml_rules_array(&existing, spec, endpoint, hook_exe, &endpoint_path),
+                )
             }
         }?;
         Ok(Self {
@@ -245,7 +281,14 @@ impl HookMount {
 
     /// The environment assignment for the target process.
     pub fn env(&self) -> (String, String) {
-        (self.env_key.clone(), self.dir.path().join("overlay").to_string_lossy().into_owned())
+        (
+            self.env_key.clone(),
+            self.dir
+                .path()
+                .join("overlay")
+                .to_string_lossy()
+                .into_owned(),
+        )
     }
 
     /// Extra arguments appended to the target's command line.
@@ -259,7 +302,9 @@ impl HookMount {
 fn ensure_real_dirs(base_dir: &Path, overlay: &Path, rel: &Path) {
     let mut current = overlay.to_path_buf();
     for component in rel.components() {
-        let Component::Normal(name) = component else { return };
+        let Component::Normal(name) = component else {
+            return;
+        };
         current.push(name);
         if current == overlay.join(rel) {
             break;
@@ -333,13 +378,26 @@ fn write_file(path: &Path, value: &Value) -> Result<(), Error> {
 }
 
 /// Merge the base configuration (read only) and write the result into the overlay.
-fn write_merged(base_dir: &Path, rel: &str, target: &Path, merge: impl FnOnce(Option<Value>) -> Value) -> Result<(), Error> {
-    let existing = fs::read(base_dir.join(rel)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+fn write_merged(
+    base_dir: &Path,
+    rel: &str,
+    target: &Path,
+    merge: impl FnOnce(Option<Value>) -> Value,
+) -> Result<(), Error> {
+    let existing = fs::read(base_dir.join(rel))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     write_file(target, &merge(existing))
 }
 
 /// One handler as the target's configuration spells it.
-fn handler(spec: &HookSpec, endpoint: &HookEndpoint, hook_exe: &Path, endpoint_path: &Path, secs: u32) -> Value {
+fn handler(
+    spec: &HookSpec,
+    endpoint: &HookEndpoint,
+    hook_exe: &Path,
+    endpoint_path: &Path,
+    secs: u32,
+) -> Value {
     match spec.transport {
         HookTransport::Command => json!({
             "type": "command",
@@ -362,13 +420,31 @@ fn handler(spec: &HookSpec, endpoint: &HookEndpoint, hook_exe: &Path, endpoint_p
 }
 
 /// A handler with this binding's timeout.
-fn bound_handler(spec: &HookSpec, endpoint: &HookEndpoint, hook_exe: &Path, endpoint_path: &Path, binding: &HookBinding) -> Value {
-    handler(spec, endpoint, hook_exe, endpoint_path, binding.timeout_secs.unwrap_or(60))
+fn bound_handler(
+    spec: &HookSpec,
+    endpoint: &HookEndpoint,
+    hook_exe: &Path,
+    endpoint_path: &Path,
+    binding: &HookBinding,
+) -> Value {
+    handler(
+        spec,
+        endpoint,
+        hook_exe,
+        endpoint_path,
+        binding.timeout_secs.unwrap_or(60),
+    )
 }
 
 /// Tool events are rules with an optional matcher and a handler list; other
 /// events list handlers directly. Either way an event holds an array.
-fn binding_entry(spec: &HookSpec, endpoint: &HookEndpoint, hook_exe: &Path, endpoint_path: &Path, binding: &HookBinding) -> Value {
+fn binding_entry(
+    spec: &HookSpec,
+    endpoint: &HookEndpoint,
+    hook_exe: &Path,
+    endpoint_path: &Path,
+    binding: &HookBinding,
+) -> Value {
     let handler = bound_handler(spec, endpoint, hook_exe, endpoint_path, binding);
     match binding.kind {
         HookEventKind::ToolBefore | HookEventKind::ToolAfter => {
@@ -400,27 +476,57 @@ fn append(events: &mut Map<String, Value>, event: &str, additions: Value) {
 }
 
 /// `{"roger-acpx": {"<event>": [handler | {"matcher", "hooks": [handler]}]}}`, merged over an existing object.
-fn named_event_groups(existing: Option<Value>, spec: &HookSpec, endpoint: &HookEndpoint, hook_exe: &Path, endpoint_path: &Path) -> Value {
-    let mut root = existing.filter(Value::is_object).unwrap_or_else(|| json!({}));
+fn named_event_groups(
+    existing: Option<Value>,
+    spec: &HookSpec,
+    endpoint: &HookEndpoint,
+    hook_exe: &Path,
+    endpoint_path: &Path,
+) -> Value {
+    let mut root = existing
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     let groups = root.as_object_mut().expect("object");
-    let group = groups.entry("roger-acpx".to_string()).or_insert_with(|| json!({}));
+    let group = groups
+        .entry("roger-acpx".to_string())
+        .or_insert_with(|| json!({}));
     if !group.is_object() {
         *group = json!({});
     }
     let events = group.as_object_mut().expect("object");
     for binding in &spec.events {
-        append(events, &binding.wire_event, binding_entry(spec, endpoint, hook_exe, endpoint_path, binding));
+        append(
+            events,
+            &binding.wire_event,
+            binding_entry(spec, endpoint, hook_exe, endpoint_path, binding),
+        );
     }
     root
 }
 
 /// `{"hooks": {"<event>": [..]}}` merged into an existing settings object.
-fn merged_nested_hooks_map(existing: Option<Value>, spec: &HookSpec, endpoint: &HookEndpoint, hook_exe: &Path, endpoint_path: &Path) -> Value {
-    let mut root = existing.filter(Value::is_object).unwrap_or_else(|| json!({}));
+fn merged_nested_hooks_map(
+    existing: Option<Value>,
+    spec: &HookSpec,
+    endpoint: &HookEndpoint,
+    hook_exe: &Path,
+    endpoint_path: &Path,
+) -> Value {
+    let mut root = existing
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     let object = root.as_object_mut().expect("object");
-    let mut events = object.remove("hooks").filter(Value::is_object).map(|hooks| hooks.as_object().expect("object").clone()).unwrap_or_default();
+    let mut events = object
+        .remove("hooks")
+        .filter(Value::is_object)
+        .map(|hooks| hooks.as_object().expect("object").clone())
+        .unwrap_or_default();
     for binding in &spec.events {
-        append(&mut events, &binding.wire_event, binding_entry(spec, endpoint, hook_exe, endpoint_path, binding));
+        append(
+            &mut events,
+            &binding.wire_event,
+            binding_entry(spec, endpoint, hook_exe, endpoint_path, binding),
+        );
     }
     object.insert("hooks".into(), Value::Object(events));
     root
@@ -428,15 +534,25 @@ fn merged_nested_hooks_map(existing: Option<Value>, spec: &HookSpec, endpoint: &
 
 /// Settings file with the managed hooks document referenced by absolute path.
 fn settings_with_managed_path(existing: Option<Value>, managed_path: &str) -> Value {
-    let mut settings = existing.filter(Value::is_object).unwrap_or_else(|| json!({}));
+    let mut settings = existing
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
     let object = settings.as_object_mut().expect("object");
     object.insert("managed_hooks_path".into(), json!(managed_path));
-    object.entry("schema_version".to_string()).or_insert(json!(1));
+    object
+        .entry("schema_version".to_string())
+        .or_insert(json!(1));
     settings
 }
 
 /// `[[hooks]]` array tables appended to the existing text, each with only the four keys.
-fn toml_rules_array(existing: &str, spec: &HookSpec, endpoint: &HookEndpoint, hook_exe: &Path, endpoint_path: &Path) -> String {
+fn toml_rules_array(
+    existing: &str,
+    spec: &HookSpec,
+    endpoint: &HookEndpoint,
+    hook_exe: &Path,
+    endpoint_path: &Path,
+) -> String {
     let mut out = existing.trim_end().to_string();
     for binding in &spec.events {
         let handler = bound_handler(spec, endpoint, hook_exe, endpoint_path, binding);
@@ -446,8 +562,14 @@ fn toml_rules_array(existing: &str, spec: &HookSpec, endpoint: &HookEndpoint, ho
         if let Some(matcher) = &binding.matcher {
             out.push_str(&format!("matcher = {}\n", toml_string(matcher)));
         }
-        out.push_str(&format!("command = {}\n", toml_string(handler["command"].as_str().unwrap_or_default())));
-        out.push_str(&format!("timeout = {}\n", handler["timeout"].as_u64().unwrap_or(60)));
+        out.push_str(&format!(
+            "command = {}\n",
+            toml_string(handler["command"].as_str().unwrap_or_default())
+        ));
+        out.push_str(&format!(
+            "timeout = {}\n",
+            handler["timeout"].as_u64().unwrap_or(60)
+        ));
     }
     out
 }
@@ -500,7 +622,10 @@ impl PendingHookCalls {
         let hits: Vec<usize> = calls
             .iter()
             .enumerate()
-            .filter(|(_, call)| call_keys(call).intersection(&wanted).next().is_some() && arguments_match(call.tool_input.as_ref(), args))
+            .filter(|(_, call)| {
+                call_keys(call).intersection(&wanted).next().is_some()
+                    && arguments_match(call.tool_input.as_ref(), args)
+            })
             .map(|(index, _)| index)
             .collect();
         if hits.len() != 1 {
@@ -518,7 +643,9 @@ impl PendingHookCalls {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<PendingHookCall>> {
-        self.calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn prune(calls: &mut VecDeque<PendingHookCall>) {
@@ -543,7 +670,11 @@ fn call_keys(call: &PendingHookCall) -> std::collections::BTreeSet<String> {
 
 /// The wrapper object itself, when the input is one.
 fn inner_arguments_raw(value: &Value) -> Option<&Map<String, Value>> {
-    value.as_object().filter(|object| ["Arguments", "arguments", "tool_input"].iter().any(|key| object.contains_key(*key)))
+    value.as_object().filter(|object| {
+        ["Arguments", "arguments", "tool_input"]
+            .iter()
+            .any(|key| object.contains_key(*key))
+    })
 }
 
 /// Every spelling a tool name may be addressed by: the bare name and the suffix
@@ -560,9 +691,12 @@ fn name_keys(name: &str) -> std::collections::BTreeSet<String> {
 
 /// The inner arguments of a wrapper call, when the value is one.
 fn inner_arguments(value: &Value) -> Option<&Value> {
-    value
-        .as_object()
-        .and_then(|object| ["Arguments", "arguments", "tool_input"].iter().find_map(|key| object.get(*key)).filter(|inner| inner.is_object() || inner.is_array()))
+    value.as_object().and_then(|object| {
+        ["Arguments", "arguments", "tool_input"]
+            .iter()
+            .find_map(|key| object.get(*key))
+            .filter(|inner| inner.is_object() || inner.is_array())
+    })
 }
 
 /// Structural argument equality: a call recorded without input matches any
@@ -662,13 +796,16 @@ pub struct HookRequest {
 }
 
 /// First present string among the aliases, with dotted paths reaching into objects.
-fn text<'a>(payload: &'a Value, aliases: &[&str]) -> Option<String> {
+fn text(payload: &Value, aliases: &[&str]) -> Option<String> {
     aliases.iter().find_map(|alias| {
         let mut current = payload;
         for key in alias.split('.') {
             current = current.get(key)?;
         }
-        current.as_str().map(str::to_owned).or_else(|| current.as_u64().map(|n| n.to_string()))
+        current
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| current.as_u64().map(|n| n.to_string()))
     })
 }
 
@@ -697,47 +834,154 @@ struct Usage {
 
 fn usage_of(payload: &Value) -> Option<Usage> {
     let source = value(payload, &["usage", "token_usage"]).unwrap_or(&Value::Null);
-    let count = |keys: &[&str]| keys.iter().find_map(|key| source.get(*key).and_then(Value::as_u64));
+    let count = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| source.get(*key).and_then(Value::as_u64))
+    };
     let usage = Usage {
-        input: count(&["input_tokens", "inputTokens", "prompt_tokens", "promptTokens"]),
-        output: count(&["output_tokens", "outputTokens", "completion_tokens", "completionTokens"]),
+        input: count(&[
+            "input_tokens",
+            "inputTokens",
+            "prompt_tokens",
+            "promptTokens",
+        ]),
+        output: count(&[
+            "output_tokens",
+            "outputTokens",
+            "completion_tokens",
+            "completionTokens",
+        ]),
         total: count(&["total_tokens", "totalTokens"]),
-        cached_read: count(&["cached_read_tokens", "cachedReadTokens", "cache_read_input_tokens"]),
-        cached_write: count(&["cached_write_tokens", "cachedWriteTokens", "cache_creation_input_tokens"]),
+        cached_read: count(&[
+            "cached_read_tokens",
+            "cachedReadTokens",
+            "cache_read_input_tokens",
+        ]),
+        cached_write: count(&[
+            "cached_write_tokens",
+            "cachedWriteTokens",
+            "cache_creation_input_tokens",
+        ]),
         thought: count(&["thought_tokens", "reasoning_tokens", "reasoningTokens"]),
         used: count(&["used"]),
         size: count(&["size"]),
     };
-    let used = usage.used.or_else(|| text(payload, &["context_tokens", "contextTokens"]).and_then(|t| t.parse().ok()));
-    let size = usage.size.or_else(|| text(payload, &["context_window_size", "contextWindowSize"]).and_then(|t| t.parse().ok()));
-    let present = usage.input.is_some() || usage.output.is_some() || usage.total.is_some() || used.is_some() || size.is_some();
-    present.then_some(Usage { used, size, ..usage })
+    let used = usage.used.or_else(|| {
+        text(payload, &["context_tokens", "contextTokens"]).and_then(|t| t.parse().ok())
+    });
+    let size = usage.size.or_else(|| {
+        text(payload, &["context_window_size", "contextWindowSize"]).and_then(|t| t.parse().ok())
+    });
+    let present = usage.input.is_some()
+        || usage.output.is_some()
+        || usage.total.is_some()
+        || used.is_some()
+        || size.is_some();
+    present.then_some(Usage {
+        used,
+        size,
+        ..usage
+    })
 }
 
 /// Normalize a payload against the spec; `None` when its event is not bound.
 pub fn extract_event(spec: &HookSpec, payload: &Value) -> Option<HookEvent> {
     let event = text(payload, &["hookEventName", "hook_event_name", "event"])?;
     let binding = spec.binding(&event)?;
-    let session_id = text(payload, &["sessionId", "session_id", "conversationId", "conversation_id"]);
-    let parent_session_id = text(payload, &["parentConversationId", "parent_conversation_id", "rootConversationId", "root_conversation_id"])
-        .filter(|parent| Some(parent) != session_id.as_ref());
+    let session_id = text(
+        payload,
+        &[
+            "sessionId",
+            "session_id",
+            "conversationId",
+            "conversation_id",
+        ],
+    );
+    let parent_session_id = text(
+        payload,
+        &[
+            "parentConversationId",
+            "parent_conversation_id",
+            "rootConversationId",
+            "root_conversation_id",
+        ],
+    )
+    .filter(|parent| Some(parent) != session_id.as_ref());
     let error = text(payload, &["error"]);
     let call = value(payload, &["toolCall", "tool_call"]);
-    let tool_call_id = text(payload, &["toolCallId", "tool_use_id", "toolUseId", "toolCall.toolCallId", "toolCall.toolUseId", "toolCall.id", "tool_call.id"])
-        .filter(|_| call.is_some() || payload.get("toolCallId").is_some() || payload.get("tool_use_id").is_some() || payload.get("toolUseId").is_some());
-    let tool_name = text(payload, &["toolCall.name", "toolCall.toolName", "tool_call.name", "tool_name", "toolName"]);
-    let tool_input = value(payload, &["toolCall.args", "toolCall.arguments", "toolCall.input", "tool_input", "toolInput"]).cloned();
+    let tool_call_id = text(
+        payload,
+        &[
+            "toolCallId",
+            "tool_use_id",
+            "toolUseId",
+            "toolCall.toolCallId",
+            "toolCall.toolUseId",
+            "toolCall.id",
+            "tool_call.id",
+        ],
+    )
+    .filter(|_| {
+        call.is_some()
+            || payload.get("toolCallId").is_some()
+            || payload.get("tool_use_id").is_some()
+            || payload.get("toolUseId").is_some()
+    });
+    let tool_name = text(
+        payload,
+        &[
+            "toolCall.name",
+            "toolCall.toolName",
+            "tool_call.name",
+            "tool_name",
+            "toolName",
+        ],
+    );
+    let tool_input = value(
+        payload,
+        &[
+            "toolCall.args",
+            "toolCall.arguments",
+            "toolCall.input",
+            "tool_input",
+            "toolInput",
+        ],
+    )
+    .cloned();
     Some(match binding.kind {
         HookEventKind::SessionStart => HookEvent::SessionStart { session_id },
-        HookEventKind::ToolBefore => HookEvent::ToolBefore { session_id, tool_call_id, tool_name, tool_input },
-        HookEventKind::ToolAfter => HookEvent::ToolAfter { session_id, tool_call_id, tool_name, error },
+        HookEventKind::ToolBefore => HookEvent::ToolBefore {
+            session_id,
+            tool_call_id,
+            tool_name,
+            tool_input,
+        },
+        HookEventKind::ToolAfter => HookEvent::ToolAfter {
+            session_id,
+            tool_call_id,
+            tool_name,
+            error,
+        },
         HookEventKind::SubagentBegin | HookEventKind::SubagentFinish => HookEvent::Subagent {
             parent_session_id: parent_session_id.or_else(|| session_id.clone()),
-            child_session_id: text(payload, &["child_session_id", "childSessionId", "subagent_id", "subagentId", "agent_id", "agentId"]),
+            child_session_id: text(
+                payload,
+                &[
+                    "child_session_id",
+                    "childSessionId",
+                    "subagent_id",
+                    "subagentId",
+                    "agent_id",
+                    "agentId",
+                ],
+            ),
             title: text(payload, &["title", "name"]),
             description: text(payload, &["description"]),
             active: binding.kind == HookEventKind::SubagentBegin,
-            stop_reason: text(payload, &["stopReason", "stop_reason", "termination_reason"]),
+            stop_reason: text(
+                payload,
+                &["stopReason", "stop_reason", "termination_reason"],
+            ),
         },
         HookEventKind::CompactionBegin | HookEventKind::CompactionFinish => {
             let usage = usage_of(payload);
@@ -779,9 +1023,13 @@ pub fn format_reply(style: HookReplyStyle, text: Option<&str>) -> Value {
     let Some(text) = text else { return json!({}) };
     match style {
         HookReplyStyle::Empty => json!({}),
-        HookReplyStyle::InjectSystemSteps => json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}),
+        HookReplyStyle::InjectSystemSteps => {
+            json!({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+        }
         HookReplyStyle::AdditionalContext => json!({"additional_context": text}),
-        HookReplyStyle::NestedAdditionalContext => json!({"hookSpecificOutput": {"additionalContext": text}}),
+        HookReplyStyle::NestedAdditionalContext => {
+            json!({"hookSpecificOutput": {"additionalContext": text}})
+        }
     }
 }
 
@@ -792,8 +1040,19 @@ pub fn loopback_address(url: &str) -> Option<std::net::SocketAddr> {
         return None;
     }
     let authority = uri.authority()?.as_str();
-    let addr: std::net::SocketAddr = authority.rsplit_once(':').and_then(|(host, port)| Some((host.trim_start_matches('[').trim_end_matches(']'), port.parse().ok()?)))
-        .and_then(|(host, port)| host.parse::<std::net::IpAddr>().ok().map(|ip| std::net::SocketAddr::new(ip, port)))?;
+    let addr: std::net::SocketAddr = authority
+        .rsplit_once(':')
+        .and_then(|(host, port)| {
+            Some((
+                host.trim_start_matches('[').trim_end_matches(']'),
+                port.parse().ok()?,
+            ))
+        })
+        .and_then(|(host, port)| {
+            host.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| std::net::SocketAddr::new(ip, port))
+        })?;
     addr.ip().is_loopback().then_some(addr)
 }
 
@@ -815,21 +1074,47 @@ impl HookServer {
     /// Bind a private listener on an ephemeral loopback port.
     pub async fn bind(
         spec: &HookSpec,
-    ) -> Result<(Self, HookEndpoint, PendingHookCalls, mpsc::UnboundedReceiver<HookRequest>), Error> {
+    ) -> Result<
+        (
+            Self,
+            HookEndpoint,
+            PendingHookCalls,
+            mpsc::UnboundedReceiver<HookRequest>,
+        ),
+        Error,
+    > {
         spec.validate().map_err(|_| Error::invalid_params())?;
         let mut secret = [0u8; 32];
         roger::fill_os_random(&mut secret).map_err(acp_error)?;
         let token = roger::hex_encode(&secret);
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(acp_error)?;
-        let url = format!("http://127.0.0.1:{}/hook", listener.local_addr().map_err(acp_error)?.port());
+        let url = format!(
+            "http://127.0.0.1:{}/hook",
+            listener.local_addr().map_err(acp_error)?.port()
+        );
         let (sender, receiver) = mpsc::unbounded_channel();
         let pending = PendingHookCalls::default();
-        let state = HookState { spec: Arc::new(spec.clone()), token: token.clone(), pending: pending.clone(), sender };
-        let app = Router::new().route("/hook", post(handle_hook)).with_state(state);
+        let state = HookState {
+            spec: Arc::new(spec.clone()),
+            token: token.clone(),
+            pending: pending.clone(),
+            sender,
+        };
+        let app = Router::new()
+            .route("/hook", post(handle_hook))
+            .with_state(state);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Ok((Self { url: url.clone(), task }, HookEndpoint { url, token }, pending, receiver))
+        Ok((
+            Self {
+                url: url.clone(),
+                task,
+            },
+            HookEndpoint { url, token },
+            pending,
+            receiver,
+        ))
     }
 }
 
@@ -846,17 +1131,33 @@ async fn handle_hook(State(state): State<HookState>, request: Request) -> Respon
         return StatusCode::FORBIDDEN.into_response();
     }
     // An absent Host is not a foreign host; a present one must name the loopback interface.
-    let foreign_host = headers.get(axum::http::header::HOST).and_then(|value| value.to_str().ok()).is_some_and(|host| {
-        let name = host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host).trim_start_matches('[').trim_end_matches(']');
-        name != "127.0.0.1" && name != "::1"
-    });
+    let foreign_host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|host| {
+            let name = host
+                .rsplit_once(':')
+                .map(|(name, _)| name)
+                .unwrap_or(host)
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            name != "127.0.0.1" && name != "::1"
+        });
     if foreign_host {
         return StatusCode::FORBIDDEN.into_response();
     }
     let bearer = format!("Bearer {}", state.token);
-    let authorized = headers.get(axum::http::header::AUTHORIZATION).and_then(|value| value.to_str().ok()).is_some_and(|value| {
-        value.len() == bearer.len() && value.bytes().zip(bearer.bytes()).fold(0u8, |diff, (a, b)| diff | (a ^ b)) == 0
-    });
+    let authorized = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value.len() == bearer.len()
+                && value
+                    .bytes()
+                    .zip(bearer.bytes())
+                    .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+                    == 0
+        });
     if !authorized {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -872,7 +1173,12 @@ async fn handle_hook(State(state): State<HookState>, request: Request) -> Respon
         return Json(json!({})).into_response();
     };
     match &event {
-        HookEvent::ToolBefore { tool_call_id: Some(id), tool_name: Some(name), tool_input, .. } => state.pending.record(PendingHookCall {
+        HookEvent::ToolBefore {
+            tool_call_id: Some(id),
+            tool_name: Some(name),
+            tool_input,
+            ..
+        } => state.pending.record(PendingHookCall {
             tool_call_id: id.clone(),
             tool_name: name.clone(),
             tool_input: tool_input.clone(),
@@ -880,7 +1186,10 @@ async fn handle_hook(State(state): State<HookState>, request: Request) -> Respon
         }),
         HookEvent::SessionStart { .. } => {
             let (reply, inbox) = oneshot::channel();
-            let _ = state.sender.send(HookRequest { event: event.clone(), reply: Some(reply) });
+            let _ = state.sender.send(HookRequest {
+                event: event.clone(),
+                reply: Some(reply),
+            });
             let text = match timeout(HOOK_REPLY_WAIT, inbox).await {
                 Ok(Ok(text)) => text,
                 _ => None,
@@ -894,14 +1203,20 @@ async fn handle_hook(State(state): State<HookState>, request: Request) -> Respon
 }
 
 /// Post one event to the sideband and return the JSON reply body.
-pub async fn post_hook(endpoint: &HookEndpoint, payload: &Value, limit: std::time::Duration) -> Result<Value, String> {
+pub async fn post_hook(
+    endpoint: &HookEndpoint,
+    payload: &Value,
+    limit: std::time::Duration,
+) -> Result<Value, String> {
     let addr = loopback_address(&endpoint.url).ok_or("hook endpoint is not a loopback http URL")?;
     let stream = match timeout(limit, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(e)) => return Err(e.to_string()),
         Err(_) => return Err("hook connect timed out".into()),
     };
-    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|e| e.to_string())?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| e.to_string())?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -919,7 +1234,9 @@ pub async fn post_hook(endpoint: &HookEndpoint, payload: &Value, limit: std::tim
         Err(_) => return Err("hook request timed out".into()),
     };
     let status = response.status();
-    let body = to_bytes(Body::new(response.into_body()), HOOK_BODY_LIMIT).await.map_err(|e| e.to_string())?;
+    let body = to_bytes(Body::new(response.into_body()), HOOK_BODY_LIMIT)
+        .await
+        .map_err(|e| e.to_string())?;
     if !status.is_success() {
         return Err(format!("hook endpoint answered {status}"));
     }
@@ -929,7 +1246,6 @@ pub async fn post_hook(endpoint: &HookEndpoint, payload: &Value, limit: std::tim
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::header;
 
     fn spec(format: HookConfigFormat, transport: HookTransport) -> HookSpec {
         HookSpec {
@@ -944,22 +1260,51 @@ mod tests {
             },
             extra_args: vec!["--extra".into()],
             events: vec![
-                HookBinding { wire_event: "Start".into(), kind: HookEventKind::SessionStart, matcher: None, timeout_secs: Some(5) },
-                HookBinding { wire_event: "PreToolUse".into(), kind: HookEventKind::ToolBefore, matcher: Some("Read".into()), timeout_secs: None },
-                HookBinding { wire_event: "PostToolUse".into(), kind: HookEventKind::ToolAfter, matcher: None, timeout_secs: None },
+                HookBinding {
+                    wire_event: "Start".into(),
+                    kind: HookEventKind::SessionStart,
+                    matcher: None,
+                    timeout_secs: Some(5),
+                },
+                HookBinding {
+                    wire_event: "PreToolUse".into(),
+                    kind: HookEventKind::ToolBefore,
+                    matcher: Some("Read".into()),
+                    timeout_secs: None,
+                },
+                HookBinding {
+                    wire_event: "PostToolUse".into(),
+                    kind: HookEventKind::ToolAfter,
+                    matcher: None,
+                    timeout_secs: None,
+                },
             ],
             reply_style: HookReplyStyle::NestedAdditionalContext,
         }
     }
 
     fn endpoint() -> HookEndpoint {
-        HookEndpoint { url: "http://127.0.0.1:9/hook".into(), token: "a".repeat(64) }
+        HookEndpoint {
+            url: "http://127.0.0.1:9/hook".into(),
+            token: "a".repeat(64),
+        }
     }
 
     #[test]
     fn validation_rejects_missing_or_unsafe_fields() {
-        assert!(spec(HookConfigFormat::NestedHooksMap, HookTransport::Command).validate().is_ok());
-        assert!(spec(HookConfigFormat::SettingsManagedFile, HookTransport::Command).validate().is_ok());
+        assert!(
+            spec(HookConfigFormat::NestedHooksMap, HookTransport::Command)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            spec(
+                HookConfigFormat::SettingsManagedFile,
+                HookTransport::Command
+            )
+            .validate()
+            .is_ok()
+        );
         let mut bad = spec(HookConfigFormat::NamedEventGroups, HookTransport::Command);
         bad.overlay.env_key = " ".into();
         assert!(bad.validate().unwrap_err().contains("env_key"));
@@ -977,7 +1322,10 @@ mod tests {
         bad = spec(HookConfigFormat::NamedEventGroups, HookTransport::Command);
         bad.events[0].wire_event = String::new();
         assert!(bad.validate().unwrap_err().contains("wire_event"));
-        bad = spec(HookConfigFormat::SettingsManagedFile, HookTransport::Command);
+        bad = spec(
+            HookConfigFormat::SettingsManagedFile,
+            HookTransport::Command,
+        );
         bad.overlay.managed_rel_path = None;
         assert!(bad.validate().unwrap_err().contains("managed_rel_path"));
         bad = spec(HookConfigFormat::NamedEventGroups, HookTransport::Http);
@@ -993,7 +1341,11 @@ mod tests {
         fs::create_dir_all(base.join(".state/id")).unwrap();
         fs::write(base.join(".state/id/session.json"), "{}").unwrap();
         fs::create_dir_all(base.join("cfg")).unwrap();
-        fs::write(base.join("cfg/settings.json"), "{\"hooks\":{\"Start\":[\"keep\"]},\"untouched\":1}").unwrap();
+        fs::write(
+            base.join("cfg/settings.json"),
+            "{\"hooks\":{\"Start\":[\"keep\"]},\"untouched\":1}",
+        )
+        .unwrap();
         fs::write(base.join("cfg/rules.toml"), "[existing]\nvalue = 1\n").unwrap();
         base
     }
@@ -1001,7 +1353,11 @@ mod tests {
     fn stage(temp: &Path, format: HookConfigFormat) -> (HookMount, PathBuf) {
         let mut spec = spec(format, HookTransport::Command);
         spec.overlay.base_dir = base(temp).to_string_lossy().into_owned();
-        spec.overlay.config_rel_path = if format == HookConfigFormat::TomlRulesArray { "cfg/rules.toml".into() } else { "cfg/settings.json".into() };
+        spec.overlay.config_rel_path = if format == HookConfigFormat::TomlRulesArray {
+            "cfg/rules.toml".into()
+        } else {
+            "cfg/settings.json".into()
+        };
         let exe = temp.join("runner-bin");
         fs::write(&exe, "#!/bin/sh\n").unwrap();
         let mount = HookMount::stage(&spec, &endpoint(), &exe).unwrap();
@@ -1015,7 +1371,8 @@ mod tests {
     fn nested_map_merges_and_siblings_stay_linked_in_place() {
         let temp = tempfile::tempdir().unwrap();
         let (mount, overlay) = stage(temp.path(), HookConfigFormat::NestedHooksMap);
-        let config: Value = serde_json::from_slice(&fs::read(overlay.join("cfg/settings.json")).unwrap()).unwrap();
+        let config: Value =
+            serde_json::from_slice(&fs::read(overlay.join("cfg/settings.json")).unwrap()).unwrap();
         let hooks = &config["hooks"];
         assert_eq!(config["untouched"], 1);
         assert_eq!(hooks["Start"].as_array().unwrap().len(), 2);
@@ -1027,7 +1384,10 @@ mod tests {
         assert_eq!(hooks["PostToolUse"][0]["hooks"][0]["timeout"], 60);
         let command = hooks["Start"][1]["command"].as_str().unwrap();
         assert!(command.contains(" acpx hook --endpoint '") && command.contains("endpoint.json'"));
-        assert!(!command.contains(&endpoint().token), "the bearer never reaches argv");
+        assert!(
+            !command.contains(&endpoint().token),
+            "the bearer never reaches argv"
+        );
         // The endpoint file holds the bearer and is readable only by its owner.
         let endpoint_path = overlay.parent().unwrap().join("endpoint.json");
         let stored: Value = serde_json::from_slice(&fs::read(&endpoint_path).unwrap()).unwrap();
@@ -1035,23 +1395,57 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&endpoint_path).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(fs::metadata(overlay.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(&endpoint_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(overlay.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
         }
         // A preserved directory is real in the overlay; its children are links to the live ones.
-        assert!(fs::symlink_metadata(overlay.join(".state")).unwrap().file_type().is_dir());
-        assert!(fs::symlink_metadata(overlay.join(".state/id")).unwrap().file_type().is_symlink());
-        assert!(fs::symlink_metadata(overlay.join("creds")).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(overlay.join(".state"))
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        assert!(
+            fs::symlink_metadata(overlay.join(".state/id"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(overlay.join("creds"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         // A rename inside a linked credential folder lands in the real folder.
         let rotated = overlay.join(".state/id/session.json");
         fs::write(overlay.join(".state/id/.new"), "{\"new\":true}").unwrap();
         fs::rename(overlay.join(".state/id/.new"), &rotated).unwrap();
-        assert_eq!(fs::read_to_string(temp.path().join("home/.state/id/session.json")).unwrap(), "{\"new\":true}");
+        assert_eq!(
+            fs::read_to_string(temp.path().join("home/.state/id/session.json")).unwrap(),
+            "{\"new\":true}"
+        );
         // An in-place write through a linked file reaches the real file.
         fs::write(overlay.join("creds/token.json"), "{\"rotated\":true}").unwrap();
-        assert_eq!(fs::read_to_string(temp.path().join("home/creds/token.json")).unwrap(), "{\"rotated\":true}");
+        assert_eq!(
+            fs::read_to_string(temp.path().join("home/creds/token.json")).unwrap(),
+            "{\"rotated\":true}"
+        );
         // The base configuration is never modified.
-        assert_eq!(fs::read_to_string(temp.path().join("home/cfg/settings.json")).unwrap(), "{\"hooks\":{\"Start\":[\"keep\"]},\"untouched\":1}");
+        assert_eq!(
+            fs::read_to_string(temp.path().join("home/cfg/settings.json")).unwrap(),
+            "{\"hooks\":{\"Start\":[\"keep\"]},\"untouched\":1}"
+        );
         let dir = mount.dir.path().to_path_buf();
         drop(mount);
         assert!(!dir.exists(), "the staged directory is removed on drop");
@@ -1061,8 +1455,12 @@ mod tests {
     fn named_groups_merge_into_the_existing_object() {
         let temp = tempfile::tempdir().unwrap();
         let (_mount, overlay) = stage(temp.path(), HookConfigFormat::NamedEventGroups);
-        let config: Value = serde_json::from_slice(&fs::read(overlay.join("cfg/settings.json")).unwrap()).unwrap();
-        assert_eq!(config["hooks"]["Start"][0], "keep", "foreign top-level keys survive");
+        let config: Value =
+            serde_json::from_slice(&fs::read(overlay.join("cfg/settings.json")).unwrap()).unwrap();
+        assert_eq!(
+            config["hooks"]["Start"][0], "keep",
+            "foreign top-level keys survive"
+        );
         let group = &config["roger-acpx"];
         assert_eq!(group["Start"][0]["type"], "command");
         assert!(group["PreToolUse"][0]["hooks"].is_array());
@@ -1078,14 +1476,29 @@ mod tests {
         assert!(text.starts_with("[existing]\nvalue = 1"));
         assert_eq!(text.matches("[[hooks]]").count(), 3);
         for table in text.split("[[hooks]]").skip(1) {
-            let keys: Vec<&str> = table.lines().filter(|line| !line.trim().is_empty()).filter_map(|line| line.split('=').next()).map(|k| k.trim()).collect();
-            assert!(keys.iter().all(|k| ["event", "matcher", "command", "timeout"].contains(k)), "{keys:?}");
-            assert!(keys.contains(&"event") && keys.contains(&"command") && keys.contains(&"timeout"));
+            let keys: Vec<&str> = table
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .filter_map(|line| line.split('=').next())
+                .map(|k| k.trim())
+                .collect();
+            assert!(
+                keys.iter()
+                    .all(|k| ["event", "matcher", "command", "timeout"].contains(k)),
+                "{keys:?}"
+            );
+            assert!(
+                keys.contains(&"event") && keys.contains(&"command") && keys.contains(&"timeout")
+            );
         }
         let (_mount, overlay) = stage(temp.path(), HookConfigFormat::SettingsManagedFile);
-        let settings: Value = serde_json::from_slice(&fs::read(overlay.join("cfg/settings.json")).unwrap()).unwrap();
+        let settings: Value =
+            serde_json::from_slice(&fs::read(overlay.join("cfg/settings.json")).unwrap()).unwrap();
         let managed = settings["managed_hooks_path"].as_str().unwrap();
-        assert!(Path::new(managed).is_absolute() && Path::new(managed).ends_with("cfg/managed-hooks.json"));
+        assert!(
+            Path::new(managed).is_absolute()
+                && Path::new(managed).ends_with("cfg/managed-hooks.json")
+        );
         assert_eq!(Path::new(managed), overlay.join("cfg/managed-hooks.json"));
         assert_eq!(settings["schema_version"], 1);
         assert_eq!(settings["hooks"]["Start"][0], "keep");
@@ -1104,10 +1517,18 @@ mod tests {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let response = sender.send_request(request.body(Body::from(body)).unwrap()).await.unwrap();
+        let response = sender
+            .send_request(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
         let status = response.status();
-        let bytes = to_bytes(Body::new(response.into_body()), HOOK_BODY_LIMIT).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+        let bytes = to_bytes(Body::new(response.into_body()), HOOK_BODY_LIMIT)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
     }
 
     #[tokio::test]
@@ -1116,92 +1537,309 @@ mod tests {
         let (server, endpoint, pending, mut events) = HookServer::bind(&spec).await.unwrap();
         let bearer = format!("Bearer {}", endpoint.token);
         let event = json!({"hook_event_name": "PreToolUse", "toolCallId": "c1", "toolName": "srv__read", "toolInput": {"path": "a.txt"}});
-        assert_eq!(send(&server.url, &[("authorization", bearer.as_str()), ("origin", "http:// elsewhere")], b"{}".to_vec()).await.0, StatusCode::FORBIDDEN);
-        assert_eq!(send(&server.url, &[("authorization", bearer.as_str()), ("host", "example.invalid")], b"{}".to_vec()).await.0, StatusCode::FORBIDDEN);
-        assert_eq!(send(&server.url, &[("authorization", "Bearer wrong")], b"{}".to_vec()).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(send(&server.url, &[], b"{}".to_vec()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            send(
+                &server.url,
+                &[
+                    ("authorization", bearer.as_str()),
+                    ("origin", "http:// elsewhere")
+                ],
+                b"{}".to_vec()
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &server.url,
+                &[
+                    ("authorization", bearer.as_str()),
+                    ("host", "example.invalid")
+                ],
+                b"{}".to_vec()
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &server.url,
+                &[("authorization", "Bearer wrong")],
+                b"{}".to_vec()
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&server.url, &[], b"{}".to_vec()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
         let oversized = vec![b' '; HOOK_BODY_LIMIT + 1];
-        assert_eq!(send(&server.url, &[("authorization", bearer.as_str())], oversized).await.0, StatusCode::PAYLOAD_TOO_LARGE);
-        assert_eq!(send(&server.url, &[("authorization", bearer.as_str())], b"not json".to_vec()).await.0, StatusCode::OK);
-        let (status, reply) = send(&server.url, &[("authorization", bearer.as_str())], serde_json::to_vec(&json!({"event": "Unbound"})).unwrap()).await;
+        assert_eq!(
+            send(
+                &server.url,
+                &[("authorization", bearer.as_str())],
+                oversized
+            )
+            .await
+            .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            send(
+                &server.url,
+                &[("authorization", bearer.as_str())],
+                b"not json".to_vec()
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let (status, reply) = send(
+            &server.url,
+            &[("authorization", bearer.as_str())],
+            serde_json::to_vec(&json!({"event": "Unbound"})).unwrap(),
+        )
+        .await;
         assert_eq!((status, reply), (StatusCode::OK, json!({})));
         // A tool call before execution is recorded for later linking.
-        let (status, _) = send(&server.url, &[("authorization", bearer.as_str())], serde_json::to_vec(&event).unwrap()).await;
+        let (status, _) = send(
+            &server.url,
+            &[("authorization", bearer.as_str())],
+            serde_json::to_vec(&event).unwrap(),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(pending.len(), 1);
         let got = events.try_recv().unwrap().event;
-        assert!(matches!(got, HookEvent::ToolBefore { tool_call_id: Some(id), tool_name: Some(name), .. } if id == "c1" && name == "srv__read"));
+        assert!(
+            matches!(got, HookEvent::ToolBefore { tool_call_id: Some(id), tool_name: Some(name), .. } if id == "c1" && name == "srv__read")
+        );
         // A session start may inject text; the reply shape follows the declared style.
         for (style, expected) in [
             (HookReplyStyle::Empty, json!({})),
-            (HookReplyStyle::InjectSystemSteps, json!({"injectSteps":[{"systemMessage":{"systemMessage":"hello"}}]})),
-            (HookReplyStyle::AdditionalContext, json!({"additional_context": "hello"})),
-            (HookReplyStyle::NestedAdditionalContext, json!({"hookSpecificOutput":{"additionalContext":"hello"}})),
+            (
+                HookReplyStyle::InjectSystemSteps,
+                json!({"injectSteps":[{"systemMessage":{"systemMessage":"hello"}}]}),
+            ),
+            (
+                HookReplyStyle::AdditionalContext,
+                json!({"additional_context": "hello"}),
+            ),
+            (
+                HookReplyStyle::NestedAdditionalContext,
+                json!({"hookSpecificOutput":{"additionalContext":"hello"}}),
+            ),
         ] {
             let mut styled = spec.clone();
             styled.reply_style = style;
-            let (styled_server, styled_endpoint, _, mut styled_events) = HookServer::bind(&styled).await.unwrap();
+            let (styled_server, styled_endpoint, _, mut styled_events) =
+                HookServer::bind(&styled).await.unwrap();
             let styled_bearer = format!("Bearer {}", styled_endpoint.token);
             tokio::spawn(async move {
-                if let Some(request) = styled_events.recv().await {
-                    if let Some(reply) = request.reply {
-                        let _ = reply.send(Some("hello".into()));
-                    }
+                if let Some(request) = styled_events.recv().await
+                    && let Some(reply) = request.reply
+                {
+                    let _ = reply.send(Some("hello".into()));
                 }
             });
-            let (status, reply) = send(&styled_server.url, &[("authorization", styled_bearer.as_str())], br#"{"hookEventName":"Start","sessionId":"s-1"}"#.to_vec()).await;
+            let (status, reply) = send(
+                &styled_server.url,
+                &[("authorization", styled_bearer.as_str())],
+                br#"{"hookEventName":"Start","sessionId":"s-1"}"#.to_vec(),
+            )
+            .await;
             assert_eq!((status, reply), (StatusCode::OK, expected));
         }
         // No reply text within the wait answers `{}`, which closed schemas accept.
         let start = json!({"hookEventName": "Start", "sessionId": "s-1"});
-        let (status, reply) = send(&server.url, &[("authorization", bearer.as_str())], serde_json::to_vec(&start).unwrap()).await;
+        let (status, reply) = send(
+            &server.url,
+            &[("authorization", bearer.as_str())],
+            serde_json::to_vec(&start).unwrap(),
+        )
+        .await;
         assert_eq!((status, reply), (StatusCode::OK, json!({})));
-        assert!(matches!(events.recv().await.unwrap().event, HookEvent::SessionStart { session_id: Some(id) } if id == "s-1"));
+        assert!(
+            matches!(events.recv().await.unwrap().event, HookEvent::SessionStart { session_id: Some(id) } if id == "s-1")
+        );
         // Every other bound event is delivered without waiting for a reply.
         let notice = json!({"hook_event_name": "PostToolUse", "sessionId": "s-1", "toolCallId": "c1", "toolName": "read", "error": "boom"});
-        let (status, reply) = send(&server.url, &[("authorization", bearer.as_str())], serde_json::to_vec(&notice).unwrap()).await;
+        let (status, reply) = send(
+            &server.url,
+            &[("authorization", bearer.as_str())],
+            serde_json::to_vec(&notice).unwrap(),
+        )
+        .await;
         assert_eq!((status, reply), (StatusCode::OK, json!({})));
-        assert!(matches!(events.recv().await.unwrap().event, HookEvent::ToolAfter { error: Some(e), .. } if e == "boom"));
+        assert!(
+            matches!(events.recv().await.unwrap().event, HookEvent::ToolAfter { error: Some(e), .. } if e == "boom")
+        );
     }
 
     #[test]
     fn extraction_normalizes_field_aliases() {
         let mut spec = spec(HookConfigFormat::NestedHooksMap, HookTransport::Command);
-        spec.events.push(HookBinding { wire_event: "SubagentStart".into(), kind: HookEventKind::SubagentBegin, matcher: None, timeout_secs: None });
-        spec.events.push(HookBinding { wire_event: "Compact".into(), kind: HookEventKind::CompactionFinish, matcher: None, timeout_secs: None });
-        spec.events.push(HookBinding { wire_event: "Notify".into(), kind: HookEventKind::Notice, matcher: None, timeout_secs: None });
-        spec.events.push(HookBinding { wire_event: "Stop".into(), kind: HookEventKind::WorkComplete, matcher: None, timeout_secs: None });
+        spec.events.push(HookBinding {
+            wire_event: "SubagentStart".into(),
+            kind: HookEventKind::SubagentBegin,
+            matcher: None,
+            timeout_secs: None,
+        });
+        spec.events.push(HookBinding {
+            wire_event: "Compact".into(),
+            kind: HookEventKind::CompactionFinish,
+            matcher: None,
+            timeout_secs: None,
+        });
+        spec.events.push(HookBinding {
+            wire_event: "Notify".into(),
+            kind: HookEventKind::Notice,
+            matcher: None,
+            timeout_secs: None,
+        });
+        spec.events.push(HookBinding {
+            wire_event: "Stop".into(),
+            kind: HookEventKind::WorkComplete,
+            matcher: None,
+            timeout_secs: None,
+        });
         assert!(extract_event(&spec, &json!({"event": "Nope"})).is_none());
         let event = extract_event(&spec, &json!({"hook_event_name": "SubagentStart", "conversationId": "root", "parentConversationId": "root", "child_session_id": "kid", "title": "t", "stop_reason": "done"})).unwrap();
-        assert_eq!(event, HookEvent::Subagent { parent_session_id: Some("root".into()), child_session_id: Some("kid".into()), title: Some("t".into()), description: None, active: true, stop_reason: Some("done".into()) });
+        assert_eq!(
+            event,
+            HookEvent::Subagent {
+                parent_session_id: Some("root".into()),
+                child_session_id: Some("kid".into()),
+                title: Some("t".into()),
+                description: None,
+                active: true,
+                stop_reason: Some("done".into())
+            }
+        );
         let event = extract_event(&spec, &json!({"event": "Compact", "sessionId": "s", "summary": "short", "context_tokens": "12", "context_window_size": "100"})).unwrap();
-        assert_eq!(event, HookEvent::Compaction { session_id: Some("s".into()), active: false, summary: Some("short".into()), error: None, used: Some(12), size: Some(100) });
-        let event = extract_event(&spec, &json!({"event": "Notify", "sessionId": "s", "severity": "warn", "message": "m"})).unwrap();
-        assert_eq!(event, HookEvent::Notice { session_id: Some("s".into()), severity: "warn".into(), title: "m".into(), description: None });
+        assert_eq!(
+            event,
+            HookEvent::Compaction {
+                session_id: Some("s".into()),
+                active: false,
+                summary: Some("short".into()),
+                error: None,
+                used: Some(12),
+                size: Some(100)
+            }
+        );
+        let event = extract_event(
+            &spec,
+            &json!({"event": "Notify", "sessionId": "s", "severity": "warn", "message": "m"}),
+        )
+        .unwrap();
+        assert_eq!(
+            event,
+            HookEvent::Notice {
+                session_id: Some("s".into()),
+                severity: "warn".into(),
+                title: "m".into(),
+                description: None
+            }
+        );
         let event = extract_event(&spec, &json!({"event": "Stop", "sessionId": "s", "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3, "cached_read_tokens": 4, "thought_tokens": 5}})).unwrap();
-        assert!(matches!(event, HookEvent::Usage { input_tokens: Some(1), output_tokens: Some(2), total_tokens: Some(3), cached_read_tokens: Some(4), thought_tokens: Some(5), .. }));
+        assert!(matches!(
+            event,
+            HookEvent::Usage {
+                input_tokens: Some(1),
+                output_tokens: Some(2),
+                total_tokens: Some(3),
+                cached_read_tokens: Some(4),
+                thought_tokens: Some(5),
+                ..
+            }
+        ));
         assert_eq!(event.kind(), HookEventKind::WorkComplete);
     }
 
     #[test]
     fn pending_calls_link_only_one_unexpired_match() {
         let pending = PendingHookCalls::default();
-        pending.record(PendingHookCall { tool_call_id: "c1".into(), tool_name: "client__read".into(), tool_input: Some(json!({"path": "a.txt"})), recorded: std::time::Instant::now() });
-        assert_eq!(pending.take_unambiguous("read", &json!({"path": "b.txt"})), None, "arguments differ");
-        assert_eq!(pending.take_unambiguous("write", &json!({"path": "a.txt"})), None, "name differs");
-        assert_eq!(pending.take_unambiguous("read", &json!({"path": "a.txt"})), Some("c1".into()));
+        pending.record(PendingHookCall {
+            tool_call_id: "c1".into(),
+            tool_name: "client__read".into(),
+            tool_input: Some(json!({"path": "a.txt"})),
+            recorded: std::time::Instant::now(),
+        });
+        assert_eq!(
+            pending.take_unambiguous("read", &json!({"path": "b.txt"})),
+            None,
+            "arguments differ"
+        );
+        assert_eq!(
+            pending.take_unambiguous("write", &json!({"path": "a.txt"})),
+            None,
+            "name differs"
+        );
+        assert_eq!(
+            pending.take_unambiguous("read", &json!({"path": "a.txt"})),
+            Some("c1".into())
+        );
         assert!(pending.is_empty());
-        pending.record(PendingHookCall { tool_call_id: "c2".into(), tool_name: "read".into(), tool_input: None, recorded: std::time::Instant::now() });
-        assert_eq!(pending.take_unambiguous("Read", &json!({})), None, "names compare exactly");
-        assert_eq!(pending.take_unambiguous("read", &json!({})), Some("c2".into()));
-        pending.record(PendingHookCall { tool_call_id: "c3".into(), tool_name: "run".into(), tool_input: Some(json!({"ToolName": "search", "Arguments": {"q": "x"}})), recorded: std::time::Instant::now() });
-        assert_eq!(pending.take_unambiguous("search", &json!({"q": "x"})), Some("c3".into()), "wrapper arguments are compared inward");
-        pending.record(PendingHookCall { tool_call_id: "c4".into(), tool_name: "read".into(), tool_input: None, recorded: std::time::Instant::now() });
-        pending.record(PendingHookCall { tool_call_id: "c5".into(), tool_name: "read".into(), tool_input: None, recorded: std::time::Instant::now() });
-        assert_eq!(pending.take_unambiguous("read", &json!({})), None, "two identical calls are ambiguous and never mis-linked");
+        pending.record(PendingHookCall {
+            tool_call_id: "c2".into(),
+            tool_name: "read".into(),
+            tool_input: None,
+            recorded: std::time::Instant::now(),
+        });
+        assert_eq!(
+            pending.take_unambiguous("Read", &json!({})),
+            None,
+            "names compare exactly"
+        );
+        assert_eq!(
+            pending.take_unambiguous("read", &json!({})),
+            Some("c2".into())
+        );
+        pending.record(PendingHookCall {
+            tool_call_id: "c3".into(),
+            tool_name: "run".into(),
+            tool_input: Some(json!({"ToolName": "search", "Arguments": {"q": "x"}})),
+            recorded: std::time::Instant::now(),
+        });
+        assert_eq!(
+            pending.take_unambiguous("search", &json!({"q": "x"})),
+            Some("c3".into()),
+            "wrapper arguments are compared inward"
+        );
+        pending.record(PendingHookCall {
+            tool_call_id: "c4".into(),
+            tool_name: "read".into(),
+            tool_input: None,
+            recorded: std::time::Instant::now(),
+        });
+        pending.record(PendingHookCall {
+            tool_call_id: "c5".into(),
+            tool_name: "read".into(),
+            tool_input: None,
+            recorded: std::time::Instant::now(),
+        });
+        assert_eq!(
+            pending.take_unambiguous("read", &json!({})),
+            None,
+            "two identical calls are ambiguous and never mis-linked"
+        );
         assert_eq!(pending.len(), 2);
-        pending.record(PendingHookCall { tool_call_id: "old".into(), tool_name: "unique".into(), tool_input: None, recorded: std::time::Instant::now() - PendingHookCalls::TTL });
-        assert_eq!(pending.take_unambiguous("unique", &json!({})), None, "expired calls are pruned first");
+        pending.record(PendingHookCall {
+            tool_call_id: "old".into(),
+            tool_name: "unique".into(),
+            tool_input: None,
+            recorded: std::time::Instant::now() - PendingHookCalls::TTL,
+        });
+        assert_eq!(
+            pending.take_unambiguous("unique", &json!({})),
+            None,
+            "expired calls are pruned first"
+        );
         assert_eq!(pending.len(), 2);
     }
 
@@ -1209,13 +1847,29 @@ mod tests {
     async fn client_posts_to_the_server_and_rejects_non_loopback_endpoints() {
         let spec = spec(HookConfigFormat::NestedHooksMap, HookTransport::Command);
         let (_server, endpoint, _pending, mut events) = HookServer::bind(&spec).await.unwrap();
-        let reply = post_hook(&endpoint, &json!({"event": "Start", "sessionId": "s"}), std::time::Duration::from_secs(5)).await.unwrap();
+        let reply = post_hook(
+            &endpoint,
+            &json!({"event": "Start", "sessionId": "s"}),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
         assert_eq!(reply, json!({}));
-        assert!(matches!(events.recv().await.unwrap().event, HookEvent::SessionStart { .. }));
+        assert!(matches!(
+            events.recv().await.unwrap().event,
+            HookEvent::SessionStart { .. }
+        ));
         assert!(loopback_address("http://example.com/hook").is_none());
         assert!(loopback_address("https://127.0.0.1:9/hook").is_none());
         assert!(loopback_address("http://[::1]:9/hook").is_some());
-        let wrong = HookEndpoint { url: endpoint.url.clone(), token: "0".repeat(64) };
-        assert!(post_hook(&wrong, &json!({}), std::time::Duration::from_secs(5)).await.is_err());
+        let wrong = HookEndpoint {
+            url: endpoint.url.clone(),
+            token: "0".repeat(64),
+        };
+        assert!(
+            post_hook(&wrong, &json!({}), std::time::Duration::from_secs(5))
+                .await
+                .is_err()
+        );
     }
 }

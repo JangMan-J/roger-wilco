@@ -224,7 +224,9 @@ impl TargetSpec {
             ));
         }
         if let Some(hooks) = &self.hooks {
-            hooks.validate().map_err(|message| format!("target {:?}: {message}", self.id))?;
+            hooks
+                .validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
         }
         if self.harness_label.trim().is_empty() {
             return Err(format!(

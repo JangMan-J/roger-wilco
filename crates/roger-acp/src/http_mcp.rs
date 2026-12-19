@@ -78,7 +78,14 @@ impl Handshake {
         let mut bytes = [0; 32];
         roger::fill_os_random(&mut bytes).map_err(acp_error)?;
         let tag = roger::hex_encode(&bytes);
-        service.spawn(serve(endpoint, agent, params, self.result, tag.clone(), pending));
+        service.spawn(serve(
+            endpoint,
+            agent,
+            params,
+            self.result,
+            tag.clone(),
+            pending,
+        ));
         Ok((next, Some(tag)))
     }
 }
@@ -146,7 +153,12 @@ async fn serve(
     Ok(())
 }
 
-async fn forward(mut downstream: Channel, mut agent: Channel, tag: String, pending: Option<PendingHookCalls>) -> Result<(), Error> {
+async fn forward(
+    mut downstream: Channel,
+    mut agent: Channel,
+    tag: String,
+    pending: Option<PendingHookCalls>,
+) -> Result<(), Error> {
     let requests = async move {
         let mut adapter = legacy::Adapter::with_pending(pending);
         while let Some(mut frame) = downstream.rx.next().await {
