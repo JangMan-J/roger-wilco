@@ -353,17 +353,7 @@ async fn serve_adaptive_endpoint(
         tokio::try_join!(connect, serve)?;
         Ok(())
     });
-    let Some(mut driver) = driver else {
-        return serve.await;
-    };
-    tokio::select! {
-        result = &mut driver => result,
-        result = serve => {
-            result?;
-            let _ = driver.request_finish();
-            driver.await
-        }
-    }
+    drive_endpoint(driver, serve).await
 }
 
 fn offer_notices(request: &mut RawJsonRpcRequest) {
@@ -460,12 +450,25 @@ async fn serve_endpoint(
         Ok::<(), Error>(())
     };
     let serve = observation::run(host, observer, default_model, serve);
+    drive_endpoint(driver, serve).await
+}
+
+// A clean transport EOF can precede both the child's exit and its final
+// diagnostic. Keep the supervisor alive; it owns the bounded shutdown.
+async fn drive_endpoint(
+    driver: Option<agent_client_protocol::ConnectionDriver>,
+    serve: impl Future<Output = Result<(), Error>>,
+) -> Result<(), Error> {
     let Some(mut driver) = driver else {
         return serve.await;
     };
+    tokio::pin!(serve);
     tokio::select! {
-        result = &mut driver => result,
-        result = serve => {
+        result = &mut driver => {
+            result?;
+            serve.await
+        }
+        result = &mut serve => {
             result?;
             let _ = driver.request_finish();
             driver.await

@@ -35,12 +35,18 @@ def send(pid, sig):
 
 class Groups(unittest.TestCase):
     def test_failure_keeps_stderr_tail(self):
-        command = [sys.executable, "-I", "-c",
-                   "import sys; print('x' * 100000, 'last diagnostic', file=sys.stderr); sys.exit(13)"]
-        result = subprocess.run([sys.argv[1], "acpx", "agent", "--", *command],
-                                input=b"", capture_output=True, timeout=5)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(b"last diagnostic", result.stderr[-256:])
+        # Force protocol EOF before the diagnostic as well as testing normal exit.
+        for early_eof in (False, True):
+            with self.subTest(early_eof=early_eof):
+                script = ("import os, sys; "
+                          + ("os.close(1); " if early_eof else "")
+                          + "print('x' * 100000, 'last diagnostic', file=sys.stderr); sys.exit(13)")
+                command = [sys.executable, "-I", "-c", script]
+                result = subprocess.run([sys.argv[1], "acpx", "agent", "--", *command],
+                                        input=b"", capture_output=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"exit status: 13", result.stderr)
+                self.assertIn(b"last diagnostic", result.stderr[-256:])
 
     def test_cleanup(self):
         for route, action in [("agent", "eof"), ("agent", "stall"), ("agent", signal.SIGTERM),
