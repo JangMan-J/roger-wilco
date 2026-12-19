@@ -968,7 +968,7 @@ fn setup_initialize_adds_notices_without_losing_client_capabilities() {
 }
 
 #[test]
-fn setup_completion_keeps_raw_usage_without_claiming_normalized_counts() {
+fn completion_keeps_raw_usage_and_reports_validated_counts() {
     let mut s = synth();
     let outbound = s.on_client(prompt(1, "work", None));
     let raw = json!({"inputTokens":12,"outputTokens":3,"totalTokens":15});
@@ -978,9 +978,10 @@ fn setup_completion_keeps_raw_usage_without_claiming_normalized_counts() {
     let stop = &frames.last().unwrap()["params"]["update"];
     assert_eq!(stop["stopReason"], "max_tokens");
     let mut expected_meta = result_meta;
-    expected_meta["roger/v1Usage"] = raw;
+    expected_meta["roger/v1Usage"] = raw.clone();
     assert_eq!(stop["_meta"], expected_meta);
-    assert!(stop.get("usage").is_none() && stop.get("other").is_none());
+    assert_eq!(stop["usage"], raw);
+    assert!(stop.get("other").is_none());
 
     let next = s.on_client(prompt(2, "more", None));
     upstream["usage"] = json!("not an object");
@@ -1075,41 +1076,20 @@ fn speed_inference_keeps_explicit_categories_and_legacy_selectors() {
 }
 
 #[test]
-fn permission_uses_only_missing_fields_from_the_same_open_session() {
+fn permission_shaping_does_not_backfill_observed_fields() {
     let mut s = synth();
-    let ask = |s: &mut Synth, id: i64, session: &str, call: Value| {
-        let frames = client(&s.on_agent(request(
-            json!(id),
-            "session/request_permission",
-            json!({"sessionId":session,"toolCall":call,"options":[]}),
-        )));
-        frames[0]["params"]["subject"]["toolCall"].clone()
-    };
     s.on_agent(agent_update(
         json!({"sessionUpdate":"tool_call","toolCallId":"t",
-        "title":"Read","kind":"read","status":"pending","_meta":{"keep":1,"key":"old"}}),
+        "title":"Old","name":"old","rawInput":{"path":"/x"}}),
     ));
-    s.on_agent(agent_update(
-        json!({"sessionUpdate":"tool_call_update","toolCallId":"t",
-        "name":"read","rawInput":{"path":"/x"},"_meta":{"key":"new"}}),
-    ));
-    s.on_agent(agent_update(
-        json!({"sessionUpdate":"tool_call_update","toolCallId":"t",
-        "title":null,"name":"","kind":"","rawInput":{},"_meta":{}}),
-    ));
-    let minimal = json!({"toolCallId":"t"});
-    assert_eq!(
-        ask(&mut s, 1, S, minimal.clone()),
-        json!({"toolCallId":"t","title":"Read",
-        "kind":"read","name":"read","rawInput":{"path":"/x"},"_meta":{"keep":1,"key":"new"}})
-    );
-    let explicit = json!({"toolCallId":"t","name":"custom","title":"Check","kind":"other",
-                           "rawInput":null,"_meta":{"only":true}});
-    assert_eq!(ask(&mut s, 2, S, explicit.clone()), explicit);
-    assert_eq!(ask(&mut s, 3, "s2", minimal.clone()), minimal);
-    s.on_client(request(json!(4), "session/close", json!({"sessionId":S})));
-    s.on_agent(ok(json!(4), json!({})));
-    assert_eq!(ask(&mut s, 5, S, minimal.clone()), minimal);
+    let call = json!({"toolCallId":"t","title":"Explicit","rawInput":null});
+    let frames = client(&s.on_agent(request(
+        json!(1),
+        "session/request_permission",
+        json!({"sessionId":S,"toolCall":call,"options":[]}),
+    )));
+    assert_eq!(frames[0]["params"]["subject"]["toolCall"], call);
+    assert_eq!(frames[0]["params"]["title"], "Explicit");
 }
 
 #[test]

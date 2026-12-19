@@ -23,6 +23,7 @@ use agent_client_protocol::{
 pub use cli::run;
 use futures::StreamExt;
 use roger::Client;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -157,19 +158,19 @@ async fn serve_adaptive_endpoint(
     let endpoint = AcpAgent::new(config.clone());
     let (host, driver) = transport.into_channel_and_future();
     let (mut client, observer) = Channel::duplex();
-    let (preserve, permissions) = tokio::sync::mpsc::unbounded_channel();
     let (mut agent, ingress) = Channel::duplex();
     let connect = tokio::spawn(async move {
         ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress).await
     });
     let serve = async move {
-        let Some(first) = client.rx.next().await else {
+        let Some(mut first) = client.rx.next().await else {
             return Ok(());
         };
-        let init_request = match &first {
+        let init_request = match &mut first {
             TransportFrame::Single(RawJsonRpcMessage::Request(request))
                 if request.method.as_ref() == "initialize" =>
             {
+                offer_notices(request);
                 request.clone()
             }
             _ => {
@@ -177,7 +178,7 @@ async fn serve_adaptive_endpoint(
                 tokio::spawn(replay_pump(client, peer, vec![first]));
                 tokio::try_join!(
                     async { connect.await.map_err(acp_error)? },
-                    negotiate_with_ingress(wrap, agent, None, &config, Ingress::default())
+                    negotiate(wrap, agent, None, &config, Ingress::native())
                 )?;
                 return Ok(());
             }
@@ -213,7 +214,7 @@ async fn serve_adaptive_endpoint(
             _ => false,
         };
         if native_v2 {
-            let mut seeded = Ingress::default();
+            let mut seeded = Ingress::native();
             seeded.pending.insert(
                 init_request.id.clone(),
                 Pending::Initialize(Some(init_request)),
@@ -225,7 +226,7 @@ async fn serve_adaptive_endpoint(
             tokio::spawn(replay_pump(agent, peer, injected));
             tokio::try_join!(
                 async { connect.await.map_err(acp_error)? },
-                negotiate_with_ingress(client, wrap, None, &config, seeded)
+                negotiate(client, wrap, None, &config, seeded)
             )?;
             Ok(())
         } else {
@@ -262,7 +263,7 @@ async fn serve_adaptive_endpoint(
                         agent_wrap,
                         Some(&[ProtocolVersion::V1]),
                         &config,
-                        Some(preserve)
+                        Ingress::default()
                     )
                 )?;
             } else {
@@ -274,14 +275,14 @@ async fn serve_adaptive_endpoint(
                         agent,
                         Some(&[ProtocolVersion::V1]),
                         &config,
-                        Some(preserve)
+                        Ingress::default()
                     )
                 )?;
             }
             Ok(())
         }
     };
-    let serve = observation::run(host, observer, permissions, serve);
+    let serve = observation::run(host, observer, serve);
     let Some(mut driver) = driver else {
         return serve.await;
     };
@@ -292,6 +293,21 @@ async fn serve_adaptive_endpoint(
             let _ = driver.request_finish();
             driver.await
         }
+    }
+}
+
+fn offer_notices(request: &mut RawJsonRpcRequest) {
+    if let Some(RawJsonRpcParams::Object(params)) = &mut request.params
+        && let Some(caps) = params
+            .entry("clientCapabilities")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        && let Some(session) = caps
+            .entry("session")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+    {
+        session.entry("notices").or_insert_with(|| json!({}));
     }
 }
 
@@ -363,7 +379,6 @@ async fn serve_endpoint(
     let versions = (versions.len() == 1).then_some(versions);
     let (host, driver) = transport.into_channel_and_future();
     let (client, observer) = Channel::duplex();
-    let (preserve, permissions) = tokio::sync::mpsc::unbounded_channel();
     let (agent, ingress) = Channel::duplex();
     let serve = async move {
         if synthesize {
@@ -371,17 +386,17 @@ async fn serve_endpoint(
             tokio::try_join!(
                 ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
                 synthesis::run(client, outer),
-                negotiate(inner, agent, versions, &config, Some(preserve))
+                negotiate(inner, agent, versions, &config, Ingress::default())
             )?;
         } else {
             tokio::try_join!(
                 ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
-                negotiate(client, agent, versions, &config, None)
+                negotiate(client, agent, versions, &config, Ingress::native())
             )?;
         }
         Ok::<(), Error>(())
     };
-    let serve = observation::run(host, observer, permissions, serve);
+    let serve = observation::run(host, observer, serve);
     let Some(mut driver) = driver else {
         return serve.await;
     };
@@ -409,9 +424,37 @@ struct Ingress {
     started: bool,
     pending: HashMap<RawJsonRpcId, Pending>,
     tools: observation::Tools,
+    // Only native ingress uses this slot. Synthesis lowers its own setup.
+    setup_init: Option<Value>,
 }
 
 impl Ingress {
+    fn native() -> Self {
+        Self {
+            setup_init: Some(Value::Null),
+            ..Self::default()
+        }
+    }
+
+    fn lower_setup(&self, frame: &mut TransportFrame) {
+        if let Some(init) = &self.setup_init
+            && init.is_object()
+            && let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = frame
+            && matches!(
+                request.method.as_ref(),
+                "session/new" | "session/resume" | "session/load"
+            )
+            && let Some(RawJsonRpcParams::Object(params)) = &mut request.params
+        {
+            let mut setup = Value::Object(std::mem::take(params));
+            synthesis::lower_setup(init, &mut setup);
+            *params = setup
+                .as_object_mut()
+                .map(std::mem::take)
+                .expect("setup stays an object");
+        }
+    }
+
     fn request(
         &mut self,
         request: &mut RawJsonRpcRequest,
@@ -481,6 +524,9 @@ impl Ingress {
         }
         match (pending, reply) {
             (Pending::Initialize(offer), RawJsonRpcResponse::Result { result, .. }) => {
+                if let Some(init) = &mut self.setup_init {
+                    init.clone_from(result);
+                }
                 drop_snake_case_twins(result);
                 self.version = result["protocolVersion"].as_u64();
                 if self.pending.is_empty()
@@ -635,18 +681,6 @@ fn missing_session(details: &str, id: &str) -> bool {
 }
 
 async fn negotiate(
-    client: Channel,
-    agent: Channel,
-    versions: Option<&[ProtocolVersion]>,
-    config: &AcpAgentConfig,
-    preserve: Option<observation::Preserve>,
-) -> Result<(), Error> {
-    let mut ingress = Ingress::default();
-    ingress.tools.preserve = preserve;
-    negotiate_with_ingress(client, agent, versions, config, ingress).await
-}
-
-async fn negotiate_with_ingress(
     mut client: Channel,
     mut agent: Channel,
     versions: Option<&[ProtocolVersion]>,
@@ -674,6 +708,7 @@ async fn negotiate_with_ingress(
                     continue;
                 }
                 ingress.tools.client(&frame);
+                ingress.lower_setup(&mut frame);
                 if let Some(tag) = &bridge_tag {
                     http_mcp::mark_declarations(tag, &mut frame);
                 }

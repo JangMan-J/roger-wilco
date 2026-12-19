@@ -22,7 +22,6 @@ const WORK: &str = "roger/workUsage";
 pub(super) async fn run(
     mut host: Channel,
     mut peer: Channel,
-    mut permissions: tokio::sync::mpsc::UnboundedReceiver<(Id, Value)>,
     serve: impl Future<Output = Result<(), Error>>,
 ) -> Result<(), Error> {
     let pump = async move {
@@ -36,13 +35,13 @@ pub(super) async fn run(
                 }
                 frame = peer.rx.next() => {
                     let Some(frame) = frame else { break };
-                    state.deliver(&host, frame, &mut permissions)?;
+                    state.deliver(&host, frame)?;
                 }
             }
         }
         drop(peer.tx);
         while let Some(frame) = peer.rx.next().await {
-            state.deliver(&host, frame, &mut permissions)?;
+            state.deliver(&host, frame)?;
         }
         Ok::<_, Error>(())
     };
@@ -50,15 +49,8 @@ pub(super) async fn run(
     Ok(())
 }
 
-// The v1 shaper has a legacy best-effort permission cache. It can restore
-// cleared values, including a previous registration after resume. Preserve
-// the exact reduced subject across that step in request order, checking its
-// outer ID on delivery. No private marker crosses either wire.
-pub(super) type Preserve = tokio::sync::mpsc::UnboundedSender<(Id, Value)>;
-
 #[derive(Default)]
 pub(super) struct Tools {
-    pub(super) preserve: Option<Preserve>,
     sessions: HashMap<String, Session>,
     setup: HashMap<Id, Setup>,
 }
@@ -424,18 +416,7 @@ impl Tools {
                 if let Some(Object(p)) = &mut r.params {
                     match r.method.as_ref() {
                         "mcp/message" if !reused => late = self.reverse(&r.id, p),
-                        "session/request_permission" => {
-                            self.permission(p);
-                            if let Some(tx) = &self.preserve {
-                                let subject = p.remove("subject").unwrap_or_else(
-                                    || json!({"type":"tool_call","toolCall":p.remove("toolCall")}),
-                                );
-                                if let Some(title) = subject["toolCall"]["title"].as_str() {
-                                    p.entry("title").or_insert_with(|| json!(title));
-                                }
-                                tx.send((r.id.clone(), subject)).map_err(acp_error)?;
-                            }
-                        }
+                        "session/request_permission" => self.permission(p),
                         _ => {}
                     }
                 }
@@ -798,24 +779,9 @@ impl Accounting {
         event.map(|event| update(sid, event))
     }
 
-    fn deliver(
-        &mut self,
-        host: &Channel,
-        mut frame: TransportFrame,
-        permissions: &mut tokio::sync::mpsc::UnboundedReceiver<(Id, Value)>,
-    ) -> Result<(), Error> {
+    fn deliver(&mut self, host: &Channel, mut frame: TransportFrame) -> Result<(), Error> {
         let send = |frame| host.tx.unbounded_send(frame).map_err(acp_error);
         match &mut frame {
-            Single(Message::Request(r)) if r.method.as_ref() == "session/request_permission" => {
-                if let Some(Object(p)) = &mut r.params
-                    && let Ok((id, subject)) = permissions.try_recv()
-                {
-                    if id != r.id {
-                        return Err(Error::invalid_request());
-                    }
-                    p.insert("subject".into(), subject);
-                }
-            }
             Single(Message::Response(r)) => {
                 if let Some(extra) = self.reply(r) {
                     send(extra)?;

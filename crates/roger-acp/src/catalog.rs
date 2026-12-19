@@ -45,7 +45,14 @@ pub struct SpeedSelector {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current: Option<String>,
+    pub current: Option<SpeedValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SpeedValue {
+    Boolean(bool),
+    Select(String),
 }
 
 /// One selectable execution mode.
@@ -324,7 +331,7 @@ struct CatalogCache {
 
 /// Bumped when cached evidence gains fields; old readers miss cleanly and
 /// old caches are re-probed instead of being misread.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedTarget {

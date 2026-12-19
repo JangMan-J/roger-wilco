@@ -246,41 +246,11 @@ struct Session {
     chunk: Option<(&'static str, String)>,
     commands: Option<Value>,
     config: Config,
-    tool_calls: HashMap<String, Map<String, Value>>,
     /// Drop replayed updates of a resume served by v1 `session/load`.
     suppress: bool,
 }
 
 impl Session {
-    // Tool details can arrive across several partial notifications.
-    fn remember_tool_call(&mut self, update: &Map<String, Value>) {
-        let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
-            return;
-        };
-        let fields = self.tool_calls.entry(id.to_owned()).or_default();
-        for key in ["name", "title", "kind", "rawInput"] {
-            let Some(value) = update.get(key) else {
-                continue;
-            };
-            let empty = match value {
-                Value::Null => true,
-                Value::String(s) => s.is_empty(),
-                Value::Array(a) => a.is_empty(),
-                Value::Object(o) => o.is_empty(),
-                _ => false,
-            };
-            if !empty {
-                fields.insert(key.into(), value.clone());
-            }
-        }
-        if let Some(meta) = update.get("_meta").and_then(Value::as_object)
-            && !meta.is_empty()
-            && let Value::Object(cached) = fields.entry("_meta").or_insert_with(|| json!({}))
-        {
-            cached.extend(meta.clone());
-        }
-    }
-
     // Publish only after the native peer accepts the new session or resume.
     fn activate(&mut self, cwd: Option<Value>) -> io::Result<()> {
         if let Some(path) = cwd.filter(Value::is_string) {
@@ -886,8 +856,7 @@ impl Synth {
                     .cloned()
                     .unwrap_or(json!("end_turn"));
                 let mut completion = json!({"stopReason": stop});
-                // Carry structural v1 result data here, without reinterpreting
-                // v1 token counts as the completed-work counts in v2.
+                // Preserve the raw v1 result data separately from normalized counts.
                 let mut meta = result
                     .get("_meta")
                     .and_then(Value::as_object)
@@ -898,6 +867,9 @@ impl Synth {
                 }
                 if !meta.is_empty() {
                     completion["_meta"] = Value::Object(meta);
+                }
+                if let Some(usage) = crate::observation::completed_usage(&result) {
+                    completion["usage"] = usage;
                 }
                 out.extend(self.set_state(session, State::Stopped, Some(completion)));
             }
@@ -990,12 +962,7 @@ impl Synth {
         }
         match method {
             "elicitation/create" => strip_patterns(&mut params),
-            "session/request_permission" => {
-                permission(
-                    &mut params,
-                    session.as_ref().and_then(|id| self.sessions.get(id)),
-                );
-            }
+            "session/request_permission" => permission(&mut params),
             _ => {}
         }
         out.push(Out::Client(request(id.clone(), method, params)));
@@ -1142,7 +1109,6 @@ impl Synth {
                 o.insert("sessionUpdate".into(), json!("tool_call_update"));
                 let s = self.sessions.entry(session.to_owned()).or_default();
                 s.chunk = None;
-                s.remember_tool_call(o);
             }
             "plan" => {
                 let entries = o.remove("entries").unwrap_or(json!([]));
@@ -1643,7 +1609,7 @@ fn available_commands(commands: &mut Value) {
 }
 
 /// v1 permission {toolCall, options} -> v2 {title, subject, options}.
-fn permission(params: &mut Value, session: Option<&Session>) {
+fn permission(params: &mut Value) {
     let Some(p) = params.as_object_mut() else {
         return;
     };
@@ -1651,20 +1617,9 @@ fn permission(params: &mut Value, session: Option<&Session>) {
         p.entry("subject")
             .or_insert_with(|| json!({"type":"tool_call", "toolCall":tool}));
     }
-    let mut tool = p
-        .get_mut("subject")
-        .and_then(|s| s.get_mut("toolCall"))
-        .and_then(Value::as_object_mut);
-    if let Some(call) = &mut tool
-        && let Some(id) = call.get("toolCallId").and_then(Value::as_str)
-        && let Some(fields) = session.and_then(|s| s.tool_calls.get(id))
-    {
-        for (key, value) in fields {
-            call.entry(key).or_insert_with(|| value.clone());
-        }
-    }
-    let title = tool
-        .and_then(|t| t.get("title"))
+    let title = p
+        .get("subject")
+        .and_then(|s| s.pointer("/toolCall/title"))
         .and_then(Value::as_str)
         .unwrap_or("Permission required")
         .to_owned();

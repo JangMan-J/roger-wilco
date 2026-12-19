@@ -27,11 +27,13 @@ ANSWER = {"choice": {"action": "accept", "content": {"answer": "ok"}}}
 
 
 def handshake(name):
-    if name in ("native", "http2", "legacy2"):
+    if name in ("native", "http2", "legacy2", "setup2"):
         mcp = {"http": {}, "acp": {}} if name == "native" else {"http": {}}
+        meta = {"keep_me": True, "keepMe": False}
+        if name == "setup2":
+            meta["alpha"] = {"eagerMcpServers": {}, "systemPrompt": {"append": True}}
         return {"protocolVersion": 2, "info": INFO,
-                "capabilities": {"session": {"mcp": mcp},
-                                 "_meta": {"keep_me": True, "keepMe": False}}}
+                "capabilities": {"session": {"mcp": mcp}, "_meta": meta}}
     result = {"protocolVersion": 1, "agentCapabilities": {
         "mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}, "close": {}}}}
     if name in ("unqualified", "unresumable"):
@@ -186,6 +188,11 @@ def scripted(name):
                 emit(**report("user_message", messageId="u", content=p["prompt"]))
                 emit(**report("state_update", state="running"))
             emit(**report("agent_message_chunk", content={"type": "text", "text": "answer"}))
+            if name == "reports1" and p["prompt"][0]["text"] == "completion":
+                for _ in range(2):
+                    emit(**report("usage_update", _meta={"details": {"turnUsage": COUNTS}}))
+                emit(id=msg["id"], result={"stopReason": "end_turn", "usage": {**COUNTS, "totalTokens": 20}})
+                continue
             for used in (60, 60, 70):
                 emit(**report("usage_update", used=used, size=100,
                               _meta={"details": {"turnUsage": COUNTS}}))
@@ -220,6 +227,12 @@ def peer(name):
                     assert server["_meta"] == {"source": "client"}
                     answer, probes = http_tools(server, name in LEGACY_CLIENTS)
                     result = {"sessionId": "s", "_meta": {"answer": answer, "probes": probes}}
+                    if name == "setup2":
+                        result["_meta"]["observedSetup"] = {
+                            "mcpTypes": [s["type"] for s in p["mcpServers"]],
+                            "hints": p.get("_meta"),
+                            "hasPrompt": "systemPrompt" in p,
+                        }
                 else:
                     assert server["type"] == "acp"
         elif method == "session/prompt":
@@ -469,6 +482,32 @@ class Forward(unittest.TestCase):
                                     report("state_update", state=STOP_STATE, usage=COUNTS))
                 self.assertNotIn("usage", more[-1])
 
+    def test_synthesized_completion_usage_is_charged_once(self):
+        self.start("reports1", 2)
+        self.setup_session([])
+        params = {"sessionId": "s", "idempotencyKey": "completion",
+                  "prompt": [{"type": "text", "text": "completion"}]}
+        self.send(id=9, method="session/prompt", params=params)
+        receipt = None
+        updates = []
+        while True:
+            msg = self.recv()
+            if msg.get("id") == 9:
+                receipt = msg["result"]["messageId"]
+                continue
+            update = msg["params"]["update"]
+            updates.append(update)
+            if update.get("state") == STOP_STATE:
+                break
+        self.assertTrue(receipt)
+        self.assertEqual([u["usage"] for u in updates if "usage" in u], [{**COUNTS, "totalTokens": 20}])
+        self.assertFalse(any("roger/workUsage" in u.get("_meta", {}) for u in updates))
+        self.assertEqual(updates[-1]["_meta"]["roger/v1Usage"]["totalTokens"], 20)
+        self.send(id=10, method="session/prompt", params=params)
+        self.assertEqual(self.recv()["result"], {"messageId": receipt})
+        repeated, = self.reports(report("state_update", state=STOP_STATE, messageId=receipt, usage=COUNTS))
+        self.assertNotIn("usage", repeated)
+
     def test_native(self):
         name = "native"
         self.assertEqual(self.start(name, 2)["result"], handshake(name))
@@ -500,12 +539,14 @@ class Forward(unittest.TestCase):
         self.assertEqual(reply["error"]["code"], -32600)
 
     def test_tools(self):
-        for name in ("stateless", "modern", "legacy", "anonymous", "unresumable", "http2", "legacy2"):
+        for name in ("stateless", "modern", "legacy", "anonymous", "unresumable", "http2", "legacy2", "setup2"):
             with self.subTest(name=name):
                 version = handshake(name)["protocolVersion"]
                 init = self.start(name, version)["result"]
                 if version == 2:
-                    self.assertEqual(init, handshake("native"))
+                    expected = handshake(name if name == "setup2" else "native")
+                    expected["capabilities"]["session"]["mcp"]["acp"] = {}
+                    self.assertEqual(init, expected)
                 else:
                     self.assertIs(init["agentCapabilities"]["mcpCapabilities"].get("acp"), True, init)
                 seen = set()
@@ -515,6 +556,8 @@ class Forward(unittest.TestCase):
                     params = {"cwd": "/tmp", "mcpServers": [tool, HTTP]}
                     if op == "session/resume":
                         params["sessionId"] = "s"
+                    if name == "setup2":
+                        params["systemPrompt"] = {"mode": "append", "content": [{"type": "text", "text": op}]}
                     self.send(id=op, method=op, params=params)
                     calls = []
                     while True:
@@ -552,6 +595,13 @@ class Forward(unittest.TestCase):
                                      (["tools/call"] if name not in LEGACY_CLIENTS else []))
                     self.assertEqual(msg["id"], op)
                     self.assertEqual(msg["result"]["_meta"]["answer"], "worked")
+                    if name == "setup2":
+                        self.assertEqual(msg["result"]["_meta"]["observedSetup"], {
+                            "mcpTypes": ["http", "http"],
+                            "hints": {"alpha": {"eagerMcpServers": ["tool", "existing"],
+                                                "systemPrompt": {"append": op}}},
+                            "hasPrompt": False,
+                        })
                     if version == 2:
                         observed, = self.reports(report(toolCallId="r", name="tool:demo"))
                         self.assertEqual(observed["_meta"][CLAIM], {"serverId": op, "serverName": "tool",

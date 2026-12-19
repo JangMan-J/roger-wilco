@@ -677,6 +677,9 @@ for line in sys.stdin:
         .map(|f| f["method"].as_str().unwrap())
         .collect();
     assert_eq!(methods, ["initialize", "session/new", "session/load"]);
+    let first = &received[0]["params"];
+    assert_eq!(first["clientCapabilities"]["session"]["notices"], json!({}));
+    assert_eq!(first["capabilities"]["elicitation"], json!({"form": {}}));
     for (frame, name) in [(&received[1], "first"), (&received[2], "second")] {
         let params = &frame["params"];
         assert_eq!(

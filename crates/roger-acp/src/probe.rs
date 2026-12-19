@@ -603,7 +603,7 @@ pub(super) fn extract_capabilities(
     crate::catalog::ModelCapabilities,
     crate::catalog::ModelCapabilities,
 ) {
-    use crate::catalog::{ModeChoice, ModelCapabilities, SpeedSelector};
+    use crate::catalog::{ModeChoice, ModelCapabilities, SpeedSelector, SpeedValue};
     let mut agent = ModelCapabilities::default();
     let (prompt, present) = if version == 1 {
         (
@@ -663,9 +663,11 @@ pub(super) fn extract_capabilities(
     {
         let boolean = kind == "boolean";
         let current = if boolean {
-            speed["currentValue"].as_bool().map(|b| b.to_string())
+            speed["currentValue"].as_bool().map(SpeedValue::Boolean)
         } else {
-            speed["currentValue"].as_str().map(str::to_owned)
+            speed["currentValue"]
+                .as_str()
+                .map(|s| SpeedValue::Select(s.to_owned()))
         };
         sess.speed = Some(SpeedSelector {
             config_id: id.to_owned(),

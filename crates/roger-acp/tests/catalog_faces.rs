@@ -439,7 +439,7 @@ async fn capability_payload_identical_across_protocol_versions_and_scoped_to_cur
     let speed = one.capabilities.speed.as_ref().unwrap();
     assert_eq!(speed.config_id, "speed");
     assert_eq!(speed.kind, "boolean");
-    assert_eq!(speed.current.as_deref(), Some("true"));
+    assert_eq!(serde_json::to_value(speed).unwrap()["current"], json!(true));
     assert!(speed.values.is_none());
     let modes = one.capabilities.modes.as_ref().unwrap();
     assert_eq!(
@@ -587,7 +587,7 @@ async fn stale_cache_version_reprobes_and_warm_no_probe_spawns_nothing() {
     // A current-version cache with a wrong fingerprint also re-probes.
     std::fs::write(
         &cache,
-        json!({"version": 2, "entries": {"acp1/caps": {
+        json!({"version": 3, "entries": {"acp1/caps": {
             "detected_acp_version": 1, "fingerprint": "stale", "probed_at_ms": 0,
             "models": [{"id": "m-1", "name": "One"}]}}})
         .to_string(),
