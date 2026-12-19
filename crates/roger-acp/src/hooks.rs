@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::{
     collections::VecDeque,
     fs,
+    io::Write,
     path::{Component, Path, PathBuf},
 };
 use tokio::{
@@ -98,6 +99,20 @@ pub struct OverlaySpec {
     pub config_rel_path: String,
     /// Managed hooks document, relative to the base directory.
     pub managed_rel_path: Option<String>,
+    /// Files written into the overlay before the target starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_files: Vec<StagedFile>,
+}
+
+/// A declarative file that exists only inside one connection's overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedFile {
+    /// Destination, relative to the base directory.
+    pub rel_path: String,
+    pub content: String,
+    /// Permission bits; `0o600` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 /// One wire event bound to a normalized event kind.
@@ -138,6 +153,15 @@ fn relative(label: &str, value: &str) -> Result<(), String> {
     }
 }
 
+/// Path components with a leading `.` dropped, so `cfg/x` and `./cfg/x` compare
+/// as the same destination.
+fn path_parts(path: &str) -> Vec<Component<'_>> {
+    Path::new(path)
+        .components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .collect()
+}
+
 impl HookSpec {
     pub fn validate(&self) -> Result<(), String> {
         if self.overlay.env_key.trim().is_empty() || self.overlay.base_dir.trim().is_empty() {
@@ -149,6 +173,31 @@ impl HookSpec {
         relative("overlay.config_rel_path", &self.overlay.config_rel_path)?;
         if let Some(managed) = &self.overlay.managed_rel_path {
             relative("overlay.managed_rel_path", managed)?;
+        }
+        let mut taken: Vec<Vec<Component>> = [
+            Some(&self.overlay.config_rel_path),
+            self.overlay.managed_rel_path.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|path| path_parts(path))
+        .collect();
+        for file in &self.overlay.staged_files {
+            relative("overlay.staged_files", &file.rel_path)?;
+            let parts = path_parts(&file.rel_path);
+            if taken.contains(&parts) {
+                return Err(format!(
+                    "hooks: overlay.staged_files {:?} collides with another overlay path",
+                    file.rel_path
+                ));
+            }
+            taken.push(parts);
+            if file.mode.is_some_and(|mode| mode == 0 || mode > 0o777) {
+                return Err(format!(
+                    "hooks: overlay.staged_files {:?} mode must be within 0o001..=0o777",
+                    file.rel_path
+                ));
+            }
         }
         if self.events.is_empty() {
             return Err("hooks: at least one event binding is required".into());
@@ -227,6 +276,12 @@ impl HookMount {
             }
         }
         let config = overlay.join(&spec.overlay.config_rel_path);
+        for file in &spec.overlay.staged_files {
+            if let Some(parent) = Path::new(&file.rel_path).parent() {
+                ensure_real_dirs(&base_dir, &overlay, parent)?;
+            }
+            stage_file(&overlay, file)?;
+        }
         match spec.format {
             HookConfigFormat::NamedEventGroups => write_merged(
                 &base_dir,
@@ -273,7 +328,7 @@ impl HookMount {
         Ok(Self {
             dir,
             env_key: spec.overlay.env_key.clone(),
-            extra_args: spec.extra_args.clone(),
+            extra_args: expand_overlay_args(&spec.extra_args, &overlay),
         })
     }
 
@@ -293,6 +348,32 @@ impl HookMount {
     pub fn extra_args(&self) -> &[String] {
         &self.extra_args
     }
+}
+
+/// Replace `{overlay}` in each argument with the overlay's absolute path, so a
+/// target can be pointed at files staged for this connection.
+fn expand_overlay_args(args: &[String], overlay: &Path) -> Vec<String> {
+    let overlay = overlay.to_string_lossy();
+    args.iter()
+        .map(|arg| arg.replace("{overlay}", overlay.as_ref()))
+        .collect()
+}
+
+/// Write one staged file. Its parent is already a real directory of the overlay,
+/// and the rename replaces any linked sibling itself, so no byte reaches the
+/// base tree.
+fn stage_file(overlay: &Path, file: &StagedFile) -> Result<(), Error> {
+    let path = overlay.join(&file.rel_path);
+    let mut staged =
+        tempfile::NamedTempFile::new_in(path.parent().unwrap_or(overlay)).map_err(acp_error)?;
+    staged
+        .write_all(file.content.as_bytes())
+        .map_err(acp_error)?;
+    chmod(staged.path(), file.mode.unwrap_or(0o600)).map_err(acp_error)?;
+    staged
+        .persist(&path)
+        .map_err(|error| acp_error(error.error))?;
+    Ok(())
 }
 
 /// Materialize each ancestor before creating a child. Otherwise a missing
@@ -1420,6 +1501,7 @@ mod tests {
                 preserve_subdirs: vec![".state".into()],
                 config_rel_path: "cfg/settings.json".into(),
                 managed_rel_path: Some("cfg/managed-hooks.json".into()),
+                staged_files: vec![],
             },
             extra_args: vec!["--extra".into()],
             events: vec![
@@ -1470,6 +1552,225 @@ mod tests {
         );
         spec.overlay.preserve_subdirs = vec!["../outside".into()];
         assert!(spec.validate().is_err());
+    }
+
+    fn staged(rel_path: &str, content: &str) -> StagedFile {
+        StagedFile {
+            rel_path: rel_path.into(),
+            content: content.into(),
+            mode: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn staged_files_never_write_through_links_into_the_base_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = base(temp.path());
+        // A linked destination: one regular file and one link leaving the base tree.
+        fs::write(base.join("cfg/notes.txt"), "old notes").unwrap();
+        let outside = temp.path().join("outside.txt");
+        fs::write(&outside, "untouched").unwrap();
+        symlink(&outside, &base.join("cfg/escape.txt")).unwrap();
+        let mut spec = spec(HookConfigFormat::NestedHooksMap, HookTransport::Command);
+        spec.overlay.base_dir = base.to_string_lossy().into_owned();
+        spec.overlay.staged_files = vec![
+            staged("cfg/agents/one.md", "# one"),
+            staged("cfg/agents/nested/two.md", "# two"),
+            staged("cfg/notes.txt", "new notes"),
+            staged("cfg/escape.txt", "replaced"),
+            StagedFile {
+                mode: Some(0o640),
+                ..staged("cfg/shared/rules.toml", "[shared]\n")
+            },
+            staged("top-level.txt", "flat"),
+        ];
+        spec.extra_args = vec!["--home={overlay}/.work".into(), "{overlay}".into()];
+        let mount = HookMount::stage(&spec, &endpoint(), Path::new("/bin/tool")).unwrap();
+        let overlay = PathBuf::from(mount.env().1);
+        for (rel, text) in [
+            ("cfg/agents/one.md", "# one"),
+            ("cfg/agents/nested/two.md", "# two"),
+            ("cfg/notes.txt", "new notes"),
+            ("cfg/escape.txt", "replaced"),
+            ("cfg/shared/rules.toml", "[shared]\n"),
+            ("top-level.txt", "flat"),
+        ] {
+            assert_eq!(
+                fs::read_to_string(overlay.join(rel)).unwrap(),
+                text,
+                "{rel}"
+            );
+            assert!(
+                !fs::symlink_metadata(overlay.join(rel))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        // Every ancestor of a staged file is a real overlay directory.
+        for dir in ["cfg", "cfg/agents", "cfg/agents/nested", "cfg/shared"] {
+            assert!(
+                fs::symlink_metadata(overlay.join(dir))
+                    .unwrap()
+                    .file_type()
+                    .is_dir(),
+                "{dir}"
+            );
+        }
+        // Untouched siblings of a replaced link stay links to the live entries.
+        assert!(
+            fs::symlink_metadata(overlay.join("cfg/rules.toml"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // The base tree and the link target are unchanged.
+        assert_eq!(
+            fs::read_to_string(base.join("cfg/notes.txt")).unwrap(),
+            "old notes"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+        assert!(
+            fs::symlink_metadata(base.join("cfg/escape.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        for absent in [
+            "cfg/agents",
+            "cfg/agents/one.md",
+            "cfg/agents/nested/two.md",
+            "cfg/shared",
+            "top-level.txt",
+        ] {
+            assert!(!base.join(absent).exists(), "base grew {absent}");
+        }
+        assert_eq!(
+            fs::read_to_string(base.join("cfg/settings.json")).unwrap(),
+            "{\"hooks\":{\"Start\":[\"keep\"]},\"untouched\":1}"
+        );
+        // The hooks document still lands beside the staged files.
+        let config: Value =
+            serde_json::from_slice(&fs::read(overlay.join("cfg/settings.json")).unwrap()).unwrap();
+        assert!(config["hooks"]["Start"].is_array());
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&overlay.join("cfg/agents/one.md")), 0o600);
+            assert_eq!(mode_of(&overlay.join("cfg/escape.txt")), 0o600);
+            assert_eq!(mode_of(&overlay.join("cfg/shared/rules.toml")), 0o640);
+        }
+        // `{overlay}` in an argument becomes the overlay's absolute path.
+        let overlay_text = overlay.to_string_lossy().into_owned();
+        assert_eq!(
+            mount.extra_args(),
+            [format!("--home={overlay_text}/.work"), overlay_text]
+        );
+        let dir = mount.dir.path().to_path_buf();
+        drop(mount);
+        assert!(!dir.exists(), "the staged directory is removed on drop");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn staged_file_validation_rejects_unsafe_and_colliding_paths() {
+        let mut spec = spec(
+            HookConfigFormat::SettingsManagedFile,
+            HookTransport::Command,
+        );
+        spec.overlay.staged_files = vec![staged("cfg/agents/one.md", "")];
+        assert!(spec.validate().is_ok());
+        spec.overlay.staged_files[0].mode = Some(0o777);
+        assert!(spec.validate().is_ok());
+        let mut check = |files: &[StagedFile], needle: &str| {
+            spec.overlay.staged_files = files.to_vec();
+            let error = spec.validate().expect_err(&format!("accepted {files:?}"));
+            assert!(error.contains(needle), "{error}");
+        };
+        check(&[staged("../escape.md", "")], "parent");
+        check(&[staged("/etc/escape.md", "")], "relative");
+        check(&[staged("", "")], "empty");
+        check(&[staged("cfg/settings.json", "")], "collides");
+        check(&[staged("cfg/managed-hooks.json", "")], "collides");
+        check(
+            &[
+                staged("cfg/agents/one.md", ""),
+                staged("cfg/agents/one.md", ""),
+            ],
+            "collides",
+        );
+        // Component-wise comparison catches differently spelled duplicates.
+        check(
+            &[
+                staged("cfg/agents/one.md", ""),
+                staged("./cfg//agents/one.md", ""),
+            ],
+            "collides",
+        );
+        let bad_mode = |mode| StagedFile {
+            mode: Some(mode),
+            ..staged("cfg/agents/one.md", "")
+        };
+        check(&[bad_mode(0)], "0o001");
+        check(&[bad_mode(0o1000)], "0o001");
+        check(&[bad_mode(0o7777)], "0o001");
+        // The hooks declaration still deserializes without the new field.
+        let json = serde_json::to_value(&spec).unwrap();
+        assert!(json["overlay"]["staged_files"].is_array());
+        let without: HookSpec = serde_json::from_value(json!({
+            "transport": "command",
+            "format": "nested_hooks_map",
+            "overlay": {
+                "env_key": "APP_HOME",
+                "base_dir": "/opt/app",
+                "preserve_subdirs": [],
+                "config_rel_path": "settings.json"
+            },
+            "extra_args": [],
+            "events": [{"wire_event": "Start", "kind": "session_start"}],
+            "reply_style": "empty"
+        }))
+        .unwrap();
+        assert!(without.overlay.staged_files.is_empty());
+        assert_eq!(
+            serde_json::to_value(&without).unwrap()["overlay"],
+            json!({
+                "env_key": "APP_HOME",
+                "base_dir": "/opt/app",
+                "preserve_subdirs": [],
+                "config_rel_path": "settings.json",
+                "managed_rel_path": null
+            })
+        );
+    }
+
+    #[test]
+    fn overlay_placeholder_expands_every_occurrence() {
+        let overlay = Path::new("/run/private/hooks-1/overlay");
+        assert_eq!(
+            expand_overlay_args(
+                &[
+                    "--home={overlay}/.work",
+                    "{overlay}:{overlay}/.state",
+                    "--name=overlay",
+                    "",
+                ]
+                .map(String::from),
+                overlay
+            ),
+            [
+                "--home=/run/private/hooks-1/overlay/.work",
+                "/run/private/hooks-1/overlay:/run/private/hooks-1/overlay/.state",
+                "--name=overlay",
+                "",
+            ]
+        );
+        assert!(expand_overlay_args(&[], Path::new("unused")).is_empty());
     }
 
     #[test]
