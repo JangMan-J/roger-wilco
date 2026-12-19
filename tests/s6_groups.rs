@@ -215,11 +215,22 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
     .await;
     let page = rj.pull(0, 50).await.unwrap();
     assert_eq!(page.messages.len(), 8);
-    for (i, m) in page.messages.iter().enumerate() {
-        assert_eq!(m.placement, Some((group.clone(), i as u64 + 1)));
-        assert!(rj.store(m).unwrap());
-    }
-    let eighth = &page.messages[7];
+    // Replicate tasks run concurrently per article, so mailbox arrival sequence
+    // can differ from article placement order; verify the exact set 1..=8.
+    let mut by_article: Vec<(u64, _)> = page
+        .messages
+        .iter()
+        .map(|m| {
+            assert!(rj.store(m).unwrap());
+            let (placed_group, article) = m.placement.as_ref().expect("group placement");
+            assert_eq!(placed_group, &group);
+            (*article, m)
+        })
+        .collect();
+    by_article.sort_by_key(|(article, _)| *article);
+    let articles: Vec<u64> = by_article.iter().map(|(article, _)| *article).collect();
+    assert_eq!(articles, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    let eighth = by_article[7].1;
     assert_eq!(
         eighth.record.get("headers"),
         Some(&roger_wire::canon::headers_to_value(&headers))
