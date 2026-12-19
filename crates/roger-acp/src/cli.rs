@@ -6,11 +6,9 @@ use crate::{
     connect_peer_stdio, serve_adaptive_v2_stdio, serve_agent_stdio, serve_catalog_stdio,
     serve_local_agent_with_mode, serve_synthesized_stdio,
 };
-use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms, parse_json_value};
+use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms};
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const USAGE: &str = "\
 usage:
@@ -25,10 +23,13 @@ usage:
 
 list/open work directly against local harnesses without wilco; remote entries
 in targets.json use peer/target routes on demand.
+Use <target>/<model> for open. The acp2/<target>/<model> alias opens the same
+normalized route. The deprecated acp1/<target>/<model> alias requires a v1 entry.
 --local routes to roger acp serve on this peer.sock without pairing.
 agent and serve default to the local peer and `ROGER_ACP_AGENT` (or `agy acp --process-per-session`).
---discoverable advertises ACP1/ACP2 in lfg.acp1/lfg.acp2 with a 5m TTL, negotiating the
-version with the agent unless 1 or 2 is given.";
+--discoverable (or --discoverable=2) advertises ACP2 in lfg.acp2 with a 5m TTL,
+using native v2 or adapting a v1 agent. --discoverable=1 advertises legacy ACP1
+in lfg.acp1. --discover-group overrides the group.";
 
 struct HomeOptions {
     data_dir: Option<PathBuf>,
@@ -144,12 +145,11 @@ struct ServeArgs {
     home: HomeOptions,
     config: AcpAgentConfig,
     discover: Option<DiscoveryArg>,
-    synthesize: bool,
-    acp_version: Option<i64>,
+    mode: ServeMode,
 }
 
 struct DiscoveryArg {
-    acp_version: Option<i64>,
+    acp_version: i64,
     group: Option<String>,
 }
 
@@ -229,6 +229,14 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
         }
     }
     let (config, agent_synthesize) = parse_agent(&agent_args)?;
+    // The advertised protocol describes the client connection, not the probe.
+    let (mode, acp_version) = if synthesize || agent_synthesize {
+        (ServeMode::SynthesizeV2, 2)
+    } else if acp_version == Some(2) || (discover && acp_version.is_none()) {
+        (ServeMode::AdaptiveV2, 2)
+    } else {
+        (ServeMode::Auto, 1)
+    };
     Ok(ServeArgs {
         home,
         config,
@@ -236,8 +244,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
             acp_version,
             group: explicit_group,
         }),
-        synthesize: synthesize || agent_synthesize,
-        acp_version,
+        mode,
     })
 }
 
@@ -297,76 +304,6 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
         serve_agent_stdio(config).await
     };
     served.map_err(|e| format!("stdio ACP agent: {e}"))
-}
-
-async fn negotiate_acp_version(config: &AcpAgentConfig) -> Option<i64> {
-    for probe_version in [2i64, 1] {
-        let params = if probe_version == 1 {
-            r#"{"protocolVersion":1,"clientInfo":{"name":"roger-acp","version":"0"},"clientCapabilities":{}}"#
-        } else {
-            r#"{"protocolVersion":2,"info":{"name":"roger-acp","version":"0"},"capabilities":{}}"#
-        };
-        let message = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{params}}}\n"
-        );
-        let mut command = tokio::process::Command::new(config.command());
-        command
-            .args(config.arguments())
-            .envs(config.environment())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let Ok(mut child) = command.spawn() else {
-            continue;
-        };
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.start_kill();
-            continue;
-        };
-        let reply = tokio::time::timeout(Duration::from_secs(5), async {
-            stdin.write_all(message.as_bytes()).await.ok()?;
-            stdin.flush().await.ok()?;
-            let mut reader = tokio::io::BufReader::new(stdout);
-            // Notifications may precede the reply; skip them within the deadline.
-            for _ in 0..64 {
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.ok()? == 0 {
-                    return None;
-                }
-                let Ok(value) = parse_json_value(line.trim()) else {
-                    continue;
-                };
-                if value.get("id").and_then(Value::as_i64) == Some(1)
-                    && (value.get("result").is_some() || value.get("error").is_some())
-                {
-                    return Some(line);
-                }
-            }
-            None
-        })
-        .await
-        .ok()
-        .flatten();
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        let Some(line) = reply else {
-            continue;
-        };
-        let Some(version) = parse_json_value(line.trim())
-            .ok()
-            .and_then(|v| {
-                v.get("result")
-                    .and_then(|r| r.get("protocolVersion"))
-                    .and_then(Value::as_i64)
-            })
-            .filter(|v| *v == 1 || *v == 2)
-        else {
-            continue;
-        };
-        return Some(version);
-    }
-    None
 }
 
 async fn local_nick(client: &Client) -> Option<String> {
@@ -525,45 +462,16 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         home,
         config,
         discover,
-        synthesize,
-        acp_version,
+        mode,
     } = parse_serve(args)?;
     let client = open_home_client(home).await?;
-    let Some(discovery_arg) = discover else {
-        let mode = if synthesize {
-            ServeMode::SynthesizeV2
-        } else if acp_version == Some(2) {
-            ServeMode::AdaptiveV2
-        } else {
-            ServeMode::Auto
-        };
+    let Some(DiscoveryArg { acp_version, group }) = discover else {
         return serve_local_agent_with_mode(&client, ProcessLauncher::new(config), mode)
             .await
             .map_err(|e| format!("ACP serve through home peer: {e}"));
     };
-    let detected = negotiate_acp_version(&config).await;
-    let mut acp_version = match discovery_arg.acp_version {
-        Some(version) => version,
-        None => {
-            if detected.is_none() {
-                eprintln!("roger acp: could not negotiate ACP version; assuming ACP1");
-            }
-            detected.unwrap_or(1)
-        }
-    };
-    // A v2 advertisement probes v2 first and adapts in-band: native v2 when
-    // the target speaks it, synthesis over a v1 target on the same connection.
-    let mode = if synthesize {
-        acp_version = 2;
-        ServeMode::SynthesizeV2
-    } else if acp_version == 2 {
-        ServeMode::AdaptiveV2
-    } else {
-        ServeMode::Auto
-    };
     let models = probe_offer_models(&config).await;
-    let group = discovery_arg
-        .group
+    let group = group
         .or_else(|| {
             std::env::var("ROGER_ACP_DISCOVERY_GROUP")
                 .ok()
@@ -767,26 +675,35 @@ pub fn run(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
-    const NOTIFY_FIRST: &str = r#"
-import json, sys
-print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
-    "sessionId": "s1", "update": {"sessionUpdate": "config_option_update", "configOptions": []}}}), flush=True)
-for line in sys.stdin:
-    msg = json.loads(line)
-    if msg.get("method") == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
-            "protocolVersion": 1, "agentInfo": {"name": "notify-first", "version": "1"},
-            "agentCapabilities": {}}}), flush=True)
-"#;
+    use roger::parse_json_value;
 
-    #[tokio::test]
-    async fn negotiate_skips_notifications_before_the_initialize_reply() {
-        let config = AcpAgentConfig::new("python3").args(vec![
-            "-u".to_string(),
-            "-c".to_string(),
-            NOTIFY_FIRST.to_string(),
-        ]);
-        assert_eq!(negotiate_acp_version(&config).await, Some(1));
+    #[test]
+    fn discovery_defaults_do_not_override_explicit_modes() {
+        for (args, mode, advertised) in [
+            (vec![], ServeMode::Auto, None),
+            (vec!["--acp-version", "2"], ServeMode::AdaptiveV2, None),
+            (vec!["--discoverable"], ServeMode::AdaptiveV2, Some(2)),
+            (
+                vec!["--discover-group", "custom"],
+                ServeMode::AdaptiveV2,
+                Some(2),
+            ),
+            (vec!["--discoverable", "1"], ServeMode::Auto, Some(1)),
+            (
+                vec!["--discoverable=1", "--synthesize"],
+                ServeMode::SynthesizeV2,
+                Some(2),
+            ),
+        ] {
+            let args: Vec<_> = args.into_iter().map(String::from).collect();
+            let serve = parse_serve(&args).unwrap();
+            assert_eq!(serve.mode, mode, "{args:?}");
+            assert_eq!(
+                serve.discover.map(|d| d.acp_version),
+                advertised,
+                "{args:?}"
+            );
+        }
     }
 
     #[test]

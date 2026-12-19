@@ -50,15 +50,19 @@ async fn start_node(root: &std::path::Path, socket: &std::path::Path) -> Arc<Nod
     node
 }
 
-fn initialize_line(version: u8) -> String {
-    let params = if version == 2 {
+fn initialize_params(version: u8) -> serde_json::Value {
+    if version == 2 {
         json!({
             "protocolVersion": version,
             "info": {"name": "roger-acp-test-client", "version": "0.1.0"}
         })
     } else {
         json!({"protocolVersion": version})
-    };
+    }
+}
+
+fn initialize_line(version: u8) -> String {
+    let params = initialize_params(version);
     format!(
         "{}\n",
         json!({
@@ -539,6 +543,8 @@ async fn spawn_serve(
         .arg(dir)
         .arg("--socket")
         .arg(socket)
+        // Concurrent peers reuse the same agent name and session id.
+        .env("XDG_STATE_HOME", dir.join("state"))
         .args(extra)
         .arg("--")
         .arg("python3")
@@ -571,14 +577,28 @@ async fn connect_local(dir: &std::path::Path, socket: &std::path::Path) -> tokio
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn default_discovery_advertises_and_serves_v2_over_v1() {
+    check_v1_discovery("--discoverable", 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_discovery_advertises_and_serves_v1() {
+    check_v1_discovery("--discoverable=1", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
+    check_v1_discovery("--discoverable=2", 2).await;
+}
+
+async fn check_v1_discovery(flag: &str, version: u8) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let socket = dir.join("peer.sock");
     let node = start_node(dir, &socket).await;
     let client = Client::create(dir, &socket).await.unwrap();
-    let mut serve = spawn_serve(dir, &socket, &["--discoverable=2"], NOTIFY_FIRST_V1_AGENT).await;
-    let group = format!("{}.lfg.acp2", node.id32());
+    let mut serve = spawn_serve(dir, &socket, &[flag], NOTIFY_FIRST_V1_AGENT).await;
+    let group = format!("{}.lfg.acp{version}", node.id32());
     let body = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(articles) = client.articles(&group, 0, 10).await {
@@ -615,10 +635,7 @@ async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
                     else {
                         continue;
                     };
-                    let value: serde_json::Value = serde_json::from_str(body).unwrap();
-                    if value["acp"] == json!(2) {
-                        return value;
-                    }
+                    return serde_json::from_str::<serde_json::Value>(body).unwrap();
                 }
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -626,6 +643,7 @@ async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
     })
     .await
     .expect("discovery offer deadline");
+    assert_eq!(body["acp"], version, "{body}");
     let models: Vec<_> = body["models"]
         .as_array()
         .expect("models advertised")
@@ -642,11 +660,10 @@ async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
         &mut stdout,
         1,
         "initialize",
-        json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+        initialize_params(version),
     )
     .await;
-    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    assert_eq!(init["result"]["protocolVersion"], version, "{init}");
     let (_, new) = exchange(
         &mut stdin,
         &mut stdout,
@@ -665,14 +682,18 @@ async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
         "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]}),
     )
     .await;
-    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
-    assert!(
-        updates
-            .iter()
-            .any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"),
-        "{updates:?}"
-    );
-    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n").await.unwrap();
+    if version == 1 {
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+    } else {
+        assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
+        assert!(
+            updates
+                .iter()
+                .any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"),
+            "{updates:?}"
+        );
+        stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n").await.unwrap();
+    }
     drop(stdin);
     let _ = connect.kill().await;
     let _ = serve.kill().await;
