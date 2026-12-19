@@ -317,7 +317,7 @@ impl Tools {
         );
     }
 
-    fn reverse(&mut self, id: &Id, p: &Fields) -> Option<TransportFrame> {
+    fn reverse(&mut self, id: &Id, p: &mut Fields) -> Option<TransportFrame> {
         let server = p.get("serverId").and_then(text)?;
         let request = p.get("requestId").and_then(text)?;
         let sid = p.get("sessionId").and_then(text);
@@ -404,14 +404,29 @@ impl Tools {
         session.servers[index]
             .links
             .insert(call.into(), (tool.into(), request.into()));
-        let fields = session.calls.get(call)?;
+        // The provider reads the envelope, not the bridge's private metadata.
+        // Publish the verified pair even when the report has not arrived yet.
+        let (sid, call) = (sid.to_owned(), call.to_owned());
+        for (key, value) in [("sessionId", &sid), ("toolCallId", &call)] {
+            if p.get(key).is_none_or(Value::is_null) {
+                p.insert(key.into(), Value::String(value.clone()));
+            }
+        }
+        if let Some(meta) = p
+            .get_mut("params")
+            .and_then(|params| params.get_mut("_meta"))
+            .and_then(Value::as_object_mut)
+        {
+            meta.remove("roger/toolCallId");
+        }
+        let fields = session.calls.get(&call)?;
         let claim = attribution(&session.servers, fields, false)?;
         claim.get("requestId")?;
-        session.attributed.insert(call.into());
+        session.attributed.insert(call);
         let mut snapshot = fields.clone();
         snapshot.insert("sessionUpdate".into(), "tool_call_update".into());
         stamp(&mut snapshot, claim);
-        Some(update(sid, Value::Object(snapshot)))
+        Some(update(&sid, Value::Object(snapshot)))
     }
 
     fn restoring(&self, sid: &str) -> bool {
@@ -1242,9 +1257,35 @@ mod tests {
     }
 
     fn link(tools: &mut Tools, call: &str, request: &str) -> Option<TransportFrame> {
-        let params = json!({"sessionId":"s","serverId":"one","method":"tools/call",
+        let mut params = json!({"sessionId":"s","serverId":"one","method":"tools/call",
             "toolCallId":call,"requestId":request,"params":{"name":"check"}});
-        tools.reverse(&Id::from(9), params.as_object().unwrap())
+        tools.reverse(&Id::from(9), params.as_object_mut().unwrap())
+    }
+
+    #[test]
+    fn only_verified_calls_promote_metadata_before_the_report() {
+        let mut tools = registered();
+        let mut params = json!({"sessionId":"s","serverId":"one","method":"tools/call",
+            "toolCallId":null,"requestId":"r","params":{"name":"unlisted",
+            "_meta":{"roger/toolCallId":"c","progressToken":7}}});
+        let mut reverse = |params: &mut Value| {
+            assert!(
+                tools
+                    .reverse(&Id::from(9), params.as_object_mut().unwrap())
+                    .is_none()
+            );
+        };
+        reverse(&mut params);
+        assert!(params["toolCallId"].is_null());
+        params["params"]["name"] = json!("check");
+        params["toolCallId"] = json!("other");
+        reverse(&mut params);
+        assert_eq!(params["toolCallId"], "other");
+        params["toolCallId"] = Value::Null;
+        reverse(&mut params);
+        assert_eq!(params["sessionId"], "s");
+        assert_eq!(params["toolCallId"], "c");
+        assert_eq!(params["params"]["_meta"], json!({"progressToken":7}));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 """A controlled ACP agent and its client, separated by the real Roger stdio process."""
+import itertools
 import json
 import os
 import pathlib
@@ -287,10 +288,15 @@ def hook_peer(native):
             assert hook("Finish", summary="short", estimatedTokenCount=12) == {}
             assert hook("Notify", message="ready") == {}
             assert hook("Stop") == {}
+            call = report("tool_call_update" if native else "tool_call", toolCallId="call",
+                          name="a_b:demo", title="a_b:demo", kind="read", status="completed")
+            if "--report-first" in sys.argv:
+                emit(**call)
             answer, _ = http_tools(server, True, before_call)
             assert answer == "worked"
-            emit(**report("tool_call_update" if native else "tool_call", toolCallId="call",
-                          name="a_b:demo", title="a_b:demo", kind="read", status="completed"))
+            assert hook("PostToolUse", toolCallId="call") == {}
+            if "--report-first" not in sys.argv:
+                emit(**call)
             assert hook("Stop", usage=COUNTS) == {}
             assert hook("Notify", message="done") == {}
             if native:
@@ -685,17 +691,20 @@ class Forward(unittest.TestCase):
         self.assertNotIn("usage", repeated)
 
     def test_live_hooks(self):
-        for route, native in (("open", False), ("open", True), ("agent", False), ("agent", True)):
-            with self.subTest(route=route, native=native), tempfile.TemporaryDirectory() as tmp:
+        for route, native, first in itertools.product(("open", "agent"), (False, True), (False, True)):
+            with self.subTest(route=route, native=native, report_first=first), tempfile.TemporaryDirectory() as tmp:
                 base = pathlib.Path(tmp) / "base"
                 base.mkdir()
                 events = {"Start": "session_start", "Stop": "work_complete", "Notify": "notice",
-                          "Begin": "compaction_begin", "Finish": "compaction_finish", "PreToolUse": "tool_before"}
+                          "Begin": "compaction_begin", "Finish": "compaction_finish",
+                          "PreToolUse": "tool_before", "PostToolUse": "tool_after"}
                 hooks = {"transport": "command", "format": "named_event_groups", "reply_style": "inject_system_steps",
                          "extra_args": ["--extra"], "events": [{"wire_event": k, "kind": v} for k, v in events.items()],
                          "overlay": {"env_key": "APP_HOME", "base_dir": str(base), "config_rel_path": "hooks.json", "preserve_subdirs": []}}
                 target = {"id": "local", "harness_label": "fixture", "transport": "local", "acp_version": 2 if native else 1,
                           "command": [sys.executable, "-I", __file__, "--peer", "hook2" if native else "hook1"], "hooks": hooks}
+                if first:
+                    target["command"].append("--report-first")
                 config = pathlib.Path(tmp) / "targets.json"
                 config.write_text(json.dumps({"targets": [target]}))
                 args = ["local/m"] if route == "open" else ["--target", "local"]
@@ -733,7 +742,8 @@ class Forward(unittest.TestCase):
                             elif p["method"] == "tools/list":
                                 result["tools"] = [{"name": "demo", "inputSchema": {"type": "object"}}]
                             else:
-                                self.assertEqual(p["params"]["_meta"]["roger/toolCallId"], "call")
+                                envelope = p
+                                saw_report = any(u.get("toolCallId") == "call" for u in updates)
                                 self.assertEqual(p["params"]["_meta"]["progressToken"], "stage")
                                 linked = p["requestId"]
                                 self.send(method="mcp/message", params={"serverId": "one", "requestId": linked,
@@ -746,6 +756,9 @@ class Forward(unittest.TestCase):
                         if p["update"].get("state") == STOP_STATE:
                             break
                     self.assertIsNotNone(linked)
+                    self.assertEqual(saw_report, first)
+                    self.assertEqual((envelope.get("sessionId"), envelope.get("toolCallId")), ("s", "call"))
+                    self.assertNotIn("roger/toolCallId", envelope["params"]["_meta"])
                     self.assertTrue(any(u.get("_meta", {}).get(CLAIM, {}).get("requestId") == linked for u in updates))
                     def by(kind):
                         return [u for u in updates if u["sessionUpdate"] == kind]

@@ -741,7 +741,7 @@ fn arguments_match(pending: Option<&Value>, args: &Value) -> bool {
 
 /// Maximum accepted event body.
 pub const HOOK_BODY_LIMIT: usize = 2 << 20;
-/// How long the server waits for a reply text before answering an event.
+/// Maximum wait for a synchronous hook outcome.
 pub const HOOK_REPLY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// A normalized event, independent of the target's field spelling.
@@ -828,10 +828,18 @@ impl HookEvent {
     }
 }
 
-/// An event delivered to the consumer, with a channel for an optional reply text.
+/// Context uses the configured reply style; decisions are complete JSON objects.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookOutcome {
+    None,
+    InjectContext(String),
+    Decision(Value),
+}
+
+/// Only start and tool events wait for a response.
 pub struct HookRequest {
     pub event: HookEvent,
-    pub reply: Option<oneshot::Sender<Option<String>>>,
+    pub reply: Option<oneshot::Sender<HookOutcome>>,
 }
 
 /// First present string among the aliases, with dotted paths reaching into objects.
@@ -1275,22 +1283,29 @@ async fn handle_hook(State(state): State<HookState>, request: Request) -> Respon
             tool_call_id: Some(id),
             ..
         } => state.pending.finished(event.session(), id),
-        HookEvent::SessionStart { .. } => {
-            let (reply, inbox) = oneshot::channel();
-            let _ = state.sender.send(HookRequest {
-                event: event.clone(),
-                reply: Some(reply),
-            });
-            let text = match timeout(HOOK_REPLY_WAIT, inbox).await {
-                Ok(Ok(text)) => text,
-                _ => None,
-            };
-            return Json(format_reply(state.spec.reply_style, text.as_deref())).into_response();
-        }
         _ => {}
     }
-    let _ = state.sender.send(HookRequest { event, reply: None });
-    Json(json!({})).into_response()
+    if !matches!(
+        event,
+        HookEvent::SessionStart { .. } | HookEvent::ToolBefore { .. } | HookEvent::ToolAfter { .. }
+    ) {
+        let _ = state.sender.send(HookRequest { event, reply: None });
+        return Json(json!({})).into_response();
+    }
+
+    let (reply, inbox) = oneshot::channel();
+    let _ = state.sender.send(HookRequest {
+        event,
+        reply: Some(reply),
+    });
+    let body = match timeout(HOOK_REPLY_WAIT, inbox).await {
+        Ok(Ok(HookOutcome::InjectContext(text))) => {
+            format_reply(state.spec.reply_style, Some(&text))
+        }
+        Ok(Ok(HookOutcome::Decision(value))) if value.is_object() => value,
+        _ => json!({}),
+    };
+    Json(body).into_response()
 }
 
 /// Post one event to the sideband and return the JSON reply body.
@@ -1753,7 +1768,7 @@ mod tests {
                 if let Some(request) = styled_events.recv().await
                     && let Some(reply) = request.reply
                 {
-                    let _ = reply.send(Some("hello".into()));
+                    let _ = reply.send(HookOutcome::InjectContext("hello".into()));
                 }
             });
             let (status, reply) = send(
@@ -1776,7 +1791,7 @@ mod tests {
         assert!(
             matches!(events.recv().await.unwrap().event, HookEvent::SessionStart { session_id: Some(id) } if id == "s-1")
         );
-        // Every other bound event is delivered without waiting for a reply.
+        // An unanswered tool event also defaults to an empty object.
         let notice = json!({"hook_event_name": "PostToolUse", "sessionId": "s-1", "toolCallId": "c1", "toolName": "read", "error": "boom"});
         let (status, reply) = send(
             &server.url,
@@ -2024,6 +2039,48 @@ mod tests {
             "expired calls are pruned first"
         );
         assert_eq!(pending.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tool_decisions_roundtrip_and_default_to_empty_objects() {
+        let spec = spec(HookConfigFormat::NestedHooksMap, HookTransport::Command);
+        let (_server, endpoint, pending, mut events) = HookServer::bind(&spec).await.unwrap();
+        let limit = std::time::Duration::from_secs(2);
+        for mode in ["decision", "none", "invalid", "closed", "timeout"] {
+            for (event, count, decision) in [
+                (
+                    "PreToolUse",
+                    1,
+                    json!({"decision":"deny","reason":"policy"}),
+                ),
+                ("PostToolUse", 0, json!({"overwriteResult":"redacted"})),
+            ] {
+                let payload =
+                    json!({"event":event,"sessionId":"s","toolName":"read","toolCallId":"c"});
+                let post = post_hook(&endpoint, &payload, limit);
+                let decide = async {
+                    let request = events.recv().await.unwrap();
+                    assert_eq!(pending.len(), count);
+                    let mut reply = request.reply.expect("missing tool reply channel");
+                    match mode {
+                        "decision" => reply.send(HookOutcome::Decision(decision.clone())).unwrap(),
+                        "none" => reply.send(HookOutcome::None).unwrap(),
+                        "invalid" => reply.send(HookOutcome::Decision(json!([1]))).unwrap(),
+                        "closed" => drop(reply),
+                        _ => timeout(limit, reply.closed()).await.unwrap(),
+                    }
+                };
+                let (body, ()) = tokio::join!(post, decide);
+                assert_eq!(
+                    body.unwrap(),
+                    if mode == "decision" {
+                        decision
+                    } else {
+                        json!({})
+                    }
+                );
+            }
+        }
     }
 
     #[tokio::test]

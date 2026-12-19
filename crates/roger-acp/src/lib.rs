@@ -24,7 +24,7 @@ use agent_client_protocol::{
 pub use cli::run;
 use futures::StreamExt;
 pub use hooks::{
-    HookBinding, HookConfigFormat, HookEndpoint, HookEvent, HookEventKind, HookMount,
+    HookBinding, HookConfigFormat, HookEndpoint, HookEvent, HookEventKind, HookMount, HookOutcome,
     HookReplyStyle, HookRequest, HookServer, HookSpec, HookTransport, OverlaySpec, PendingHookCall,
     PendingHookCalls,
 };
@@ -902,7 +902,7 @@ async fn negotiate(
         tokio::select! {
             hook = async { ingress.hooks.as_mut()?.recv().await }, if ingress.hooks.is_some() => {
                 let Some(hook) = hook else { ingress.hooks=None; continue };
-                if let Some(reply)=hook.reply { let _=reply.send(None); }
+                if let Some(reply)=hook.reply { let _=reply.send(HookOutcome::None); }
                 if ingress.version==Some(2) {
                     for msg in ingress.tools.hook(hook.event) {
                         client.tx.unbounded_send(synthesis::to_frame(msg)?).map_err(acp_error)?;

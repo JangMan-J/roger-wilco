@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 mod setup;
 pub(crate) use setup::lower_setup;
 
-use crate::hooks::{HookEvent as HookSignal, HookRequest};
+use crate::hooks::{HookEvent as HookSignal, HookOutcome, HookRequest};
 
 /// One frame to send, tagged with its destination.
 #[derive(Debug, Clone, PartialEq)]
@@ -496,13 +496,16 @@ impl Synth {
         None
     }
 
-    pub(crate) fn hook(&mut self, event: HookSignal) -> (Option<String>, Vec<Out>) {
+    pub(crate) fn hook(&mut self, event: HookSignal) -> (HookOutcome, Vec<Out>) {
         use HookSignal::*;
         match &event {
             SessionStart { session_id } => {
-                return (self.start_context(session_id.as_deref()), vec![]);
+                let outcome = self
+                    .start_context(session_id.as_deref())
+                    .map_or(HookOutcome::None, HookOutcome::InjectContext);
+                return (outcome, vec![]);
             }
-            ToolBefore { .. } | ToolAfter { .. } => return (None, vec![]),
+            ToolBefore { .. } | ToolAfter { .. } => return (HookOutcome::None, vec![]),
             _ => {}
         }
         let mut active = self.sessions.iter().filter(|(_, s)| s.active);
@@ -523,7 +526,7 @@ impl Synth {
             {
                 id.clone()
             }
-            _ => return (None, vec![]),
+            _ => return (HookOutcome::None, vec![]),
         };
         let mut current = self
             .sessions
@@ -533,7 +536,10 @@ impl Synth {
         if let Some(s) = self.sessions.get_mut(&sid) {
             s.compaction_id = current;
         }
-        (None, updates.into_iter().map(Out::Client).collect())
+        (
+            HookOutcome::None,
+            updates.into_iter().map(Out::Client).collect(),
+        )
     }
 }
 
@@ -2041,8 +2047,8 @@ async fn pump(
         tokio::select! {
             request=async {hooks.as_mut()?.recv().await}, if hooks.is_some()=>{
                 let Some(request)=request else {hooks=None;continue};
-                let (context,frames)=synth.hook(request.event);
-                if let Some(reply)=request.reply {let _=reply.send(context);}
+                let (outcome,frames)=synth.hook(request.event);
+                if let Some(reply)=request.reply {let _=reply.send(outcome);}
                 send(&client,&agent,frames)?;
             }
             frame = client.rx.next() => {

@@ -366,9 +366,13 @@ fn hook_start_consumes_only_unhandled_append_once() {
             };
             assert_eq!(
                 s.hook(start()).0,
-                (caps == json!({})).then(|| "one\n\ntwo".into())
+                if caps == json!({}) {
+                    HookOutcome::InjectContext("one\n\ntwo".into())
+                } else {
+                    HookOutcome::None
+                }
             );
-            assert_eq!(s.hook(start()).0, None);
+            assert_eq!(s.hook(start()).0, HookOutcome::None);
         }
     }
 }
@@ -385,9 +389,12 @@ fn hook_start_can_precede_setup_reply_without_crossing_sessions() {
     let start = || HookSignal::SessionStart {
         session_id: Some(S.into()),
     };
-    assert_eq!(s.hook(start()).0.as_deref(), Some("first"));
+    assert_eq!(
+        s.hook(start()).0,
+        HookOutcome::InjectContext("first".into())
+    );
     s.on_agent(ok(json!(1), json!({"sessionId":S})));
-    assert_eq!(s.hook(start()).0, None);
+    assert_eq!(s.hook(start()).0, HookOutcome::None);
 }
 
 #[tokio::test]
@@ -417,9 +424,8 @@ async fn hook_channel_replies_during_open_and_emits_on_the_host_leg() {
             tokio::time::timeout(std::time::Duration::from_secs(1), received)
                 .await
                 .unwrap()
-                .unwrap()
-                .as_deref(),
-            Some("context")
+                .unwrap(),
+            HookOutcome::InjectContext("context".into())
         );
         peer.tx
             .unbounded_send(to_frame(ok(json!(1), json!({"sessionId":S}))).unwrap())
