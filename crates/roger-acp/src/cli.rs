@@ -1,10 +1,10 @@
 //! `roger acp`: local ACP agent/client face over the home Roger peer.
 
 use crate::{
-    AcpAgentConfig, ProcessLauncher,
+    AcpAgentConfig, ProcessLauncher, ServeMode,
     catalog::{self, ListOptions, LocalAdapter, TargetRoute},
-    connect_peer_stdio, serve_agent_stdio, serve_catalog_stdio, serve_local_agent_with_mode,
-    serve_synthesized_stdio, ServeMode,
+    connect_peer_stdio, serve_adaptive_v2_stdio, serve_agent_stdio, serve_catalog_stdio,
+    serve_local_agent_with_mode, serve_synthesized_stdio,
 };
 use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms, parse_json_value};
 use std::path::PathBuf;
@@ -132,7 +132,10 @@ fn parse_agent(args: &[String]) -> Result<(AcpAgentConfig, bool), String> {
     if cmd_args.is_empty() {
         cmd_args = default_args;
     }
-    Ok((AcpAgentConfig::new(program).args(cmd_args).envs(env), synthesize))
+    Ok((
+        AcpAgentConfig::new(program).args(cmd_args).envs(env),
+        synthesize,
+    ))
 }
 
 const DISCOVERY_TTL_MS: i64 = 300_000;
@@ -142,6 +145,7 @@ struct ServeArgs {
     config: AcpAgentConfig,
     discover: Option<DiscoveryArg>,
     synthesize: bool,
+    acp_version: Option<i64>,
 }
 
 struct DiscoveryArg {
@@ -233,6 +237,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
             group: explicit_group,
         }),
         synthesize: synthesize || agent_synthesize,
+        acp_version,
     })
 }
 
@@ -295,7 +300,7 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
 }
 
 async fn negotiate_acp_version(config: &AcpAgentConfig) -> Option<i64> {
-    for probe_version in [1i64, 2] {
+    for probe_version in [2i64, 1] {
         let params = if probe_version == 1 {
             r#"{"protocolVersion":1,"clientInfo":{"name":"roger-acp","version":"0"},"clientCapabilities":{}}"#
         } else {
@@ -469,11 +474,14 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         config,
         discover,
         synthesize,
+        acp_version,
     } = parse_serve(args)?;
     let client = open_home_client(home).await?;
     let Some(discovery_arg) = discover else {
         let mode = if synthesize {
             ServeMode::SynthesizeV2
+        } else if acp_version == Some(2) {
+            ServeMode::AdaptiveV2
         } else {
             ServeMode::Auto
         };
@@ -491,10 +499,13 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
             detected.unwrap_or(1)
         }
     };
-    // A v2 advertisement over a v1-only local agent is served through synthesis.
-    let mode = if synthesize || (acp_version == 2 && detected == Some(1)) {
+    // A v2 advertisement probes v2 first and adapts in-band: native v2 when
+    // the target speaks it, synthesis over a v1 target on the same connection.
+    let mode = if synthesize {
         acp_version = 2;
         ServeMode::SynthesizeV2
+    } else if acp_version == 2 {
+        ServeMode::AdaptiveV2
     } else {
         ServeMode::Auto
     };
@@ -633,7 +644,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 .local_config()
                 .ok_or_else(|| format!("target {:?} has no local command", plan.target.id))?;
             match adapter {
-                LocalAdapter::Acp if synthesize => serve_synthesized_stdio(config)
+                LocalAdapter::Acp if synthesize => serve_adaptive_v2_stdio(config)
                     .await
                     .map_err(|e| format!("open {key}: {e}")),
                 LocalAdapter::Acp => serve_catalog_stdio(config, plan.target.acp_version)
@@ -743,12 +754,17 @@ for line in sys.stdin:
             group: "lfg.acp2".to_string(),
             models: Vec::new(),
         };
-        let empty = parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
+        let empty =
+            parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
         assert!(empty.get("models").is_none());
         discovery.models = vec![("family/one".to_string(), "One".to_string())];
-        let full = parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
+        let full =
+            parse_json_value(&discovery_body(&discovery, "host", "id", None, 1).unwrap()).unwrap();
         let models = full.get("models").and_then(Value::as_arr).unwrap();
-        assert_eq!(models[0].get("id").and_then(Value::as_str), Some("family/one"));
+        assert_eq!(
+            models[0].get("id").and_then(Value::as_str),
+            Some("family/one")
+        );
         assert_eq!(models[0].get("name").and_then(Value::as_str), Some("One"));
     }
 }

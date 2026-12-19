@@ -1,4 +1,4 @@
-use roger::{parse_offer_listing, verify_offer_listing, Client, OwnerAuthority, Value};
+use roger::{Client, OwnerAuthority, Value, parse_offer_listing, verify_offer_listing};
 use roger_wire::wire::DEFAULT_OFFER_TTL_MS;
 use serde_json::json;
 use std::net::SocketAddr;
@@ -497,7 +497,13 @@ async fn exchange(
     params: serde_json::Value,
 ) -> (Vec<serde_json::Value>, serde_json::Value) {
     stdin
-        .write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).as_bytes())
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            )
+            .as_bytes(),
+        )
         .await
         .unwrap();
     stdin.flush().await.unwrap();
@@ -519,7 +525,12 @@ async fn exchange(
     .expect("exchange deadline")
 }
 
-async fn spawn_serve(dir: &std::path::Path, socket: &std::path::Path, extra: &[&str], agent: &str) -> tokio::process::Child {
+async fn spawn_serve(
+    dir: &std::path::Path,
+    socket: &std::path::Path,
+    extra: &[&str],
+    agent: &str,
+) -> tokio::process::Child {
     Command::new(env!("CARGO_BIN_EXE_roger"))
         .arg("acp")
         .arg("serve")
@@ -571,7 +582,8 @@ async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
         loop {
             if let Ok(articles) = client.articles(&group, 0, 10).await {
                 for article in articles {
-                    let Some(listing) = article.body().and_then(|s| parse_offer_listing(s).ok()) else {
+                    let Some(listing) = article.body().and_then(|s| parse_offer_listing(s).ok())
+                    else {
                         continue;
                     };
                     let Ok(status) = client
@@ -589,7 +601,9 @@ async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
                     {
                         continue;
                     }
-                    let Ok(opening) = verify_offer_listing(&article.from, &group, &listing, &status) else {
+                    let Ok(opening) =
+                        verify_offer_listing(&article.from, &group, &listing, &status)
+                    else {
                         continue;
                     };
                     let Some(body) = opening
@@ -622,15 +636,41 @@ async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
     let mut connect = connect_local(dir, &socket).await;
     let mut stdin = connect.stdin.take().unwrap();
     let mut stdout = BufReader::new(connect.stdout.take().unwrap());
-    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
     assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (_, new) = exchange(&mut stdin, &mut stdout, 2, "session/new", json!({"cwd": dir, "mcpServers": []})).await;
+    let (_, new) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/new",
+        json!({"cwd": dir, "mcpServers": []}),
+    )
+    .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    let (updates, prompt) = exchange(&mut stdin, &mut stdout, 3, "session/prompt", json!({
-        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]})).await;
+    let (updates, prompt) = exchange(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "session/prompt",
+        json!({
+        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]}),
+    )
+    .await;
     assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
-    assert!(updates.iter().any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"), "{updates:?}");
+    assert!(
+        updates
+            .iter()
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"),
+        "{updates:?}"
+    );
     stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n").await.unwrap();
     drop(stdin);
     let _ = connect.kill().await;
@@ -648,15 +688,41 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
     let mut connect = connect_local(dir, &socket).await;
     let mut stdin = connect.stdin.take().unwrap();
     let mut stdout = BufReader::new(connect.stdout.take().unwrap());
-    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
     assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (_, new) = exchange(&mut stdin, &mut stdout, 2, "session/new", json!({"cwd": dir, "mcpServers": []})).await;
+    let (_, new) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/new",
+        json!({"cwd": dir, "mcpServers": []}),
+    )
+    .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    let (updates, prompt) = exchange(&mut stdin, &mut stdout, 3, "session/prompt", json!({
-        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]})).await;
+    let (updates, prompt) = exchange(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "session/prompt",
+        json!({
+        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]}),
+    )
+    .await;
     assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
-    assert!(updates.iter().any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"), "{updates:?}");
+    assert!(
+        updates
+            .iter()
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"),
+        "{updates:?}"
+    );
     // The stopped state follows the reply; read until it arrives.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -672,7 +738,14 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
     })
     .await
     .expect("stopped state deadline");
-    let (_, close) = exchange(&mut stdin, &mut stdout, 4, "session/close", json!({"sessionId": "s1"})).await;
+    let (_, close) = exchange(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "session/close",
+        json!({"sessionId": "s1"}),
+    )
+    .await;
     assert!(close["result"].is_object(), "{close}");
     drop(stdin);
     let _ = connect.kill().await;
@@ -682,7 +755,16 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_synthesize_flag_wraps_a_v1_peer_as_v2() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
-        .args(["acp", "agent", "--synthesize", "--", "python3", "-u", "-c", NOTIFY_FIRST_V1_AGENT])
+        .args([
+            "acp",
+            "agent",
+            "--synthesize",
+            "--",
+            "python3",
+            "-u",
+            "-c",
+            NOTIFY_FIRST_V1_AGENT,
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -690,13 +772,34 @@ async fn agent_synthesize_flag_wraps_a_v1_peer_as_v2() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
     assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (_, new) = exchange(&mut stdin, &mut stdout, 2, "session/new", json!({"cwd": "/tmp", "mcpServers": []})).await;
+    let (_, new) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/new",
+        json!({"cwd": "/tmp", "mcpServers": []}),
+    )
+    .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    let (_, prompt) = exchange(&mut stdin, &mut stdout, 3, "session/prompt", json!({
-        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]})).await;
+    let (_, prompt) = exchange(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "session/prompt",
+        json!({
+        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]}),
+    )
+    .await;
     assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
     drop(stdin);
     let _ = child.kill().await;
@@ -713,14 +816,247 @@ async fn native_v2_missing_session_errors_are_repaired_like_v1() {
     let mut connect = connect_local(dir, &socket).await;
     let mut stdin = connect.stdin.take().unwrap();
     let mut stdout = BufReader::new(connect.stdout.take().unwrap());
-    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
     assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (_, missing) = exchange(&mut stdin, &mut stdout, 2, "session/resume", json!({"sessionId": "gone", "cwd": dir})).await;
+    let (_, missing) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/resume",
+        json!({"sessionId": "gone", "cwd": dir}),
+    )
+    .await;
     assert_eq!(missing["error"]["code"], json!(-32002), "{missing}");
-    assert_eq!(missing["error"]["data"]["sessionId"], json!("gone"), "{missing}");
-    let (_, unrelated) = exchange(&mut stdin, &mut stdout, 3, "session/resume", json!({"sessionId": "other", "cwd": dir})).await;
+    assert_eq!(
+        missing["error"]["data"]["sessionId"],
+        json!("gone"),
+        "{missing}"
+    );
+    let (_, unrelated) = exchange(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "session/resume",
+        json!({"sessionId": "other", "cwd": dir}),
+    )
+    .await;
     assert_eq!(unrelated["error"]["code"], json!(-32603), "{unrelated}");
+    drop(stdin);
+    let _ = connect.kill().await;
+    let _ = serve.kill().await;
+}
+
+const ADAPTIVE_V1_PEER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        r = {"protocolVersion": 1, "agentInfo": {"name": "adaptive-peer", "version": "1"},
+             "agentCapabilities": {}}
+    elif m == "session/new":
+        r = {"sessionId": "s1"}
+    elif m == "session/prompt":
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "ok"}}}}), flush=True)
+        r = {"stopReason": "end_turn"}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
+"#;
+
+const ADAPTIVE_V2_PEER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        r = {"protocolVersion": 2, "info": {"name": "adaptive-peer", "version": "1"},
+             "capabilities": {"session": {}}}
+    elif m == "session/new":
+        r = {"sessionId": "s1"}
+    elif m == "session/prompt":
+        r = {"stopReason": "end_turn"}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_acp2_adapts_in_place_when_the_peer_upgrades_to_v2() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let peer = dir.join("peer.py");
+    std::fs::write(&peer, ADAPTIVE_V1_PEER).unwrap();
+    let config = dir.join("targets.json");
+    std::fs::write(
+        &config,
+        json!({"targets": [{"id": "local", "harness_label": "Home", "adapter": "acp",
+            "acp_version": 1, "transport": "local",
+            "command": ["python3", "-u", peer.to_str().unwrap()],
+            "models": [{"id": "family/model", "name": "Model"}]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let open = |config: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_roger"))
+            .arg("acp")
+            .arg("open")
+            .arg("--config")
+            .arg(config)
+            .arg("acp2/local/family/model")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    // v1 peer behind an acp2 key: synthesized, marker present.
+    let mut child = open(&config);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    assert!(
+        init["result"]["capabilities"]["_meta"]["roger.synthesis"].is_object(),
+        "{init}"
+    );
+    drop(stdin);
+    let _ = child.kill().await;
+    // Same targets.json, peer rewritten in place to v2: fully native, no marker.
+    std::fs::write(&peer, ADAPTIVE_V2_PEER).unwrap();
+    let mut child = open(&config);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    assert!(
+        init["result"]["capabilities"]["session"].is_object(),
+        "{init}"
+    );
+    assert!(
+        init["result"]["capabilities"]["_meta"]["roger.synthesis"].is_null(),
+        "{init}"
+    );
+    let (_, new) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/new",
+        json!({"cwd": dir, "mcpServers": []}),
+    )
+    .await;
+    assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
+    drop(stdin);
+    let _ = child.kill().await;
+}
+
+const HYDRATE_V2_PEER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 2, "info": {"name": "hydrate-peer", "version": "1"},
+            "capabilities": {"session": {}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "s1"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {"sessionUpdate": "tool_call_update",
+            "toolCallId": "tc1", "title": "Run ls", "kind": "execute",
+            "rawInput": {"command": "ls"}, "_meta": {"vendor/x": 1}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission",
+            "params": {"sessionId": "s1", "subject": {"type": "tool_call",
+            "toolCall": {"toolCallId": "tc1", "title": "Explicit"}},
+            "options": [{"optionId": "y", "name": "Allow", "kind": "allow_once"}]}}), flush=True)
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_v2_permission_hydrates_omitted_tool_call_fields_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let _node = start_node(dir, &socket).await;
+    let mut serve = spawn_serve(dir, &socket, &[], HYDRATE_V2_PEER).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut connect = connect_local(dir, &socket).await;
+    let mut stdin = connect.stdin.take().unwrap();
+    let mut stdout = BufReader::new(connect.stdout.take().unwrap());
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    let (_, new) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/new",
+        json!({"cwd": dir, "mcpServers": []}),
+    )
+    .await;
+    assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
+    let mut line = String::new();
+    stdout.read_line(&mut line).await.unwrap();
+    let update: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(
+        update["params"]["update"]["sessionUpdate"],
+        json!("tool_call_update"),
+        "{update}"
+    );
+    line.clear();
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .expect("permission deadline")
+        .unwrap();
+    let permission: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    let tool_call = &permission["params"]["subject"]["toolCall"];
+    assert_eq!(tool_call["title"], json!("Explicit"), "{permission}");
+    assert_eq!(tool_call["kind"], json!("execute"), "{permission}");
+    assert_eq!(
+        tool_call["rawInput"]["command"],
+        json!("ls"),
+        "{permission}"
+    );
+    assert_eq!(tool_call["_meta"]["vendor/x"], json!(1), "{permission}");
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":\"perm-1\",\"result\":{}}\n")
+        .await
+        .unwrap();
     drop(stdin);
     let _ = connect.kill().await;
     let _ = serve.kill().await;
