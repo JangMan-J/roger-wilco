@@ -864,6 +864,127 @@ fn metadata_identity_and_command_defaults_respect_session_overrides() {
 }
 
 #[test]
+fn append_uses_native_support_or_only_advertised_namespaces() {
+    let prompt = json!({"mode":"append","content":[
+        {"type":"text","text":"one"},{"type":"image","text":"skip"},{"type":"text","text":"two"}
+    ]});
+    for native in [true, false] {
+        let mut s = synth();
+        init_with(
+            &mut s,
+            json!({"sessionCapabilities":{"systemPrompt":native,"resume":{}},
+            "_meta":{"a/b":{"systemPrompt":{"append":true}},"other":{"systemPrompt":{"append":true}},
+                     "off":{"systemPrompt":{"append":false}}}}),
+        );
+        for method in ["session/new", "session/resume"] {
+            let mut params = json!({"cwd":"/w","systemPrompt":prompt,"_meta":{
+                "a/b":{"keep":1},"other":{"systemPrompt":{"append":"explicit"}}}});
+            if method == "session/resume" {
+                params["sessionId"] = json!(S);
+                params["_meta"]["systemPrompt"] = json!({"append":null});
+            }
+            let frames = agent(&s.on_client(request(json!(1), method, params.clone())));
+            let mut expected = params;
+            expected["mcpServers"] = json!([]);
+            if !native {
+                expected.as_object_mut().unwrap().remove("systemPrompt");
+                expected["_meta"]["a/b"]["systemPrompt"]["append"] = json!("one\n\ntwo");
+                if method == "session/new" {
+                    expected["_meta"]["systemPrompt"]["append"] = json!("one\n\ntwo");
+                }
+            }
+            assert_eq!(frames[0]["params"], expected);
+        }
+    }
+}
+
+#[test]
+fn append_without_extensions_creates_metadata_only_for_usable_text() {
+    let mut s = synth();
+    init_with(&mut s, json!({}));
+    for (mode, text) in [("replace", "a"), ("append", ""), ("append", "b")] {
+        let prompt = json!({"mode":mode,"content":[{"type":"text","text":text}]});
+        let sent = agent(&s.on_client(request(
+            json!(1),
+            "session/new",
+            json!({"systemPrompt":prompt}),
+        )));
+        let params = &sent[0]["params"];
+        if text == "b" {
+            assert_eq!(params["_meta"], json!({"systemPrompt":{"append":"b"}}));
+            assert!(params.get("systemPrompt").is_none());
+        } else {
+            assert_eq!(params["systemPrompt"], prompt);
+            assert!(params.get("_meta").is_none());
+        }
+    }
+}
+
+#[test]
+fn speed_inference_keeps_explicit_categories_and_legacy_selectors() {
+    let mut s = synth();
+    s.on_client(request(json!(1), "session/new", json!({})));
+    let mut state = legacy_state();
+    state["sessionId"] = json!(S);
+    state["configOptions"] = json!([{"id":"fast","type":"boolean","currentValue":false}]);
+    let reply = client(&s.on_agent(ok(json!(1), state)));
+    let initial = &reply[0]["result"]["configOptions"];
+    assert_eq!(
+        initial[0],
+        json!({"configId":"fast","type":"boolean","category":"speed","currentValue":false})
+    );
+    let frames = client(
+        &s.on_agent(agent_update(json!({"sessionUpdate":"config_option_update",
+        "configOptions":[{"id":"fast-mode","type":"select","category":null},
+                         {"id":"fast","type":"boolean","category":"custom"},{"id":"other"}]}))),
+    );
+    let options = &frames[0]["params"]["update"]["configOptions"];
+    assert_eq!(options[0]["category"], "speed");
+    assert_eq!(options[1]["category"], "custom");
+    assert!(options[2].get("category").is_none());
+    assert_eq!(options[3], initial[1]);
+    assert_eq!(options[4], initial[2]);
+}
+
+#[test]
+fn permission_uses_only_missing_fields_from_the_same_open_session() {
+    let mut s = synth();
+    let ask = |s: &mut Synth, id: i64, session: &str, call: Value| {
+        let frames = client(&s.on_agent(request(
+            json!(id),
+            "session/request_permission",
+            json!({"sessionId":session,"toolCall":call,"options":[]}),
+        )));
+        frames[0]["params"]["subject"]["toolCall"].clone()
+    };
+    s.on_agent(agent_update(
+        json!({"sessionUpdate":"tool_call","toolCallId":"t",
+        "title":"Read","kind":"read","status":"pending","_meta":{"keep":1,"key":"old"}}),
+    ));
+    s.on_agent(agent_update(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"t",
+        "name":"read","rawInput":{"path":"/x"},"_meta":{"key":"new"}}),
+    ));
+    s.on_agent(agent_update(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"t",
+        "title":null,"name":"","kind":"","rawInput":{},"_meta":{}}),
+    ));
+    let minimal = json!({"toolCallId":"t"});
+    assert_eq!(
+        ask(&mut s, 1, S, minimal.clone()),
+        json!({"toolCallId":"t","title":"Read",
+        "kind":"read","name":"read","rawInput":{"path":"/x"},"_meta":{"keep":1,"key":"new"}})
+    );
+    let explicit = json!({"toolCallId":"t","name":"custom","title":"Check","kind":"other",
+                           "rawInput":null,"_meta":{"only":true}});
+    assert_eq!(ask(&mut s, 2, S, explicit.clone()), explicit);
+    assert_eq!(ask(&mut s, 3, "s2", minimal.clone()), minimal);
+    s.on_client(request(json!(4), "session/close", json!({"sessionId":S})));
+    s.on_agent(ok(json!(4), json!({})));
+    assert_eq!(ask(&mut s, 5, S, minimal.clone()), minimal);
+}
+
+#[test]
 fn environment_keeps_supplied_fields_on_new_and_resume() {
     for method in ["session/new", "session/resume"] {
         let mut s = synth();

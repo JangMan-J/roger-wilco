@@ -52,9 +52,17 @@ for line in lines:
             continue
         with history.open("a") as f:
             print(json.dumps(p["prompt"]), file=f)
-        if text == "pending":
+        if text in ("pending", "details", "override"):
+            call = dict(toolCallId="t")
+            if text == "pending":
+                call["title"] = "Run?"
+            else:
+                update(sid, dict(sessionUpdate="tool_call_update", toolCallId="t", title="Read?", name="read",
+                                 rawInput=dict(path="/x"), _meta=dict(source="local")))
+                if text == "override":
+                    call.update(name="view", rawInput=dict(path="/y"), _meta=dict(custom=True))
             send(dict(id=41, method="session/request_permission",
-                      params=dict(sessionId=sid, toolCall=dict(toolCallId="t", title="Run?"), options=[])))
+                      params=dict(sessionId=sid, toolCall=call, options=[])))
             send(dict(id="ask-2", method="elicitation/create",
                       params=dict(sessionId=sid, mode="form", message="Seat?",
                                   requestedSchema=dict(type="object", properties={}))))
@@ -615,10 +623,82 @@ async fn reconnect_retries_do_not_repeat_native_prompts_with_or_without_replay()
     }
 }
 
-async fn pending_session(tmp: &tempfile::TempDir) -> Peer {
+#[tokio::test]
+async fn setup_selects_prompt_transport_and_normalizes_speed_over_stdio() {
+    const SETUP: &str = r#"
+import json, sys
+caps = json.load(open(sys.argv[1]))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "initialize":
+        result = dict(protocolVersion=1, agentCapabilities=caps, agentInfo=dict(name="v1-peer", version="1"))
+    else:
+        result = dict(sessionId="s1", _meta=msg["params"], configOptions=[
+            dict(id="fast", type="boolean", name="Fast", currentValue=False),
+            dict(id="fast-mode", type="boolean", name="Quick", category="custom", currentValue=True)])
+    print(json.dumps(dict(jsonrpc="2.0", id=msg["id"], result=result)), flush=True)
+"#;
+    for native in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut caps = json!({"promptCapabilities":{"image":true},"sessionCapabilities":{"resume":{}},
+            "_meta":{"extra":{"systemPrompt":{"append":true}}}});
+        if native {
+            caps["sessionCapabilities"]["systemPrompt"] = json!({});
+        }
+        std::fs::write(tmp.path().join("history"), caps.to_string()).unwrap();
+        catalog_with(&tmp, SETUP);
+        let mut peer = connect(&tmp).await;
+        for (id, method) in [(1, "session/new"), (2, "session/resume")] {
+            let prompt = json!({"mode":"append","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]});
+            let mut params = json!({"cwd":"/tmp","systemPrompt":prompt,"_meta":{"systemPrompt":{"append":"keep"}}});
+            if id == 2 {
+                params["sessionId"] = json!("s1");
+            }
+            peer.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+                .await;
+            let frames = peer.until(|v| v["id"] == id).await;
+            let result = &frames.last().unwrap()["result"];
+            let sent = &result["_meta"];
+            assert_eq!(sent["_meta"]["systemPrompt"]["append"], "keep");
+            if native {
+                assert_eq!(sent["systemPrompt"], prompt);
+                assert!(sent["_meta"].get("extra").is_none());
+            } else {
+                assert!(sent.get("systemPrompt").is_none());
+                assert_eq!(sent["_meta"]["extra"]["systemPrompt"]["append"], "a\n\nb");
+            }
+            assert_eq!(result["configOptions"][0]["category"], "speed");
+            assert_eq!(result["configOptions"][1]["category"], "custom");
+        }
+    }
+}
+
+#[tokio::test]
+async fn permission_includes_prior_tool_details_over_stdio() {
+    for (text, expected) in [
+        (
+            "details",
+            json!({"toolCallId":"t","title":"Read?","name":"read",
+            "rawInput":{"path":"/x"},"_meta":{"source":"local"}}),
+        ),
+        (
+            "override",
+            json!({"toolCallId":"t","title":"Read?","name":"view",
+            "rawInput":{"path":"/y"},"_meta":{"custom":true}}),
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = pending_session(&tmp, text).await;
+        let req = peer.seen.iter().find(|v| v["id"] == 41).unwrap();
+        assert_eq!(req["params"]["subject"]["toolCall"], expected);
+        assert_withdrawn(&close(&mut peer).await);
+    }
+}
+
+async fn pending_session(tmp: &tempfile::TempDir, text: &str) -> Peer {
     catalog(tmp);
     let mut peer = new_session(tmp).await;
-    peer.send(prompt(2, "pending", "key")).await;
+    peer.send(prompt(2, text, "key")).await;
     let requests = peer.until(|v| v["id"] == "ask-2").await;
     assert!(
         requests
@@ -642,7 +722,7 @@ fn assert_withdrawn(frames: &[Value]) {
 #[tokio::test]
 async fn cancel_withdraws_pending_permission_and_elicitation_before_stop() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut peer = pending_session(&tmp).await;
+    let mut peer = pending_session(&tmp, "pending").await;
     peer.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}))
         .await;
     let frames = peer.stopped().await;
@@ -660,7 +740,7 @@ async fn cancel_withdraws_pending_permission_and_elicitation_before_stop() {
 #[tokio::test]
 async fn close_withdraws_pending_permission_and_elicitation_before_reply() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut peer = pending_session(&tmp).await;
+    let mut peer = pending_session(&tmp, "pending").await;
     let frames = close(&mut peer).await;
     assert_withdrawn(&frames);
 }

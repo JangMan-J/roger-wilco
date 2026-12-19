@@ -243,11 +243,41 @@ struct Session {
     chunk: Option<(&'static str, String)>,
     commands: Option<Value>,
     config: Config,
+    tool_calls: HashMap<String, Map<String, Value>>,
     /// Drop replayed updates of a resume served by v1 `session/load`.
     suppress: bool,
 }
 
 impl Session {
+    // Tool details can arrive across several partial notifications.
+    fn remember_tool_call(&mut self, update: &Map<String, Value>) {
+        let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        let fields = self.tool_calls.entry(id.to_owned()).or_default();
+        for key in ["name", "title", "kind", "rawInput"] {
+            let Some(value) = update.get(key) else {
+                continue;
+            };
+            let empty = match value {
+                Value::Null => true,
+                Value::String(s) => s.is_empty(),
+                Value::Array(a) => a.is_empty(),
+                Value::Object(o) => o.is_empty(),
+                _ => false,
+            };
+            if !empty {
+                fields.insert(key.into(), value.clone());
+            }
+        }
+        if let Some(meta) = update.get("_meta").and_then(Value::as_object)
+            && !meta.is_empty()
+            && let Value::Object(cached) = fields.entry("_meta").or_insert_with(|| json!({}))
+        {
+            cached.extend(meta.clone());
+        }
+    }
+
     // Publish only after the native peer accepts the new session or resume.
     fn activate(&mut self, cwd: Option<Value>) -> io::Result<()> {
         if let Some(path) = cwd.filter(Value::is_string) {
@@ -319,13 +349,15 @@ const EVIDENCE: &[&str] = &[
     "plan",
 ];
 
-/// Which v2 baseline methods the v1 agent implements natively.
-#[derive(Debug, Clone, Copy)]
+/// Methods and setup features advertised by the v1 agent.
+#[derive(Debug)]
 struct Native {
     resume: bool,
     load: bool,
     close: bool,
     list: bool,
+    system_prompt: bool,
+    prompt_append_namespaces: Vec<String>,
 }
 
 impl Default for Native {
@@ -335,6 +367,8 @@ impl Default for Native {
             load: true,
             close: true,
             list: true,
+            system_prompt: false,
+            prompt_append_namespaces: Vec::new(),
         }
     }
 }
@@ -465,7 +499,12 @@ impl Synth {
             ),
             "session/new" => {
                 let cwd = params.get("cwd").cloned();
-                forward(self, Pending::New { cwd }, method, environment(&params))
+                forward(
+                    self,
+                    Pending::New { cwd },
+                    method,
+                    environment(&params, &self.native),
+                )
             }
             "session/resume" | "session/load" => {
                 let Some(session) = session_of(&params) else {
@@ -482,7 +521,7 @@ impl Synth {
                         ))];
                     }
                 };
-                let mut v1 = environment(&params);
+                let mut v1 = environment(&params, &self.native);
                 v1["sessionId"] = json!(session);
                 let v1_method = match (replay, self.native.resume, self.native.load) {
                     (false, true, _) => "session/resume",
@@ -940,7 +979,12 @@ impl Synth {
         }
         match method {
             "elicitation/create" => strip_patterns(&mut params),
-            "session/request_permission" => permission(&mut params),
+            "session/request_permission" => {
+                permission(
+                    &mut params,
+                    session.as_ref().and_then(|id| self.sessions.get(id)),
+                );
+            }
             _ => {}
         }
         out.push(Out::Client(request(id.clone(), method, params)));
@@ -1085,7 +1129,9 @@ impl Synth {
         match kind.as_str() {
             "tool_call" | "tool_call_update" => {
                 o.insert("sessionUpdate".into(), json!("tool_call_update"));
-                self.sessions.entry(session.to_owned()).or_default().chunk = None;
+                let s = self.sessions.entry(session.to_owned()).or_default();
+                s.chunk = None;
+                s.remember_tool_call(o);
             }
             "plan" => {
                 let entries = o.remove("entries").unwrap_or(json!([]));
@@ -1334,6 +1380,16 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
         load: caps.get("loadSession") == Some(&json!(true)),
         close: marker(sc.get("close")).is_some(),
         list: marker(sc.get("list")).is_some(),
+        // Reuse the systemPrompt marker check above.
+        system_prompt: session.contains_key("systemPrompt"),
+        prompt_append_namespaces: caps
+            .get("_meta")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| v.pointer("/systemPrompt/append") == Some(&Value::Bool(true)))
+            .map(|(ns, _)| ns.clone())
+            .collect(),
     };
     let mut synthesized = Vec::new();
     if !native.resume {
@@ -1399,9 +1455,31 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
 
 /// v2 `session/new|resume` params -> v1: stdio servers lose `type`, required
 /// empty arrays come back, `replayFrom` is not a v1 field.
-fn environment(v2: &Value) -> Value {
+fn environment(v2: &Value, native: &Native) -> Value {
     let mut v1 = v2.as_object().cloned().unwrap_or_default();
     v1.remove("replayFrom");
+    let prompt = &v2["systemPrompt"];
+    if !native.system_prompt
+        && prompt["mode"] == "append"
+        && let Some(blocks) = prompt["content"].as_array()
+    {
+        let text = blocks
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !text.is_empty() {
+            v1.remove("systemPrompt");
+            let meta = v1.entry("_meta").or_insert_with(|| json!({}));
+            append_prompt(meta, &text);
+            if let Some(meta) = meta.as_object_mut() {
+                for ns in &native.prompt_append_namespaces {
+                    append_prompt(meta.entry(ns).or_insert_with(|| json!({})), &text);
+                }
+            }
+        }
+    }
     let servers: Vec<Value> = v1
         .get("mcpServers")
         .and_then(Value::as_array)
@@ -1421,6 +1499,17 @@ fn environment(v2: &Value) -> Value {
         .collect();
     v1.insert("mcpServers".into(), Value::Array(servers));
     Value::Object(v1)
+}
+
+fn append_prompt(meta: &mut Value, text: &str) {
+    if let Some(meta) = meta.as_object_mut()
+        && let Some(prompt) = meta
+            .entry("systemPrompt")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+    {
+        prompt.entry("append").or_insert_with(|| json!(text));
+    }
 }
 
 /// Native snapshots replace one another. Selectors backed by separate v1
@@ -1532,6 +1621,13 @@ fn config_options(options: &mut Value) {
             continue;
         };
         rename(o, "id", "configId");
+        if matches!(
+            o.get("configId").and_then(Value::as_str),
+            Some("fast" | "fast-mode")
+        ) && o.get("category").is_none_or(Value::is_null)
+        {
+            o.insert("category".into(), json!("speed"));
+        }
         for group in o
             .get_mut("options")
             .and_then(Value::as_array_mut)
@@ -1560,27 +1656,32 @@ fn available_commands(commands: &mut Value) {
 }
 
 /// v1 permission {toolCall, options} -> v2 {title, subject, options}.
-fn permission(params: &mut Value) {
+fn permission(params: &mut Value, session: Option<&Session>) {
     let Some(p) = params.as_object_mut() else {
         return;
     };
-    if p.contains_key("title") {
-        return;
+    if let Some(tool) = p.remove("toolCall") {
+        p.entry("subject")
+            .or_insert_with(|| json!({"type":"tool_call", "toolCall":tool}));
     }
-    let tool = p.remove("toolCall");
+    let mut tool = p
+        .get_mut("subject")
+        .and_then(|s| s.get_mut("toolCall"))
+        .and_then(Value::as_object_mut);
+    if let Some(call) = &mut tool
+        && let Some(id) = call.get("toolCallId").and_then(Value::as_str)
+        && let Some(fields) = session.and_then(|s| s.tool_calls.get(id))
+    {
+        for (key, value) in fields {
+            call.entry(key).or_insert_with(|| value.clone());
+        }
+    }
     let title = tool
-        .as_ref()
         .and_then(|t| t.get("title"))
         .and_then(Value::as_str)
         .unwrap_or("Permission required")
         .to_owned();
-    p.insert("title".into(), json!(title));
-    if let Some(tool) = tool {
-        p.insert(
-            "subject".into(),
-            json!({"type": "tool_call", "toolCall": tool}),
-        );
-    }
+    p.entry("title").or_insert(Value::String(title));
 }
 
 /// v2 form string properties have no `pattern`.
