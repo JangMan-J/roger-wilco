@@ -68,24 +68,22 @@ fn gap_frame(
     ]
 }
 
+async fn pair(listener: &Daemon, joiner: &Daemon) {
+    let listener_owner = listener.owner();
+    let mut ipc_listener = Ipc::connect(listener, &listener_owner).await;
+    let uri = ipc_listener.open().await;
+    let joiner_owner = joiner.owner();
+    let mut ipc_joiner = Ipc::connect(joiner, &joiner_owner).await;
+    let joined = ipc_joiner.join(&joiner_owner, &joiner.id, &uri, 1).await;
+    assert_eq!(s(&joined, "type"), "joined", "{joined:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
-    const F_BIND: &str = "127.0.0.1:19440";
-    const Y_BIND: &str = "127.0.0.1:19441";
-    const J_BIND: &str = "127.0.0.1:19442";
     let dir = tempfile::tempdir().unwrap();
-    let f = Daemon::spawn_with_bind(&dir.path().join("f"), F_BIND);
-    let y = Daemon::spawn_with_bind(&dir.path().join("y"), Y_BIND);
-    let j = Daemon::spawn_with_bind(&dir.path().join("j"), J_BIND);
-    let (f_peer, f_owner) = (f.peer_identity(), f.owner());
-    let (y_peer, y_owner) = (y.peer_identity(), y.owner());
-    let (j_peer, j_owner) = (j.peer_identity(), j.owner());
-    let (f_addr, y_addr, j_addr) = (f.addr, y.addr, j.addr);
-    let (f_root, y_root, j_root) = (f.kill(), y.kill(), j.kill());
-    PeerDb::open(&f_root.join("data/peer.redb"))
-        .unwrap()
-        .commit_admission(y_peer.chain(), y_owner.chain(), &y_addr.to_string(), 1)
-        .unwrap();
+    let f = Daemon::spawn(&dir.path().join("f"));
+    let f_peer = f.peer_identity();
+    let f_root = f.kill();
     // c1 first appears in an out-of-line board. Both intermediate and final
     // peers must fetch it before a one-hash home lookup can work.
     let f_db = PeerDb::open(&f_root.join("data/peer.redb")).unwrap();
@@ -94,19 +92,12 @@ async fn groups_reserve_once_replicate_by_pattern_and_survive_owner_absence() {
         f_db.enroll_client(pad.chain(), i).unwrap();
     }
     drop(f_db);
-    let y_db = PeerDb::open(&y_root.join("data/peer.redb")).unwrap();
-    y_db.commit_admission(f_peer.chain(), f_owner.chain(), &f_addr.to_string(), 1)
-        .unwrap();
-    y_db.commit_admission(j_peer.chain(), j_owner.chain(), &j_addr.to_string(), 2)
-        .unwrap();
-    drop(y_db);
-    PeerDb::open(&j_root.join("data/peer.redb"))
-        .unwrap()
-        .commit_admission(y_peer.chain(), y_owner.chain(), &y_addr.to_string(), 1)
-        .unwrap();
-    let f = Daemon::spawn_with_bind(&f_root, F_BIND);
-    let y = Daemon::spawn_with_bind(&y_root, Y_BIND);
-    let j = Daemon::spawn_with_bind(&j_root, J_BIND);
+
+    let f = Daemon::spawn(&f_root);
+    let y = Daemon::spawn(&dir.path().join("y"));
+    let j = Daemon::spawn(&dir.path().join("j"));
+    pair(&y, &f).await;
+    pair(&y, &j).await;
 
     let c1 = Client::create(&dir.path().join("c1"), &f.socket())
         .await

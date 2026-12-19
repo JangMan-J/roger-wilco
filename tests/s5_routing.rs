@@ -7,11 +7,25 @@
 
 mod common;
 
-use common::Daemon;
+use common::{Daemon, Ipc};
 use roger::Client;
 use roger_wire::canon::Value;
 use std::time::Duration;
 use wilco::peer_db::PeerDb;
+
+async fn pair(listener: &Daemon, joiner: &Daemon) {
+    let listener_owner = listener.owner();
+    let mut ipc_listener = Ipc::connect(listener, &listener_owner).await;
+    let uri = ipc_listener.open().await;
+    let joiner_owner = joiner.owner();
+    let mut ipc_joiner = Ipc::connect(joiner, &joiner_owner).await;
+    let joined = ipc_joiner.join(&joiner_owner, &joiner.id, &uri, 1).await;
+    assert_eq!(
+        joined.get("type").and_then(Value::as_str),
+        Some("joined"),
+        "{joined:?}"
+    );
+}
 
 fn s(frame: &Value, key: &str) -> String {
     frame.get(key).and_then(Value::as_str).unwrap().to_string()
@@ -77,42 +91,14 @@ fn pattern_bytes(n: usize) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_send_and_op_dispatch_after_reconnect() {
-    const F_BIND: &str = "127.0.0.1:19420";
-    const Y_BIND: &str = "127.0.0.1:19421";
-    const J_BIND: &str = "127.0.0.1:19422";
     let dir = tempfile::tempdir().unwrap();
-    // First boot mints each daemon's keys; capture identities and endpoints.
-    let f = Daemon::spawn_with_bind(&dir.path().join("f"), F_BIND);
-    let y = Daemon::spawn_with_bind(&dir.path().join("y"), Y_BIND);
-    let j = Daemon::spawn_with_bind(&dir.path().join("j"), J_BIND);
+    let f = Daemon::spawn(&dir.path().join("f"));
+    let y = Daemon::spawn(&dir.path().join("y"));
+    let j = Daemon::spawn(&dir.path().join("j"));
     let (y_id, j_id) = (y.id.clone(), j.id.clone());
-    let (f_peer, f_owner) = (f.peer_identity(), f.owner());
-    let (y_peer, y_owner) = (y.peer_identity(), y.owner());
-    let (j_peer, j_owner) = (j.peer_identity(), j.owner());
-    let (f_addr, y_addr, j_addr) = (f.addr, y.addr, j.addr);
-    let f_root = f.kill();
-    let y_root = y.kill();
-    let j_root = j.kill();
 
-    // Pre-seed the F↔Y↔J chain of admissions (F and J are not directly admitted).
-    PeerDb::open(&f_root.join("data/peer.redb"))
-        .unwrap()
-        .commit_admission(y_peer.chain(), y_owner.chain(), &y_addr.to_string(), 1)
-        .unwrap();
-    let y_db = PeerDb::open(&y_root.join("data/peer.redb")).unwrap();
-    y_db.commit_admission(f_peer.chain(), f_owner.chain(), &f_addr.to_string(), 1)
-        .unwrap();
-    y_db.commit_admission(j_peer.chain(), j_owner.chain(), &j_addr.to_string(), 2)
-        .unwrap();
-    drop(y_db);
-    PeerDb::open(&j_root.join("data/peer.redb"))
-        .unwrap()
-        .commit_admission(y_peer.chain(), y_owner.chain(), &y_addr.to_string(), 1)
-        .unwrap();
-
-    let f = Daemon::spawn_with_bind(&f_root, F_BIND);
-    let y = Daemon::spawn_with_bind(&y_root, Y_BIND);
-    let j = Daemon::spawn_with_bind(&j_root, J_BIND);
+    pair(&y, &f).await;
+    pair(&y, &j).await;
 
     // A recipient enrolled at J and a sender enrolled at F.
     let recv_dir = dir.path().join("recv");
@@ -131,7 +117,7 @@ async fn queued_send_and_op_dispatch_after_reconnect() {
     .await;
 
     // J goes offline; Y's board reports it disconnected and that reaches F.
-    j.kill();
+    let j_root = j.kill();
     wait_for(
         || async {
             let peers = sender.peers().await.unwrap();
@@ -173,8 +159,8 @@ async fn queued_send_and_op_dispatch_after_reconnect() {
     assert_eq!(s(still_pending[0].1.as_ref().unwrap(), "type"), "queued");
     drop(sender);
 
-    // J reconnects; the board propagates and F dispatches without polling.
-    let j = Daemon::spawn_with_bind(&j_root, J_BIND);
+    // J reconnects on a fresh ephemeral port; the board propagates and F dispatches without polling.
+    let j = Daemon::spawn(&j_root);
 
     // A later reader process on F recovers J's signed accepted and op_result.
     let reader_dir = dir.path().join("reader");
