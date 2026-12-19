@@ -6,12 +6,17 @@ name: Release binaries
 #   roger-wilco-<tag>-<target>.tar.gz   (roger and wilco at the top level)
 #   SHA256SUMS
 #
+# Release kinds: minor tags (vX.Y.0, Y != 0) and major tags (vX.0.0, X != 0)
+# build these binaries. Patch tags (vX.Y.Z, Z != 0) publish to crates.io
+# through publish.yml and do not build release files.
+#
 # Tag pushes made with GITHUB_TOKEN (see bump.yml) do not trigger this
-# workflow, so bump.yml dispatches it explicitly after pushing the tag.
+# workflow, so bump.yml dispatches it explicitly after pushing a minor or
+# major tag.
 
 on:
   push:
-    tags: ['v[0-9]*']
+    tags: ['v[0-9]*.[1-9]*.0', 'v[1-9]*.0.0']
   workflow_dispatch:
 
 permissions:
@@ -54,6 +59,13 @@ jobs:
       - name: Match the tag to the workspace version
         shell: bash
         run: |
+          # A pushed tag must itself be a minor or major version; a manual run
+          # may build any version tag.
+          if [[ "$GITHUB_EVENT_NAME" == push ]] &&
+            ! [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[1-9][0-9]*\.0|[1-9][0-9]*\.0\.0)$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME is a patch release, which publishes to crates.io without release files"
+            exit 1
+          fi
           cargo metadata --locked --no-deps --format-version 1 |
             jq -e --arg tag "${{ steps.tag.outputs.tag }}" 'all(.packages[]; "v" + .version == $tag)'
       - name: Install the musl toolchain

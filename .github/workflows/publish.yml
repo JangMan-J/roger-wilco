@@ -2,7 +2,9 @@ name: Publish to crates.io
 
 on:
   push:
-    tags: ['v[0-9]*']
+    # Patch (vX.Y.Z, Z != 0) and major (vX.0.0, X != 0) tags. Minor tags
+    # (vX.Y.0) are released as GitHub release binaries by release.yml.
+    tags: ['v[0-9]*.[0-9]*.[1-9]*', 'v[1-9]*.0.0']
   workflow_dispatch:
     inputs:
       publish:
@@ -26,6 +28,13 @@ jobs:
         run: |
           if [[ "$GITHUB_REF_TYPE" != tag ]]; then
             echo "::error::Publishing requires a version tag. Use Bump and publish on main."
+            exit 1
+          fi
+          # A pushed tag must itself be a patch or major version; a manual run
+          # may publish or dry-run any version tag.
+          if [[ "$GITHUB_EVENT_NAME" == push ]] &&
+            ! [[ "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[1-9][0-9]*|[1-9][0-9]*\.0\.0)$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME is a minor release, which is not published to crates.io"
             exit 1
           fi
           cargo metadata --locked --no-deps --format-version 1 |

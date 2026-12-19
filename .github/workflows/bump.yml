@@ -1,6 +1,10 @@
 name: Bump and publish
 run-name: ${{ inputs.preview && 'Preview' || 'Release' }} ${{ inputs.bump }} on ${{ github.ref_name }}
 
+# Patch releases (vX.Y.Z, Z != 0) publish to crates.io and skip the release
+# binaries. Minor releases (vX.Y.0, Y != 0) build the release binaries and
+# skip crates.io. Major releases (vX.0.0, X != 0) do both.
+
 on:
   workflow_dispatch:
     inputs:
@@ -39,9 +43,26 @@ jobs:
           version=$(cargo metadata --locked --no-deps --format-version 1 |
             jq -er '[.packages[].version] | unique | select(length == 1) | .[0]')
 
-          link="[Roger-Wilco v$version](https://crates.io/crates/roger-wilco/$version)"
+          # A minor release is not on crates.io, so the README points at the
+          # GitHub release; patch and major releases point at crates.io.
+          if [[ "$version" =~ ^[1-9][0-9]*\.0\.0$ ]]; then
+            kind=major
+          elif [[ "$version" =~ ^[0-9]+\.[1-9][0-9]*\.0$ ]]; then
+            kind=minor
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+\.[1-9][0-9]*$ ]]; then
+            kind=patch
+          else
+            echo "::error::cannot classify version $version"
+            exit 1
+          fi
+          if [[ "$kind" == minor ]]; then
+            link="[Roger-Wilco v$version](https://github.com/$GITHUB_REPOSITORY/releases/tag/v$version)"
+          else
+            link="[Roger-Wilco v$version](https://crates.io/crates/roger-wilco/$version)"
+          fi
           sed -i "s|^\\[Roger-Wilco v[^)]*)|$link|" README.md
           grep -Fq "$link" README.md
+          echo "KIND=$kind" >> "$GITHUB_ENV"
 
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -54,7 +75,7 @@ jobs:
           echo "## Roger-Wilco v$version" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify release packages
         run: cargo publish --workspace --locked --dry-run
-      - name: Push the release and start trusted publishing
+      - name: Push the release and dispatch by release kind
         if: ${{ !inputs.preview }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -62,6 +83,10 @@ jobs:
         run: |
           gh auth setup-git
           git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
-          # Pushes made with GITHUB_TOKEN do not trigger the tag-push workflow.
-          gh workflow run publish.yml --ref "$TAG" -f publish=true | tee -a "$GITHUB_STEP_SUMMARY"
-          gh workflow run release.yml --ref "$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Pushes made with GITHUB_TOKEN do not trigger the tag-push workflows.
+          if [[ "$KIND" != minor ]]; then
+            gh workflow run publish.yml --ref "$TAG" -f publish=true | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$KIND" != patch ]]; then
+            gh workflow run release.yml --ref "$TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
