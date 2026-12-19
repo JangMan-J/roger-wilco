@@ -2,7 +2,7 @@
 
 mod legacy;
 
-use crate::acp_error;
+use crate::{acp_error, hooks::PendingHookCalls};
 use agent_client_protocol::{
     Channel, Error, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcRequest, RawJsonRpcResponse,
     TransportFrame,
@@ -52,10 +52,13 @@ impl Handshake {
         })
     }
 
-    pub(super) fn attach(
+    /// Adapt with a ledger of hook-observed tool calls, used to link bridged
+    /// `tools/call` requests that carry no call id of their own.
+    pub(super) fn attach_with_hooks(
         self,
         agent: Channel,
         service: &mut JoinSet<Result<(), Error>>,
+        pending: Option<PendingHookCalls>,
     ) -> Result<(Channel, Option<String>), Error> {
         let (next, endpoint) = Channel::duplex();
         let params = self.request.params.clone();
@@ -67,7 +70,14 @@ impl Handshake {
         let mut bytes = [0; 32];
         roger::fill_os_random(&mut bytes).map_err(acp_error)?;
         let tag = roger::hex_encode(&bytes);
-        service.spawn(serve(endpoint, agent, params, self.result, tag.clone()));
+        service.spawn(serve(
+            endpoint,
+            agent,
+            params,
+            self.result,
+            tag.clone(),
+            pending,
+        ));
         Ok((next, Some(tag)))
     }
 }
@@ -107,6 +117,7 @@ async fn serve(
     params: Option<RawJsonRpcParams>,
     result: Value,
     tag: String,
+    pending: Option<PendingHookCalls>,
 ) -> Result<(), Error> {
     let (endpoint, mut downstream) = Channel::duplex();
     let chain = ProxiesAndAgent::new(endpoint).proxy(McpOverAcpPolyfill::http());
@@ -128,15 +139,20 @@ async fn serve(
             .tx
             .unbounded_send(TransportFrame::Single(response.into()))
             .map_err(acp_error)?;
-        forward(downstream, agent, tag).await
+        forward(downstream, agent, tag, pending).await
     };
     tokio::try_join!(proxy.run(ingress), connect)?;
     Ok(())
 }
 
-async fn forward(mut downstream: Channel, mut agent: Channel, tag: String) -> Result<(), Error> {
+async fn forward(
+    mut downstream: Channel,
+    mut agent: Channel,
+    tag: String,
+    pending: Option<PendingHookCalls>,
+) -> Result<(), Error> {
     let requests = async move {
-        let mut adapter = legacy::Adapter::default();
+        let mut adapter = legacy::Adapter::with_pending(pending);
         while let Some(mut frame) = downstream.rx.next().await {
             for server in servers(&mut frame).into_iter().flatten() {
                 if server

@@ -54,6 +54,8 @@ pub(super) struct Tools {
     sessions: HashMap<String, Session>,
     setup: HashMap<Id, Setup>,
     prompts: HashMap<Id, String>,
+    compactions: u64,
+    pub(super) pending_hooks: Option<crate::PendingHookCalls>,
 }
 
 struct Setup {
@@ -66,6 +68,7 @@ struct Session {
     servers: Vec<Server>,
     calls: HashMap<String, Fields>,
     attributed: HashSet<String>,
+    compaction_id: Option<String>,
 }
 
 // The pending page travels with its registration when setup completes. No
@@ -248,6 +251,30 @@ impl Tools {
         }
     }
 
+    pub(super) fn hook(&mut self, event: crate::HookEvent) -> Vec<Value> {
+        use crate::HookEvent::*;
+        if matches!(
+            event,
+            SessionStart { .. } | ToolBefore { .. } | ToolAfter { .. }
+        ) {
+            return Vec::new();
+        }
+        let id = match event.session() {
+            Some(id) => id.to_owned(),
+            None if self.sessions.len() == 1 => self.sessions.keys().next().unwrap().clone(),
+            _ => return Vec::new(),
+        };
+        let current = match self.sessions.get_mut(&id) {
+            Some(s) => &mut s.compaction_id,
+            None if matches!(event, Subagent { .. }) && !self.setup.is_empty() => &mut None,
+            None => return Vec::new(),
+        };
+        crate::synthesis::hook_updates(event, &id, current, || {
+            self.compactions += 1;
+            format!("compact-{}", self.compactions)
+        })
+    }
+
     fn close(&mut self, sid: Option<&str>) {
         if let Some(sid) = sid {
             self.sessions.remove(sid);
@@ -334,13 +361,23 @@ impl Tools {
         if method != "tools/call" {
             return None;
         }
-        let sid = sid?;
+        let tool = text(&params["name"])?;
+        let call = linked_id(p, &params["_meta"])?;
+        let bound = self
+            .pending_hooks
+            .as_ref()
+            .filter(|_| params["_meta"]["roger/toolCallId"] == call)
+            .and_then(|hooks| hooks.take_session(call, tool, &params["arguments"]));
+        if let (Some(sid), Some(bound)) = (sid, bound.as_deref())
+            && sid != bound
+        {
+            return None;
+        }
+        let sid = sid.or(bound.as_deref())?;
         if self.restoring(sid) {
             return None;
         }
         let session = self.sessions.get_mut(sid)?;
-        let tool = text(&params["name"])?;
-        let call = linked_id(p, &params["_meta"])?;
         let mut matches = session
             .servers
             .iter()

@@ -1,14 +1,15 @@
 //! `roger acpx`: local ACP agent/client face over the home Roger peer.
 
 use crate::{
-    AcpAgentConfig, ProcessLauncher, ServeMode,
+    AcpAgentConfig, HookSpec, ProcessLauncher, ServeMode, Stdio,
     catalog::{self, ListOptions, LocalAdapter, RequestedFace, TargetRoute},
-    connect_peer_stdio, serve_adaptive_v2_stdio_with_auth, serve_agent_stdio,
-    serve_catalog_stdio_with_auth, serve_local_agent_with_mode, serve_synthesized_stdio,
+    connect_peer_stdio,
+    hooks::{self, HOOK_BODY_LIMIT, HookEndpoint},
+    serve_connection, serve_local,
 };
 use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms};
-use std::path::PathBuf;
 use std::time::Duration;
+use std::{io::Read, path::PathBuf};
 
 const USAGE: &str = "\
 usage:
@@ -20,6 +21,7 @@ usage:
                   [--env KEY=VALUE]... [--discoverable[=x|1|2]] [--discover-group GROUP]
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
+  roger acpx hook --endpoint PATH
 
 roger acp remains accepted as an alias for roger acpx.
 list/open work directly against local agents without wilco; remote entries
@@ -28,6 +30,7 @@ Use <target>/<model> for open. Both acpx/<target>/<model> and acp2/<target>/<mod
 open the same normalized route. The deprecated acp1/<target>/<model> alias requires a v1 entry.
 --local routes to roger acpx serve on this peer.sock without pairing.
 agent and serve default to the local peer and `ROGER_ACP_AGENT`.
+Use --target ID [--config PATH] instead of a program to launch a configured local target.
 --discoverable (x, acpx or 2) advertises ACP2 in lfg.acpx and lfg.acp2 for 5m,
 using native v2 or adapting a v1 agent. --discoverable=1 advertises legacy ACP1
 in lfg.acp1. --discover-group or ROGER_ACP_DISCOVERY_GROUP selects one group.";
@@ -97,7 +100,15 @@ fn default_agent_isolates_sessions() {
     }
 }
 
-fn parse_agent(args: &[String]) -> Result<(AcpAgentConfig, bool), String> {
+struct Launch {
+    config: AcpAgentConfig,
+    auth: Option<serde_json::Value>,
+    hooks: Option<HookSpec>,
+}
+
+fn parse_agent(args: &[String]) -> Result<(Launch, bool), String> {
+    let mut target = None;
+    let mut config_path = None;
     let mut program = None;
     let mut cmd_args = Vec::new();
     let mut env = Vec::new();
@@ -109,6 +120,8 @@ fn parse_agent(args: &[String]) -> Result<(AcpAgentConfig, bool), String> {
                 let value = next_value(&mut it, "--env")?;
                 env.push(parse_env_kv(&value)?);
             }
+            "--target" => target = Some(next_value(&mut it, arg)?),
+            "--config" => config_path = Some(PathBuf::from(next_value(&mut it, arg)?)),
             "--program" => program = Some(next_value(&mut it, "--program")?),
             "--arg" => cmd_args.push(next_value(&mut it, "--arg")?),
             "--synthesize" => synthesize = true,
@@ -127,6 +140,30 @@ fn parse_agent(args: &[String]) -> Result<(AcpAgentConfig, bool), String> {
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
+    if let Some(id) = target {
+        if program.is_some() || !cmd_args.is_empty() {
+            return Err("--target cannot be combined with a program or --arg".into());
+        }
+        let target = catalog::load_targets(config_path.as_deref())?
+            .into_iter()
+            .filter(|t| t.id == id)
+            .max_by_key(|t| t.acp_version)
+            .ok_or_else(|| format!("no target named {id:?}"))?;
+        let (_, config) = target
+            .local_config()
+            .ok_or_else(|| format!("target {id:?} is not local"))?;
+        return Ok((
+            Launch {
+                config: config.envs(env),
+                auth: target.auth_request(),
+                hooks: target.hooks,
+            },
+            synthesize,
+        ));
+    }
+    if config_path.is_some() {
+        return Err("--config requires --target".into());
+    }
     let (program, default_args) = match program {
         Some(program) => (program, Vec::new()),
         None => default_agent(),
@@ -135,7 +172,11 @@ fn parse_agent(args: &[String]) -> Result<(AcpAgentConfig, bool), String> {
         cmd_args = default_args;
     }
     Ok((
-        AcpAgentConfig::new(program).args(cmd_args).envs(env),
+        Launch {
+            config: AcpAgentConfig::new(program).args(cmd_args).envs(env),
+            auth: None,
+            hooks: None,
+        },
         synthesize,
     ))
 }
@@ -144,7 +185,7 @@ const DISCOVERY_TTL_MS: i64 = 300_000;
 
 struct ServeArgs {
     home: HomeOptions,
-    config: AcpAgentConfig,
+    launch: Launch,
     discover: Option<DiscoveryArg>,
     mode: ServeMode,
 }
@@ -216,7 +257,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
                 discover = true;
             }
             "--synthesize" => synthesize = true,
-            "--env" | "--program" | "--arg" => {
+            "--env" | "--program" | "--arg" | "--target" | "--config" => {
                 agent_args.push(arg.clone());
                 agent_args.push(next_value(&mut it, arg)?);
             }
@@ -228,7 +269,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
-    let (config, agent_synthesize) = parse_agent(&agent_args)?;
+    let (launch, agent_synthesize) = parse_agent(&agent_args)?;
     // The advertised protocol describes the client connection, not the probe.
     let (mode, acp_version) = if synthesize || agent_synthesize {
         (ServeMode::SynthesizeV2, 2)
@@ -239,7 +280,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
     };
     Ok(ServeArgs {
         home,
-        config,
+        launch,
         discover: discover.then_some(DiscoveryArg {
             acp_version,
             group: explicit_group,
@@ -297,12 +338,20 @@ async fn open_home_client(home: HomeOptions) -> Result<Client, String> {
 }
 
 async fn run_agent(args: &[String]) -> Result<(), String> {
-    let (config, synthesize) = parse_agent(args)?;
-    let served = if synthesize {
-        serve_synthesized_stdio(config).await
+    let (
+        Launch {
+            config,
+            hooks,
+            auth,
+        },
+        synthesize,
+    ) = parse_agent(args)?;
+    let mode = if synthesize {
+        ServeMode::SynthesizeV2
     } else {
-        serve_agent_stdio(config).await
+        ServeMode::Auto
     };
+    let served = serve_connection(Stdio::new(), config, mode, auth, hooks.as_ref()).await;
     served.map_err(|e| format!("stdio ACP agent: {e}"))
 }
 
@@ -456,13 +505,17 @@ async fn open_discovery_offer(client: &Client, group: &str, body: &str) -> Resul
 async fn run_serve(args: &[String]) -> Result<(), String> {
     let ServeArgs {
         home,
-        config,
+        launch: Launch {
+            config,
+            hooks,
+            auth,
+        },
         discover,
         mode,
     } = parse_serve(args)?;
     let client = open_home_client(home).await?;
     let Some(DiscoveryArg { acp_version, group }) = discover else {
-        return serve_local_agent_with_mode(&client, ProcessLauncher::new(config), mode)
+        return serve_local(&client, ProcessLauncher::new(config), mode, auth, hooks)
             .await
             .map_err(|e| format!("ACP serve through home peer: {e}"));
     };
@@ -494,7 +547,7 @@ async fn run_serve(args: &[String]) -> Result<(), String> {
         }
         offers.push((qualified, None));
     }
-    let serve = serve_local_agent_with_mode(&client, ProcessLauncher::new(config), mode);
+    let serve = serve_local(&client, ProcessLauncher::new(config), mode, auth, hooks);
     tokio::pin!(serve);
     // no-poll: renew the expiring discovery offer, not a check for peer activity.
     let mut refresh = tokio::time::interval(Duration::from_millis((DISCOVERY_TTL_MS / 2) as u64));
@@ -602,22 +655,23 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 .target
                 .local_config()
                 .ok_or_else(|| format!("target {:?} has no local command", plan.target.id))?;
-            match adapter {
+            let mode = match adapter {
                 LocalAdapter::Acp
                     if plan.face == RequestedFace::NormalizedV2 && plan.target.acp_version == 1 =>
                 {
-                    serve_adaptive_v2_stdio_with_auth(config, plan.target.auth_request())
-                        .await
-                        .map_err(|e| format!("open {key}: {e}"))
+                    ServeMode::AdaptiveV2
                 }
-                LocalAdapter::Acp => serve_catalog_stdio_with_auth(
-                    config,
-                    plan.target.acp_version,
-                    plan.target.auth_request(),
-                )
-                .await
-                .map_err(|e| format!("open {key}: {e}")),
-            }
+                LocalAdapter::Acp => ServeMode::Pinned(plan.target.acp_version),
+            };
+            serve_connection(
+                Stdio::new(),
+                config,
+                mode,
+                plan.target.auth_request(),
+                plan.target.hooks.as_ref(),
+            )
+            .await
+            .map_err(|e| format!("open {key}: {e}"))
         }
         TargetRoute::Remote {
             peer,
@@ -640,6 +694,70 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Forward one hook event from stdin to the sideband named by the endpoint file.
+/// Fail-open: any problem prints `{}` and still exits successfully, so the target
+/// never sees a hook failure. The bearer stays in the `0600` file, never in argv.
+async fn run_hook(args: &[String]) -> Result<(), String> {
+    let Some(endpoint) = args
+        .iter()
+        .position(|arg| arg == "--endpoint")
+        .and_then(|i| args.get(i + 1))
+    else {
+        return Err(format!("missing --endpoint\n{USAGE}"));
+    };
+    let (endpoint, payload) = match read_hook_input(std::path::Path::new(endpoint)) {
+        Ok(input) => input,
+        Err(_) => return print_empty(),
+    };
+    let reply = hooks::post_hook(&endpoint, &payload, Duration::from_secs(5))
+        .await
+        .unwrap_or_else(|_| json_empty());
+    println!(
+        "{}",
+        serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into())
+    );
+    Ok(())
+}
+
+fn json_empty() -> serde_json::Value {
+    serde_json::from_str("{}").expect("empty object")
+}
+
+fn print_empty() -> Result<(), String> {
+    println!("{{}}");
+    Ok(())
+}
+
+/// Read the endpoint file and stdin (bounded), both of which must parse.
+fn read_hook_input(path: &std::path::Path) -> Result<(HookEndpoint, serde_json::Value), String> {
+    let endpoint: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let endpoint = HookEndpoint {
+        url: endpoint["url"]
+            .as_str()
+            .ok_or("endpoint url missing")?
+            .to_string(),
+        token: endpoint["token"]
+            .as_str()
+            .ok_or("endpoint token missing")?
+            .to_string(),
+    };
+    if hooks::loopback_address(&endpoint.url).is_none() {
+        return Err("endpoint is not a loopback http URL".into());
+    }
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take(HOOK_BODY_LIMIT as u64 + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
+    if input.len() > HOOK_BODY_LIMIT {
+        return Err("hook input too large".into());
+    }
+    let payload = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
+    Ok((endpoint, payload))
+}
+
 async fn dispatch(args: &[String]) -> Result<(), String> {
     let Some((command, rest)) = args.split_first() else {
         return Err(format!("missing command\n{USAGE}"));
@@ -654,6 +772,7 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "agent" => run_agent(rest).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
+        "hook" => run_hook(rest).await,
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
 }
@@ -747,5 +866,28 @@ mod tests {
             Some("family/one")
         );
         assert_eq!(models[0].get("name").and_then(Value::as_str), Some("One"));
+    }
+
+    #[test]
+    fn hook_input_fails_closed_into_an_empty_reply() {
+        assert!(read_hook_input(std::path::Path::new("/nonexistent/endpoint.json")).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("endpoint.json");
+        std::fs::write(
+            &path,
+            r#"{"url":"http://example.invalid/hook","token":"t"}"#,
+        )
+        .unwrap();
+        assert!(
+            read_hook_input(&path).is_err(),
+            "a non-loopback endpoint is refused"
+        );
+        std::fs::write(&path, r#"{"url":"http://127.0.0.1:9/hook"}"#).unwrap();
+        assert!(
+            read_hook_input(&path).is_err(),
+            "a missing token is refused"
+        );
+        assert_eq!(json_empty(), serde_json::json!({}));
+        assert!(print_empty().is_ok());
     }
 }

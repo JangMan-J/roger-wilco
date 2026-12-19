@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import signal
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -51,7 +52,7 @@ def handshake(name):
     return result
 
 
-def http_tools(server, legacy):
+def http_tools(server, legacy, before_call=None):
     assert server["type"] == "http" and server["url"].startswith("http://127.0.0.1:")
     auth = {h["name"]: h["value"] for h in server["headers"]}
     assert auth["Authorization"].startswith("Bearer ")
@@ -119,6 +120,8 @@ def http_tools(server, legacy):
         post("server/discover")
     tool, = post("tools/list")["tools"]
     args = {"name": tool["name"], "arguments": {"n": 7}}
+    if before_call:
+        before_call(tool["name"], args["arguments"])
     result = post("tools/call", **args)
     if not legacy:
         assert result["resultType"] == "input_required" and result["requestState"] == STATE
@@ -236,7 +239,72 @@ def scripted(name):
         emit(id=msg["id"], result=result)
 
 
+def hook_peer(native):
+    if "APP_HOME" not in os.environ:
+        init = json.loads(sys.stdin.readline())
+        result = handshake("http2" if native else "legacy")
+        result["_meta"] = {"unmounted": True}
+        emit(id=init["id"], result=result)
+        for _ in sys.stdin:
+            pass
+        return
+    home = pathlib.Path(os.environ["APP_HOME"])
+    assert sys.argv[-1] == "--extra"
+    events = json.loads((home / "hooks.json").read_text())["roger-acpx"]
+
+    def hook(event, **payload):
+        handler = events[event][0]
+        command = handler.get("hooks", [handler])[0]["command"]
+        args = shlex.split(command)
+        assert args[1:4] == ["acpx", "hook", "--endpoint"]
+        data = {"event": event, "conversationId": "s", **payload}
+        return json.loads(subprocess.check_output(args, input=json.dumps(data).encode(), timeout=5))
+
+    def before_call(name, arguments):
+        assert hook("PreToolUse", toolCall={"id": "call", "name": name, "args": arguments}) == {}
+
+    for line in sys.stdin:
+        msg = json.loads(line)
+        op, p = msg["method"], msg["params"]
+        if op == "initialize":
+            result = handshake("http2" if native else "legacy")
+            if native:
+                result["capabilities"]["session"]["systemPrompt"] = {}
+        elif op == "session/new":
+            assert ("systemPrompt" in p) == native
+            server, = p["mcpServers"]
+            child = {"conversationId": "kid", "rootConversationId": "s"}
+            assert hook("Start", agentName="helper", **child) == {}
+            context = hook("Start")
+            assert hook("Start") == {}
+            result = {"sessionId": "s", "_meta": {"context": context, "overlay": str(home)}}
+        elif op == "session/prompt":
+            if native:
+                emit(id=msg["id"], result={"messageId": "m"})
+            emit(**report("agent_message_chunk", content={"type": "text", "text": "begin"}, messageId="a"))
+            assert hook("Stop", terminationReason="cancelled", **child) == {}
+            assert hook("Begin") == {}
+            assert hook("Finish", summary="short", estimatedTokenCount=12) == {}
+            assert hook("Notify", message="ready") == {}
+            assert hook("Stop") == {}
+            answer, _ = http_tools(server, True, before_call)
+            assert answer == "worked"
+            emit(**report("tool_call_update" if native else "tool_call", toolCallId="call",
+                          name="a_b:demo", title="a_b:demo", kind="read", status="completed"))
+            assert hook("Stop", usage=COUNTS) == {}
+            assert hook("Notify", message="done") == {}
+            if native:
+                emit(**report("state_update", state=STOP_STATE, stopReason="end_turn"))
+                continue
+            result = {"stopReason": "end_turn"}
+        else:
+            result = {}
+        emit(id=msg["id"], result=result)
+
+
 def peer(name):
+    if name in ("hook1", "hook2"):
+        return hook_peer(name == "hook2")
     if name in ("reports", "reports1"):
         return scripted(name)
     init = handshake(name)
@@ -615,6 +683,86 @@ class Forward(unittest.TestCase):
         self.assertEqual(self.recv()["result"], {"messageId": receipt})
         repeated, = self.reports(report("state_update", state=STOP_STATE, messageId=receipt, usage=COUNTS))
         self.assertNotIn("usage", repeated)
+
+    def test_live_hooks(self):
+        for route, native in (("open", False), ("open", True), ("agent", False), ("agent", True)):
+            with self.subTest(route=route, native=native), tempfile.TemporaryDirectory() as tmp:
+                base = pathlib.Path(tmp) / "base"
+                base.mkdir()
+                events = {"Start": "session_start", "Stop": "work_complete", "Notify": "notice",
+                          "Begin": "compaction_begin", "Finish": "compaction_finish", "PreToolUse": "tool_before"}
+                hooks = {"transport": "command", "format": "named_event_groups", "reply_style": "inject_system_steps",
+                         "extra_args": ["--extra"], "events": [{"wire_event": k, "kind": v} for k, v in events.items()],
+                         "overlay": {"env_key": "APP_HOME", "base_dir": str(base), "config_rel_path": "hooks.json", "preserve_subdirs": []}}
+                target = {"id": "local", "harness_label": "fixture", "transport": "local", "acp_version": 2 if native else 1,
+                          "command": [sys.executable, "-I", __file__, "--peer", "hook2" if native else "hook1"], "hooks": hooks}
+                config = pathlib.Path(tmp) / "targets.json"
+                config.write_text(json.dumps({"targets": [target]}))
+                args = ["local/m"] if route == "open" else ["--target", "local"]
+                if route == "agent" and not native:
+                    args.append("--synthesize")
+                with subprocess.Popen([ROGER, "acpx", route, "--config", config, *args],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                      env={**os.environ, "XDG_RUNTIME_DIR": tmp, "XDG_STATE_HOME": tmp}) as child:
+                    self.pipe = child
+                    self.send(id=1, method="initialize", params={"protocolVersion": 2, "info": INFO, "capabilities": FORM})
+                    init = self.recv()
+                    self.assertNotIn("error", init)
+                    self.assertFalse(init["result"].get("_meta", {}).get("unmounted"), "hook overlay not mounted")
+                    self.assertEqual(init["result"]["protocolVersion"], 2)
+                    self.send(id=2, method="session/new", params={"cwd": tmp, "mcpServers": [SERVER],
+                              "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "parent"}]}})
+                    updates = []
+                    while (msg := self.recv()).get("method") == "session/update":
+                        updates.append(msg["params"]["update"])
+                    meta = msg["result"]["_meta"]
+                    self.assertEqual(meta["context"], {} if native else {"injectSteps": [{"systemMessage": {"systemMessage": "parent"}}]})
+                    self.assertTrue(pathlib.Path(meta["overlay"]).is_dir())
+                    self.send(id=3, method="session/prompt", params={"sessionId": "s", "prompt": [{"type": "text", "text": "test"}]})
+                    linked = None
+                    while True:
+                        msg = self.recv()
+                        if msg.get("id") == 3 and not msg.get("method"):
+                            self.assertIn("messageId", msg["result"])
+                            continue
+                        p = msg["params"]
+                        if msg["method"] == "mcp/message":
+                            result = {"resultType": "complete", "_meta": {"io.modelcontextprotocol/serverInfo": INFO}}
+                            if p["method"] == "server/discover":
+                                result.update(supportedVersions=[VERSION], capabilities={"tools": {}})
+                            elif p["method"] == "tools/list":
+                                result["tools"] = [{"name": "demo", "inputSchema": {"type": "object"}}]
+                            else:
+                                self.assertEqual(p["params"]["_meta"]["roger/toolCallId"], "call")
+                                self.assertEqual(p["params"]["_meta"]["progressToken"], "stage")
+                                linked = p["requestId"]
+                                self.send(method="mcp/message", params={"serverId": "one", "requestId": linked,
+                                          "method": "notifications/progress", "params": {"progressToken": "stage", "progress": 1}})
+                                result["content"] = [{"type": "text", "text": "worked"}]
+                            self.send(id=msg["id"], result={"result": result})
+                            continue
+                        self.assertEqual(p["sessionId"], "s")
+                        updates.append(p["update"])
+                        if p["update"].get("state") == STOP_STATE:
+                            break
+                    self.assertIsNotNone(linked)
+                    self.assertTrue(any(u.get("_meta", {}).get(CLAIM, {}).get("requestId") == linked for u in updates))
+                    def by(kind):
+                        return [u for u in updates if u["sessionUpdate"] == kind]
+                    children = by("subagent_update")
+                    self.assertEqual([(u["sessionId"], u["state"]["state"]) for u in children], [("kid", "running"), ("kid", STOP_STATE)])
+                    self.assertEqual(children[-1]["state"]["stopReason"], "cancelled")
+                    self.assertEqual([u["title"] for u in by("notice")], ["ready", "done"])
+                    first, last = by("compaction_update")
+                    self.assertEqual(first["compactionId"], last["compactionId"])
+                    self.assertEqual([first["status"], last["status"]], ["in_progress", "completed"])
+                    usage = by("usage_update")
+                    self.assertEqual(usage[0]["used"], 12)
+                    self.assertTrue(all(len(u) > 1 for u in usage))
+                    self.assertEqual([u["_meta"]["roger/workUsage"]["usage"] for u in usage if "roger/workUsage" in u.get("_meta", {})], [COUNTS])
+                self.assertEqual(child.returncode, 0)
+                self.assertFalse(pathlib.Path(meta["overlay"]).exists())
+                self.assertFalse(list(base.iterdir()))
 
     def test_native(self):
         name = "native"

@@ -30,53 +30,7 @@ use std::path::{Path, PathBuf};
 mod setup;
 pub(crate) use setup::lower_setup;
 
-pub(crate) struct HookRequest {
-    pub event: HookSignal,
-    pub reply: Option<tokio::sync::oneshot::Sender<Option<String>>>,
-}
-
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "constructed by the separate hook transport")
-)]
-pub(crate) enum HookSignal {
-    SessionStart {
-        session_id: Option<String>,
-    },
-    Subagent {
-        parent_session_id: Option<String>,
-        child_session_id: Option<String>,
-        title: Option<String>,
-        description: Option<String>,
-        active: bool,
-        stop_reason: Option<String>,
-    },
-    Compaction {
-        session_id: Option<String>,
-        active: bool,
-        summary: Option<String>,
-        error: Option<String>,
-        used: Option<u64>,
-        size: Option<u64>,
-    },
-    Notice {
-        session_id: Option<String>,
-        severity: String,
-        title: String,
-        description: Option<String>,
-    },
-    Usage {
-        session_id: Option<String>,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        total_tokens: Option<u64>,
-        cached_read_tokens: Option<u64>,
-        cached_write_tokens: Option<u64>,
-        thought_tokens: Option<u64>,
-        used: Option<u64>,
-        size: Option<u64>,
-    },
-}
+use crate::hooks::{HookEvent as HookSignal, HookRequest};
 
 /// One frame to send, tagged with its destination.
 #[derive(Debug, Clone, PartialEq)]
@@ -544,20 +498,26 @@ impl Synth {
 
     pub(crate) fn hook(&mut self, event: HookSignal) -> (Option<String>, Vec<Out>) {
         use HookSignal::*;
-        let id = match &event {
+        match &event {
             SessionStart { session_id } => {
                 return (self.start_context(session_id.as_deref()), vec![]);
             }
-            Subagent {
-                parent_session_id, ..
-            } => parent_session_id,
-            Compaction { session_id, .. }
-            | Notice { session_id, .. }
-            | Usage { session_id, .. } => session_id,
-        };
+            ToolBefore { .. } | ToolAfter { .. } => return (None, vec![]),
+            _ => {}
+        }
         let mut active = self.sessions.iter().filter(|(_, s)| s.active);
-        let sid = match id {
-            Some(id) if self.sessions.get(id).is_some_and(|s| s.active) => id.clone(),
+        let sid = match event.session() {
+            Some(id) if self.sessions.get(id).is_some_and(|s| s.active) => id.to_owned(),
+            // A child can start synchronously before its parent's setup reply.
+            Some(id)
+                if matches!(event, Subagent { .. })
+                    && self
+                        .pending
+                        .values()
+                        .any(|p| matches!(p, Pending::New { .. })) =>
+            {
+                id.to_owned()
+            }
             None if let Some((id, _)) = active.next()
                 && active.next().is_none() =>
             {
@@ -565,114 +525,128 @@ impl Synth {
             }
             _ => return (None, vec![]),
         };
-        let mut out = Vec::new();
-        let mut emit = |body: Value| out.push(Out::Client(update(&sid, body)));
-        match event {
-            SessionStart { .. } => unreachable!(),
-            Subagent {
-                child_session_id: Some(child),
-                title,
-                description,
-                active,
-                stop_reason,
-                ..
-            } if child != sid => {
-                let mut state = if active {
-                    State::Running
-                } else {
-                    State::Stopped
-                }
-                .snapshot();
-                state.as_object_mut().unwrap().remove("sessionUpdate");
-                if !active && let Some(reason) = stop_reason {
-                    state["stopReason"] = json!(reason);
-                }
-                let mut body =
-                    json!({"sessionUpdate":"subagent_update","sessionId":child,"state":state});
-                if let Some(title) = title {
-                    body["title"] = json!(title);
-                }
-                if let Some(description) = description {
-                    body["description"] = json!(description);
-                }
+        let mut current = self
+            .sessions
+            .get_mut(&sid)
+            .and_then(|s| s.compaction_id.take());
+        let updates = hook_updates(event, &sid, &mut current, || self.next("compact"));
+        if let Some(s) = self.sessions.get_mut(&sid) {
+            s.compaction_id = current;
+        }
+        (None, updates.into_iter().map(Out::Client).collect())
+    }
+}
+
+pub(super) fn hook_updates(
+    event: HookSignal,
+    sid: &str,
+    compaction: &mut Option<String>,
+    next: impl FnOnce() -> String,
+) -> Vec<Value> {
+    use HookSignal::*;
+    let mut out = Vec::new();
+    let mut emit = |body: Value| out.push(update(sid, body));
+    match event {
+        SessionStart { .. } | ToolBefore { .. } | ToolAfter { .. } => {}
+        Subagent {
+            child_session_id: Some(child),
+            title,
+            description,
+            active,
+            stop_reason,
+            ..
+        } if child != sid => {
+            let mut state = if active {
+                State::Running
+            } else {
+                State::Stopped
+            }
+            .snapshot();
+            state.as_object_mut().unwrap().remove("sessionUpdate");
+            if !active && let Some(reason) = stop_reason {
+                state["stopReason"] = json!(reason);
+            }
+            let mut body =
+                json!({"sessionUpdate":"subagent_update","sessionId":child,"state":state});
+            if let Some(title) = title {
+                body["title"] = json!(title);
+            }
+            if let Some(description) = description {
+                body["description"] = json!(description);
+            }
+            emit(body);
+        }
+        Subagent { .. } => {}
+        Compaction {
+            active,
+            summary,
+            error,
+            used,
+            size,
+            ..
+        } => {
+            let id = compaction.take().unwrap_or_else(next);
+            let status = if active {
+                *compaction = Some(id.clone());
+                "in_progress"
+            } else if error.is_some() {
+                "failed"
+            } else {
+                "completed"
+            };
+            let mut body =
+                json!({"sessionUpdate":"compaction_update","compactionId":id,"status":status});
+            if let Some(text) = summary {
+                body["summary"] = json!([{"type":"text","text":text}]);
+            }
+            if let Some(error) = error {
+                body["error"] = json!(error);
+            }
+            emit(body);
+            if let Some(body) = usage_update(used, size, None) {
                 emit(body);
             }
-            Subagent { .. } => {}
-            Compaction {
-                active,
-                summary,
-                error,
-                used,
-                size,
-                ..
-            } => {
-                let id = self
-                    .sessions
-                    .get_mut(&sid)
-                    .unwrap()
-                    .compaction_id
-                    .take()
-                    .unwrap_or_else(|| self.next("compact"));
-                let status = if active {
-                    self.sessions.get_mut(&sid).unwrap().compaction_id = Some(id.clone());
-                    "in_progress"
-                } else if error.is_some() {
-                    "failed"
-                } else {
-                    "completed"
-                };
-                let mut body =
-                    json!({"sessionUpdate":"compaction_update","compactionId":id,"status":status});
-                if let Some(text) = summary {
-                    body["summary"] = json!([{"type":"text","text":text}]);
-                }
-                if let Some(error) = error {
-                    body["error"] = json!(error);
-                }
-                emit(body);
-                if let Some(body) = usage_update(used, size, None) {
-                    emit(body);
-                }
+        }
+        Notice {
+            severity,
+            title,
+            description,
+            ..
+        } => {
+            let mut body = json!({"sessionUpdate":"notice","severity":severity,"title":title});
+            if let Some(description) = description {
+                body["description"] = json!(description);
             }
-            Notice {
-                severity,
-                title,
-                description,
-                ..
-            } => {
-                let mut body = json!({"sessionUpdate":"notice","severity":severity,"title":title});
-                if let Some(description) = description {
-                    body["description"] = json!(description);
-                }
-                emit(body);
-            }
-            Usage {
+            emit(body);
+        }
+        Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cached_read_tokens,
+            cached_write_tokens,
+            thought_tokens,
+            used,
+            size,
+            ..
+        } => {
+            let counts = crate::observation::token_counts(
                 input_tokens,
                 output_tokens,
                 total_tokens,
                 cached_read_tokens,
                 cached_write_tokens,
                 thought_tokens,
-                used,
-                size,
-                ..
-            } => {
-                let counts = crate::observation::token_counts(
-                    input_tokens,
-                    output_tokens,
-                    total_tokens,
-                    cached_read_tokens,
-                    cached_write_tokens,
-                    thought_tokens,
-                );
-                if let Some(body) = usage_update(used, size, counts) {
-                    emit(body);
-                }
+            );
+            if let Some(body) = usage_update(used, size, counts) {
+                emit(body);
             }
         }
-        (None, out)
     }
+    out
+}
 
+impl Synth {
     fn next(&mut self, prefix: &str) -> String {
         self.counter += 1;
         format!("{prefix}-{}-{}", self.nonce, self.counter)
@@ -2027,7 +2001,7 @@ fn to_value(frame: &TransportFrame) -> Option<Value> {
     }
 }
 
-fn to_frame(value: Value) -> Result<TransportFrame, Error> {
+pub(super) fn to_frame(value: Value) -> Result<TransportFrame, Error> {
     let message: RawJsonRpcMessage =
         serde_json::from_value(value).map_err(|e| Error::internal_error().data(e.to_string()))?;
     Ok(TransportFrame::Single(message))

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::{AcpAgentConfig, probe};
+use crate::{AcpAgentConfig, hooks::HookSpec, probe};
 
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
@@ -151,6 +151,9 @@ pub struct TargetSpec {
     /// Optional metadata sent only with the configured auth request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_meta: Option<serde_json::Map<String, Json>>,
+    /// Optional declarative target hooks served over a private loopback sideband.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<HookSpec>,
 }
 
 fn minimum_version() -> u8 {
@@ -219,6 +222,11 @@ impl TargetSpec {
                 "target {:?}: acp_version must be 1 or 2, got {}",
                 self.id, self.acp_version
             ));
+        }
+        if let Some(hooks) = &self.hooks {
+            hooks
+                .validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
         }
         if self.harness_label.trim().is_empty() {
             return Err(format!(

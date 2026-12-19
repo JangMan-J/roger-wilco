@@ -7,6 +7,7 @@
 
 pub mod catalog;
 mod cli;
+mod hooks;
 mod http_mcp;
 mod observation;
 mod probe;
@@ -22,6 +23,11 @@ use agent_client_protocol::{
 };
 pub use cli::run;
 use futures::StreamExt;
+pub use hooks::{
+    HookBinding, HookConfigFormat, HookEndpoint, HookEvent, HookEventKind, HookMount,
+    HookReplyStyle, HookRequest, HookServer, HookSpec, HookTransport, OverlaySpec, PendingHookCall,
+    PendingHookCalls,
+};
 use roger::Client;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -62,14 +68,7 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_endpoint(
-        transport,
-        config,
-        &[ProtocolVersion::V1, ProtocolVersion::V2],
-        false,
-        None,
-    )
-    .await
+    serve_connection(transport, config, ServeMode::Auto, None, None).await
 }
 
 /// Keep the catalog key's protocol on repeated initialization as well as the first offer.
@@ -82,19 +81,14 @@ pub async fn serve_catalog_stdio_with_auth(
     version: u8,
     auth: Option<Value>,
 ) -> Result<(), Error> {
-    let versions: &[ProtocolVersion] = match version {
-        1 => &[ProtocolVersion::V1],
-        2 => &[ProtocolVersion::V2],
-        _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
-    };
-    serve_endpoint(Stdio::new(), config, versions, false, auth).await
+    serve_connection(Stdio::new(), config, ServeMode::Pinned(version), auth, None).await
 }
 
 /// Present a v1 catalog target to a v2 client: `synthesis` sits on the client
 /// side of `negotiate()`, which keeps the agent side, including the MCP
 /// bridge, on v1.
 pub async fn serve_synthesized_stdio(config: AcpAgentConfig) -> Result<(), Error> {
-    serve_endpoint(Stdio::new(), config, &[ProtocolVersion::V1], true, None).await
+    serve_synthesized_with_transport(Stdio::new(), config).await
 }
 
 /// Present a v1 agent to a v2 client over any transport, not only stdio.
@@ -102,7 +96,7 @@ pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_endpoint(transport, config, &[ProtocolVersion::V1], true, None).await
+    serve_connection(transport, config, ServeMode::SynthesizeV2, None, None).await
 }
 
 /// How inbound peer streams are served: native negotiation, one pinned
@@ -121,7 +115,7 @@ pub async fn serve_adaptive_v2_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_adaptive_endpoint(transport, config, None).await
+    serve_connection(transport, config, ServeMode::AdaptiveV2, None, None).await
 }
 
 /// Stdio face of the adaptive v2-first handshake.
@@ -133,7 +127,7 @@ pub async fn serve_adaptive_v2_stdio_with_auth(
     config: AcpAgentConfig,
     auth: Option<Value>,
 ) -> Result<(), Error> {
-    serve_adaptive_endpoint(Stdio::new(), config, auth).await
+    serve_connection(Stdio::new(), config, ServeMode::AdaptiveV2, auth, None).await
 }
 
 fn replay(channel: Channel, frames: Vec<TransportFrame>) -> Channel {
@@ -167,12 +161,63 @@ async fn replay_pump(real: Channel, peer: Channel, injected: Vec<TransportFrame>
     );
 }
 
+// Only a live endpoint gets an overlay. Discovery and advertisement rechecks
+// use the original configuration, without hook arguments or credentials.
+async fn serve_connection(
+    transport: impl ConnectTo<Agent>,
+    config: AcpAgentConfig,
+    mode: ServeMode,
+    auth: Option<Value>,
+    spec: Option<&HookSpec>,
+) -> Result<(), Error> {
+    let mut state = Ingress::native();
+    let mut child = config.clone();
+    let _lifetime = if let Some(spec) = spec {
+        let (server, endpoint, pending, rx) = HookServer::bind(spec).await?;
+        let mount = HookMount::stage(
+            spec,
+            &endpoint,
+            &std::env::current_exe().map_err(acp_error)?,
+        )?;
+        let (name, value) = mount.env();
+        child = child
+            .env(name, value)
+            .args(mount.extra_args().iter().cloned());
+        state.tools.pending_hooks = Some(pending);
+        state.hooks = Some(rx);
+        Some((server, mount))
+    } else {
+        None
+    };
+    let endpoint = AcpAgent::new(child);
+    if mode == ServeMode::AdaptiveV2 {
+        return serve_adaptive_endpoint(transport, config, auth, endpoint, state).await;
+    }
+    let versions: &[ProtocolVersion] = match mode {
+        ServeMode::Auto => &[ProtocolVersion::V1, ProtocolVersion::V2],
+        ServeMode::SynthesizeV2 | ServeMode::Pinned(1) => &[ProtocolVersion::V1],
+        ServeMode::Pinned(2) => &[ProtocolVersion::V2],
+        _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
+    };
+    serve_endpoint(
+        transport,
+        config,
+        versions,
+        mode == ServeMode::SynthesizeV2,
+        auth,
+        endpoint,
+        state,
+    )
+    .await
+}
+
 async fn serve_adaptive_endpoint(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
     auth: Option<Value>,
+    endpoint: AcpAgent,
+    mut state: Ingress,
 ) -> Result<(), Error> {
-    let endpoint = AcpAgent::new(config.clone());
     let (host, driver) = transport.into_channel_and_future();
     let (mut client, observer) = Channel::duplex();
     let (mut agent, ingress) = Channel::duplex();
@@ -194,7 +239,7 @@ async fn serve_adaptive_endpoint(
                 let wrap = replay(client, vec![first]);
                 tokio::try_join!(
                     async { connect.await.map_err(acp_error)? },
-                    negotiate(wrap, agent, None, &config, Ingress::native(), auth)
+                    negotiate(wrap, agent, None, &config, state, auth)
                 )?;
                 return Ok(());
             }
@@ -231,8 +276,7 @@ async fn serve_adaptive_endpoint(
             _ => false,
         };
         if native_v2 {
-            let mut seeded = Ingress::native();
-            seeded.pending.insert(
+            state.pending.insert(
                 init_request.id.clone(),
                 Pending::Initialize(Some(init_request)),
             );
@@ -242,7 +286,7 @@ async fn serve_adaptive_endpoint(
             let client = replay(client, client_buffer);
             tokio::try_join!(
                 async { connect.await.map_err(acp_error)? },
-                negotiate(client, wrap, None, &config, seeded, auth)
+                negotiate(client, wrap, None, &config, state, auth)
             )?;
             Ok(())
         } else {
@@ -269,15 +313,16 @@ async fn serve_adaptive_endpoint(
             } else {
                 replay(agent, agent_buffer)
             };
+            state.setup_init = None;
             tokio::try_join!(
                 async { connect.await.map_err(acp_error)? },
-                synthesis::run(client_wrap, outer, None),
+                synthesis::run(client_wrap, outer, state.hooks.take()),
                 negotiate(
                     inner,
                     agent,
                     Some(&[ProtocolVersion::V1]),
                     &config,
-                    Ingress::default(),
+                    state,
                     auth
                 )
             )?;
@@ -357,24 +402,26 @@ async fn serve_endpoint(
     versions: &[ProtocolVersion],
     synthesize: bool,
     auth: Option<Value>,
+    endpoint: AcpAgent,
+    mut state: Ingress,
 ) -> Result<(), Error> {
-    let endpoint = AcpAgent::new(config.clone());
     let versions = (versions.len() == 1).then_some(versions);
     let (host, driver) = transport.into_channel_and_future();
     let (client, observer) = Channel::duplex();
     let (agent, ingress) = Channel::duplex();
     let serve = async move {
         if synthesize {
+            state.setup_init = None;
             let (outer, inner) = Channel::duplex();
             tokio::try_join!(
                 ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
-                synthesis::run(client, outer, None),
-                negotiate(inner, agent, versions, &config, Ingress::default(), auth)
+                synthesis::run(client, outer, state.hooks.take()),
+                negotiate(inner, agent, versions, &config, state, auth)
             )?;
         } else {
             tokio::try_join!(
                 ConnectTo::<agent_client_protocol::Client>::connect_to(endpoint, ingress),
-                negotiate(client, agent, versions, &config, Ingress::native(), auth)
+                negotiate(client, agent, versions, &config, state, auth)
             )?;
         }
         Ok::<(), Error>(())
@@ -409,6 +456,7 @@ struct Ingress {
     started: bool,
     pending: HashMap<RawJsonRpcId, Pending>,
     tools: observation::Tools,
+    hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
     // Only native ingress uses this slot. Synthesis lowers its own setup.
     setup_init: Option<Value>,
     // Only populated for v2 peers without status. None rows are closed sessions.
@@ -852,6 +900,15 @@ async fn negotiate(
                 .values()
                 .any(|p| matches!(p, Pending::Initialize(_)));
         tokio::select! {
+            hook = async { ingress.hooks.as_mut()?.recv().await }, if ingress.hooks.is_some() => {
+                let Some(hook) = hook else { ingress.hooks=None; continue };
+                if let Some(reply)=hook.reply { let _=reply.send(None); }
+                if ingress.version==Some(2) {
+                    for msg in ingress.tools.hook(hook.event) {
+                        client.tx.unbounded_send(synthesis::to_frame(msg)?).map_err(acp_error)?;
+                    }
+                }
+            }
             frame = client.rx.next(), if !waiting => {
                 let Some(mut frame) = frame else {
                     drop(agent.tx);
@@ -907,7 +964,7 @@ async fn negotiate(
                     None
                 };
                 if let Some(bridge) = bridge {
-                    let (channel, tag) = bridge.attach(agent, &mut service)?;
+                    let (channel, tag) = bridge.attach_with_hooks(agent, &mut service, ingress.tools.pending_hooks.clone())?;
                     agent = channel;
                     bridge_tag = tag;
                     let Some(id) = login_id else { continue };
@@ -1032,12 +1089,24 @@ pub async fn serve_local_agent_with_mode(
     launcher: impl AcpLauncher,
     mode: ServeMode,
 ) -> Result<(), Error> {
+    serve_local(client, launcher, mode, None, None).await
+}
+
+async fn serve_local(
+    client: &Client,
+    launcher: impl AcpLauncher,
+    mode: ServeMode,
+    auth: Option<Value>,
+    hooks: Option<HookSpec>,
+) -> Result<(), Error> {
     let launcher: Arc<dyn AcpLauncher> = Arc::new(launcher);
     let mut serve = client.serve_acp().await.map_err(acp_error)?;
     while let Some(incoming) = serve.next_incoming().await.map_err(acp_error)? {
         let peer = incoming.peer.clone();
         let stream = serve.accept(incoming.stream).await.map_err(acp_error)?;
         let launcher = launcher.clone();
+        let hooks = hooks.clone();
+        let auth = auth.clone();
         tokio::spawn(async move {
             let config = match launcher.launch(&peer).await {
                 Ok(config) => config,
@@ -1046,40 +1115,14 @@ pub async fn serve_local_agent_with_mode(
                     return;
                 }
             };
-            let outcome = match mode {
-                ServeMode::SynthesizeV2 => {
-                    serve_synthesized_with_transport(PeerAcpTransport::new(stream), config).await
-                }
-                ServeMode::AdaptiveV2 => {
-                    serve_adaptive_v2_with_transport(PeerAcpTransport::new(stream), config).await
-                }
-                ServeMode::Pinned(1) => {
-                    serve_endpoint(
-                        PeerAcpTransport::new(stream),
-                        config,
-                        &[ProtocolVersion::V1],
-                        false,
-                        None,
-                    )
-                    .await
-                }
-                ServeMode::Pinned(2) => {
-                    serve_endpoint(
-                        PeerAcpTransport::new(stream),
-                        config,
-                        &[ProtocolVersion::V2],
-                        false,
-                        None,
-                    )
-                    .await
-                }
-                ServeMode::Pinned(_) => {
-                    Err(Error::invalid_params().data("unknown ACP catalog version"))
-                }
-                ServeMode::Auto => {
-                    serve_agent_with_transport(PeerAcpTransport::new(stream), config).await
-                }
-            };
+            let outcome = serve_connection(
+                PeerAcpTransport::new(stream),
+                config,
+                mode,
+                auth,
+                hooks.as_ref(),
+            )
+            .await;
             if let Err(e) = outcome {
                 eprintln!("roger acp: peer {peer}: {e}");
             }
