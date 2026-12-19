@@ -765,7 +765,8 @@ class Forward(unittest.TestCase):
                          "extra_args": ["--extra"], "events": [{"wire_event": k, "kind": v} for k, v in events.items()],
                          "overlay": {"env_key": "APP_HOME", "base_dir": str(base), "config_rel_path": "hooks.json", "preserve_subdirs": []}}
                 target = {"id": "local", "harness_label": "fixture", "transport": "local", "acp_version": 2 if native else 1,
-                          "command": [sys.executable, "-I", __file__, "--peer", "hook2" if native else "hook1"], "hooks": hooks}
+                          "command": [sys.executable, "-I", __file__, "--peer", "hook2" if native else "hook1"],
+                          "hooks": hooks, "subagents": True}
                 if first:
                     target["command"].append("--report-first")
                 if alias:
