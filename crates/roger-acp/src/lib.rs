@@ -768,7 +768,7 @@ async fn negotiate(
                     client.tx.unbounded_send(TransportFrame::Single(reply.into())).map_err(acp_error)?;
                     continue;
                 }
-                ingress.tools.client(&frame);
+                ingress.tools.client(&frame, ingress.version);
                 ingress.lower_setup(&mut frame);
                 if let Some(tag) = &bridge_tag {
                     http_mcp::mark_declarations(tag, &mut frame);

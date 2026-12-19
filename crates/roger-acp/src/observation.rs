@@ -53,6 +53,7 @@ pub(super) async fn run(
 pub(super) struct Tools {
     sessions: HashMap<String, Session>,
     setup: HashMap<Id, Setup>,
+    prompts: HashMap<Id, String>,
 }
 
 struct Setup {
@@ -190,7 +191,7 @@ impl Tools {
             .chain(self.sessions.values_mut().flat_map(|s| &mut s.servers))
     }
 
-    pub(super) fn client(&mut self, frame: &TransportFrame) {
+    pub(super) fn client(&mut self, frame: &TransportFrame, version: Option<u64>) {
         match frame {
             Single(Message::Response(reply)) => {
                 for server in self.servers() {
@@ -198,7 +199,7 @@ impl Tools {
                 }
             }
             Single(Message::Request(r)) => {
-                if self.setup.remove(&r.id).is_some() {
+                if self.setup.remove(&r.id).is_some() || self.prompts.remove(&r.id).is_some() {
                     return;
                 }
                 let Some(Object(p)) = &r.params else { return };
@@ -219,6 +220,12 @@ impl Tools {
                                 servers,
                             },
                         );
+                    }
+                    // A v2 reply is a receipt, not the end of foreground work.
+                    "session/prompt" if version == Some(1) => {
+                        if let Some(sid) = sid {
+                            self.prompts.insert(r.id.clone(), sid.into());
+                        }
                     }
                     "session/close" => self.close(sid),
                     _ => {}
@@ -244,12 +251,19 @@ impl Tools {
     fn close(&mut self, sid: Option<&str>) {
         if let Some(sid) = sid {
             self.sessions.remove(sid);
+            self.prompts.retain(|_, pending| pending != sid);
             self.setup
                 .retain(|_, s| s.requested.as_deref() != Some(sid));
         }
     }
 
     fn response(&mut self, reply: &Reply) {
+        if let Some(sid) = self.prompts.remove(reply.id()) {
+            if let Some(session) = self.sessions.get_mut(&sid) {
+                session.finish_work();
+            }
+            return;
+        }
         let Some(setup) = self.setup.remove(reply.id()) else {
             return;
         };
@@ -262,6 +276,7 @@ impl Tools {
         if setup.requested.as_deref().is_some_and(|s| s != sid) {
             return;
         }
+        self.prompts.retain(|_, pending| pending != sid);
         self.sessions.insert(
             sid.into(),
             Session {
@@ -326,12 +341,30 @@ impl Tools {
         let session = self.sessions.get_mut(sid)?;
         let tool = text(&params["name"])?;
         let call = linked_id(p, &params["_meta"])?;
-        let mut matches = session.servers.iter_mut().filter(|s| s.id == server);
-        let active = matches.next()?;
+        let mut matches = session
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.id == server);
+        let (index, active) = matches.next()?;
         if matches.next().is_some() || !active.listed(tool) {
             return None;
         }
-        active
+        // A first link can arrive after the last patch. Only a different
+        // request for an already linked terminal call proves reuse here.
+        if session.calls.get(call).is_some_and(terminal)
+            && session
+                .servers
+                .iter()
+                .any(|s| s.links.get(call).is_some_and(|(_, old)| old != request))
+        {
+            session.calls.remove(call);
+            session.attributed.remove(call);
+            for server in &mut session.servers {
+                server.links.remove(call);
+            }
+        }
+        session.servers[index]
             .links
             .insert(call.into(), (tool.into(), request.into()));
         let fields = session.calls.get(call)?;
@@ -628,7 +661,27 @@ fn attribution(servers: &[Server], call: &Fields, approval: bool) -> Option<Valu
     Some(claim)
 }
 
+fn terminal(call: &Fields) -> bool {
+    matches!(
+        call.get("status").and_then(text),
+        Some("completed" | "failed" | "cancelled")
+    )
+}
+
 impl Session {
+    fn finish_work(&mut self) {
+        self.calls.retain(|id, call| {
+            if !terminal(call) {
+                return true;
+            }
+            self.attributed.remove(id);
+            for server in &mut self.servers {
+                server.links.remove(id);
+            }
+            false
+        });
+    }
+
     fn permission(&self, call: &mut Fields, approval: bool) {
         if let Some(previous) = call
             .get("toolCallId")
@@ -650,16 +703,28 @@ impl Session {
         let Some(fields) = body.as_object_mut() else {
             return;
         };
-        let chunk = match fields.get("sessionUpdate").and_then(text) {
+        let kind = fields.get("sessionUpdate").and_then(text);
+        let chunk = match kind {
+            // vocab-allow: ACP state_update wire value
+            Some("state_update") if fields.get("state").is_some_and(|s| s == "idle") => {
+                self.finish_work();
+                return;
+            }
             Some("tool_call" | "tool_call_update") => false,
             Some("tool_call_content_chunk") => true,
             _ => return,
         };
+        let fresh = kind == Some("tool_call");
         strip(fields);
         let Some(id) = fields.get("toolCallId").and_then(text) else {
             return;
         };
         let id = id.to_owned();
+        if fresh && self.calls.get(&id).is_some_and(terminal) {
+            // A reverse request for this new call may already be registered.
+            self.calls.remove(&id);
+            self.attributed.remove(&id);
+        }
         let previous = self.calls.entry(id.clone()).or_default();
         if chunk {
             if let Some(item) = fields.get("content") {
@@ -1004,6 +1069,104 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn registered() -> Tools {
+        let mut tools = Tools::default();
+        tools
+            .sessions
+            .entry("s".into())
+            .or_default()
+            .servers
+            .push(Server {
+                id: "one".into(),
+                name: "lab".into(),
+                tools: HashMap::from([("check".into(), json!({}))]),
+                ..Server::default()
+            });
+        tools
+    }
+
+    fn link(tools: &mut Tools, call: &str, request: &str) -> Option<TransportFrame> {
+        let params = json!({"sessionId":"s","serverId":"one","method":"tools/call",
+            "toolCallId":call,"requestId":request,"params":{"name":"check"}});
+        tools.reverse(&Id::from(9), params.as_object().unwrap())
+    }
+
+    #[test]
+    fn completed_work_releases_only_terminal_records() {
+        for version in [1, 2] {
+            let mut tools = registered();
+            let (host, _reader) = Channel::duplex();
+            let other = json!({"sessionUpdate":"tool_call_update","toolCallId":"done","status":"completed"});
+            tools.deliver(&host, update("other", other)).unwrap();
+            for step in 0..12 {
+                let prompt = json!({"jsonrpc":"2.0","method":"session/prompt","id":step,
+                    "params":{"sessionId":"s","prompt":[]}});
+                tools.client(
+                    &Single(serde_json::from_value(prompt).unwrap()),
+                    Some(version),
+                );
+                assert_eq!(tools.prompts.len(), usize::from(version == 1));
+                for (id, status) in [
+                    ("active", "in_progress"),
+                    ("done", "completed"),
+                    ("bad", "failed"),
+                    ("stopped", "cancelled"),
+                ] {
+                    link(&mut tools, id, id);
+                    let patch = json!({"sessionUpdate":"tool_call_update",
+                        "toolCallId":id,"status":status});
+                    tools.deliver(&host, update("s", patch)).unwrap();
+                }
+                let s = &tools.sessions["s"];
+                assert_eq!(
+                    (s.calls.len(), s.attributed.len(), s.servers[0].links.len()),
+                    (4, 4, 4)
+                );
+                let result = if version == 2 {
+                    Ok(json!({"messageId":"receipt"}))
+                } else if step % 2 == 0 {
+                    Err(Box::new(acp_error("denied").into()))
+                } else {
+                    Ok(json!({"stopReason":"end_turn"}))
+                };
+                tools.response(&Reply::new(step, result));
+                if version == 2 {
+                    assert_eq!(tools.sessions["s"].calls.len(), 4);
+                    // vocab-allow: ACP state_update wire value
+                    let stopped = json!({"sessionUpdate":"state_update","state":"idle"});
+                    tools.deliver(&host, update("s", stopped)).unwrap();
+                }
+                assert!(tools.prompts.is_empty());
+                assert!(tools.sessions["other"].calls.contains_key("done"));
+                let s = &tools.sessions["s"];
+                assert_eq!(s.calls.keys().collect::<Vec<_>>(), ["active"]);
+                assert_eq!(s.attributed.iter().collect::<Vec<_>>(), ["active"]);
+                assert_eq!(s.servers[0].links.keys().collect::<Vec<_>>(), ["active"]);
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_start_keeps_a_new_link_but_not_a_terminal_snapshot() {
+        let mut tools = registered();
+        let start = json!({"sessionUpdate":"tool_call","toolCallId":"k","title":"New"});
+        let mut old = json!({"sessionUpdate":"tool_call_update","toolCallId":"k",
+            "status":"completed","name":"lab:check","rawOutput":"prior"});
+        tools.sessions.get_mut("s").unwrap().report(&mut old);
+        let mut fresh = start.clone();
+        tools.sessions.get_mut("s").unwrap().report(&mut fresh);
+        assert_eq!(fresh, start);
+        let mut done = json!({"sessionUpdate":"tool_call_update","toolCallId":"k",
+            "status":"failed","rawOutput":"old"});
+        tools.sessions.get_mut("s").unwrap().report(&mut done);
+        // A first link may legitimately follow a terminal patch.
+        assert!(link(&mut tools, "k", "first").is_some());
+        assert!(link(&mut tools, "k", "next").is_none());
+        tools.sessions.get_mut("s").unwrap().report(&mut fresh);
+        assert_eq!(fresh["_meta"][MCP]["requestId"], "next");
+        assert!(fresh.get("rawOutput").is_none());
+    }
 
     #[test]
     fn aliases_must_resolve_uniquely_and_only_after_the_last_page() {

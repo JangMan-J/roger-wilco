@@ -148,6 +148,35 @@ def reverse(method, rid, **fields):
         "method": method, "requestId": "inner:" + rid, "serverId": "one", "params": {}, **fields}}
 
 
+def reused_calls(native, msg, step):
+    linked, plain = ("call-1", "call-2") if step % 2 == 0 else ("call-2", "call-1")
+    if native:
+        emit(id=msg["id"], result={"messageId": f"u{step}"})
+        emit(**report("state_update", state="running"))
+
+    def link():
+        req = reverse("tools/call", str(step), sessionId="s", toolCallId=linked, params={"name": TOOL})
+        emit(**req)
+        assert json.loads(sys.stdin.readline())["id"] == req["id"]
+
+    early = step % 4 < 2
+    if early:
+        link()
+    start = "tool_call_update" if native else "tool_call"
+    emit(**report(start, toolCallId=linked, name="a_b:c_d", status="in_progress",
+                  rawInput={"step": step}, _meta={"clear": 1}))
+    emit(**report(start, toolCallId=plain, title="Local", status="in_progress"))
+    emit(**report(toolCallId=linked, rawOutput={"step": step}, _meta={"clear": None}))
+    if not early:
+        link()
+    emit(**report(toolCallId=plain, rawOutput={"local": step}, status="completed"))
+    emit(**report(toolCallId=linked, status=("completed", "failed", "cancelled")[step % 3]))
+    if native:
+        emit(**report("state_update", state=STOP_STATE, stopReason="end_turn"))
+    else:
+        emit(id=msg["id"], result={"stopReason": "end_turn"})
+
+
 def scripted(name):
     for line in sys.stdin:
         msg = json.loads(line)
@@ -183,6 +212,10 @@ def scripted(name):
                     params["toolCall"] = params.pop("subject")["toolCall"]
                 emit(**frame)
         elif msg["method"] == "session/prompt":
+            text = p["prompt"][0].get("text", "")
+            if text.startswith("reuse:"):
+                reused_calls(name == "reports", msg, int(text.split(":")[1]))
+                continue
             if name == "reports":
                 emit(id=msg["id"], result={"messageId": "u"})
                 emit(**report("user_message", messageId="u", content=p["prompt"]))
@@ -354,6 +387,48 @@ class Forward(unittest.TestCase):
                 permission, = self.reports(ask(key))
                 self.assertIsNone(permission.get("name"))
                 self.assertIsNone(permission.get("rawInput"))
+
+    def test_reused_call_ids_across_completed_work(self):
+        for name in ("reports", "reports1"):
+            with self.subTest(name=name):
+                self.start(name, 2)
+                self.setup_session([SERVER])
+                for step in range(12):
+                    self.send(id=9, method="session/prompt", params={"sessionId": "s",
+                              "prompt": [{"type": "text", "text": f"reuse:{step}"}]})
+                    calls = {"call-1": [], "call-2": []}
+                    while True:
+                        msg = self.recv()
+                        if msg.get("method") == "mcp/message":
+                            self.assertEqual(msg["params"]["requestId"], f"inner:{step}")
+                            self.send(id=msg["id"], result={"result": {"content": []}})
+                        elif msg.get("id") == 9:
+                            self.assertIn("messageId", msg["result"])
+                        else:
+                            u = msg["params"]["update"]
+                            if u.get("state") == STOP_STATE:
+                                break
+                            if u.get("toolCallId"):
+                                calls[u["toolCallId"]].append(u)
+                    linked = calls["call-1" if step % 2 == 0 else "call-2"]
+                    plain = calls["call-2" if step % 2 == 0 else "call-1"]
+                    self.assertEqual(len(plain), 2, (step, plain))
+                    self.assertNotIn("rawOutput", plain[0])
+                    for event in plain:
+                        self.assertNotIn("rawInput", event)
+                        self.assertNotIn(CLAIM, event.get("_meta", {}))
+                    self.assertEqual(plain[-1]["rawOutput"], {"local": step})
+                    early = step % 4 < 2
+                    self.assertEqual(len(linked), 3 if early else 4, (step, linked))
+                    self.assertNotIn("rawOutput", linked[0])
+                    self.assertIsNone(linked[1]["_meta"]["clear"])
+                    self.assertNotIn("clear", linked[-1]["_meta"])
+                    for index, event in enumerate(linked):
+                        expected = {**ATTR, "requestId": f"inner:{step}"} if early or index >= 2 else ATTR
+                        self.assertEqual(event["_meta"][CLAIM], expected)
+                        self.assertEqual(event["rawInput"], {"step": step})
+                        if index:
+                            self.assertEqual(event["rawOutput"], {"step": step})
 
     def test_attribution_and_links(self):
         self.start("reports", 2)
