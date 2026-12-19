@@ -1102,8 +1102,11 @@ async fn adaptive_v2_sends_exactly_one_initialize_to_a_strict_v1_peer() {
         json!({"targets": [{"id": "local", "harness_label": "Home", "adapter": "acp",
             "acp_version": 1, "transport": "local",
             "command": ["python3", "-u", peer.to_str().unwrap()],
-            "models": [{"id": "family/model", "name": "Model"}]}])
+            "models": [{"id": "family/model", "name": "Model"}]}]})
         .to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
         .arg("acp")
         .arg("open")
         .arg("--config")
@@ -1118,17 +1121,43 @@ async fn adaptive_v2_sends_exactly_one_initialize_to_a_strict_v1_peer() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
     assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (_, new) = exchange(&mut stdin, &mut stdout, 2, "session/new", json!({"cwd": dir, "mcpServers": []})).await;
+    let (_, new) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/new",
+        json!({"cwd": dir, "mcpServers": []}),
+    )
+    .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    let (_, close) = exchange(&mut stdin, &mut stdout, 3, "session/close", json!({"sessionId": "s1"})).await;
+    let (_, close) = exchange(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "session/close",
+        json!({"sessionId": "s1"}),
+    )
+    .await;
     assert!(close["result"].is_object(), "{close}");
     drop(stdin);
     let _ = child.kill().await;
     let lines = std::fs::read_to_string(&count).unwrap_or_default();
-    assert_eq!(lines.lines().count(), 1, "peer saw {}", lines.lines().count());
+    assert_eq!(
+        lines.lines().count(),
+        1,
+        "peer saw {}",
+        lines.lines().count()
+    );
 }
 
 const MESSAGE_REPAIR_V2_PEER: &str = r#"
@@ -1169,20 +1198,52 @@ async fn message_only_missing_session_diagnostic_repairs_id_anchored() {
     let mut connect = connect_local(dir, &socket).await;
     let mut stdin = connect.stdin.take().unwrap();
     let mut stdout = BufReader::new(connect.stdout.take().unwrap());
-    let (_, init) = exchange(&mut stdin, &mut stdout, 1, "initialize", json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}})).await;
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
     assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (_, missing) = exchange(&mut stdin, &mut stdout, 2, "session/resume", json!({"sessionId": "gone", "cwd": dir})).await;
+    let (_, missing) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/resume",
+        json!({"sessionId": "gone", "cwd": dir}),
+    )
+    .await;
     assert_eq!(missing["error"]["code"], json!(-32002), "{missing}");
-    assert_eq!(missing["error"]["data"]["sessionId"], json!("gone"), "{missing}");
+    assert_eq!(
+        missing["error"]["data"]["sessionId"],
+        json!("gone"),
+        "{missing}"
+    );
     assert_eq!(
         missing["error"]["data"]["details"],
         json!("Failed to read session gone; retry, or load it with session/load"),
         "{missing}"
     );
-    let (_, foreign) = exchange(&mut stdin, &mut stdout, 3, "session/resume", json!({"sessionId": "other", "cwd": dir})).await;
+    let (_, foreign) = exchange(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "session/resume",
+        json!({"sessionId": "other", "cwd": dir}),
+    )
+    .await;
     assert_eq!(foreign["error"]["code"], json!(-32603), "{foreign}");
-    let (_, unrelated) = exchange(&mut stdin, &mut stdout, 4, "session/resume", json!({"sessionId": "plain", "cwd": dir})).await;
+    let (_, unrelated) = exchange(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "session/resume",
+        json!({"sessionId": "plain", "cwd": dir}),
+    )
+    .await;
     assert_eq!(unrelated["error"]["code"], json!(-32603), "{unrelated}");
     drop(stdin);
     let _ = connect.kill().await;

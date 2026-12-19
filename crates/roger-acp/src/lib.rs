@@ -233,13 +233,18 @@ async fn serve_adaptive_endpoint(
             let (outer, inner) = Channel::duplex();
             let already_initialized = matches!(
                 &reply,
-                TransportFrame::Single(RawJsonRpcMessage::Response(RawJsonRpcResponse::Result {
-                    ..
-                }))
+                TransportFrame::Single(RawJsonRpcMessage::Response(
+                    RawJsonRpcResponse::Result { .. }
+                ))
             );
             if already_initialized {
                 let (agent_wrap, agent_peer) = Channel::duplex();
-                tokio::spawn(swallow_initialize_pump(agent, agent_peer, reply, agent_buffer));
+                tokio::spawn(swallow_initialize_pump(
+                    agent,
+                    agent_peer,
+                    reply,
+                    agent_buffer,
+                ));
                 tokio::try_join!(
                     async { connect.await.map_err(acp_error)? },
                     synthesis::run(client_wrap, outer),
@@ -549,9 +554,7 @@ impl Ingress {
                 }
                 probe::expand_advertisement(config, result).await;
             }
-            (request, RawJsonRpcResponse::Error { error, .. })
-                if error.code == -32603 =>
-            {
+            (request, RawJsonRpcResponse::Error { error, .. }) if error.code == -32603 => {
                 request.repair(error);
             }
             _ => {}
@@ -571,7 +574,7 @@ impl Pending {
             .and_then(|data| data.get("details"))
             .and_then(|d| d.as_str())
             .map(str::to_owned);
-        let message = (&*error.message).to_owned();
+        let message = (*error.message).to_owned();
         // Prefer the structured diagnostic; fall back to a non-generic message
         // so backends that report lookup failures without data still repair.
         let diagnostic = match data_details.clone() {
