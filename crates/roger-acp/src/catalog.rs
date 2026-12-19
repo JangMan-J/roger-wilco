@@ -109,6 +109,7 @@ pub enum TargetRoute {
     Local {
         #[serde(default)]
         adapter: LocalAdapter,
+        #[serde(deserialize_with = "read_command")]
         command: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
@@ -122,6 +123,19 @@ pub enum TargetRoute {
         #[serde(default)]
         socket: Option<PathBuf>,
     },
+}
+
+fn read_command<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Command {
+        Program(String),
+        Argv(Vec<String>),
+    }
+    Ok(match Command::deserialize(de)? {
+        Command::Program(program) => vec![program],
+        Command::Argv(argv) => argv,
+    })
 }
 
 /// One explicit target entry in the catalog configuration.
@@ -317,8 +331,60 @@ impl TargetSpec {
 /// It is the only source of targets: Roger ships no built-in agent list.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TargetsConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_targets")]
     pub targets: Vec<TargetSpec>,
+}
+
+// Normalize at the file boundary so probes, cache keys and live sessions all
+// see the same launch plan as the equivalent legacy command array.
+fn read_targets<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<TargetSpec>, D::Error> {
+    use serde::de::Error;
+
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        hook_args: Vec<String>,
+        #[serde(flatten)]
+        target: TargetSpec,
+    }
+
+    let mut targets = Vec::new();
+    for Entry {
+        args,
+        hook_args,
+        mut target,
+    } in Vec::<Entry>::deserialize(de)?
+    {
+        let id = &target.id;
+        if !args.is_empty() || !hook_args.is_empty() {
+            let TargetRoute::Local { command, .. } = &mut target.route else {
+                return Err(D::Error::custom(format!(
+                    "target {id:?}: args and hook_args require a local command"
+                )));
+            };
+            if !args.is_empty() && command.len() != 1 {
+                return Err(D::Error::custom(format!(
+                    "target {id:?}: use only the executable in command when setting args"
+                )));
+            }
+            command.extend(args);
+        }
+        if !hook_args.is_empty() {
+            let hooks = target.hooks.as_mut().ok_or_else(|| {
+                D::Error::custom(format!("target {id:?}: hook_args requires hooks"))
+            })?;
+            if !hooks.extra_args.is_empty() {
+                return Err(D::Error::custom(format!(
+                    "target {id:?}: use hook_args or hooks.extra_args, not both"
+                )));
+            }
+            hooks.extra_args = hook_args;
+        }
+        targets.push(target);
+    }
+    Ok(targets)
 }
 
 /// One picker row returned by `roger acpx list --json`.

@@ -64,7 +64,26 @@ A group keeps its full history. Mailbox delivery and group history have [indepen
 
 ## Connect an ACP client
 
-Run `roger acp list --json` to get model keys. Launch `roger acp open <key>` as the client's stdio process, then select the model in the ACP session. Local targets work without `wilco`. The catalog still uses `~/.config/roger-acp/targets.json` or `ROGER_ACP_CONFIG`.
+Run `roger acp list --json` to get model keys. Launch `roger acp open <key>` as the client's stdio process, then select the model in the ACP session. Local targets work without `wilco`. Roger reads `~/.config/roger-acp/targets.json` unless `ROGER_ACP_CONFIG` points elsewhere.
+
+For local targets, put the executable in `command` and each argument in its own `args` entry. Roger passes the strings directly, without shell splitting.
+
+```json
+{
+  "targets": [
+    {
+      "id": "agy",
+      "harness_label": "Antigravity",
+      "transport": "local",
+      "command": "agy",
+      "args": ["acp", "--process-per-session"],
+      "hook_args": []
+    }
+  ]
+}
+```
+
+If the target defines `hooks`, Roger appends `hook_args` only for live sessions, replacing `{overlay}` with the session’s overlay directory. Model discovery uses `args` alone. Older `command` arrays and `hooks.extra_args` still work. Put each argument list in one place to avoid duplicates.
 
 To run an agent directly, use `roger acp agent -- PROGRAM [ARG]...`. With `wilco` running, `roger acp serve -- PROGRAM [ARG]...` makes it available to `roger acp connect --local` or `roger acp connect --peer ID32`.
 
