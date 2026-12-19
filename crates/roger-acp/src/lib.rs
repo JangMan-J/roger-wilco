@@ -7,12 +7,14 @@
 
 pub mod catalog;
 mod cli;
+mod hooks;
 mod http_mcp;
 mod observation;
 mod probe;
 mod synthesis;
 
 pub use agent_client_protocol::AcpAgentConfig;
+pub use hooks::{HookBinding, HookConfigFormat, HookEndpoint, HookEvent, HookEventKind, HookMount, HookReplyStyle, HookRequest, HookServer, HookSpec, HookTransport, OverlaySpec, PendingHookCall, PendingHookCalls};
 use agent_client_protocol::{
     AcpAgent, Agent, BoxFuture, ByteStreams, Channel, ConnectTo, Error, RawJsonRpcError,
     RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcRequest, RawJsonRpcResponse, Role,

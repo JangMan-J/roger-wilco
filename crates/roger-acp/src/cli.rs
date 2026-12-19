@@ -3,11 +3,12 @@
 use crate::{
     AcpAgentConfig, ProcessLauncher, ServeMode,
     catalog::{self, ListOptions, LocalAdapter, RequestedFace, TargetRoute},
+    hooks::{self, HookEndpoint, HOOK_BODY_LIMIT},
     connect_peer_stdio, serve_adaptive_v2_stdio_with_auth, serve_agent_stdio,
     serve_catalog_stdio_with_auth, serve_local_agent_with_mode, serve_synthesized_stdio,
 };
 use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms};
-use std::path::PathBuf;
+use std::{io::Read, path::PathBuf};
 use std::time::Duration;
 
 const USAGE: &str = "\
@@ -20,6 +21,7 @@ usage:
                   [--env KEY=VALUE]... [--discoverable[=x|1|2]] [--discover-group GROUP]
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
+  roger acpx hook --endpoint PATH
 
 roger acp remains accepted as an alias for roger acpx.
 list/open work directly against local agents without wilco; remote entries
@@ -640,6 +642,54 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Forward one hook event from stdin to the sideband named by the endpoint file.
+/// Fail-open: any problem prints `{}` and still exits successfully, so the target
+/// never sees a hook failure. The bearer stays in the `0600` file, never in argv.
+async fn run_hook(args: &[String]) -> Result<(), String> {
+    let Some(endpoint) = args.iter().position(|arg| arg == "--endpoint").and_then(|i| args.get(i + 1)) else {
+        return Err(format!("missing --endpoint\n{USAGE}"));
+    };
+    let (endpoint, payload) = match read_hook_input(std::path::Path::new(endpoint)) {
+        Ok(input) => input,
+        Err(_) => return print_empty(),
+    };
+    let reply = hooks::post_hook(&endpoint, &payload, Duration::from_secs(5)).await.unwrap_or_else(|_| json_empty());
+    println!("{}", serde_json::to_string(&reply).unwrap_or_else(|_| "{}".into()));
+    Ok(())
+}
+
+fn json_empty() -> serde_json::Value {
+    serde_json::from_str("{}").expect("empty object")
+}
+
+fn print_empty() -> Result<(), String> {
+    println!("{{}}");
+    Ok(())
+}
+
+/// Read the endpoint file and stdin (bounded), both of which must parse.
+fn read_hook_input(path: &std::path::Path) -> Result<(HookEndpoint, serde_json::Value), String> {
+    let endpoint: serde_json::Value = serde_json::from_slice(&std::fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let endpoint = HookEndpoint {
+        url: endpoint["url"].as_str().ok_or("endpoint url missing")?.to_string(),
+        token: endpoint["token"].as_str().ok_or("endpoint token missing")?.to_string(),
+    };
+    if hooks::loopback_address(&endpoint.url).is_none() {
+        return Err("endpoint is not a loopback http URL".into());
+    }
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take(HOOK_BODY_LIMIT as u64 + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
+    if input.len() > HOOK_BODY_LIMIT {
+        return Err("hook input too large".into());
+    }
+    let payload = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
+    Ok((endpoint, payload))
+}
+
 async fn dispatch(args: &[String]) -> Result<(), String> {
     let Some((command, rest)) = args.split_first() else {
         return Err(format!("missing command\n{USAGE}"));
@@ -654,6 +704,7 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "agent" => run_agent(rest).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
+        "hook" => run_hook(rest).await,
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
 }
@@ -747,5 +798,18 @@ mod tests {
             Some("family/one")
         );
         assert_eq!(models[0].get("name").and_then(Value::as_str), Some("One"));
+    }
+
+    #[test]
+    fn hook_input_fails_closed_into_an_empty_reply() {
+        assert!(read_hook_input(std::path::Path::new("/nonexistent/endpoint.json")).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("endpoint.json");
+        std::fs::write(&path, r#"{"url":"http://example.invalid/hook","token":"t"}"#).unwrap();
+        assert!(read_hook_input(&path).is_err(), "a non-loopback endpoint is refused");
+        std::fs::write(&path, r#"{"url":"http://127.0.0.1:9/hook"}"#).unwrap();
+        assert!(read_hook_input(&path).is_err(), "a missing token is refused");
+        assert_eq!(json_empty(), serde_json::json!({}));
+        assert!(print_empty().is_ok());
     }
 }

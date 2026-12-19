@@ -4,7 +4,7 @@
 //! discovery and tools; their other HTTP methods get 405. No client URL is
 //! dialed; only the SDK's loopback socket can be the upstream.
 
-use crate::acp_error;
+use crate::{acp_error, hooks::PendingHookCalls};
 use agent_client_protocol::Error;
 use axum::{
     Json, Router,
@@ -33,15 +33,34 @@ const PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 
 type Routes = Arc<Mutex<HashMap<HeaderValue, (SocketAddr, Uri)>>>;
+/// The call ledger the bridge consumes; absent when the target declares no hooks.
+type Pending = Option<PendingHookCalls>;
+/// Bridged calls carry the linked id here; the observation layer reads the key by its suffix.
+const LINKED: &str = "roger/toolCallId";
+
+/// Whether the call already names an id, by any spelling the observation layer reads.
+fn has_call_id(meta: &Value) -> bool {
+    meta.as_object().is_some_and(|object| {
+        object.keys().any(|key| matches!(key.rsplit('/').next(), Some("callId" | "toolCallId" | "toolUseId")))
+    })
+}
 
 #[derive(Default)]
 pub(super) struct Adapter {
     routes: Routes,
     listener: JoinSet<std::io::Result<()>>,
     url: Option<String>,
+    pending: Pending,
 }
 
 impl Adapter {
+    pub(super) fn with_pending(pending: Pending) -> Self {
+        Self {
+            pending,
+            ..Self::default()
+        }
+    }
+
     pub(super) async fn wrap(&mut self, server: &mut Value) -> Result<(), Error> {
         let uri: Uri = server["url"]
             .as_str()
@@ -70,7 +89,7 @@ impl Adapter {
             ));
             let app = Router::new()
                 .route("/{server}", any(handle))
-                .with_state(self.routes.clone());
+                .with_state((self.routes.clone(), self.pending.clone()));
             self.listener
                 .spawn(async move { axum::serve(listener, app).await });
         }
@@ -80,7 +99,7 @@ impl Adapter {
     }
 }
 
-async fn handle(State(routes): State<Routes>, request: Request) -> Result<Response, StatusCode> {
+async fn handle(State((routes, pending)): State<(Routes, Pending)>, request: Request) -> Result<Response, StatusCode> {
     let headers = request.headers();
     if headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
@@ -102,7 +121,7 @@ async fn handle(State(routes): State<Routes>, request: Request) -> Result<Respon
         .get("mcp-protocol-version")
         .is_some_and(|v| v == VERSION)
     {
-        return relay(addr, request).await;
+        return relay(addr, link_call(request, pending).await?).await;
     }
     // A 2025-11-25 client may open a GET event stream; this dialect only posts.
     if request.method() != Method::POST {
@@ -159,6 +178,15 @@ async fn handle(State(routes): State<Routes>, request: Request) -> Result<Respon
         }
         _ => return fail(-32601, "Method not found"),
     };
+    if method == "tools/call" && let Some(pending) = &pending {
+        // A call without its own id may be the one a hook just reported.
+        if !has_call_id(&rpc["params"]["_meta"])
+            && let Some(name) = rpc["params"]["name"].as_str()
+            && let Some(id) = pending.take_unambiguous(name, &rpc["params"]["arguments"])
+        {
+            rpc["params"]["_meta"] = json!({LINKED: id});
+        }
+    }
     if rpc["params"].is_null() {
         rpc["params"] = json!({});
     }
@@ -197,6 +225,27 @@ async fn handle(State(routes): State<Routes>, request: Request) -> Result<Respon
             "serverInfo":{"name":"roger-acp","version":env!("CARGO_PKG_VERSION")}});
     }
     Ok(Json(reply).into_response())
+}
+
+/// Stamp the bridged request with the one hook-observed call id that matches it.
+/// The body is parsed only as a JSON `tools/call`; anything else passes unchanged.
+async fn link_call(request: Request, pending: Pending) -> Result<Request, StatusCode> {
+    let Some(pending) = pending else { return Ok(request) };
+    let (mut parts, body) = request.into_parts();
+    let bytes = to_bytes(body, 2 << 20).await.map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let Ok(mut rpc) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(Request::from_parts(parts, Body::from(bytes)));
+    };
+    if rpc["method"] != "tools/call" || has_call_id(&rpc["params"]["_meta"]) || pending.is_empty() {
+        return Ok(Request::from_parts(parts, Body::from(bytes)));
+    }
+    let linked = rpc["params"]["name"].as_str().and_then(|name| pending.take_unambiguous(name, &rpc["params"]["arguments"]));
+    let Some(id) = linked else {
+        return Ok(Request::from_parts(parts, Body::from(bytes)));
+    };
+    rpc["params"]["_meta"] = json!({LINKED: id});
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Ok(Request::from_parts(parts, Body::from(rpc.to_string())))
 }
 
 async fn relay(addr: SocketAddr, mut request: Request) -> Result<Response, StatusCode> {
@@ -349,5 +398,67 @@ mod tests {
             "params":{"name":list["tools"][0]["name"],"arguments":{}}}))
         .await;
         assert_eq!(call["content"][0]["text"], "ok");
+    }
+
+    /// A bridged `tools/call` without its own id takes the one hook-observed call
+    /// that matches its name and arguments, on both request paths.
+    #[tokio::test]
+    async fn bridged_calls_link_to_one_pending_hook_call() {
+        async fn answer(request: Request) -> Response {
+            let body = to_bytes(request.into_body(), 1 << 16).await.unwrap();
+            let rpc: Value = serde_json::from_slice(&body).unwrap();
+            Json(json!({"jsonrpc":"2.0","id":rpc["id"],"result":{"meta":rpc["params"]["_meta"]}})).into_response()
+        }
+        let pending = crate::hooks::PendingHookCalls::default();
+        let record = |id: &str, name: &str, input: Option<Value>| {
+            pending.record(crate::hooks::PendingHookCall {
+                tool_call_id: id.into(),
+                tool_name: name.into(),
+                tool_input: input,
+                recorded: std::time::Instant::now(),
+            });
+        };
+        record("call-1", "client__read", Some(json!({"path": "a.txt"})));
+        record("call-2", "write", None);
+        let mut adapter = Adapter::with_pending(Some(pending.clone()));
+        let local = wrap(&mut adapter, Router::new().route("/mcp", any(answer))).await;
+        let auth = ("authorization", "Bearer key");
+        let native = ("mcp-protocol-version", VERSION);
+        let call = |name: &str, arguments: Value, meta: Option<Value>| {
+            let mut params = json!({"name": name, "arguments": arguments});
+            if let Some(meta) = meta {
+                params["_meta"] = meta;
+            }
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params})
+        };
+        async fn meta_of(response: Response) -> Value {
+            let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()["result"]["meta"].clone()
+        }
+
+        // Native path: the matching call is consumed exactly once.
+        let response = send(local, Method::POST, &[auth, native], &call("read", json!({"path": "a.txt"}), None).to_string()).await;
+        assert_eq!(meta_of(response).await[LINKED], "call-1");
+        let response = send(local, Method::POST, &[auth, native], &call("read", json!({"path": "a.txt"}), None).to_string()).await;
+        assert!(meta_of(response).await.get(LINKED).is_none(), "a consumed call is not linked twice");
+        // A call naming its own id keeps it.
+        let response = send(local, Method::POST, &[auth, native], &call("read", json!({}), Some(json!({"toolCallId": "own"}))).to_string()).await;
+        let meta = meta_of(response).await;
+        assert_eq!(meta["toolCallId"], "own");
+        assert!(meta.get(LINKED).is_none());
+        // Translated path: a different name and no recorded input still link.
+        let june = ("mcp-protocol-version", "2025-06-18");
+        let response = send(local, Method::POST, &[auth, june], &call("write", json!({}), None).to_string()).await;
+        assert_eq!(meta_of(response).await[LINKED], "call-2");
+        // Two indistinguishable calls are never linked.
+        record("x", "list", None);
+        record("y", "list", None);
+        let response = send(local, Method::POST, &[auth, native], &call("list", json!({}), None).to_string()).await;
+        assert!(meta_of(response).await.get(LINKED).is_none());
+        // A request that is not JSON passes through with its body intact.
+        let response = send(local, Method::POST, &[auth, native], "not json").await;
+        assert_eq!(to_bytes(response.into_body(), 1 << 16).await.unwrap(), "not json");
+        // The observation layer reads the linked key by its suffix.
+        assert_eq!(LINKED.rsplit('/').next(), Some("toolCallId"));
     }
 }
