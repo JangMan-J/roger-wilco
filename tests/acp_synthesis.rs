@@ -24,6 +24,9 @@ for line in lines:
     msg = json.loads(line)
     method, mid, p = msg.get("method"), msg.get("id"), msg.get("params", {})
     if method == "initialize":
+        if p["protocolVersion"] == 2:
+            send(dict(id=mid, error=dict(code=-32022, message="Unsupported protocol version")))
+            continue
         assert p["protocolVersion"] == 1 and "clientCapabilities" in p, p
         caps = dict(loadSession=True, promptCapabilities=dict(image=True),
                     sessionCapabilities=dict(resume={}, close={}, list={}))
