@@ -280,3 +280,328 @@ async fn models_fall_back_to_initialize_metadata() {
     );
     assert!(roger_acp::catalog::extract_catalog_models(&init, &session, 2).is_empty());
 }
+
+/// Capability peer: env-driven image evidence, grouped/flat selectors,
+/// setup usage snapshots and an optional headless auth step. Zero prompts.
+const CAPS_PEER: &str = r#"
+import json, os, sys
+mode = os.environ.get("CAPS_IMAGE", "true")
+if os.environ.get("CAPS_FILE"):
+    mode = open(os.environ["CAPS_FILE"]).read().strip()
+ver = int(os.environ.get("CAPS_VERSION", "1"))
+auth_req = os.environ.get("CAPS_AUTH", "")
+window = os.environ.get("CAPS_WINDOW", "")
+log = os.environ.get("CAPS_LOG", "")
+secret = os.environ.get("CAPS_SECRET", "")
+authed = False
+key = "id" if ver == 1 else "configId"
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        if log:
+            with open(log, "a") as f:
+                f.write("launch\n")
+        if ver == 1:
+            caps = {}
+            if mode != "absent":
+                caps["promptCapabilities"] = {"image": mode == "true", "audio": False}
+            r = {"protocolVersion": 1, "agentCapabilities": caps}
+        else:
+            sess = {} if mode == "absent" else {"prompt": {"image": {} if mode == "true" else None}}
+            r = {"protocolVersion": 2, "info": {"name": "caps-peer", "version": "1"},
+                 "capabilities": {"session": sess}}
+    elif m in ("authenticate", "auth/login"):
+        if auth_req and msg["params"].get("methodId") != auth_req:
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "bad method"}}), flush=True)
+            continue
+        authed = True
+        r = {}
+    elif m == "session/new":
+        if auth_req and not authed:
+            print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "auth required"}}), flush=True)
+            continue
+        opts = [
+            {key: "model", "type": "select", "category": "model", "currentValue": "m-1",
+             "options": [{"value": "m-1", "name": "One"}, {"value": "m-2", "name": "Two"}]},
+            {key: "thought_level", "type": "select", "category": "thought_level", "currentValue": "high",
+             "options": [{"name": "Effort", "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+                         {"value": "xhigh", "name": "XHigh"}]},
+            {key: "speed", "type": "boolean", "category": "speed", "currentValue": True},
+            {key: "mode", "type": "select", "category": "mode", "currentValue": "default",
+             "options": [{"value": "default", "name": "Default", "description": "Standard"},
+                         {"value": "plan", "name": "Plan"}]},
+        ]
+        r = {"sessionId": "s1", "configOptions": opts}
+        if window == "explicit":
+            r["contextWindow"] = 200000
+        if window in ("size", "used"):
+            u = {"used": 5}
+            if window == "size":
+                u["size"] = 128000
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1", "update": {"sessionUpdate": "usage_update", **u}}}), flush=True)
+        if secret:
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "s1", "update": {"sessionUpdate": "config_option_update",
+                "configOptions": [], "secret": secret}}}), flush=True)
+    else:
+        r = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
+"#;
+
+fn caps_target(id: &str, env: &[(&str, &str)], extra: serde_json::Value) -> serde_json::Value {
+    let mut t = json!({
+        "id": id, "harness_label": id, "acp_version": 1, "transport": "local",
+        "command": ["python3", "-c", CAPS_PEER],
+        "env": env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>(),
+    });
+    if let serde_json::Value::Object(extra) = extra {
+        for (k, v) in extra {
+            t[k] = v;
+        }
+    }
+    t
+}
+
+async fn list_with(
+    config: &std::path::Path,
+    cache: &std::path::Path,
+    refresh: bool,
+    no_probe: bool,
+) -> roger_acp::catalog::CatalogListing {
+    list_catalog(&ListOptions {
+        config_path: Some(config.to_path_buf()),
+        cache_path: Some(cache.to_path_buf()),
+        refresh,
+        no_probe,
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn capability_payload_identical_across_protocol_versions_and_scoped_to_current_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut rows = Vec::new();
+    for ver in ["1", "2"] {
+        let config = tmp.path().join(format!("t{ver}.json"));
+        std::fs::write(
+            &config,
+            json!({"targets": [caps_target("caps", &[("CAPS_VERSION", ver), ("CAPS_WINDOW", "size")], json!({}))]}).to_string(),
+        )
+        .unwrap();
+        let listing = list_with(&config, &tmp.path().join(format!("c{ver}")), false, false).await;
+        rows.push(listing.models);
+    }
+    let one = rows[0].iter().find(|r| r.model_id == "m-1").unwrap();
+    let two = rows[1].iter().find(|r| r.model_id == "m-1").unwrap();
+    assert_eq!(one.capabilities, two.capabilities);
+    assert_eq!(one.capabilities.supports_images, Some(true));
+    assert_eq!(
+        one.capabilities.input_modalities,
+        Some(vec!["text".to_string(), "image".to_string()])
+    );
+    assert_eq!(
+        one.capabilities.thinking_levels,
+        Some(vec![
+            "low".to_string(),
+            "high".to_string(),
+            "xhigh".to_string()
+        ])
+    );
+    let speed = one.capabilities.speed.as_ref().unwrap();
+    assert_eq!(speed.config_id, "speed");
+    assert_eq!(speed.kind, "boolean");
+    assert_eq!(speed.current.as_deref(), Some("true"));
+    assert!(speed.values.is_none());
+    let modes = one.capabilities.modes.as_ref().unwrap();
+    assert_eq!(
+        modes.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["default", "plan"]
+    );
+    assert_eq!(modes[0].description.as_deref(), Some("Standard"));
+    assert_eq!(one.capabilities.context_window, Some(128000));
+    // Session-scoped evidence must not leak onto the sibling model.
+    let sibling = rows[0].iter().find(|r| r.model_id == "m-2").unwrap();
+    assert_eq!(sibling.capabilities.supports_images, Some(true));
+    assert!(sibling.capabilities.thinking_levels.is_none());
+    assert!(sibling.capabilities.speed.is_none());
+    assert!(sibling.capabilities.modes.is_none());
+    assert!(sibling.capabilities.context_window.is_none());
+}
+
+#[tokio::test]
+async fn image_support_false_absent_true_and_modalities_stay_consistent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("t.json");
+    std::fs::write(
+        &config,
+        json!({"targets": [
+            caps_target("no", &[("CAPS_IMAGE", "false")], json!({})),
+            caps_target("unknown", &[("CAPS_IMAGE", "absent")], json!({})),
+            caps_target("yes", &[("CAPS_IMAGE", "true")], json!({}))
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let listing = list_with(&config, &tmp.path().join("c"), false, false).await;
+    let get = |t: &str| {
+        listing
+            .models
+            .iter()
+            .find(|r| r.target == t)
+            .unwrap()
+            .capabilities
+            .clone()
+    };
+    assert_eq!(get("no").supports_images, Some(false));
+    assert_eq!(get("no").input_modalities, Some(vec!["text".to_string()]));
+    assert_eq!(get("unknown").supports_images, None);
+    assert_eq!(get("unknown").input_modalities, None);
+    assert_eq!(get("yes").supports_images, Some(true));
+    assert_eq!(
+        get("yes").input_modalities,
+        Some(vec!["text".to_string(), "image".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn context_window_from_explicit_or_usage_size_never_used() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("t.json");
+    std::fs::write(
+        &config,
+        json!({"targets": [
+            caps_target("size", &[("CAPS_WINDOW", "size")], json!({})),
+            caps_target("used", &[("CAPS_WINDOW", "used")], json!({})),
+            caps_target("explicit", &[("CAPS_WINDOW", "explicit")], json!({})),
+            caps_target("none", &[], json!({}))
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let listing = list_with(&config, &tmp.path().join("c"), false, false).await;
+    let get = |t: &str| {
+        listing
+            .models
+            .iter()
+            .find(|r| r.target == t)
+            .unwrap()
+            .capabilities
+            .context_window
+    };
+    assert_eq!(get("size"), Some(128000));
+    assert_eq!(get("used"), None);
+    assert_eq!(get("explicit"), Some(200000));
+    assert_eq!(get("none"), None);
+}
+
+#[tokio::test]
+async fn stale_cache_version_reprobes_and_warm_no_probe_spawns_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("t.json");
+    let log = tmp.path().join("launches");
+    std::fs::write(
+        &config,
+        json!({"targets": [caps_target("caps", &[("CAPS_LOG", log.to_str().unwrap())], json!({}))]}).to_string(),
+    )
+    .unwrap();
+    let cache = tmp.path().join("c");
+    // A version-1 cache is stale evidence: it must miss and re-probe.
+    std::fs::write(&cache, json!({"version": 1, "entries": {}}).to_string()).unwrap();
+    let first = list_with(&config, &cache, false, false).await;
+    assert!(!first.models.is_empty());
+    let launches = std::fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(launches, 1);
+    // Warm no-probe listing: zero additional setups.
+    let warm = list_with(&config, &cache, false, true).await;
+    assert_eq!(warm.models, first.models);
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+    // A current-version cache with a wrong fingerprint also re-probes.
+    std::fs::write(
+        &cache,
+        json!({"version": 2, "entries": {"acp1/caps": {
+            "detected_acp_version": 1, "fingerprint": "stale", "probed_at_ms": 0,
+            "models": [{"id": "m-1", "name": "One"}]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let again = list_with(&config, &cache, false, false).await;
+    assert!(!again.models.is_empty());
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+}
+
+#[tokio::test]
+async fn pinned_rows_keep_identity_and_gain_capabilities_on_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("t.json");
+    std::fs::write(
+        &config,
+        json!({"targets": [caps_target("caps", &[], json!({"models": [{"id": "m-1", "name": "Pinned"}]}))]}).to_string(),
+    )
+    .unwrap();
+    let cache = tmp.path().join("c");
+    let cold = list_with(&config, &cache, false, true).await;
+    assert_eq!(cold.models.len(), 1);
+    assert_eq!(cold.models[0].display_name, "Pinned");
+    assert!(cold.models[0].capabilities.thinking_levels.is_none());
+    let refreshed = list_with(&config, &cache, true, false).await;
+    assert_eq!(refreshed.models.len(), 1);
+    assert_eq!(refreshed.models[0].display_name, "Pinned");
+    assert_eq!(
+        refreshed.models[0].capabilities.thinking_levels,
+        Some(vec![
+            "low".to_string(),
+            "high".to_string(),
+            "xhigh".to_string()
+        ])
+    );
+}
+
+#[tokio::test]
+async fn identical_label_capability_change_reflected_on_refresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("t.json");
+    let cache = tmp.path().join("c");
+    let caps_file = tmp.path().join("caps.txt");
+    std::fs::write(&caps_file, "true").unwrap();
+    std::fs::write(
+        &config,
+        json!({"targets": [caps_target("caps", &[("CAPS_FILE", caps_file.to_str().unwrap())], json!({}))]}).to_string(),
+    )
+    .unwrap();
+    let before = list_with(&config, &cache, false, false).await;
+    assert_eq!(before.models[0].capabilities.supports_images, Some(true));
+    // Same route, same labels: only the peer's capability evidence changed.
+    std::fs::write(&caps_file, "false").unwrap();
+    let warm = list_with(&config, &cache, false, true).await;
+    assert_eq!(warm.models[0].capabilities.supports_images, Some(true));
+    let refreshed = list_with(&config, &cache, true, false).await;
+    assert_eq!(
+        refreshed.models[0].capabilities.supports_images,
+        Some(false)
+    );
+    assert_eq!(
+        refreshed.models[0].display_name,
+        before.models[0].display_name
+    );
+}
+
+#[tokio::test]
+async fn optional_auth_method_runs_headless_step_before_session_new() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = tmp.path().join("t.json");
+    std::fs::write(
+        &config,
+        json!({"targets": [
+            caps_target("with", &[("CAPS_AUTH", "method-a")], json!({"auth_method": "method-a"})),
+            caps_target("without", &[("CAPS_AUTH", "method-a")], json!({}))
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let listing = list_with(&config, &tmp.path().join("c"), false, false).await;
+    assert!(listing.models.iter().any(|r| r.target == "with"));
+    assert!(!listing.models.iter().any(|r| r.target == "without"));
+}

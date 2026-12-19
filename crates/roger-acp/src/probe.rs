@@ -6,6 +6,7 @@ mod mcp;
 use crate::AcpAgentConfig;
 use agent_client_protocol::schema::ProtocolVersion;
 use serde_json::{Value as Json, json};
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -107,7 +108,7 @@ pub(super) async fn expand_advertisement(config: &AcpAgentConfig, init: &mut Jso
     }
     let Ok(Ok(probe)) = timeout(
         Duration::from_secs(5),
-        inspect(config, &[version], Scope::Recheck),
+        inspect(config, &[version], Scope::Recheck, None),
     )
     .await
     else {
@@ -142,6 +143,7 @@ pub(super) struct Inspection {
     pub version: u8,
     pub init: Json,
     pub session: Json,
+    pub setup: Vec<Json>,
     observed: Vec<Capability>,
 }
 
@@ -156,6 +158,7 @@ pub(super) async fn catalog(
     configured_version: u8,
     target: &str,
     refresh: bool,
+    auth_method: Option<&str>,
 ) -> Result<Inspection, String> {
     let scope = if refresh {
         Scope::Discover(target)
@@ -167,7 +170,7 @@ pub(super) async fn catalog(
     } else {
         &[2, 1]
     };
-    inspect(config, offers, scope).await
+    inspect(config, offers, scope, auth_method).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,6 +206,7 @@ struct Probe {
     stdin: ChildStdin,
     lines: Lines<BufReader<Take<ChildStdout>>>,
     sequence: u64,
+    setup: Vec<Json>,
 }
 
 fn launch(config: &AcpAgentConfig) -> Result<(Child, Probe), String> {
@@ -226,6 +230,7 @@ fn launch(config: &AcpAgentConfig) -> Result<(Child, Probe), String> {
         )
         .lines(),
         sequence: 0,
+        setup: Vec::new(),
     };
     Ok((child, probe))
 }
@@ -234,6 +239,7 @@ async fn inspect(
     config: &AcpAgentConfig,
     mut offers: &[u8],
     scope: Scope<'_>,
+    auth_method: Option<&str>,
 ) -> Result<Inspection, String> {
     let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
     loop {
@@ -248,7 +254,11 @@ async fn inspect(
                 continue;
             }
             Err(why) => Err(format!("ACP{} initialize: {why}", offers[0])),
-            Ok(init) => probe.inspect(init, offers, cwd.path(), scope).await,
+            Ok(init) => {
+                probe
+                    .inspect(init, offers, cwd.path(), scope, auth_method)
+                    .await
+            }
         };
         drop(probe);
         if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
@@ -275,6 +285,7 @@ impl Probe {
         offers: &[u8],
         cwd: &Path,
         scope: Scope<'_>,
+        auth_method: Option<&str>,
     ) -> Result<Inspection, String> {
         let negotiated = negotiated(&init).ok_or("missing or invalid ACP protocolVersion")?;
         let version = offers
@@ -291,8 +302,19 @@ impl Probe {
             version,
             init,
             session: Json::Null,
+            setup: Vec::new(),
             observed: Vec::new(),
         };
+        if let Some(method_id) = auth_method {
+            let method = if version == 1 {
+                "authenticate"
+            } else {
+                "auth/login"
+            };
+            self.request(method, json!({"methodId": method_id}))
+                .await
+                .map_err(|why| format!("{method}: {why}"))?;
+        }
         if version == 2 && !result.init["capabilities"]["session"].is_object() {
             return Ok(result);
         }
@@ -313,6 +335,7 @@ impl Probe {
             self.discover(version, cwd, scope, &mut result, &id),
         )
         .await;
+        result.setup = std::mem::take(&mut self.setup);
         Ok(result)
     }
 
@@ -438,6 +461,11 @@ impl Probe {
         loop {
             let mut frame = self.next().await.ok_or(Outcome::Inconclusive)?;
             if frame.get("id").is_none() {
+                // Retain setup-time snapshots (config/usage) as capability
+                // evidence; they are not replies to this request.
+                if frame["method"] == "session/update" && self.setup.len() < 64 {
+                    self.setup.push(frame.clone());
+                }
                 continue;
             }
             if frame.get("method").is_some() {
@@ -462,6 +490,234 @@ impl Probe {
                 .ok_or(Outcome::Inconclusive);
         }
     }
+}
+
+/// The model the disposable session selected, when the peer reports one.
+pub(super) fn current_model_id(session: &Json, version: u8) -> Option<String> {
+    let key = if version == 1 { "id" } else { "configId" };
+    session["configOptions"]
+        .as_array()
+        .and_then(|opts| {
+            opts.iter().find(|o| {
+                o["type"] == "select"
+                    && o["category"].as_str().or_else(|| o[key].as_str()) == Some("model")
+            })
+        })
+        .and_then(|o| o["currentValue"].as_str())
+        .map(str::to_owned)
+        .or_else(|| session["currentModelId"].as_str().map(str::to_owned))
+        .or_else(|| session["modelId"].as_str().map(str::to_owned))
+}
+
+fn selector_key(version: u8) -> &'static str {
+    if version == 1 { "id" } else { "configId" }
+}
+
+fn selector_id(option: &Json, version: u8) -> Option<&str> {
+    option["category"]
+        .as_str()
+        .or_else(|| option[selector_key(version)].as_str())
+}
+
+/// Session selectors with setup-time config snapshots applied in arrival order,
+/// so a model/mode change observed during setup refreshes later selectors.
+fn refreshed_selectors(session: &Json, setup: &[Json], version: u8) -> Vec<Json> {
+    let mut opts: Vec<Json> = session["configOptions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for note in setup {
+        let update = &note["params"]["update"];
+        if update["sessionUpdate"] != "config_option_update" {
+            continue;
+        }
+        let Some(arr) = update["configOptions"].as_array() else {
+            continue;
+        };
+        for option in arr {
+            let Some(id) = selector_id(option, version) else {
+                continue;
+            };
+            if let Some(pos) = opts
+                .iter()
+                .position(|o| selector_id(o, version) == Some(id))
+            {
+                opts[pos] = option.clone();
+            } else {
+                opts.push(option.clone());
+            }
+        }
+    }
+    opts
+}
+
+fn flatten_values(selector: &Json) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(options) = selector["options"].as_array() else {
+        return values;
+    };
+    for option in options {
+        if let Some(group) = option["options"].as_array() {
+            for member in group {
+                if let Some(v) = member["value"].as_str()
+                    && seen.insert(v.to_owned())
+                {
+                    values.push(v.to_owned());
+                }
+            }
+        } else if let Some(v) = option["value"].as_str()
+            && seen.insert(v.to_owned())
+        {
+            values.push(v.to_owned());
+        }
+    }
+    values
+}
+
+/// Zero-prompt capability evidence: agent-wide image/modalities from
+/// initialize, session-scoped selectors and window from session/new plus
+/// retained setup snapshots. Unknown stays absent.
+pub(super) fn extract_capabilities(
+    init: &Json,
+    session: &Json,
+    setup: &[Json],
+    version: u8,
+) -> (
+    crate::catalog::ModelCapabilities,
+    crate::catalog::ModelCapabilities,
+) {
+    use crate::catalog::{ModeChoice, ModelCapabilities, SpeedSelector};
+    let mut agent = ModelCapabilities::default();
+    let (prompt, present) = if version == 1 {
+        (
+            &init["agentCapabilities"]["promptCapabilities"],
+            init["agentCapabilities"]["promptCapabilities"].is_object(),
+        )
+    } else {
+        (
+            &init["capabilities"]["session"]["prompt"],
+            init["capabilities"]["session"]["prompt"].is_object(),
+        )
+    };
+    if present {
+        let image = if version == 1 {
+            prompt["image"] == json!(true)
+        } else {
+            prompt["image"].is_object()
+        };
+        agent.supports_images = Some(image);
+        let mut modalities = vec!["text".to_owned()];
+        if image {
+            modalities.push("image".to_owned());
+        }
+        let audio = if version == 1 {
+            prompt["audio"] == json!(true)
+        } else {
+            prompt["audio"].is_object()
+        };
+        if audio {
+            modalities.push("audio".to_owned());
+        }
+        agent.input_modalities = Some(modalities);
+    }
+    let mut sess = ModelCapabilities::default();
+    let opts = refreshed_selectors(session, setup, version);
+    let find = |ids: &[&str]| {
+        opts.iter()
+            .find(|o| selector_id(o, version).is_some_and(|id| ids.contains(&id)))
+    };
+    if let Some(thought) = find(&[
+        "thought_level",
+        "thinking_level",
+        "effort",
+        "reasoning_effort",
+    ]) {
+        let levels = flatten_values(thought);
+        if !levels.is_empty() {
+            sess.thinking_levels = Some(levels);
+        }
+    }
+    if let Some(speed) = find(&["speed", "fast"]) {
+        let boolean = speed["type"] == "boolean";
+        let current = speed["currentValue"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| speed["currentValue"].as_bool().map(|b| b.to_string()));
+        sess.speed = Some(SpeedSelector {
+            config_id: speed[selector_key(version)]
+                .as_str()
+                .unwrap_or("speed")
+                .to_owned(),
+            kind: if boolean { "boolean" } else { "select" }.to_owned(),
+            values: if boolean {
+                None
+            } else {
+                let values = flatten_values(speed);
+                if values.is_empty() {
+                    None
+                } else {
+                    Some(values)
+                }
+            },
+            current,
+        });
+    }
+    if let Some(available) = session["modes"]["availableModes"].as_array() {
+        let modes: Vec<ModeChoice> = available
+            .iter()
+            .filter_map(|m| {
+                m["id"].as_str().map(|id| ModeChoice {
+                    id: id.to_owned(),
+                    name: m["name"].as_str().unwrap_or(id).to_owned(),
+                    description: m["description"].as_str().map(str::to_owned),
+                })
+            })
+            .collect();
+        if !modes.is_empty() {
+            sess.modes = Some(modes);
+        }
+    } else if let Some(mode) = find(&["mode"]) {
+        let modes: Vec<ModeChoice> = mode["options"]
+            .as_array()
+            .map(|options| {
+                options
+                    .iter()
+                    .flat_map(|o| {
+                        if let Some(group) = o["options"].as_array() {
+                            group.iter().collect::<Vec<_>>()
+                        } else {
+                            vec![o]
+                        }
+                    })
+                    .filter_map(|o| {
+                        o["value"].as_str().map(|id| ModeChoice {
+                            id: id.to_owned(),
+                            name: o["name"].as_str().unwrap_or(id).to_owned(),
+                            description: o["description"].as_str().map(str::to_owned),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !modes.is_empty() {
+            sess.modes = Some(modes);
+        }
+    }
+    let explicit = session["contextWindow"].as_u64().filter(|n| *n > 0);
+    let from_usage = setup
+        .iter()
+        .filter_map(|note| {
+            let update = &note["params"]["update"];
+            if update["sessionUpdate"] == "usage_update" {
+                update["size"].as_u64().filter(|n| *n > 0)
+            } else {
+                None
+            }
+        })
+        .last();
+    sess.context_window = explicit.or(from_usage);
+    (agent, sess)
 }
 
 #[cfg(test)]
@@ -491,6 +747,7 @@ mod tests {
             version: 1,
             init: native.clone(),
             session: Json::Null,
+            setup: Vec::new(),
             observed: vec![Capability::Http],
         };
         let valid = receipt(1);
@@ -538,6 +795,7 @@ mod tests {
             version: 2,
             init: native.clone(),
             session: Json::Null,
+            setup: Vec::new(),
             observed: vec![Capability::Acp],
         };
         let mut result = native.clone();
@@ -569,7 +827,7 @@ for line in sys.stdin:
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#;
         let config = AcpAgentConfig::new("python3").args(["-c", peer]);
-        let result = inspect(&config, &[1], Scope::Models).await.unwrap();
+        let result = inspect(&config, &[1], Scope::Models, None).await.unwrap();
         assert_eq!(result.init["protocolVersion"], 1);
         assert_eq!(result.session["sessionId"], "s");
     }
