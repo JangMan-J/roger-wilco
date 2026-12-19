@@ -1,4 +1,4 @@
-//! Adapt HTTP-only MCP on any ACP1 handshake, independently of the catalog alias.
+//! Adapt HTTP-only MCP on either ACP handshake, independently of the catalog alias.
 
 mod legacy;
 
@@ -24,13 +24,17 @@ impl Handshake {
         let Some(RawJsonRpcParams::Object(params)) = &request.params else {
             return None;
         };
-        let caps = &result["agentCapabilities"];
-        let mcp = &caps["mcpCapabilities"];
-        if params.get("protocolVersion")?.as_u64()? != 1
-            || result["protocolVersion"] != 1
-            || mcp["http"] != true
-            || !mcp["acp"].is_null()
-        {
+        let version = params.get("protocolVersion")?.as_u64()?;
+        if result["protocolVersion"] != version {
+            return None;
+        }
+        let mcp = match version {
+            1 => &result["agentCapabilities"]["mcpCapabilities"],
+            2 => &result["capabilities"]["session"]["mcp"],
+            _ => return None,
+        };
+        let http = if version == 1 { mcp["http"] == true } else { mcp["http"].is_object() };
+        if !http || !mcp["acp"].is_null() {
             return None;
         }
         Some(Self {

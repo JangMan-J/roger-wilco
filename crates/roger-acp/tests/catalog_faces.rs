@@ -42,24 +42,37 @@ async fn synthesized_faces_follow_filters_and_do_not_shadow_native_routes() {
     assert_eq!(faces.models, expected);
 }
 
-/// A local ACP1 peer that counts its launches and serves models from `session/new`
-/// (`PEER_MODELS=session`) or only from `initialize` metadata (`PEER_MODELS=init`).
+/// Record offers separately from launches: a successful downgrade needs
+/// neither a fresh process nor a second handshake.
 const PEER: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ["PEER_LAUNCHES"], "a") as log:
     log.write("launch\n")
+mode = os.environ["PEER_MODELS"]
 models = [{"modelId": "m-1", "name": "One"}, {"modelId": "m-2", "name": "Two"}]
 for line in sys.stdin:
     msg = json.loads(line)
     if "id" not in msg:
         continue
     if msg["method"] == "initialize":
+        version = msg["params"]["protocolVersion"]
+        with open(os.environ["PEER_LAUNCHES"] + ".offers", "a") as log:
+            print(version, file=log)
+        if version == 2 and mode.startswith("-"):
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],
+                              "error":{"code":int(mode),"message":"rejected"}}), flush=True)
+            break
         result = {"protocolVersion": 1, "agentCapabilities": {}}
-        if os.environ["PEER_MODELS"] == "init":
+        if mode == "native" and version == 2:
+            result = {"protocolVersion":2,"capabilities":{"session":{}}}
+        if mode == "init":
             result["_meta"] = {"modelState": {"currentModelId": "m-1", "availableModels": models}}
     elif msg["method"] == "session/new":
         result = {"sessionId": "s"}
-        if os.environ["PEER_MODELS"] == "session":
+        if mode == "native":
+            result["configOptions"] = [{"configId":"model","type":"select","currentValue":"new",
+                                        "options":[{"value":"new","name":"New"}]}]
+        elif mode != "init":
             result["configOptions"] = [{"id": "model", "type": "select", "currentValue": "m-1",
                 "options": [{"value": m["modelId"], "name": m["name"]} for m in models]}]
     else:
@@ -111,10 +124,76 @@ impl Peer {
             .unwrap_or(0)
     }
 
+    fn offers(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("launches.offers")).unwrap()
+    }
+
+    fn configure(&self, edit: impl FnOnce(&mut serde_json::Value)) {
+        let path = self.options.config_path.as_ref().unwrap();
+        let mut config = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        edit(&mut config);
+        std::fs::write(path,config.to_string()).unwrap();
+    }
+
     async fn models(&self) -> Vec<String> {
         let listing = list_catalog(&self.options).await.unwrap();
         listing.models.into_iter().map(|row| row.key).collect()
     }
+}
+
+#[tokio::test]
+async fn upgraded_peer_lists_one_native_face_and_caches_the_detected_version() {
+    let mut peer = Peer::new("native");
+    assert_eq!(peer.models().await, ["acp2/local/new"]);
+    let cache: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(peer.options.cache_path.as_ref().unwrap()).unwrap()
+    ).unwrap();
+    assert_eq!(cache["entries"]["acp1/local"]["detected_acp_version"],2);
+    peer.options.no_probe = true;
+    let faces = list_with_synthesis(&peer.options).await.unwrap().models;
+    assert_eq!(faces.len(),1);
+    assert_eq!(faces[0].key,"acp2/local/new");
+    assert_eq!(faces[0].acp_version,2);
+    assert_eq!(peer.offers(),"2\n");
+
+    peer.configure(|c| c["targets"].as_array_mut().unwrap().push(json!({"id":"local","harness_label":"Explicit",
+        "transport":"local","command":["not-launched"],"acp_version":2,
+        "models":[{"id":"fixed","name":"Fixed"}]})));
+    let faces = list_with_synthesis(&peer.options).await.unwrap().models;
+    assert_eq!(faces.len(),1);
+    assert_eq!(faces[0].key,"acp2/local/fixed");
+}
+
+#[tokio::test]
+async fn omitted_version_negotiates_both_generations() {
+    for mode in ["native","session"] {
+        let peer = Peer::new(mode);
+        peer.configure(|c| { c["targets"][0].as_object_mut().unwrap().remove("acp_version"); });
+        let rows = list_with_synthesis(&peer.options).await.unwrap().models;
+        let keys: Vec<_> = rows.iter().map(|row|row.key.as_str()).collect();
+        if mode == "native" {
+            assert_eq!(keys,["acp2/local/new"]);
+        } else {
+            assert_eq!(keys,["acp1/local/m-1","acp2/local/m-1","acp1/local/m-2","acp2/local/m-2"]);
+        }
+        assert_eq!(peer.offers(),"2\n");
+    }
+}
+
+#[tokio::test]
+async fn only_negotiation_rejections_retry_and_native_pins_stay_strict() {
+    for mode in ["-32022","-32602"] {
+        let peer = Peer::new(mode);
+        assert_eq!(peer.models().await,["acp1/local/m-1","acp1/local/m-2"]);
+        assert_eq!(peer.offers(),"2\n1\n");
+    }
+    let peer = Peer::new("-32603");
+    assert!(peer.models().await.is_empty());
+    assert_eq!(peer.offers(),"2\n");
+    let peer = Peer::new("session");
+    peer.configure(|c| c["targets"][0]["acp_version"] = json!(2));
+    assert!(peer.models().await.is_empty());
+    assert_eq!(peer.offers(),"2\n");
 }
 
 #[tokio::test]

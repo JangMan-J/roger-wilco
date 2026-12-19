@@ -12,6 +12,7 @@ import urllib.request
 
 STOP_STATE = os.environ["ACP_STOP_STATE"]
 VERSION = "2026-07-28"
+LEGACY_CLIENTS = ("legacy", "anonymous", "legacy2")
 PV = "io.modelcontextprotocol/protocolVersion"
 CAPS = "io.modelcontextprotocol/clientCapabilities"
 INFO = {"name": "test", "version": "1"}
@@ -26,9 +27,10 @@ ANSWER = {"choice": {"action": "accept", "content": {"answer": "ok"}}}
 
 
 def handshake(name):
-    if name == "native":
+    if name in ("native", "http2", "legacy2"):
+        mcp = {"http": {}, "acp": {}} if name == "native" else {"http": {}}
         return {"protocolVersion": 2, "info": INFO,
-                "capabilities": {"session": {"mcp": {"http": {}, "acp": {}}},
+                "capabilities": {"session": {"mcp": mcp},
                                  "_meta": {"keep_me": True, "keepMe": False}}}
     result = {"protocolVersion": 1, "agentCapabilities": {
         "mcpCapabilities": {"http": True}, "sessionCapabilities": {"resume": {}, "close": {}}}}
@@ -133,11 +135,11 @@ def peer(name):
             result = {"sessionId": "s", "configOptions": [MODEL]}
             if p["mcpServers"]:
                 server = p["mcpServers"][0]
-                if init["protocolVersion"] == 1:
+                if name != "native":
                     assert p["mcpServers"][1:] == [HTTP]
                     assert set(server) == {"name", "type", "url", "headers", "_meta"}
                     assert server["_meta"] == {"source": "client"}
-                    answer, probes = http_tools(server, name in ("legacy", "anonymous"))
+                    answer, probes = http_tools(server, name in LEGACY_CLIENTS)
                     result = {"sessionId": "s", "_meta": {"answer": answer, "probes": probes}}
                 else:
                     assert server["type"] == "acp"
@@ -216,10 +218,14 @@ class Forward(unittest.TestCase):
         self.assertEqual(reply["error"]["code"], -32600)
 
     def test_tools(self):
-        for name in ("stateless", "modern", "legacy", "anonymous", "unresumable"):
+        for name in ("stateless", "modern", "legacy", "anonymous", "unresumable", "http2", "legacy2"):
             with self.subTest(name=name):
-                caps = self.start(name, 1)["result"]["agentCapabilities"]["mcpCapabilities"]
-                self.assertIs(caps.get("acp"), True, caps)
+                version = handshake(name)["protocolVersion"]
+                init = self.start(name, version)["result"]
+                if version == 2:
+                    self.assertEqual(init, handshake("native"))
+                else:
+                    self.assertIs(init["agentCapabilities"]["mcpCapabilities"].get("acp"), True, init)
                 seen = set()
                 ops = ("session/new",) if name == "unresumable" else ("session/new", "session/resume")
                 for op in ops:
@@ -239,7 +245,7 @@ class Forward(unittest.TestCase):
                         seen.add(p["requestId"])
                         inner = p["params"]
                         self.assertEqual(inner["_meta"][PV], VERSION)
-                        self.assertEqual(inner["_meta"][CAPS], FORM if name not in ("legacy", "anonymous") else {})
+                        self.assertEqual(inner["_meta"][CAPS], {} if name in LEGACY_CLIENTS else FORM)
                         calls.append(p["method"])
                         result = {"resultType": "complete", "_meta": {"io.modelcontextprotocol/serverInfo": INFO}}
                         if p["method"] == "server/discover":
@@ -252,16 +258,16 @@ class Forward(unittest.TestCase):
                             self.send(method="mcp/message", params={
                                 "serverId": op, "requestId": p["requestId"], "method": "notifications/progress",
                                 "params": {"progressToken": "stage", "progress": 1}})
-                            if name not in ("legacy", "anonymous") and "requestState" not in inner:
+                            if name not in LEGACY_CLIENTS and "requestState" not in inner:
                                 result.update(resultType="input_required", requestState=STATE)
                             else:
-                                if name not in ("legacy", "anonymous"):
+                                if name not in LEGACY_CLIENTS:
                                     self.assertEqual(inner["inputResponses"], ANSWER)
                                     self.assertEqual(inner["requestState"], STATE)
                                 result["content"] = [{"type": "text", "text": "worked"}]
                         self.send(id=msg["id"], result={"result": result})
                     self.assertEqual(calls, ["server/discover", "tools/list", "tools/call"] +
-                                     (["tools/call"] if name not in ("legacy", "anonymous") else []))
+                                     (["tools/call"] if name not in LEGACY_CLIENTS else []))
                     self.assertEqual(msg["id"], op)
                     self.assertEqual(msg["result"]["_meta"]["answer"], "worked")
                     probes = msg["result"]["_meta"]["probes"]
