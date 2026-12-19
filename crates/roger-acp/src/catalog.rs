@@ -1,6 +1,6 @@
 //! Explicit target catalog, on-demand bounded probing, and direct `list`/`open` resolution.
 //!
-//! Local targets work with `wilco` stopped: no peer socket, no timers, no offers.
+//! Local targets work with `wilco` stopped: no peer socket or offers.
 //! Remote targets remain explicitly configured `peer`/`target` routes.
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{AcpAgentConfig, probe};
+
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// One selectable model advertised by a target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,7 +673,14 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
         let refresh = options.refresh;
         for (idx, fp, target, pinned_only) in to_probe {
             handles.push(tokio::spawn(async move {
-                let res = probe_target(&target, refresh).await;
+                let res = tokio::time::timeout(PROBE_TIMEOUT, probe_target(&target, refresh))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(format!(
+                            "probe timed out after {}s",
+                            PROBE_TIMEOUT.as_secs()
+                        ))
+                    });
                 (idx, fp, target, pinned_only, res)
             }));
         }

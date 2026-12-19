@@ -49,6 +49,10 @@ import json, os, sys
 with open(os.environ["PEER_LAUNCHES"], "a") as log:
     log.write("launch\n")
 mode = os.environ["PEER_MODELS"]
+if mode == "silent":
+    import time
+    time.sleep(12)
+    sys.exit(0)
 models = [{"modelId": "m-1", "name": "One"}, {"modelId": "m-2", "name": "Two"}]
 for line in sys.stdin:
     msg = json.loads(line)
@@ -139,6 +143,36 @@ impl Peer {
         let listing = list_catalog(&self.options).await.unwrap();
         listing.models.into_iter().map(|row| row.key).collect()
     }
+}
+
+#[tokio::test]
+async fn silent_target_times_out_without_losing_the_fast_sibling_or_its_cache() {
+    use std::time::{Duration, Instant};
+
+    let mut peer = Peer::new("native");
+    peer.configure(|config| {
+        let mut silent = config["targets"][0].clone();
+        silent["id"] = json!("silent");
+        silent["env"]["PEER_MODELS"] = json!("silent");
+        config["targets"].as_array_mut().unwrap().insert(0, silent);
+    });
+    peer.options.refresh = true;
+    let start = Instant::now();
+    let rows = list_with_synthesis(&peer.options).await.unwrap().models;
+    let elapsed = start.elapsed();
+    assert_eq!(peer.launches(), 2);
+    assert!(
+        (Duration::from_secs(8)..Duration::from_millis(10_500)).contains(&elapsed),
+        "listing took {elapsed:?}"
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key, "acp2/local/new");
+
+    let cache: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(peer.options.cache_path.as_ref().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(cache["entries"]["acp1/local"]["models"][0]["id"], "new");
+    assert!(cache["entries"].get("acp1/silent").is_none());
 }
 
 #[tokio::test]
