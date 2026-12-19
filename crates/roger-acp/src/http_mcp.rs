@@ -1,4 +1,4 @@
-//! Adapt HTTP-only MCP on a resumable ACP1 handshake, independently of the catalog alias.
+//! Adapt HTTP-only MCP on either ACP handshake, independently of the catalog alias.
 
 mod legacy;
 
@@ -24,14 +24,21 @@ impl Handshake {
         let Some(RawJsonRpcParams::Object(params)) = &request.params else {
             return None;
         };
-        let caps = &result["agentCapabilities"];
-        let mcp = &caps["mcpCapabilities"];
-        if params.get("protocolVersion")?.as_u64()? != 1
-            || result["protocolVersion"] != 1
-            || mcp["http"] != true
-            || !mcp["acp"].is_null()
-            || !caps["sessionCapabilities"]["resume"].is_object()
-        {
+        let version = params.get("protocolVersion")?.as_u64()?;
+        if result["protocolVersion"] != version {
+            return None;
+        }
+        let mcp = match version {
+            1 => &result["agentCapabilities"]["mcpCapabilities"],
+            2 => &result["capabilities"]["session"]["mcp"],
+            _ => return None,
+        };
+        let http = if version == 1 {
+            mcp["http"] == true
+        } else {
+            mcp["http"].is_object()
+        };
+        if !http || !mcp["acp"].is_null() {
             return None;
         }
         Some(Self {
@@ -50,17 +57,13 @@ impl Handshake {
         next.tx
             .unbounded_send(TransportFrame::Single(self.request.into()))
             .map_err(acp_error)?;
-        // The verified stateless release can speak to the SDK directly.
-        let info = &self.result["agentInfo"];
-        let tag = if info["name"] == "Antigravity ACP Server" && info["version"] == "1.5.32" {
-            None
-        } else {
-            let mut bytes = [0; 32];
-            roger::fill_os_random(&mut bytes).map_err(acp_error)?;
-            Some(roger::hex_encode(&bytes))
-        };
+        // Every bridged client goes through the version adapter, which relays
+        // 2026-07-28 requests unchanged; no agent name or version is special.
+        let mut bytes = [0; 32];
+        roger::fill_os_random(&mut bytes).map_err(acp_error)?;
+        let tag = roger::hex_encode(&bytes);
         service.spawn(serve(endpoint, agent, params, self.result, tag.clone()));
-        Ok((next, tag))
+        Ok((next, Some(tag)))
     }
 }
 
@@ -98,7 +101,7 @@ async fn serve(
     agent: Channel,
     params: Option<RawJsonRpcParams>,
     result: Value,
-    tag: Option<String>,
+    tag: String,
 ) -> Result<(), Error> {
     let (endpoint, mut downstream) = Channel::duplex();
     let chain = ProxiesAndAgent::new(endpoint).proxy(McpOverAcpPolyfill::http());
@@ -126,21 +129,18 @@ async fn serve(
     Ok(())
 }
 
-async fn forward(
-    mut downstream: Channel,
-    mut agent: Channel,
-    tag: Option<String>,
-) -> Result<(), Error> {
+async fn forward(mut downstream: Channel, mut agent: Channel, tag: String) -> Result<(), Error> {
     let requests = async move {
         let mut adapter = legacy::Adapter::default();
         while let Some(mut frame) = downstream.rx.next().await {
-            if let Some(tag) = tag.as_deref() {
-                for server in servers(&mut frame).into_iter().flatten() {
-                    if server.as_object_mut().and_then(|s| s.remove(tag)).is_some()
-                        && server["type"] == "http"
-                    {
-                        adapter.wrap(server).await?;
-                    }
+            for server in servers(&mut frame).into_iter().flatten() {
+                if server
+                    .as_object_mut()
+                    .and_then(|s| s.remove(&tag))
+                    .is_some()
+                    && server["type"] == "http"
+                {
+                    adapter.wrap(server).await?;
                 }
             }
             agent.tx.unbounded_send(frame).map_err(acp_error)?;

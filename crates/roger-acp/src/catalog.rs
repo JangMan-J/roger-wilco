@@ -55,6 +55,8 @@ pub struct TargetSpec {
     #[serde(default)]
     pub harness: Option<String>,
     pub harness_label: String,
+    /// Minimum protocol. Local discovery offers v2 first; only a v2 pin forbids v1.
+    #[serde(default = "minimum_version")]
     pub acp_version: u8,
     #[serde(flatten)]
     pub route: TargetRoute,
@@ -66,6 +68,10 @@ pub struct TargetSpec {
     /// Model ids to hide. An entry ending in `*` matches a prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_models: Vec<String>,
+}
+
+fn minimum_version() -> u8 {
+    1
 }
 
 impl TargetSpec {
@@ -164,18 +170,25 @@ impl TargetSpec {
     }
 
     fn fingerprint(&self) -> String {
-        let resolved_bin = match &self.route {
-            TargetRoute::Local { command, .. } => command
-                .first()
-                .and_then(|p| find_executable(p))
-                .map(|p| p.to_string_lossy().to_string()),
+        let resolved = match &self.route {
+            TargetRoute::Local { command, .. } => command.first().and_then(|p| find_executable(p)),
             TargetRoute::Remote { .. } => None,
         };
+        // An in-place rebuild or a swapped symlink keeps the path but changes the
+        // file it resolves to; either invalidates the cached models.
+        let meta = resolved.as_ref().and_then(|p| std::fs::metadata(p).ok());
+        let mtime_ns = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos().to_string());
         let payload = json!({
             "id": self.id,
             "acp_version": self.acp_version,
             "route": self.route,
-            "resolved_bin": resolved_bin,
+            "resolved_bin": resolved.map(|p| p.to_string_lossy().to_string()),
+            "bin_len": meta.as_ref().map(std::fs::Metadata::len),
+            "bin_mtime_ns": mtime_ns,
         });
         roger::sha256_hex(payload.to_string().as_bytes())
     }
@@ -233,6 +246,7 @@ struct CatalogCache {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedTarget {
+    detected_acp_version: Option<u8>,
     fingerprint: String,
     probed_at_ms: u64,
     models: Vec<CatalogModel>,
@@ -424,13 +438,29 @@ pub fn extract_session_models(session: &Json, version: u8) -> Vec<CatalogModel> 
     models
 }
 
-async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Vec<CatalogModel>, String> {
+/// Catalog models for one probe: the `session/new` choices, or for ACP1 the
+/// `initialize` metadata list (`_meta.modelState.availableModels`) when the
+/// session offers none.
+pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<CatalogModel> {
+    let models = extract_session_models(session, version);
+    if !models.is_empty() || version != 1 {
+        return models;
+    }
+    let fallback =
+        json!({"models": {"availableModels": init["_meta"]["modelState"]["availableModels"]}});
+    extract_session_models(&fallback, version)
+}
+
+async fn probe_target(
+    target: &TargetSpec,
+    refresh: bool,
+) -> Result<(u8, Vec<CatalogModel>), String> {
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
-        return Ok(Vec::new());
+        return Err("catalog probe requires a local target".into());
     };
-    let version = target.acp_version;
-    let result = probe::catalog(&config, version, &target.id, refresh).await?;
-    Ok(extract_session_models(&result.session, version))
+    let result = probe::catalog(&config, target.acp_version, &target.id, refresh).await?;
+    let models = extract_catalog_models(&result.init, &result.session, result.version);
+    Ok((result.version, models))
 }
 
 /// List all catalog models across configured/default targets, probing uncached local targets
@@ -456,11 +486,11 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
         });
 
     let mut to_probe: Vec<(usize, String, TargetSpec)> = Vec::new();
-    let mut resolved_models: Vec<Option<Vec<CatalogModel>>> = vec![None; targets.len()];
+    let mut resolved_models = vec![None; targets.len()];
 
     for (idx, target) in targets.iter().enumerate() {
         if let Some(pinned) = &target.models {
-            resolved_models[idx] = Some(pinned.clone());
+            resolved_models[idx] = Some((target.acp_version, pinned.clone()));
             continue;
         }
         let cache_key = format!("acp{}/{}", target.acp_version, target.id);
@@ -468,8 +498,10 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
         if !options.refresh
             && let Some(entry) = cache.entries.get(&cache_key)
             && entry.fingerprint == fp
+            && (entry.detected_acp_version.is_some() || options.no_probe)
         {
-            resolved_models[idx] = Some(entry.models.clone());
+            let version = entry.detected_acp_version.unwrap_or(target.acp_version);
+            resolved_models[idx] = Some((version, entry.models.clone()));
             continue;
         }
         if !options.no_probe && matches!(target.route, TargetRoute::Local { .. }) {
@@ -496,12 +528,13 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
                 continue;
             };
             match res {
-                Ok(models) => {
+                Ok((version, models)) => {
                     let cache_key = format!("acp{}/{}", target.acp_version, target.id);
                     if !models.is_empty() {
                         cache.entries.insert(
                             cache_key,
                             CachedTarget {
+                                detected_acp_version: Some(version),
                                 fingerprint: fp,
                                 probed_at_ms: now_ms,
                                 models: models.clone(),
@@ -509,7 +542,7 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
                         );
                         cache_dirty = true;
                     }
-                    resolved_models[idx] = Some(models);
+                    resolved_models[idx] = Some((version, models));
                 }
                 Err(err) => {
                     eprintln!(
@@ -533,17 +566,20 @@ async fn list(options: &ListOptions, synthesize: bool) -> Result<CatalogListing,
         .collect();
     let mut rows = Vec::new();
     for (target, models) in targets.iter().zip(resolved_models) {
-        let Some(models) = models else {
+        let Some((version, models)) = models else {
             continue;
         };
+        if version == 2 && target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
+            continue;
+        }
         let extra = synthesize
-            && target.acp_version == 1
+            && version == 1
             && matches!(target.route, TargetRoute::Local { .. })
             && !native_v2.contains(target.id.as_str());
         let transport = target.transport_name().to_owned();
         let harness = target.harness_name().to_owned();
         for model in models.into_iter().filter(|m| target.lists_model(&m.id)) {
-            for acp_version in std::iter::once(target.acp_version).chain(extra.then_some(2)) {
+            for acp_version in std::iter::once(version).chain(extra.then_some(2)) {
                 rows.push(CatalogRow {
                     key: format!("acp{acp_version}/{}/{}", target.id, model.id),
                     target: target.id.clone(),

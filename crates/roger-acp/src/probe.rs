@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines, Take};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::time::timeout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +107,7 @@ pub(super) async fn expand_advertisement(config: &AcpAgentConfig, init: &mut Jso
     }
     let Ok(Ok(probe)) = timeout(
         Duration::from_secs(5),
-        inspect(config, version, Scope::Recheck),
+        inspect(config, &[version], Scope::Recheck),
     )
     .await
     else {
@@ -139,6 +139,7 @@ impl Validation {
 }
 
 pub(super) struct Inspection {
+    pub version: u8,
     pub init: Json,
     pub session: Json,
     observed: Vec<Capability>,
@@ -152,7 +153,7 @@ enum Scope<'a> {
 
 pub(super) async fn catalog(
     config: &AcpAgentConfig,
-    version: u8,
+    configured_version: u8,
     target: &str,
     refresh: bool,
 ) -> Result<Inspection, String> {
@@ -161,7 +162,12 @@ pub(super) async fn catalog(
     } else {
         Scope::Models
     };
-    inspect(config, version, scope).await
+    let offers: &[u8] = if configured_version == 2 {
+        &[2]
+    } else {
+        &[2, 1]
+    };
+    inspect(config, offers, scope).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -199,12 +205,7 @@ struct Probe {
     sequence: u64,
 }
 
-async fn inspect(
-    config: &AcpAgentConfig,
-    version: u8,
-    scope: Scope<'_>,
-) -> Result<Inspection, String> {
-    let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
+fn launch(config: &AcpAgentConfig) -> Result<(Child, Probe), String> {
     let mut child = tokio::process::Command::new(config.command())
         .args(config.arguments())
         .envs(config.environment())
@@ -214,7 +215,7 @@ async fn inspect(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("spawn {}: {e}", config.command().display()))?;
-    let mut probe = Probe {
+    let probe = Probe {
         stdin: child.stdin.take().expect("piped stdin"),
         lines: BufReader::new(
             child
@@ -226,36 +227,68 @@ async fn inspect(
         .lines(),
         sequence: 0,
     };
-    let result = probe.inspect(version, cwd.path(), scope).await;
-    drop(probe);
-    if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-        let _ = child.kill().await;
+    Ok((child, probe))
+}
+
+async fn inspect(
+    config: &AcpAgentConfig,
+    mut offers: &[u8],
+    scope: Scope<'_>,
+) -> Result<Inspection, String> {
+    let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
+    loop {
+        let (mut child, mut probe) = launch(config)?;
+        let result = match probe.initialize(offers[0]).await {
+            // A rejecting peer may exit. Retry in a fresh process only for
+            // negotiation errors, not an accepted downgrade or an unrelated error.
+            Err(Outcome::Rejected(-32022 | -32602)) if offers.len() > 1 => {
+                offers = &offers[1..];
+                drop(probe);
+                let _ = child.kill().await;
+                continue;
+            }
+            Err(why) => Err(format!("ACP{} initialize: {why}", offers[0])),
+            Ok(init) => probe.inspect(init, offers, cwd.path(), scope).await,
+        };
+        drop(probe);
+        if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+            let _ = child.kill().await;
+        }
+        return result;
     }
-    result
 }
 
 impl Probe {
-    async fn inspect(
-        &mut self,
-        version: u8,
-        cwd: &Path,
-        scope: Scope<'_>,
-    ) -> Result<Inspection, String> {
+    async fn initialize(&mut self, version: u8) -> Result<Json, Outcome> {
         let info = json!({"name":"roger-acp","version":env!("CARGO_PKG_VERSION")});
         let params = if version == 1 {
             json!({"protocolVersion":1,"clientInfo":info,"clientCapabilities":{}})
         } else {
             json!({"protocolVersion":2,"info":info,"capabilities":{}})
         };
-        let init = self
-            .request("initialize", params)
-            .await
-            .map_err(|why| format!("ACP{version} initialize: {why}"))?;
+        self.request("initialize", params).await
+    }
+
+    async fn inspect(
+        &mut self,
+        init: Json,
+        offers: &[u8],
+        cwd: &Path,
+        scope: Scope<'_>,
+    ) -> Result<Inspection, String> {
         let negotiated = negotiated(&init).ok_or("missing or invalid ACP protocolVersion")?;
-        if negotiated.as_u16() != u16::from(version) {
-            return Err(format!("negotiated ACP{negotiated}, expected ACP{version}"));
-        }
+        let version = offers
+            .iter()
+            .copied()
+            .find(|&v| u16::from(v) == negotiated.as_u16())
+            .ok_or_else(|| {
+                format!(
+                    "unexpected ACP{negotiated} reply to ACP{} initialize",
+                    offers[0]
+                )
+            })?;
         let mut result = Inspection {
+            version,
             init,
             session: Json::Null,
             observed: Vec::new(),
@@ -372,10 +405,17 @@ impl Probe {
             .ok()
     }
 
+    /// The next JSON-RPC message. Other stdout output, such as a vendor status
+    /// line before the handshake, is skipped; only end of output stops the read.
     async fn next(&mut self) -> Option<Json> {
-        let line = self.lines.next_line().await.ok()??;
-        let message: Json = serde_json::from_str(&line).ok()?;
-        (message["jsonrpc"] == "2.0").then_some(message)
+        loop {
+            let line = self.lines.next_line().await.ok()??;
+            if let Ok(message) = serde_json::from_str::<Json>(&line)
+                && message["jsonrpc"] == "2.0"
+            {
+                return Some(message);
+            }
+        }
     }
 
     async fn request(&mut self, method: &str, params: Json) -> Result<Json, Outcome> {
@@ -448,6 +488,7 @@ mod tests {
         });
         let mut result = native.clone();
         let mut probe = Inspection {
+            version: 1,
             init: native.clone(),
             session: Json::Null,
             observed: vec![Capability::Http],
@@ -494,6 +535,7 @@ mod tests {
         assert!(!valid.applies(&native, 2));
         native["capabilities"]["session"] = json!({"mcp":{"stdio":{},"acp":null}});
         let probe = Inspection {
+            version: 2,
             init: native.clone(),
             session: Json::Null,
             observed: vec![Capability::Acp],
@@ -504,5 +546,31 @@ mod tests {
         assert_eq!(result, native);
         assert!(!Capability::Sse.missing(&native, 2));
         assert!(!valid.applies(&native, 2));
+    }
+
+    /// A process may print a vendor status line and a JSON-RPC notification
+    /// before it answers `initialize`; neither is a reply to the probe.
+    #[tokio::test]
+    async fn probe_skips_output_before_the_initialize_reply() {
+        let peer = r#"
+import json, sys
+print(json.dumps({"type": "settings", "theme": "dark"}), flush=True)
+print("starting", flush=True)
+print(json.dumps({"jsonrpc": "2.0", "method": "vendor/settings", "params": {"ready": True}}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        result = {"protocolVersion": 1, "agentCapabilities": {}}
+    elif msg.get("method") == "session/new":
+        result = {"sessionId": "s", "configOptions": [{"id": "model", "type": "select",
+                  "currentValue": "m", "options": [{"value": "m", "name": "M"}]}]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+        let config = AcpAgentConfig::new("python3").args(["-c", peer]);
+        let result = inspect(&config, &[1], Scope::Models).await.unwrap();
+        assert_eq!(result.init["protocolVersion"], 1);
+        assert_eq!(result.session["sessionId"], "s");
     }
 }
