@@ -252,7 +252,7 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
     let tmp = tempfile::tempdir().unwrap();
     let catalog = catalog(&tmp);
 
-    // The listing offers the synthesized face beside the native v1 key.
+    // The listing uses one normalized key; the previous v2 alias still opens it.
     let pinned = tmp.path().join("pinned.json");
     let mut with_models = catalog.clone();
     with_models["targets"][0]["models"] = json!([{"id": "m", "name": "M"}]);
@@ -271,7 +271,7 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
         .iter()
         .map(|m| m["key"].as_str().unwrap())
         .collect();
-    assert_eq!(keys, ["acp1/py/m", "acp2/py/m"]);
+    assert_eq!(keys, ["py/m"]);
 
     let mut peer = new_session(&tmp).await;
 
