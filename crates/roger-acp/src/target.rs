@@ -172,7 +172,7 @@ impl Target {
             fn kill(pid: i32, sig: i32) -> i32;
         }
         const ESRCH: i32 = 3; // Linux, and every Unix this crate targets
-        let group = self.group.filter(|id| *id > 1)?;
+        let group = self.pgid.filter(|id| *id > 1)?;
         // SAFETY: signal 0 addresses only the group created at spawn.
         let sent = unsafe { kill(-group, 0) };
         match sent {
@@ -183,18 +183,13 @@ impl Target {
     }
 }
 
-/// Reap the leader if it has not been reaped, then probe the group. Awaited
-/// from `connect` so the record is complete before the connection returns.
+/// Signal whatever outlives the leader, reap the leader, then probe the
+/// group. Awaited from `connect` so the record is complete before the
+/// connection returns.
 #[cfg(unix)]
 impl Target {
     async fn settle(mut self) -> Option<std::process::ExitStatus> {
         const REAP: std::time::Duration = std::time::Duration::from_secs(1);
-        if self.exit.is_none() {
-            self.exit = tokio::time::timeout(REAP, self.child.wait())
-                .await
-                .ok()
-                .and_then(|status| status.ok());
-        }
         // Only members that outlive the leader (or a leader that ignored EOF)
         // are signalled. A leader that exited on EOF is never reported as forced.
         if self.group_empty() == Some(false) {

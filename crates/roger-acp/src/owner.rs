@@ -1099,7 +1099,8 @@ mod tests {
             panic!("expected a response frame to the donor");
         };
         assert_eq!(reply.id(), &RawJsonRpcId::from("rev-1".to_string()));
-        assert!(matches!(reply, RawJsonRpcResponse::Error { .. }));
+        assert!(matches!(reply, RawJsonRpcResponse::Result { .. }), "a permission ask gets a result, not an error");
+        assert!(rx.try_recv().is_err(), "exactly one reply per ask");
     }
 
     #[tokio::test]
@@ -1112,12 +1113,12 @@ mod tests {
             }))
             .unwrap();
             on_endpoint(&mut s, TransportFrame::Single(msg), &Some(tx)).await.unwrap();
-            assert!(rx.try_recv().is_err(), "exactly one reply per ask");
             let Some(TransportFrame::Single(RawJsonRpcMessage::Response(reply))) = rx.next().await else {
                 panic!("expected a response frame to the donor");
             };
+            assert!(rx.try_recv().is_err(), "exactly one reply per ask");
             serde_json::to_value(&reply).unwrap()
-        };
+        }
         let permission = settle("session/request_permission").await;
         assert_eq!(permission["id"], "rev-7");
         assert_eq!(permission["result"], json!({"outcome": {"outcome": "cancelled"}}));
