@@ -350,6 +350,7 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
         hooks.as_ref(),
         allow_subagents,
         None,
+        None,
     )
     .await;
     served.map_err(|e| format!("stdio ACP agent: {e}"))
@@ -699,6 +700,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 plan.target.hooks.as_ref(),
                 allow_subagents,
                 Some(plan.model_id),
+                None,
             )
             .await
             .map_err(|e| format!("open {key}: {e}"))
@@ -788,7 +790,9 @@ fn read_hook_input(path: &std::path::Path) -> Result<(HookEndpoint, serde_json::
     Ok((endpoint, payload))
 }
 
-async fn shutdown_signal() -> Result<(), String> {
+/// SIGTERM or SIGINT. The owner listens for it itself so its teardown record
+/// covers a signalled exit; other commands end their work on it.
+pub(crate) async fn shutdown_signal() -> Result<(), String> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -826,7 +830,7 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "agent" => until_shutdown(run_agent(rest)).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
-        "owner" => until_shutdown(run_owner_cli(rest)).await,
+        "owner" => run_owner_cli(rest).await,
         "hook" => run_hook(rest).await,
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }

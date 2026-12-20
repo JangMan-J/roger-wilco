@@ -13,6 +13,7 @@
 //! if its sender drops. Targets with unmediated authority (hooks or subagents)
 //! are declined until the grant firewall exists.
 
+use crate::target::{ExitObserver, TargetExit};
 use crate::{AcpAgentConfig, ServeMode, catalog, serve_connection};
 use agent_client_protocol::{
     Channel, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcResponse, TransportFrame,
@@ -29,6 +30,10 @@ use tokio::net::{UnixListener, UnixStream};
 const JOURNAL_LIMIT: usize = 4096;
 /// Bound on an explicit close before the outcome is recorded as uncertain.
 const CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Bound on the endpoint join once the owner has EOFed the stable channel.
+const JOIN_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+const RECORD: &str = "teardown.json";
+const PID_FILE: &str = "pid";
 const CONTROL: &str = "rogerOwner";
 
 /// Directory holding one binding's socket and bearer token, keyed by scope.
@@ -167,7 +172,66 @@ impl OwnerState {
     }
 }
 
-/// Run the owner daemon for one binding until close, terminate or fatal error.
+/// Why an owner run ended. Every run records exactly one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    /// The forwarded close request was answered with a result.
+    CloseAcked,
+    /// The forwarded close request was answered with an error.
+    CloseError,
+    /// The forwarded close request had no answer within `CLOSE_DEADLINE`.
+    CloseTimeout,
+    /// A private terminate control from an attachment or the socket handshake.
+    Terminate,
+    /// The endpoint finished on its own: the donor or the protocol ended.
+    EndpointClosed,
+    /// SIGTERM or SIGINT reached the owner process.
+    Signal,
+    /// The owner itself failed (accept, read, decode or channel error).
+    OwnerError,
+}
+
+impl Reason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::CloseAcked => "close-acked",
+            Self::CloseError => "close-error",
+            Self::CloseTimeout => "close-timeout",
+            Self::Terminate => "terminate",
+            Self::EndpointClosed => "endpoint-closed",
+            Self::Signal => "signal",
+            Self::OwnerError => "owner-error",
+        }
+    }
+
+    fn close_settled(self) -> &'static str {
+        match self {
+            Self::CloseAcked => "result",
+            Self::CloseError => "error",
+            _ => "none",
+        }
+    }
+}
+
+/// What ended the run, for the record and for the owner's exit status.
+struct Outcome {
+    reason: Reason,
+    /// The record cannot say whether the donor finished its work.
+    uncertain: bool,
+    /// Returned by the owner process (exit status 2) when present.
+    error: Option<String>,
+    endpoint_result: String,
+    /// Owner generations that attached during this run.
+    generations: u64,
+    /// Client requests still without a reply when the stable channel was EOFed.
+    inflight: usize,
+    /// Session methods the owner itself sent for teardown. It never sends a
+    /// cancel; only a client's forwarded `session/close` appears here.
+    teardown_requests: Vec<&'static str>,
+}
+
+/// Run the owner daemon for one binding until close, terminate, signal or
+/// fatal error, then record how the donor ended before removing the binding.
 pub(crate) async fn run_owner(
     key: &str,
     config_path: Option<&Path>,
@@ -180,17 +244,61 @@ pub(crate) async fn run_owner(
         .map_err(|e| format!("owner dir: {e}"))?;
     let socket_path = dir.join("sock");
     let token_path = dir.join("token");
-    // A stale socket from a dead owner must not block a fresh binding.
+    let pid_path = dir.join(PID_FILE);
+    let identity = own_identity()
+        .ok_or_else(|| "owner: cannot read its own process start time".to_string())?;
+    if let Ok(text) = tokio::fs::read_to_string(&pid_path).await
+        && let Some(pid) = live_owner(&text)
+    {
+        return Err(format!(
+            "owner: binding already held by live owner pid {pid}"
+        ));
+    }
+    // No live owner holds the binding: a leftover socket must not block it.
     let _ = tokio::fs::remove_file(&socket_path).await;
-    let listener = UnixListener::bind(&socket_path).map_err(|e| format!("owner bind: {e}"))?;
     let token = roger::sha256_hex(
         format!("{}\u{1f}{}", plan.scope, std::process::id()).as_bytes(),
     );
+    // Token and pid exist before the socket, so an adapter that sees the
+    // socket finds both.
     tokio::fs::write(&token_path, &token)
         .await
         .map_err(|e| format!("owner token: {e}"))?;
     set_private(&token_path);
+    tokio::fs::write(&pid_path, identity.to_string())
+        .await
+        .map_err(|e| format!("owner pid file: {e}"))?;
+    set_private(&pid_path);
+    let listener = match UnixListener::bind(&socket_path) {
+        Ok(listener) => listener,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&pid_path).await;
+            let _ = tokio::fs::remove_file(&token_path).await;
+            return Err(format!("owner bind: {e}"));
+        }
+    };
+    let exit = ExitObserver::new();
+    let outcome = serve_binding(listener, &token, &plan, exit.clone()).await;
+    let record = teardown_record(&identity, &outcome, exit.get());
+    let recorded = serde_json::to_vec_pretty(&record)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| std::fs::write(dir.join(RECORD), bytes).map_err(|e| e.to_string()));
+    // The record exists before anything that identifies the binding is removed.
+    let _ = tokio::fs::remove_file(&socket_path).await;
+    let _ = tokio::fs::remove_file(&pid_path).await;
+    let _ = tokio::fs::remove_file(&token_path).await;
+    recorded.map_err(|e| format!("owner: teardown record: {e}"))?;
+    outcome.error.map_or(Ok(()), Err)
+}
 
+/// The owner's loop. Ends with the stable channel EOFed and the endpoint
+/// joined on every path, so the donor's exit is observed and recorded.
+async fn serve_binding(
+    listener: UnixListener,
+    token: &str,
+    plan: &OwnerPlan,
+    exit: ExitObserver,
+) -> Outcome {
     let (stable_host, port) = Channel::duplex();
     let (mut port_rx, port_tx) = port.into_parts();
     let mut port_tx = Some(port_tx);
@@ -202,6 +310,7 @@ pub(crate) async fn run_owner(
         None,
         false,
         Some(plan.default_model.clone()),
+        Some(exit),
     ));
     tokio::pin!(endpoint);
 
@@ -210,21 +319,41 @@ pub(crate) async fn run_owner(
     let mut line = String::new();
     let mut close_deadline: Option<tokio::time::Instant> = None;
     let mut shutdown = false;
+    let mut reason: Option<Reason> = None;
+    let mut error = None;
+    let mut endpoint_result: Option<String> = None;
 
-    let result = loop {
+    loop {
         tokio::select! {
             accepted = listener.accept(), if !shutdown => {
-                let (stream, _) = accepted.map_err(|e| format!("owner accept: {e}"))?;
-                if let Err(reason) = handle_connection(stream, &mut state, &mut reader, &mut line, &token, &mut shutdown).await {
-                    // A rejected connection is closed by dropping it; the binding lives on.
-                    let _ = reason;
+                match accepted {
+                    Ok((stream, _)) => {
+                        // A rejected connection is closed by dropping it; the binding lives on.
+                        let _ = handle_connection(stream, &mut state, &mut reader, &mut line, token, &mut shutdown).await;
+                        // A terminate handshake sets shutdown and reaches the join below.
+                    }
+                    Err(e) => {
+                        reason.get_or_insert(Reason::OwnerError);
+                        error = Some(format!("owner accept: {e}"));
+                    }
                 }
-                // Fall through so a terminate handshake reaches the shutdown join.
             }
             frame = port_rx.next() => {
-                let Some(frame) = frame else { break Err("owner: endpoint closed the stable channel".to_string()); };
-                if let Err(e) = on_endpoint(&mut state, frame, &port_tx).await { break Err(e); }
+                let Some(frame) = frame else {
+                    reason.get_or_insert(Reason::EndpointClosed);
+                    break;
+                };
+                if let Err(e) = on_endpoint(&mut state, frame, &port_tx).await {
+                    reason.get_or_insert(Reason::OwnerError);
+                    error = Some(e);
+                    break;
+                }
                 if state.closing && state.close_done {
+                    reason.get_or_insert(if state.close_result.is_some() {
+                        Reason::CloseAcked
+                    } else {
+                        Reason::CloseError
+                    });
                     shutdown = true;
                 }
             }
@@ -234,28 +363,46 @@ pub(crate) async fn run_owner(
                     None => std::future::pending().await,
                 }
             }, if reader.is_some() => {
-                let n = read.map_err(|e| format!("owner read: {e}"))?;
-                if n == 0 {
-                    // Attachment EOF: revoke this generation only. Keep port.tx
-                    // and the endpoint alive so detached work continues.
-                    detach(&mut state);
-                    reader = None;
-                    line.clear();
-                    continue;
-                }
-                let text = line.trim_end_matches(['\n', '\r']).to_string();
-                line.clear();
-                match on_client(&mut state, &text, &port_tx, &mut shutdown).await {
-                    Ok(()) => {}
-                    Err(e) => break Err(e),
-                }
-                if state.closing && close_deadline.is_none() {
-                    close_deadline = Some(tokio::time::Instant::now() + CLOSE_DEADLINE);
+                match read {
+                    Err(e) => {
+                        reason.get_or_insert(Reason::OwnerError);
+                        error = Some(format!("owner read: {e}"));
+                        break;
+                    }
+                    Ok(0) => {
+                        // Attachment EOF: revoke this generation only. Keep port.tx
+                        // and the endpoint alive so detached work continues.
+                        detach(&mut state);
+                        reader = None;
+                        line.clear();
+                        continue;
+                    }
+                    Ok(_) => {
+                        let text = line.trim_end_matches(['\n', '\r']).to_string();
+                        line.clear();
+                        if let Err(e) = on_client(&mut state, &text, &port_tx, &mut shutdown).await {
+                            reason.get_or_insert(Reason::OwnerError);
+                            error = Some(e);
+                            break;
+                        }
+                        if state.closing && close_deadline.is_none() {
+                            close_deadline = Some(tokio::time::Instant::now() + CLOSE_DEADLINE);
+                        }
+                    }
                 }
             }
             result = &mut endpoint => {
-                let outcome = result.map_err(|e| format!("owner endpoint task: {e}"))?;
-                break outcome.map_err(|e| format!("owner endpoint: {e}"));
+                endpoint_result = Some(match result {
+                    Ok(Ok(())) => "ok".to_string(),
+                    Ok(Err(e)) => format!("error: owner endpoint: {e}"),
+                    Err(e) => format!("error: owner endpoint task: {e}"),
+                });
+                reason.get_or_insert(Reason::EndpointClosed);
+                break;
+            }
+            _ = crate::cli::shutdown_signal() => {
+                reason.get_or_insert(Reason::Signal);
+                shutdown = true;
             }
             _ = async {
                 match close_deadline {
@@ -264,22 +411,127 @@ pub(crate) async fn run_owner(
                     None => std::future::pending().await,
                 }
             }, if close_deadline.is_some() && !state.close_done => {
-                break Err("owner: close timed out; outcome uncertain".to_string());
+                reason.get_or_insert(Reason::CloseTimeout);
+                error = Some("owner: close timed out; outcome uncertain".to_string());
+                shutdown = true;
             }
         }
         if shutdown {
-            // EOF the stable channel exactly once, then let the endpoint drain.
-            port_tx.take();
-            break (&mut endpoint)
-                .await
-                .map_err(|e| format!("owner endpoint task: {e}"))?
-                .map_err(|e| format!("owner endpoint: {e}"));
+            break;
         }
+    }
+    // A terminate control set shutdown without a reason of its own.
+    let reason = reason.unwrap_or(Reason::Terminate);
+    let mut uncertain = reason == Reason::CloseTimeout;
+    // EOF the stable channel exactly once, then let the endpoint drain.
+    port_tx.take();
+    let endpoint_result = match endpoint_result {
+        Some(result) => result,
+        None => match tokio::time::timeout(JOIN_LIMIT, &mut endpoint).await {
+            Ok(Ok(Ok(()))) => "ok".to_string(),
+            Ok(Ok(Err(e))) => format!("error: owner endpoint: {e}"),
+            Ok(Err(e)) => format!("error: owner endpoint task: {e}"),
+            Err(_) => {
+                uncertain = true;
+                "not-joined: endpoint still draining".to_string()
+            }
+        },
     };
+    Outcome {
+        reason,
+        uncertain,
+        error,
+        endpoint_result,
+        generations: state.next_generation,
+        inflight: state.inflight.len(),
+        teardown_requests: if state.closing {
+            vec!["session/close"]
+        } else {
+            Vec::new()
+        },
+    }
+}
 
-    let _ = tokio::fs::remove_file(&socket_path).await;
-    let _ = tokio::fs::remove_file(&token_path).await;
-    result
+/// The record written once per owner run. The child fields are null when the
+/// donor process was never observed. Descendants that left the donor's
+/// process group are not checked; the record says so rather than "gone".
+fn teardown_record(identity: &Value, outcome: &Outcome, exit: Option<TargetExit>) -> Value {
+    let (child, exit_status, signals, group_empty_after) = match exit {
+        Some(TargetExit {
+            pid,
+            start_ticks,
+            pgid,
+            exit,
+            signals,
+            group_empty_after,
+        }) => (
+            json!({"pid": pid, "start_ticks": start_ticks, "pgid": pgid}),
+            exit.map(|status| exit_json(&status)),
+            signals,
+            group_empty_after,
+        ),
+        None => (Value::Null, None, Vec::new(), None),
+    };
+    json!({
+        "reason": outcome.reason.label(),
+        "owner": identity,
+        "child": child,
+        "eof_sent": true,
+        "close_settled": outcome.reason.close_settled(),
+        "exit": exit_status,
+        "signals_sent": signals,
+        "group_empty_after": group_empty_after,
+        "descendants_outside_group": "not-checked",
+        "endpoint_result": outcome.endpoint_result,
+        "generations": outcome.generations,
+        "inflight_at_teardown": outcome.inflight,
+        "teardown_requests": outcome.teardown_requests,
+        "uncertain": outcome.uncertain,
+        "error": outcome.error,
+    })
+}
+
+fn exit_json(status: &std::process::ExitStatus) -> Value {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return json!({"signal": signal});
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+    json!({"code": status.code()})
+}
+
+/// The owner's own pid and start time, as written to the pid file.
+fn own_identity() -> Option<Value> {
+    let pid = std::process::id();
+    live_start_ticks(pid).map(|start_ticks| json!({"pid": pid, "start_ticks": start_ticks}))
+}
+
+/// The pid named by a pid file, when a process with that start time runs now.
+fn live_owner(pid_file: &str) -> Option<u32> {
+    let value: Value = serde_json::from_str(pid_file).ok()?;
+    let pid = value.get("pid").and_then(Value::as_u64)? as u32;
+    let start_ticks = value.get("start_ticks").and_then(Value::as_u64)?;
+    (live_start_ticks(pid) == Some(start_ticks)).then_some(pid)
+}
+
+/// Start time of `pid` when it exists and is not a zombie.
+#[cfg(unix)]
+fn live_start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if fields.next()? == "Z" {
+        return None;
+    }
+    fields.nth(18).and_then(|field| field.parse().ok())
+}
+
+#[cfg(not(unix))]
+fn live_start_ticks(_pid: u32) -> Option<u64> {
+    None
 }
 
 fn set_private(path: &Path) {

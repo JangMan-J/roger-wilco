@@ -71,7 +71,7 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, ServeMode::Auto, None, None, true, None).await
+    serve_connection(transport, config, ServeMode::Auto, None, None, true, None, None).await
 }
 
 /// Keep the catalog key's protocol on repeated initialization as well as the first offer.
@@ -91,6 +91,7 @@ pub async fn serve_catalog_stdio_with_auth(
         auth,
         None,
         false,
+        None,
         None,
     )
     .await
@@ -115,6 +116,7 @@ pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
         None,
         None,
         true,
+        None,
         None,
     )
     .await
@@ -144,6 +146,7 @@ pub async fn serve_adaptive_v2_with_transport<T: ConnectTo<Agent>>(
         None,
         true,
         None,
+        None,
     )
     .await
 }
@@ -165,6 +168,7 @@ pub async fn serve_adaptive_v2_stdio_with_auth(
         None,
         true,
         None,
+        None,
     )
     .await
 }
@@ -177,7 +181,7 @@ pub async fn serve_with_hooks<T: ConnectTo<Agent>>(
     hooks: Option<&HookSpec>,
     allow_subagents: bool,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, mode, None, hooks, allow_subagents, None).await
+    serve_connection(transport, config, mode, None, hooks, allow_subagents, None, None).await
 }
 
 fn replay(channel: Channel, frames: Vec<TransportFrame>) -> Channel {
@@ -214,6 +218,8 @@ async fn replay_pump(real: Channel, peer: Channel, injected: Vec<TransportFrame>
 
 // Only a live endpoint gets an overlay. Discovery and advertisement rechecks
 // use the original configuration, without hook arguments or credentials.
+/// `exit`, when given, receives how the donor process ended once the
+/// connection is over. Plain open and serve connections pass none.
 pub(crate) async fn serve_connection(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
@@ -222,6 +228,7 @@ pub(crate) async fn serve_connection(
     spec: Option<&HookSpec>,
     allow_subagents: bool,
     default_model: Option<String>,
+    exit: Option<target::ExitObserver>,
 ) -> Result<(), Error> {
     let mut state = Ingress::native(allow_subagents);
     let mut child = config.clone();
@@ -244,9 +251,10 @@ pub(crate) async fn serve_connection(
         None
     };
     if mode == ServeMode::AdaptiveV2 {
-        return serve_adaptive_endpoint(transport, config, auth, child, state, default_model).await;
+        return serve_adaptive_endpoint(transport, config, auth, child, state, default_model, exit)
+            .await;
     }
-    serve_endpoint(transport, config, mode, auth, child, state, default_model).await
+    serve_endpoint(transport, config, mode, auth, child, state, default_model, exit).await
 }
 
 async fn serve_adaptive_endpoint(
@@ -256,11 +264,12 @@ async fn serve_adaptive_endpoint(
     endpoint: AcpAgentConfig,
     mut state: Ingress,
     default_model: Option<String>,
+    exit: Option<target::ExitObserver>,
 ) -> Result<(), Error> {
     let (host, driver) = transport.into_channel_and_future();
     let (mut client, observer) = Channel::duplex();
     let (mut agent, ingress) = Channel::duplex();
-    let connect = target::connect(endpoint, ingress);
+    let connect = target::connect(endpoint, ingress, exit);
     let serve = async move {
         let Some(mut first) = client.rx.next().await else {
             return Ok(());
@@ -431,6 +440,7 @@ async fn serve_endpoint(
     endpoint: AcpAgentConfig,
     mut state: Ingress,
     default_model: Option<String>,
+    exit: Option<target::ExitObserver>,
 ) -> Result<(), Error> {
     let versions: Option<&[ProtocolVersion]> = match mode {
         ServeMode::Auto => None,
@@ -446,7 +456,7 @@ async fn serve_endpoint(
             state.setup_init = None;
             let (outer, inner) = Channel::duplex();
             tokio::try_join!(
-                target::connect(endpoint, ingress),
+                target::connect(endpoint, ingress, exit),
                 synthesis::run(
                     client,
                     outer,
@@ -458,7 +468,7 @@ async fn serve_endpoint(
             )?;
         } else {
             tokio::try_join!(
-                target::connect(endpoint, ingress),
+                target::connect(endpoint, ingress, exit),
                 negotiate(client, agent, versions, &config, state, auth)
             )?;
         }
@@ -1352,6 +1362,7 @@ async fn serve_local(
                 auth,
                 hooks.as_ref(),
                 allow_subagents,
+                None,
                 None,
             )
             .await;

@@ -3,13 +3,58 @@
 use crate::AcpAgentConfig;
 use agent_client_protocol::{Channel, Client, ConnectTo, Error};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use tokio::process::{Child, Command};
+
+/// What happened to the donor process when its connection ended. One record
+/// per child lifetime, written when the lifetime is released: after the
+/// protocol drained, after the leader exited first, on a protocol error, or
+/// when the connection future is cancelled. "Exited on EOF" and "was
+/// signalled" stay distinct here; nothing collapses them into success.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct TargetExit {
+    pub pid: Option<u32>,
+    pub start_ticks: Option<u64>,
+    pub pgid: Option<i32>,
+    /// The leader's status once reaped; `None` when it was not observed.
+    pub exit: Option<std::process::ExitStatus>,
+    /// Group signals the lifetime sent, in order (empty for a clean exit).
+    pub signals: Vec<&'static str>,
+    /// `kill(-pgid, 0)` after the last signal: `Some(true)` no member remains,
+    /// `Some(false)` members remain (reaped or not), `None` not probed.
+    pub group_empty_after: Option<bool>,
+}
+
+/// Shared cell the supervisor reads after `connect` returned or was dropped.
+#[derive(Clone, Default)]
+pub(super) struct ExitObserver(Arc<Mutex<Option<TargetExit>>>);
+
+impl ExitObserver {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// The record, once the child lifetime has been released.
+    pub(super) fn get(&self) -> Option<TargetExit> {
+        self.0.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn record(&self, exit: TargetExit) {
+        if let Ok(mut slot) = self.0.lock() {
+            slot.get_or_insert(exit);
+        }
+    }
+}
 
 pub(super) struct Target {
     pub child: Child,
     // Keep the group ID even after wait() reaps the leader.
     #[cfg(unix)]
     group: Option<i32>,
+    exit: Option<std::process::ExitStatus>,
+    signals: Vec<&'static str>,
+    group_empty_after: Option<bool>,
+    observer: Option<ExitObserver>,
 }
 
 impl Target {
@@ -28,15 +73,61 @@ impl Target {
         Ok(Self {
             #[cfg(unix)]
             group: child.id().map(|pid| pid as i32),
+            exit: None,
+            signals: Vec::new(),
+            group_empty_after: None,
+            observer: None,
             child,
         })
     }
+
+    /// Record the child lifetime's outcome here as well as returning it.
+    pub(super) fn observe(&mut self, observer: ExitObserver) {
+        self.observer = Some(observer);
+    }
+
+    fn report(&mut self) {
+        let Some(observer) = self.observer.take() else {
+            return;
+        };
+        observer.record(TargetExit {
+            pid: self.child.id(),
+            #[cfg(unix)]
+            start_ticks: self.child.id().and_then(start_ticks),
+            #[cfg(not(unix))]
+            start_ticks: None,
+            #[cfg(unix)]
+            pgid: self.group,
+            #[cfg(not(unix))]
+            pgid: None,
+            exit: self.exit,
+            signals: std::mem::take(&mut self.signals),
+            group_empty_after: self.group_empty_after,
+        });
+    }
+}
+
+/// Start time of `pid` from its proc stat, so a reused PID is not mistaken
+/// for the child that was spawned.
+#[cfg(unix)]
+pub(super) fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+    after.parse().ok()
 }
 
 #[cfg(unix)]
 impl Drop for Target {
     fn drop(&mut self) {
         self.stop_group();
+        self.report();
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for Target {
+    fn drop(&mut self) {
+        self.report();
     }
 }
 
@@ -55,23 +146,82 @@ impl Target {
         // ESRCH means no members remain; ECHILD means no leader left to reap.
         let signal = |sig| unsafe { kill(-group, sig) == 0 };
         if signal(SignalKind::terminate().as_raw_value()) {
+            self.signals.push("TERM");
             // no-poll: single TERM grace period, including synchronous cancellation.
             std::thread::sleep(std::time::Duration::from_millis(100));
             let _ = self.child.try_wait();
             if signal(0) {
                 signal(SIGKILL);
+                self.signals.push("KILL");
             }
+        }
+        // One probe after the last signal. Members that have not been reaped
+        // by their own parent still count as present.
+        self.group_empty_after = Some(!signal(0));
+    }
+
+    /// Whether any process remains in the donor's process group. Only ESRCH
+    /// counts as empty; any other error leaves the answer unknown.
+    fn group_empty(&self) -> Option<bool> {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const ESRCH: i32 = 3; // Linux, and every Unix this crate targets
+        let group = self.group.filter(|id| *id > 1)?;
+        // SAFETY: signal 0 addresses only the group created at spawn.
+        let sent = unsafe { kill(-group, 0) };
+        match sent {
+            0 => Some(false),
+            _ if std::io::Error::last_os_error().raw_os_error() == Some(ESRCH) => Some(true),
+            _ => None,
         }
     }
 }
 
+/// Reap the leader if it has not been reaped, then probe the group. Awaited
+/// from `connect` so the record is complete before the connection returns.
+#[cfg(unix)]
+impl Target {
+    async fn settle(mut self) -> Option<std::process::ExitStatus> {
+        const REAP: std::time::Duration = std::time::Duration::from_secs(1);
+        if self.exit.is_none() {
+            self.exit = tokio::time::timeout(REAP, self.child.wait())
+                .await
+                .ok()
+                .and_then(|status| status.ok());
+        }
+        // Only members that outlive the leader (or a leader that ignored EOF)
+        // are signalled. A leader that exited on EOF is never reported as forced.
+        if self.group_empty() == Some(false) {
+            self.stop_group();
+            if self.exit.is_none() {
+                self.exit = tokio::time::timeout(REAP, self.child.wait())
+                    .await
+                    .ok()
+                    .and_then(|status| status.ok());
+            }
+        }
+        self.group_empty_after = self.group_empty();
+        self.exit
+    }
+}
+
 #[cfg(not(unix))]
-pub(super) async fn connect(config: AcpAgentConfig, ingress: Channel) -> Result<(), Error> {
+pub(super) async fn connect(
+    config: AcpAgentConfig,
+    ingress: Channel,
+    observer: Option<ExitObserver>,
+) -> Result<(), Error> {
+    let _ = observer;
     ConnectTo::<Client>::connect_to(agent_client_protocol::AcpAgent::new(config), ingress).await
 }
 
 #[cfg(unix)]
-pub(super) async fn connect(config: AcpAgentConfig, ingress: Channel) -> Result<(), Error> {
+pub(super) async fn connect(
+    config: AcpAgentConfig,
+    ingress: Channel,
+    observer: Option<ExitObserver>,
+) -> Result<(), Error> {
     use crate::acp_error;
     use agent_client_protocol::ByteStreams;
     use std::time::Duration;
@@ -80,6 +230,9 @@ pub(super) async fn connect(config: AcpAgentConfig, ingress: Channel) -> Result<
 
     const GRACE: Duration = Duration::from_secs(1);
     let mut target = Target::spawn(&config, Stdio::piped()).map_err(acp_error)?;
+    if let Some(observer) = observer {
+        target.observe(observer);
+    }
     let child = &mut target.child;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
@@ -109,19 +262,23 @@ pub(super) async fn connect(config: AcpAgentConfig, ingress: Channel) -> Result<
     };
     tokio::pin!(protocol);
     let supervise = async move {
-        let status = tokio::select! {
+        tokio::select! {
             result = &mut protocol => {
                 result?;
-                let Ok(status) = timeout(GRACE, target.child.wait()).await else { return Ok(None) };
-                status.map_err(acp_error)?
+                // Give a leader that exits on EOF its grace period; one that
+                // ignores EOF is signalled in `settle`, never reported as clean.
+                target.exit = match timeout(GRACE, target.child.wait()).await {
+                    Ok(status) => status.ok(),
+                    Err(_) => None,
+                };
             }
             status = target.child.wait() => {
+                target.exit = status.ok();
                 target.stop_group();
                 timeout(GRACE, protocol).await.unwrap_or(Ok(()))?;
-                status.map_err(acp_error)?
             }
-        };
-        Ok::<_, Error>(Some(status))
+        }
+        Ok::<_, Error>(target.settle().await)
     };
     tokio::pin!(supervise);
     let capture = stderr_tail(stderr);
