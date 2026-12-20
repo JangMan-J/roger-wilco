@@ -2,10 +2,12 @@
 """Drive the shipped `roger acpx owner` + `open --managed` with a real v1 donor.
 
 Proves the managed-ownership boundary at the process level: the donor survives
-an attachment EOF mid-turn; a second adapter rebinds to the same donor PID/start
+an attachment EOF mid-prompt; a second adapter rebinds to the same donor PID/start
 and session with no second native initialize/session/new; an explicit close
-reaps the donor and ends the owner. Run via tests/managed_owner.rs, which sets
-ROGER_BIN to the freshly built binary. Synthetic donor; no model inference.
+reaps the donor and ends the owner. The owner's exit code and its teardown
+record must both describe a clean drain before PASS is printed. Run via
+tests/managed_owner.rs, which sets ROGER_BIN to the freshly built binary.
+Synthetic donor; no model inference.
 """
 import asyncio, json, os, sys, time
 from pathlib import Path
@@ -107,7 +109,7 @@ async def main():
         await asyncio.sleep(0.025)
     ident = donor_identity()
 
-    # A: bootstrap + first prompt, then detach mid-turn (stdin EOF, no close).
+    # A: bootstrap + first prompt, then detach mid-prompt (stdin EOF, no close).
     a, aq, atask = await adapter()
     await send(a, req(1, "initialize", protocolVersion=2, clientCapabilities={}))
     assert (await wait_resp(aq, 1)).get("protocolVersion") == 2
@@ -149,7 +151,28 @@ async def main():
     assert counts["session_new"] == 1, f"second native session/new: {counts}"
     assert counts["prompt"] == 2, counts
     assert counts["close"] == 1, counts
-    await asyncio.wait_for(owner.wait(), timeout=10)
-    print("VERDICT: PASS", counts)
+    owner_code = await asyncio.wait_for(owner.wait(), timeout=10)
+    assert owner_code == 0, f"owner exit code {owner_code}"
+
+    # The teardown record is the verdict source: a close ACK and a reaped donor
+    # do not prove the donor was not signalled.
+    records = list(STATE.glob("owner/*/teardown.json"))
+    assert len(records) == 1, f"expected one teardown record, found {len(records)}"
+    record = json.loads(records[0].read_text())
+    assert record["reason"] == "close-acked", record
+    assert record["close_settled"] == "result", record
+    assert record["eof_sent"] is True, record
+    assert record["signals_sent"] == [], f"donor was signalled: {record['signals_sent']}"
+    assert record["exit"] == {"code": 0}, record["exit"]
+    assert record["group_empty_after"] is True, record
+    assert record["uncertain"] is False, record
+    assert record["endpoint_result"] == "ok", record
+    assert record["teardown_requests"] == ["session/close"], record
+    assert record["child"]["pid"] == ident["pid"], record["child"]
+    assert record["child"]["start_ticks"] == ident["start_ticks"], record["child"]
+    assert record["owner"]["pid"] == owner.pid, record["owner"]
+    left = sorted(p.name for p in records[0].parent.iterdir())
+    assert left == ["teardown.json"], f"binding files left behind: {left}"
+    print("VERDICT: PASS", counts, record["reason"], record["exit"])
 
 asyncio.run(asyncio.wait_for(main(), timeout=90))

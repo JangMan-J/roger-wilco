@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Teardown record controls for `roger acpx owner`, run via tests/managed_owner.rs.
+
+The owner writes one teardown record per run. These cases check that a forced
+reap is never recorded as clean and that every exit path is named:
+- forced-term / forced-kill: the donor ignores EOF; the record shows the signal.
+- close-timeout: the close is never answered; the record is uncertain and names
+  the kill that followed.
+- signal: SIGTERM to the owner records reason "signal" and removes the binding.
+- stale: SIGKILL to the owner leaves socket, token and pid file; the next
+  adapter recognizes the dead owner and starts a fresh one.
+- out-of-group: a descendant outside the donor's process group survives; the
+  record says "not-checked" rather than gone.
+- terminate-active: terminate during a held prompt sends no cancel or close.
+- close-error / close-pipelined / terminate-handshake: settled outcomes.
+Synthetic donor; no model inference.
+"""
+import asyncio, json, os, signal, sys, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ROGER = os.environ["ROGER_BIN"]
+KEY = "synth/m"
+
+
+def alive(ident):
+    try:
+        fields = Path(f"/proc/{ident['pid']}/stat").read_text().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return False
+    return int(fields[19]) == ident["start_ticks"] and fields[0] != "Z"
+
+
+def journal(d):
+    path = d / "donor.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def methods(d):
+    return [row.get("frame", {}).get("method") for row in journal(d) if row["event"] == "rx"]
+
+
+def write_config(d):
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "work").mkdir(exist_ok=True)
+    config = d / "targets.json"
+    config.write_text(json.dumps({"targets": [dict(
+        id="synth", harness_label="Synth", acp_version=1, transport="local",
+        command=[sys.executable, str(ROOT / "donor.py")])]}))
+    return config
+
+
+async def reader(proc, q):
+    while True:
+        raw = await proc.stdout.readline()
+        if not raw:
+            await q.put({"event": "eof"})
+            return
+        try:
+            await q.put(json.loads(raw))
+        except json.JSONDecodeError:
+            continue
+
+
+async def wait_for(fn, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        found = fn()
+        if found:
+            return found
+        await asyncio.sleep(0.025)
+    return None
+
+
+async def start_owner(d, mode="", **extra):
+    config = write_config(d)
+    state = d / "state"
+    env = dict(os.environ, DONOR_ROOT=str(d), DONOR_WORK=str(d / "work"), DONOR_MODE=mode,
+               XDG_STATE_HOME=str(state), **extra)
+    proc = await asyncio.create_subprocess_exec(
+        ROGER, "acpx", "owner", "--key", KEY, "--config", str(config), "--state", str(state / "roger-acp"),
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=env)
+    binding = await wait_for(lambda: next(state.glob("roger-acp/owner/*"), None))
+    assert binding, "owner socket never appeared"
+    ident = await wait_for(lambda: next((r["identity"] for r in journal(d) if r["event"] == "start"), None))
+    assert ident, "donor never started"
+    return Case(proc, binding, ident, config, env, d)
+
+
+class Case:
+    def __init__(self, proc, binding, ident, config, env, d):
+        self.proc, self.binding, self.ident = proc, binding, ident
+        self.config, self.env, self.d = config, env, d
+
+    async def attach(self):
+        proc = await asyncio.create_subprocess_exec(
+            ROGER, "acpx", "open", "--managed", KEY, "--config", str(self.config),
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self.env)
+        q = asyncio.Queue()
+        asyncio.create_task(reader(proc, q))
+        proc.stderr._drained = asyncio.create_task(proc.stderr.read()) if proc.stderr else None
+        return proc, q
+
+    async def send(self, proc, obj):
+        proc.stdin.write((json.dumps(obj) + "\n").encode())
+        await proc.stdin.drain()
+
+    async def reply(self, q, rid, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                frame = await asyncio.wait_for(q.get(), timeout=max(0.01, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                return None
+            if frame.get("id") == rid:
+                return frame
+        return None
+
+    async def bootstrap(self):
+        proc, q = await self.attach()
+        await self.send(proc, dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion=2, clientCapabilities={})))
+        assert (await self.reply(q, 1))["result"]["protocolVersion"] == 2
+        await self.send(proc, dict(jsonrpc="2.0", id=2, method="session/new", params=dict(cwd=str(self.d / "work"), mcpServers=[])))
+        sid = (await self.reply(q, 2))["result"]["sessionId"]
+        return proc, q, sid
+
+    async def finish(self, timeout=20):
+        code = await asyncio.wait_for(self.proc.wait(), timeout=timeout)
+        path = self.binding / "teardown.json"
+        assert path.exists(), "no teardown record"
+        record = json.loads(path.read_text())
+        assert record["child"]["pid"] == self.ident["pid"], record
+        assert record["child"]["start_ticks"] == self.ident["start_ticks"], record
+        assert record["owner"]["pid"] == self.proc.pid, record
+        return code, record
+
+    def cleanup(self):
+        for pid in [self.ident["pid"]]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            self.proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+async def forced_term():
+    case = await start_owner(ROOT / "forced-term", "stubborn")
+    proc, q, sid = await case.bootstrap()
+    await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
+    assert await case.reply(q, 5) == {"id": 5, "result": {}}, "close not acknowledged"
+    code, record = await case.finish()
+    assert code == 0 and record["reason"] == "close-acked", (code, record)
+    assert record["signals_sent"] == ["TERM"], record
+    assert record["exit"] == {"code": 143}, record
+    assert record["group_empty_after"] is True, record
+    print("forced-term: close acknowledged, donor TERMed and recorded", record["signals_sent"])
+
+
+async def forced_kill():
+    case = await start_owner(ROOT / "forced-kill", "stubborn-ignore-term")
+    proc, q, sid = await case.bootstrap()
+    await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
+    assert await case.reply(q, 5) == {"id": 5, "result": {}}, "close not acknowledged"
+    code, record = await case.finish()
+    assert code == 0 and record["reason"] == "close-acked", (code, record)
+    assert record["signals_sent"] == ["TERM", "KILL"], record
+    assert record["exit"] == {"signal": 9}, record
+    print("forced-kill: donor KILLed after TERM, recorded as such")
+
+
+async def close_timeout():
+    case = await start_owner(ROOT / "close-timeout", "stubborn", DONOR_CLOSE_SILENT="1")
+    proc, q, sid = await case.bootstrap()
+    await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
+    assert await case.reply(q, 5, timeout=3) is None, "close unexpectedly answered"
+    code, record = await case.finish(timeout=25)
+    stderr = (await case.proc.communicate())[1].decode()
+    assert code == 2 and "close timed out" in stderr, (code, stderr)
+    assert record["reason"] == "close-timeout", record
+    assert record["close_settled"] == "none", record
+    assert record["uncertain"] is True, record
+    assert record["signals_sent"] == ["TERM"], record
+    assert record["teardown_requests"] == ["session/close"], record
+    print("close-timeout: uncertain exit 2, the kill that followed is recorded")
+
+
+async def owner_signal():
+    case = await start_owner(ROOT / "signal", "stubborn")
+    case.proc.send_signal(signal.SIGTERM)
+    code, record = await case.finish()
+    assert code == 0 and record["reason"] == "signal", (code, record)
+    assert record["signals_sent"] == ["TERM"], record
+    assert sorted(p.name for p in case.binding.iterdir()) == ["teardown.json"], "binding files left"
+    print("signal: SIGTERM to the owner recorded, binding removed")
+
+
+async def stale_binding():
+    case = await start_owner(ROOT / "stale", "stubborn")
+    case.proc.send_signal(signal.SIGKILL)
+    await asyncio.wait_for(case.proc.wait(), 10)
+    assert alive(case.ident), "donor should outlive a killed owner"
+    assert sorted(p.name for p in case.binding.iterdir()) == ["pid", "sock", "token"], "killed owner left no binding"
+    # The next adapter finds a refused socket and a dead pid: it starts a fresh owner.
+    proc, q, sid = await case.bootstrap()
+    if await case.reply(q, 1) is None:
+        raise AssertionError(f"adapter did not recover the stale binding: rc={proc.returncode} stderr={await proc.stderr._drained}")
+    second = await wait_for(lambda: [r["identity"] for r in journal(ROOT / "stale") if r["event"] == "start" and r["identity"]["pid"] != case.ident["pid"]])
+    assert second, "no fresh owner started for the stale binding"
+    assert not (case.binding / "teardown.json").exists(), "a killed owner cannot record; the record belongs to the next run"
+    print("stale: dead owner named, fresh owner started", [i["pid"] for i in second])
+    # Clean up: stop the fresh owner and the orphaned donor.
+    os.kill(second[0]["pid"], signal.SIGTERM)
+    case.cleanup()
+
+
+async def out_of_group():
+    case = await start_owner(ROOT / "out-of-group", "grandchild-setsid")
+    grandchild = await wait_for(lambda: next((r["identity"] for r in journal(ROOT / "out-of-group") if r["event"] == "grandchild"), None))
+    proc, q, sid = await case.bootstrap()
+    await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
+    await case.reply(q, 5)
+    code, record = await case.finish()
+    await asyncio.sleep(0.3)
+    assert code == 0 and record["reason"] == "close-acked", (code, record)
+    assert record["signals_sent"] == [] and record["exit"] == {"code": 0}, record
+    assert record["group_empty_after"] is True, record
+    assert record["descendants_outside_group"] == "not-checked", record
+    assert alive(grandchild), "descendant outside the group should survive the group reap"
+    os.kill(grandchild["pid"], signal.SIGKILL)
+    print("out-of-group: group empty, surviving descendant reported as not-checked")
+
+
+async def terminate_active():
+    case = await start_owner(ROOT / "terminate-active", "stubborn", DONOR_GATE_PROMPT="1")
+    proc, q, sid = await case.bootstrap()
+    await case.send(proc, dict(jsonrpc="2.0", id=4, method="session/prompt", params=dict(sessionId=sid, prompt=[dict(type="text", text="held")])))
+    assert await wait_for(lambda: "session/prompt" in methods(ROOT / "terminate-active")), "prompt not dispatched"
+    await case.send(proc, {"rogerOwner": "terminate"})
+    code, record = await case.finish()
+    await case.reply(q, 4, timeout=1)
+    assert code == 0 and record["reason"] == "terminate", (code, record)
+    assert record["teardown_requests"] == [], record
+    assert record["inflight_at_teardown"] == 1, record
+    assert record["signals_sent"] == ["TERM"], record
+    native = methods(ROOT / "terminate-active")
+    assert "session/cancel" not in native and "session/close" not in native, native
+    print("terminate-active: no cancel or close sent, in-flight count recorded")
+
+
+async def close_error():
+    case = await start_owner(ROOT / "close-error", "close-error")
+    proc, q, sid = await case.bootstrap()
+    await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
+    reply = await case.reply(q, 5)
+    assert reply and reply["error"]["code"] == -32002, reply
+    code, record = await case.finish()
+    assert code == 0 and record["reason"] == "close-error", (code, record)
+    assert record["close_settled"] == "error" and record["signals_sent"] == [], record
+    print("close-error: error reply settles the close, donor exited on EOF")
+
+
+async def close_pipelined():
+    case = await start_owner(ROOT / "close-pipelined", "config-gate")
+    proc, q, sid = await case.bootstrap()
+    await case.send(proc, dict(jsonrpc="2.0", id=4, method="session/set_config_option", params=dict(sessionId=sid, configId="x", value="y")))
+    await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
+    await asyncio.sleep(0.5)
+    (ROOT / "close-pipelined" / "release-config").write_text("1")
+    assert await case.reply(q, 4) == {"id": 4, "result": {}}, "config reply lost"
+    assert await case.reply(q, 5) == {"id": 5, "result": {}}, "close reply lost"
+    code, record = await case.finish()
+    assert code == 0 and record["reason"] == "close-acked" and record["signals_sent"] == [], (code, record)
+    print("close-pipelined: an earlier reply does not settle the close")
+
+
+async def terminate_handshake():
+    case = await start_owner(ROOT / "terminate-handshake")
+    token = (case.binding / "token").read_text().strip()
+    reader, writer = await asyncio.open_unix_connection(str(case.binding / "sock"))
+    writer.write((json.dumps({"rogerOwner": "terminate", "token": token}) + "\n").encode())
+    await writer.drain()
+    assert json.loads(await asyncio.wait_for(reader.readline(), 5)) == {"rogerOwner": "terminated"}
+    code, record = await case.finish(timeout=8)
+    assert code == 0 and record["reason"] == "terminate", (code, record)
+    assert record["signals_sent"] == [] and record["exit"] == {"code": 0}, record
+    print("terminate-handshake: donor exited on EOF, nothing signalled")
+
+
+async def main():
+    for name, case in [("forced-term", forced_term), ("forced-kill", forced_kill), ("close-timeout", close_timeout),
+                       ("signal", owner_signal), ("stale", stale_binding), ("out-of-group", out_of_group),
+                       ("terminate-active", terminate_active), ("close-error", close_error),
+                       ("close-pipelined", close_pipelined), ("terminate-handshake", terminate_handshake)]:
+        directory = ROOT / name
+        for path in directory.glob("release-*"):
+            path.unlink()
+        await case()
+    print("VERDICT: PASS")
+
+
+asyncio.run(asyncio.wait_for(main(), timeout=180))
