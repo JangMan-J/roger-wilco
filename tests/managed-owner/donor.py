@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
 """Synthetic native v1 ACP donor. Real process; logs identity and setup counts.
 Stays alive until its stdin EOFs (owner close/terminate). First prompt pauses
-mid-turn on gate files so a client can detach while work is in flight."""
-import json, os, sys, time
+mid-prompt on gate files so a client can detach while work is in flight.
+
+Teardown modes, selected with DONOR_MODE, for the teardown record tests:
+- default: exits on stdin EOF, answers a close with an empty result.
+- "stubborn": ignores stdin EOF; a handler logs SIGTERM and exits 143.
+- "stubborn-ignore-term": as above and ignores SIGTERM (only SIGKILL ends it).
+- "close-error": answers a close with -32002.
+- "config-gate": holds a config reply until the file `release-config` reads 1.
+- "grandchild-inherit": forks a child that keeps the inherited stdout pipe open.
+- "grandchild-setsid": forks a child in its own session and process group.
+DONOR_CLOSE_SILENT=1 leaves a close unanswered. DONOR_GATE_PROMPT=1 holds the
+prompt's reply until `release-prompt` reads 1."""
+import json, os, signal, sys, time
 from pathlib import Path
 
 ROOT = Path(os.environ["DONOR_ROOT"])
 WORK = os.environ["DONOR_WORK"]
+MODE = os.environ.get("DONOR_MODE", "")
 SESSION = "native-session-1"
 JOURNAL = ROOT / "donor.jsonl"
 
@@ -17,6 +29,28 @@ def identity(pid):
 def journal(event, **kw):
     with JOURNAL.open("a") as f:
         f.write(json.dumps(dict(event=event, t=time.time(), **kw)) + "\n")
+
+def on_term(signum, frame):
+    journal("signal", sig=signum)
+    sys.exit(143)
+
+signal.signal(signal.SIGTERM, on_term)
+if MODE == "stubborn-ignore-term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+journal("start", identity=identity(os.getpid()), mode=MODE)
+
+if MODE in ("grandchild-inherit", "grandchild-setsid"):
+    pid = os.fork()
+    if pid == 0:
+        if MODE == "grandchild-setsid":
+            os.setsid()
+        signal.signal(signal.SIGTERM, on_term)
+        journal("grandchild", identity=identity(os.getpid()))
+        if MODE == "grandchild-setsid":
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        while True:
+            time.sleep(1)
+    journal("spawned", pid=pid)
 
 def send(obj):
     journal("tx", frame=obj)
@@ -62,6 +96,8 @@ for raw in sys.stdin:
         reply(rid, dict(sessionId=SESSION))
     elif method == "session/prompt":
         counts["prompt"] += 1
+        if os.environ.get("DONOR_GATE_PROMPT") == "1":
+            gate("release-prompt")
         assert params.get("sessionId") == SESSION
         text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
         if first_prompt:
@@ -77,11 +113,22 @@ for raw in sys.stdin:
             reply(rid, dict(stopReason="end_turn"))
     elif method == "session/close":
         counts["close"] += 1
-        reply(rid, {})
+        if os.environ.get("DONOR_CLOSE_SILENT") == "1":
+            journal("close-silent")
+        elif MODE == "close-error":
+            send(dict(jsonrpc="2.0", id=rid, error=dict(code=-32002, message="Resource not found")))
+        else:
+            reply(rid, {})
     elif method in ("session/set_config_option", "session/set_mode"):
+        if MODE == "config-gate":
+            gate("release-config")
         reply(rid, {})
     elif rid is not None:
         reply(rid, {})
     # notifications ignored
 journal("stdin-eof", counts=counts)
+if MODE.startswith("stubborn"):
+    while True:
+        time.sleep(1)
+journal("exit")
 (ROOT / "counts.json").write_text(json.dumps(counts))
