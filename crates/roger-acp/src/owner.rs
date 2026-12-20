@@ -690,15 +690,19 @@ async fn on_endpoint(
             deliver(state, value).await
         }
         RawJsonRpcMessage::Request(request) => {
-            // Authority-free profile: a reverse ask has no current grant. Settle
-            // it once back at the donor (the requester), not toward the client.
-            let reply = RawJsonRpcResponse::new(
-                request.id.clone(),
-                Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                    -32800,
-                    "managed binding is authority-free; reverse request cancelled",
-                ))),
-            );
+            // Authority-free profile: no attachment may decide a reverse ask.
+            // Settle it once, back at the donor, with the terminal result its
+            // method defines, so a donor waiting for the reply can continue.
+            let settled: Result<Value, Box<agent_client_protocol::RawJsonRpcError>> =
+                match request.method.as_ref() {
+                    "session/request_permission" => Ok(json!({"outcome": {"outcome": "cancelled"}})),
+                    "elicitation/create" => Ok(json!({"action": "cancel"})),
+                    _ => Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
+                        -32800,
+                        "managed binding is authority-free; reverse request cancelled",
+                    ))),
+                };
+            let reply = RawJsonRpcResponse::new(request.id.clone(), settled);
             port_tx.as_ref().ok_or_else(|| "owner: stable channel closed".to_string())?
                 .unbounded_send(TransportFrame::Single(reply.into()))
                 .map_err(|_| "owner: stable channel closed".to_string())?;
@@ -1096,6 +1100,32 @@ mod tests {
         };
         assert_eq!(reply.id(), &RawJsonRpcId::from("rev-1".to_string()));
         assert!(matches!(reply, RawJsonRpcResponse::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn reverse_asks_get_the_typed_terminal_result() {
+        async fn settle(method: &str) -> Value {
+            let mut s = OwnerState::new();
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let msg: RawJsonRpcMessage = serde_json::from_value(json!({
+                "jsonrpc":"2.0","id":"rev-7","method":method,"params":{}
+            }))
+            .unwrap();
+            on_endpoint(&mut s, TransportFrame::Single(msg), &Some(tx)).await.unwrap();
+            assert!(rx.try_recv().is_err(), "exactly one reply per ask");
+            let Some(TransportFrame::Single(RawJsonRpcMessage::Response(reply))) = rx.next().await else {
+                panic!("expected a response frame to the donor");
+            };
+            serde_json::to_value(&reply).unwrap()
+        };
+        let permission = settle("session/request_permission").await;
+        assert_eq!(permission["id"], "rev-7");
+        assert_eq!(permission["result"], json!({"outcome": {"outcome": "cancelled"}}));
+        let form = settle("elicitation/create").await;
+        assert_eq!(form["result"], json!({"action": "cancel"}));
+        let other = settle("session/unknown").await;
+        assert_eq!(other["error"]["code"], -32800);
+        assert!(other.get("result").is_none());
     }
 
     #[test]

@@ -51,6 +51,11 @@ pub(super) struct Target {
     // Keep the group ID even after wait() reaps the leader.
     #[cfg(unix)]
     group: Option<i32>,
+    // Tokio forgets the pid once the child is reaped; keep identity for the record.
+    pid: Option<u32>,
+    start: Option<u64>,
+    // Process group, kept for the record after `stop_group` consumes its copy.
+    pgid: Option<i32>,
     exit: Option<std::process::ExitStatus>,
     signals: Vec<&'static str>,
     group_empty_after: Option<bool>,
@@ -73,6 +78,9 @@ impl Target {
         Ok(Self {
             #[cfg(unix)]
             group: child.id().map(|pid| pid as i32),
+            pid: child.id(),
+            start: child.id().and_then(start_ticks),
+            pgid: child.id().map(|pid| pid as i32),
             exit: None,
             signals: Vec::new(),
             group_empty_after: None,
@@ -91,15 +99,12 @@ impl Target {
             return;
         };
         observer.record(TargetExit {
-            pid: self.child.id(),
+            pid: self.pid,
             #[cfg(unix)]
-            start_ticks: self.child.id().and_then(start_ticks),
+            start_ticks: self.start,
             #[cfg(not(unix))]
             start_ticks: None,
-            #[cfg(unix)]
-            pgid: self.group,
-            #[cfg(not(unix))]
-            pgid: None,
+            pgid: self.pgid,
             exit: self.exit,
             signals: std::mem::take(&mut self.signals),
             group_empty_after: self.group_empty_after,
