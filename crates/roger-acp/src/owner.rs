@@ -849,37 +849,71 @@ pub(crate) async fn attach_stdio(
     let plan = plan(key, config_path)?;
     let dir = binding_dir(state, &plan.scope);
     let socket_path = dir.join("sock");
-    let token_path = dir.join("token");
-    if !socket_path.exists() {
-        spawn_owner(key, config_path, state, &dir)?;
-        wait_for_socket(&socket_path).await?;
+    let pid_path = dir.join(PID_FILE);
+    // One respawn is allowed: for a socket left behind by an owner that is
+    // no longer running. An owner this adapter started and then lost is an
+    // error, not a reason to start another.
+    let mut spawned = false;
+    loop {
+        if !socket_path.exists() {
+            spawn_owner(key, config_path, state, &dir)?;
+            wait_for_socket(&socket_path).await?;
+            spawned = true;
+        }
+        let stream = match UnixStream::connect(&socket_path).await {
+            Ok(stream) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let holder = tokio::fs::read_to_string(&pid_path)
+                    .await
+                    .ok()
+                    .and_then(|text| live_owner(&text));
+                return Err(match holder {
+                    Some(pid) if spawned => format!(
+                        "owner connect: {e}; owner pid {pid} started by this adapter is not serving"
+                    ),
+                    Some(pid) => format!(
+                        "owner connect: {e}; pid file names live owner pid {pid}, which is not serving; not respawning"
+                    ),
+                    None if spawned => format!(
+                        "owner connect: {e}; owner started by this adapter exited before serving"
+                    ),
+                    None => {
+                        // Stale socket, token and pid file from a dead owner:
+                        // clear them and start a fresh owner for this binding.
+                        for name in ["sock", "token", PID_FILE] {
+                            let _ = tokio::fs::remove_file(dir.join(name)).await;
+                        }
+                        continue;
+                    }
+                });
+            }
+            Err(e) => return Err(format!("owner connect: {e}")),
+        };
+        let (read, mut write) = tokio::io::split(stream);
+        let token = tokio::fs::read_to_string(dir.join("token"))
+            .await
+            .map_err(|e| format!("owner token read: {e}"))?;
+        let attach = json!({CONTROL: "attach", "token": token.trim(), "cursor": Value::Null});
+        write
+            .write_all(format!("{attach}\n").as_bytes())
+            .await
+            .map_err(|e| format!("owner attach write: {e}"))?;
+        let mut owner_reader = BufReader::new(read);
+        let mut first = String::new();
+        owner_reader
+            .read_line(&mut first)
+            .await
+            .map_err(|e| format!("owner attach read: {e}"))?;
+        let reply: Value =
+            serde_json::from_str(first.trim()).map_err(|e| format!("owner attach reply: {e}"))?;
+        if reply.get(CONTROL).and_then(Value::as_str) != Some("attached") {
+            return Err(format!(
+                "owner attach rejected: {}",
+                reply.get("reason").and_then(Value::as_str).unwrap_or("unknown")
+            ));
+        }
+        return bridge_stdio(owner_reader, write).await;
     }
-    let token = tokio::fs::read_to_string(&token_path)
-        .await
-        .map_err(|e| format!("owner token read: {e}"))?;
-    let stream = UnixStream::connect(&socket_path)
-        .await
-        .map_err(|e| format!("owner connect: {e}"))?;
-    let (read, mut write) = tokio::io::split(stream);
-    let attach = json!({CONTROL: "attach", "token": token.trim(), "cursor": Value::Null});
-    write
-        .write_all(format!("{attach}\n").as_bytes())
-        .await
-        .map_err(|e| format!("owner attach write: {e}"))?;
-    let mut owner_reader = BufReader::new(read);
-    let mut first = String::new();
-    owner_reader
-        .read_line(&mut first)
-        .await
-        .map_err(|e| format!("owner attach read: {e}"))?;
-    let reply: Value = serde_json::from_str(first.trim()).map_err(|e| format!("owner attach reply: {e}"))?;
-    if reply.get(CONTROL).and_then(Value::as_str) != Some("attached") {
-        return Err(format!(
-            "owner attach rejected: {}",
-            reply.get("reason").and_then(Value::as_str).unwrap_or("unknown")
-        ));
-    }
-    bridge_stdio(owner_reader, write).await
 }
 
 /// Pump local stdio <-> owner socket. Snapshot frames already queued by the
@@ -1062,6 +1096,90 @@ mod tests {
         };
         assert_eq!(reply.id(), &RawJsonRpcId::from("rev-1".to_string()));
         assert!(matches!(reply, RawJsonRpcResponse::Error { .. }));
+    }
+
+    #[test]
+    fn stale_pid_file_is_not_a_live_owner() {
+        let me = own_identity().expect("this process has a start time");
+        assert_eq!(live_owner(me.to_string().as_str()), Some(std::process::id()));
+        // Same pid, different start time: the pid was reused.
+        let reused = json!({"pid": std::process::id(), "start_ticks": 1});
+        assert_eq!(live_owner(reused.to_string().as_str()), None);
+        assert_eq!(live_owner("not json"), None);
+        assert_eq!(live_owner(r#"{"pid": 99999999, "start_ticks": 1}"#), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_record_keeps_forced_and_clean_apart() {
+        use std::os::unix::process::ExitStatusExt;
+        let identity = json!({"pid": 7, "start_ticks": 11});
+        let clean = TargetExit {
+            pid: Some(42),
+            start_ticks: Some(99),
+            pgid: Some(42),
+            exit: Some(std::process::ExitStatus::from_raw(0x100)),
+            signals: Vec::new(),
+            group_empty_after: Some(true),
+        };
+        let record = |reason: Reason, exit: Option<TargetExit>| {
+            let client_closed = matches!(
+                reason,
+                Reason::CloseAcked | Reason::CloseError | Reason::CloseTimeout
+            );
+            teardown_record(
+                &identity,
+                &Outcome {
+                    reason,
+                    uncertain: reason == Reason::CloseTimeout,
+                    error: None,
+                    endpoint_result: "ok".to_string(),
+                    generations: 2,
+                    inflight: 1,
+                    teardown_requests: if client_closed {
+                        vec!["session/close"]
+                    } else {
+                        Vec::new()
+                    },
+                },
+                exit,
+            )
+        };
+        let closed = record(Reason::CloseAcked, Some(clean.clone()));
+        assert_eq!(closed["child"]["pid"], 42);
+        assert_eq!(closed["child"]["start_ticks"], 99);
+        assert_eq!(closed["child"]["pgid"], 42);
+        assert_eq!(closed["exit"], json!({"code": 1}));
+        assert_eq!(closed["signals_sent"], json!([]));
+        assert_eq!(closed["group_empty_after"], true);
+        assert_eq!(closed["close_settled"], "result");
+        assert_eq!(closed["eof_sent"], true);
+        assert_eq!(closed["uncertain"], false);
+        assert_eq!(closed["teardown_requests"], json!(["session/close"]));
+        assert_eq!(closed["generations"], 2);
+        assert_eq!(closed["inflight_at_teardown"], 1);
+        assert_eq!(closed["descendants_outside_group"], "not-checked");
+
+        let mut forced = clean.clone();
+        forced.exit = Some(std::process::ExitStatus::from_raw(9));
+        forced.signals = vec!["TERM", "KILL"];
+        forced.group_empty_after = Some(false);
+        let killed = record(Reason::CloseTimeout, Some(forced));
+        assert_eq!(killed["exit"], json!({"signal": 9}));
+        assert_eq!(killed["signals_sent"], json!(["TERM", "KILL"]));
+        assert_eq!(killed["group_empty_after"], false);
+        assert_eq!(killed["close_settled"], "none");
+        assert_eq!(killed["uncertain"], true);
+        assert_eq!(killed["teardown_requests"], json!(["session/close"]));
+
+        // Terminate sends no session method of its own.
+        let terminated = record(Reason::Terminate, None);
+        assert_eq!(terminated["teardown_requests"], json!([]));
+        assert_eq!(terminated["close_settled"], "none");
+        assert_eq!(terminated["child"], Value::Null);
+        assert_eq!(terminated["exit"], Value::Null);
+        assert_eq!(terminated["group_empty_after"], Value::Null);
+        assert_eq!(terminated["uncertain"], false);
     }
 
     #[tokio::test]
