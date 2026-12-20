@@ -71,7 +71,17 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, ServeMode::Auto, None, None, true, None, None).await
+    serve_connection(
+        transport,
+        config,
+        ServeMode::Auto,
+        None,
+        None,
+        true,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Keep the catalog key's protocol on repeated initialization as well as the first offer.
@@ -181,7 +191,17 @@ pub async fn serve_with_hooks<T: ConnectTo<Agent>>(
     hooks: Option<&HookSpec>,
     allow_subagents: bool,
 ) -> Result<(), Error> {
-    serve_connection(transport, config, mode, None, hooks, allow_subagents, None, None).await
+    serve_connection(
+        transport,
+        config,
+        mode,
+        None,
+        hooks,
+        allow_subagents,
+        None,
+        None,
+    )
+    .await
 }
 
 fn replay(channel: Channel, frames: Vec<TransportFrame>) -> Channel {
@@ -220,6 +240,7 @@ async fn replay_pump(real: Channel, peer: Channel, injected: Vec<TransportFrame>
 // use the original configuration, without hook arguments or credentials.
 /// `exit`, when given, receives how the donor process ended once the
 /// connection is over. Plain open and serve connections pass none.
+#[allow(clippy::too_many_arguments)] // one transport, one policy per setting, one exit observer
 pub(crate) async fn serve_connection(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
@@ -254,7 +275,17 @@ pub(crate) async fn serve_connection(
         return serve_adaptive_endpoint(transport, config, auth, child, state, default_model, exit)
             .await;
     }
-    serve_endpoint(transport, config, mode, auth, child, state, default_model, exit).await
+    serve_endpoint(
+        transport,
+        config,
+        mode,
+        auth,
+        child,
+        state,
+        default_model,
+        exit,
+    )
+    .await
 }
 
 async fn serve_adaptive_endpoint(
@@ -432,6 +463,7 @@ async fn swallow_initialize_pump(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors `serve_connection`
 async fn serve_endpoint(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,

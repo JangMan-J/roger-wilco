@@ -16,7 +16,8 @@ const DRIVE: &str = include_str!("managed-owner/drive.py");
 const TEARDOWN: &str = include_str!("managed-owner/teardown.py");
 
 fn run(script: &str, name: &str) {
-    let root = std::env::temp_dir().join(format!("roger-managed-owner-{name}-{}", std::process::id()));
+    let root =
+        std::env::temp_dir().join(format!("roger-managed-owner-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("donor.py"), DONOR).unwrap();

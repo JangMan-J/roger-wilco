@@ -203,11 +203,7 @@ async def stale_binding():
     assert alive(case.ident), "donor should outlive a killed owner"
     assert sorted(p.name for p in case.binding.iterdir()) == ["pid", "sock", "token"], "killed owner left no binding"
     # The next adapter finds a refused socket and a dead pid: it starts a fresh owner.
-    proc, q, sid = await case.bootstrap()
-    if await case.reply(q, 1) is None:
-        proc.kill()
-        await proc.wait()
-        raise AssertionError(f"adapter did not recover the stale binding: stderr={ (await proc.stderr.read()).decode()[-400:] }")
+    proc, q, sid = await case.bootstrap()  # bootstrap fails if no reply arrives
     second = await wait_for(lambda: [r["identity"] for r in journal(ROOT / "stale") if r["event"] == "start" and r["identity"]["pid"] != case.ident["pid"]])
     assert second, "no fresh owner started for the stale binding"
     assert not (case.binding / "teardown.json").exists(), "a killed owner cannot record; the record belongs to the next run"

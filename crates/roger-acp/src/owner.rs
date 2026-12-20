@@ -256,9 +256,7 @@ pub(crate) async fn run_owner(
     }
     // No live owner holds the binding: a leftover socket must not block it.
     let _ = tokio::fs::remove_file(&socket_path).await;
-    let token = roger::sha256_hex(
-        format!("{}\u{1f}{}", plan.scope, std::process::id()).as_bytes(),
-    );
+    let token = roger::sha256_hex(format!("{}\u{1f}{}", plan.scope, std::process::id()).as_bytes());
     // Token and pid exist before the socket, so an adapter that sees the
     // socket finds both.
     tokio::fs::write(&token_path, &token)
@@ -569,11 +567,17 @@ async fn handle_connection(
     if control.get(CONTROL).and_then(Value::as_str) != Some("attach")
         && control.get(CONTROL).and_then(Value::as_str) != Some("terminate")
     {
-        let _ = write.write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"expected attach or terminate\"}\n").await;
+        let _ = write
+            .write_all(
+                b"{\"rogerOwner\":\"rejected\",\"reason\":\"expected attach or terminate\"}\n",
+            )
+            .await;
         return Ok(());
     }
     if control.get("token").and_then(Value::as_str) != Some(token) {
-        let _ = write.write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"bad token\"}\n").await;
+        let _ = write
+            .write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"bad token\"}\n")
+            .await;
         return Ok(());
     }
     if control[CONTROL].as_str() == Some("terminate") {
@@ -582,11 +586,15 @@ async fn handle_connection(
         return Ok(());
     }
     if state.closing {
-        let _ = write.write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"binding is closing\"}\n").await;
+        let _ = write
+            .write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"binding is closing\"}\n")
+            .await;
         return Ok(());
     }
     if state.current.is_some() {
-        let _ = write.write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"writer held\"}\n").await;
+        let _ = write
+            .write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"writer held\"}\n")
+            .await;
         return Ok(());
     }
     let cursor = control.get("cursor").and_then(Value::as_u64);
@@ -601,16 +609,28 @@ async fn handle_connection(
     state.next_generation += 1;
     let gen_id = state.next_generation;
     let attached = json!({CONTROL: "attached", "generation": gen_id, "cursor": state.head});
-    if write.write_all(format!("{attached}\n").as_bytes()).await.is_err() {
+    if write
+        .write_all(format!("{attached}\n").as_bytes())
+        .await
+        .is_err()
+    {
         return Ok(());
     }
     for value in snapshot {
-        if write.write_all(format!("{value}\n").as_bytes()).await.is_err() {
+        if write
+            .write_all(format!("{value}\n").as_bytes())
+            .await
+            .is_err()
+        {
             return Ok(());
         }
     }
     let _ = write.flush().await;
-    state.current = Some(Generation { id: gen_id, to_owner: HashMap::new(), writer: write });
+    state.current = Some(Generation {
+        id: gen_id,
+        to_owner: HashMap::new(),
+        writer: write,
+    });
     *reader = Some(buf);
     line.clear();
     Ok(())
@@ -674,7 +694,10 @@ async fn on_endpoint(
             }
             if let Some((gen_id, client_id)) = origin {
                 if let Some(obj) = value.as_object_mut() {
-                    obj.insert("id".into(), serde_json::to_value(&client_id).map_err(|e| e.to_string())?);
+                    obj.insert(
+                        "id".into(),
+                        serde_json::to_value(&client_id).map_err(|e| e.to_string())?,
+                    );
                 }
                 if state.current.as_ref().is_some_and(|g| g.id == gen_id) {
                     deliver(state, value).await?;
@@ -693,17 +716,21 @@ async fn on_endpoint(
             // Authority-free profile: no attachment may decide a reverse ask.
             // Settle it once, back at the donor, with the terminal result its
             // method defines, so a donor waiting for the reply can continue.
-            let settled: Result<Value, Box<agent_client_protocol::RawJsonRpcError>> =
-                match request.method.as_ref() {
-                    "session/request_permission" => Ok(json!({"outcome": {"outcome": "cancelled"}})),
-                    "elicitation/create" => Ok(json!({"action": "cancel"})),
-                    _ => Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                        -32800,
-                        "managed binding is authority-free; reverse request cancelled",
-                    ))),
-                };
+            let settled: Result<Value, Box<agent_client_protocol::RawJsonRpcError>> = match request
+                .method
+                .as_ref()
+            {
+                "session/request_permission" => Ok(json!({"outcome": {"outcome": "cancelled"}})),
+                "elicitation/create" => Ok(json!({"action": "cancel"})),
+                _ => Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
+                    -32800,
+                    "managed binding is authority-free; reverse request cancelled",
+                ))),
+            };
             let reply = RawJsonRpcResponse::new(request.id.clone(), settled);
-            port_tx.as_ref().ok_or_else(|| "owner: stable channel closed".to_string())?
+            port_tx
+                .as_ref()
+                .ok_or_else(|| "owner: stable channel closed".to_string())?
                 .unbounded_send(TransportFrame::Single(reply.into()))
                 .map_err(|_| "owner: stable channel closed".to_string())?;
             Ok(())
@@ -746,20 +773,29 @@ async fn on_client(
                 let reply = RawJsonRpcResponse::new(
                     request.id.clone(),
                     Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                        -32000, "managed binding is closing",
+                        -32000,
+                        "managed binding is closing",
                     ))),
                 );
-                return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+                return deliver(
+                    state,
+                    serde_json::to_value(&reply).map_err(|e| e.to_string())?,
+                )
+                .await;
             }
             // Bootstrap interception: never run a second native setup.
-            if method == "initialize" {
-                if let Some(init) = &state.initialize {
-                    let reply = RawJsonRpcResponse::Result {
-                        id: request.id.clone(),
-                        result: init.clone(),
-                    };
-                    return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
-                }
+            if method == "initialize"
+                && let Some(init) = &state.initialize
+            {
+                let reply = RawJsonRpcResponse::Result {
+                    id: request.id.clone(),
+                    result: init.clone(),
+                };
+                return deliver(
+                    state,
+                    serde_json::to_value(&reply).map_err(|e| e.to_string())?,
+                )
+                .await;
             }
             if method == "session/new" {
                 let field = |key: &str| match &request.params {
@@ -767,14 +803,22 @@ async fn on_client(
                     _ => None,
                 };
                 // Authority-free: refuse authority-bearing MCP declarations.
-                if field("mcpServers").and_then(|v| v.as_array().cloned()).is_some_and(|s| !s.is_empty()) {
+                if field("mcpServers")
+                    .and_then(|v| v.as_array().cloned())
+                    .is_some_and(|s| !s.is_empty())
+                {
                     let reply = RawJsonRpcResponse::new(
                         request.id.clone(),
                         Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                            -32602, "managed binding is authority-free; MCP declarations refused",
+                            -32602,
+                            "managed binding is authority-free; MCP declarations refused",
                         ))),
                     );
-                    return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+                    return deliver(
+                        state,
+                        serde_json::to_value(&reply).map_err(|e| e.to_string())?,
+                    )
+                    .await;
                 }
                 if let Some((_, new)) = &state.session {
                     let cwd = field("cwd").and_then(|v| v.as_str().map(str::to_owned));
@@ -782,22 +826,33 @@ async fn on_client(
                         let reply = RawJsonRpcResponse::new(
                             request.id.clone(),
                             Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                                -32602, "managed attach workspace mismatch",
+                                -32602,
+                                "managed attach workspace mismatch",
                             ))),
                         );
-                        return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+                        return deliver(
+                            state,
+                            serde_json::to_value(&reply).map_err(|e| e.to_string())?,
+                        )
+                        .await;
                     }
                     let reply = RawJsonRpcResponse::Result {
                         id: request.id.clone(),
                         result: new.clone(),
                     };
-                    return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+                    return deliver(
+                        state,
+                        serde_json::to_value(&reply).map_err(|e| e.to_string())?,
+                    )
+                    .await;
                 }
                 if let Some(c) = field("cwd").and_then(|v| v.as_str().map(str::to_owned)) {
                     state.session_cwd = Some(c);
                 }
             }
-            if matches!(method.as_str(), "session/resume" | "session/load") && state.session.is_some() {
+            if matches!(method.as_str(), "session/resume" | "session/load")
+                && state.session.is_some()
+            {
                 let reply = RawJsonRpcResponse::new(
                     request.id.clone(),
                     Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
@@ -805,14 +860,20 @@ async fn on_client(
                         "managed attach replays session state; native resume/load is not forwarded",
                     ))),
                 );
-                return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+                return deliver(
+                    state,
+                    serde_json::to_value(&reply).map_err(|e| e.to_string())?,
+                )
+                .await;
             }
             if method == "session/close" {
                 state.closing = true;
             }
             let owner_id = state.fresh_owner_id();
             if matches!(method.as_str(), "initialize" | "session/new") {
-                state.pending_bootstrap.insert(owner_id.clone(), method.clone());
+                state
+                    .pending_bootstrap
+                    .insert(owner_id.clone(), method.clone());
             }
             if method == "session/close" {
                 state.close_owner_id = Some(owner_id.clone());
@@ -820,18 +881,26 @@ async fn on_client(
             if let Some(g) = state.current.as_mut() {
                 g.to_owner.insert(request.id.clone(), owner_id.clone());
             }
-            state.inflight.insert(owner_id.clone(), (gen_id, request.id.clone()));
+            state
+                .inflight
+                .insert(owner_id.clone(), (gen_id, request.id.clone()));
             request.id = owner_id;
             let frame = TransportFrame::Single(RawJsonRpcMessage::Request(request));
-            port_tx.as_ref().ok_or_else(|| "owner: stable channel closed".to_string())?
-                .unbounded_send(frame).map_err(|_| "owner: stable channel closed".to_string())?;
+            port_tx
+                .as_ref()
+                .ok_or_else(|| "owner: stable channel closed".to_string())?
+                .unbounded_send(frame)
+                .map_err(|_| "owner: stable channel closed".to_string())?;
             Ok(())
         }
         RawJsonRpcMessage::Notification(note) => {
             // Client notifications (e.g. v2 session/cancel) pass through unchanged.
             let frame = TransportFrame::Single(RawJsonRpcMessage::Notification(note));
-            port_tx.as_ref().ok_or_else(|| "owner: stable channel closed".to_string())?
-                .unbounded_send(frame).map_err(|_| "owner: stable channel closed".to_string())?;
+            port_tx
+                .as_ref()
+                .ok_or_else(|| "owner: stable channel closed".to_string())?
+                .unbounded_send(frame)
+                .map_err(|_| "owner: stable channel closed".to_string())?;
             Ok(())
         }
         RawJsonRpcMessage::Response(_) => {
@@ -913,7 +982,10 @@ pub(crate) async fn attach_stdio(
         if reply.get(CONTROL).and_then(Value::as_str) != Some("attached") {
             return Err(format!(
                 "owner attach rejected: {}",
-                reply.get("reason").and_then(Value::as_str).unwrap_or("unknown")
+                reply
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
             ));
         }
         return bridge_stdio(owner_reader, write).await;
@@ -1064,11 +1136,16 @@ mod tests {
         let mut s = OwnerState::new();
         s.next_generation += 1;
         let owner_id = s.fresh_owner_id();
-        s.inflight.insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
+        s.inflight
+            .insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
         // Install a real writer, then detach it.
         let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
         let (_r, writer) = tokio::io::split(sock);
-        s.current = Some(Generation { id: 1, to_owner: HashMap::new(), writer });
+        s.current = Some(Generation {
+            id: 1,
+            to_owner: HashMap::new(),
+            writer,
+        });
         detach(&mut s);
         assert!(s.current.is_none(), "detach must remove the active writer");
         // The late completion still maps to its origin, not a new writer.
@@ -1092,14 +1169,19 @@ mod tests {
             "jsonrpc":"2.0","id":"rev-1","method":"session/request_permission","params":{}
         }))
         .unwrap();
-        on_endpoint(&mut s, TransportFrame::Single(msg), &Some(tx)).await.unwrap();
+        on_endpoint(&mut s, TransportFrame::Single(msg), &Some(tx))
+            .await
+            .unwrap();
         // The settlement travels back toward the donor (port), not the client.
         let frame = rx.next().await.expect("a reply to the donor");
         let TransportFrame::Single(RawJsonRpcMessage::Response(reply)) = frame else {
             panic!("expected a response frame to the donor");
         };
         assert_eq!(reply.id(), &RawJsonRpcId::from("rev-1".to_string()));
-        assert!(matches!(reply, RawJsonRpcResponse::Result { .. }), "a permission ask gets a result, not an error");
+        assert!(
+            matches!(reply, RawJsonRpcResponse::Result { .. }),
+            "a permission ask gets a result, not an error"
+        );
         assert!(rx.try_recv().is_err(), "exactly one reply per ask");
     }
 
@@ -1112,8 +1194,11 @@ mod tests {
                 "jsonrpc":"2.0","id":"rev-7","method":method,"params":{}
             }))
             .unwrap();
-            on_endpoint(&mut s, TransportFrame::Single(msg), &Some(tx)).await.unwrap();
-            let Some(TransportFrame::Single(RawJsonRpcMessage::Response(reply))) = rx.next().await else {
+            on_endpoint(&mut s, TransportFrame::Single(msg), &Some(tx))
+                .await
+                .unwrap();
+            let Some(TransportFrame::Single(RawJsonRpcMessage::Response(reply))) = rx.next().await
+            else {
                 panic!("expected a response frame to the donor");
             };
             assert!(rx.try_recv().is_err(), "exactly one reply per ask");
@@ -1121,7 +1206,10 @@ mod tests {
         }
         let permission = settle("session/request_permission").await;
         assert_eq!(permission["id"], "rev-7");
-        assert_eq!(permission["result"], json!({"outcome": {"outcome": "cancelled"}}));
+        assert_eq!(
+            permission["result"],
+            json!({"outcome": {"outcome": "cancelled"}})
+        );
         let form = settle("elicitation/create").await;
         assert_eq!(form["result"], json!({"action": "cancel"}));
         let other = settle("session/unknown").await;
@@ -1132,7 +1220,10 @@ mod tests {
     #[test]
     fn stale_pid_file_is_not_a_live_owner() {
         let me = own_identity().expect("this process has a start time");
-        assert_eq!(live_owner(me.to_string().as_str()), Some(std::process::id()));
+        assert_eq!(
+            live_owner(me.to_string().as_str()),
+            Some(std::process::id())
+        );
         // Same pid, different start time: the pid was reused.
         let reused = json!({"pid": std::process::id(), "start_ticks": 1});
         assert_eq!(live_owner(reused.to_string().as_str()), None);
@@ -1222,11 +1313,18 @@ mod tests {
         let other: RawJsonRpcMessage =
             serde_json::from_value(json!({"jsonrpc":"2.0","id":"other-1","result":{"ok":true}}))
                 .unwrap();
-        on_endpoint(&mut s, TransportFrame::Single(other), &Some(tx.clone())).await.unwrap();
-        assert!(!s.close_done, "an unrelated success must not settle the close");
+        on_endpoint(&mut s, TransportFrame::Single(other), &Some(tx.clone()))
+            .await
+            .unwrap();
+        assert!(
+            !s.close_done,
+            "an unrelated success must not settle the close"
+        );
         let close: RawJsonRpcMessage =
             serde_json::from_value(json!({"jsonrpc":"2.0","id":"close-9","result":{}})).unwrap();
-        on_endpoint(&mut s, TransportFrame::Single(close), &Some(tx)).await.unwrap();
+        on_endpoint(&mut s, TransportFrame::Single(close), &Some(tx))
+            .await
+            .unwrap();
         assert!(s.close_done, "the matching close reply settles the wait");
     }
 }
