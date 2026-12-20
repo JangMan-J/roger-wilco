@@ -15,7 +15,7 @@
 
 use crate::{AcpAgentConfig, ServeMode, catalog, serve_connection};
 use agent_client_protocol::{
-    Channel, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcResponse, TransportFrame,
+    Channel, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcResponse, TransportFrame,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -67,6 +67,11 @@ pub(crate) fn plan(key: &str, config_path: Option<&Path>) -> Result<OwnerPlan, S
     if !matches!(adapter, catalog::LocalAdapter::Acp) {
         return Err(format!("managed open {key}: only ACP adapters are managed"));
     }
+    if target.acp_version != 1 {
+        return Err(format!(
+            "managed open {key}: first increment manages only v1 targets synthesized to v2"
+        ));
+    }
     let scope = format!(
         "{}\u{1f}{}\u{1f}{}",
         target.id,
@@ -103,7 +108,13 @@ struct OwnerState {
     head: u64,
     initialize: Option<Value>,
     session: Option<(String, Value)>,
+    session_cwd: Option<String>,
+    /// Forwarded bootstrap requests keyed by owner id -> method, so caching is
+    /// by originating method rather than result shape.
+    pending_bootstrap: HashMap<RawJsonRpcId, String>,
     closing: bool,
+    close_owner_id: Option<RawJsonRpcId>,
+    close_done: bool,
     close_result: Option<Value>,
 }
 
@@ -118,7 +129,11 @@ impl OwnerState {
             head: 0,
             initialize: None,
             session: None,
+            session_cwd: None,
+            pending_bootstrap: HashMap::new(),
             closing: false,
+            close_owner_id: None,
+            close_done: false,
             close_result: None,
         }
     }
@@ -204,12 +219,12 @@ pub(crate) async fn run_owner(
                     // A rejected connection is closed by dropping it; the binding lives on.
                     let _ = reason;
                 }
-                continue;
+                // Fall through so a terminate handshake reaches the shutdown join.
             }
             frame = port_rx.next() => {
                 let Some(frame) = frame else { break Err("owner: endpoint closed the stable channel".to_string()); };
-                if let Err(e) = on_endpoint(&mut state, frame).await { break Err(e); }
-                if state.closing && state.close_result.is_some() {
+                if let Err(e) = on_endpoint(&mut state, frame, &port_tx).await { break Err(e); }
+                if state.closing && state.close_done {
                     shutdown = true;
                 }
             }
@@ -248,7 +263,7 @@ pub(crate) async fn run_owner(
                     Some(d) => tokio::time::sleep_until(d).await,
                     None => std::future::pending().await,
                 }
-            }, if close_deadline.is_some() && state.close_result.is_none() => {
+            }, if close_deadline.is_some() && !state.close_done => {
                 break Err("owner: close timed out; outcome uncertain".to_string());
             }
         }
@@ -371,7 +386,11 @@ async fn deliver(state: &mut OwnerState, value: Value) -> Result<(), String> {
 /// Endpoint output: cache bootstrap, journal updates/receipts, translate IDs
 /// back to the owning generation, and answer reverse asks with typed denial
 /// (the first increment admits no client authority).
-async fn on_endpoint(state: &mut OwnerState, frame: TransportFrame) -> Result<(), String> {
+async fn on_endpoint(
+    state: &mut OwnerState,
+    frame: TransportFrame,
+    port_tx: &Option<futures::channel::mpsc::UnboundedSender<TransportFrame>>,
+) -> Result<(), String> {
     let TransportFrame::Single(message) = frame else {
         return Ok(());
     };
@@ -379,18 +398,25 @@ async fn on_endpoint(state: &mut OwnerState, frame: TransportFrame) -> Result<()
         RawJsonRpcMessage::Response(reply) => {
             let owner_id = reply.id().clone();
             let origin = state.inflight.remove(&owner_id);
+            let bootstrap = state.pending_bootstrap.remove(&owner_id);
             let mut value = serde_json::to_value(&reply).map_err(|e| e.to_string())?;
-            // Cache the bootstrap results for replay on a later attachment.
+            // Cache bootstrap by originating method, not result shape.
             if let RawJsonRpcResponse::Result { result, .. } = &reply {
-                if state.initialize.is_none() && result.get("protocolVersion").is_some() {
-                    state.initialize = Some(result.clone());
+                match bootstrap.as_deref() {
+                    Some("initialize") => state.initialize = Some(result.clone()),
+                    Some("session/new") => {
+                        if let Some(sid) = result.get("sessionId").and_then(Value::as_str) {
+                            state.session = Some((sid.to_string(), result.clone()));
+                        }
+                    }
+                    _ => {}
                 }
-                if state.session.is_none()
-                    && let Some(sid) = result.get("sessionId").and_then(Value::as_str)
-                {
-                    state.session = Some((sid.to_string(), result.clone()));
-                }
-                if state.closing && state.close_result.is_none() {
+            }
+            // Correlate the specific close request: an unrelated success while
+            // closing must not end the wait; a close error still settles it.
+            if state.close_owner_id.as_ref() == Some(&owner_id) {
+                state.close_done = true;
+                if let RawJsonRpcResponse::Result { result, .. } = &reply {
                     state.close_result = Some(result.clone());
                 }
             }
@@ -412,8 +438,8 @@ async fn on_endpoint(state: &mut OwnerState, frame: TransportFrame) -> Result<()
             deliver(state, value).await
         }
         RawJsonRpcMessage::Request(request) => {
-            // Authority-free profile: a reverse ask has no current grant. Answer
-            // once with a typed cancellation rather than replaying or forwarding.
+            // Authority-free profile: a reverse ask has no current grant. Settle
+            // it once back at the donor (the requester), not toward the client.
             let reply = RawJsonRpcResponse::new(
                 request.id.clone(),
                 Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
@@ -421,8 +447,10 @@ async fn on_endpoint(state: &mut OwnerState, frame: TransportFrame) -> Result<()
                     "managed binding is authority-free; reverse request cancelled",
                 ))),
             );
-            let value = serde_json::to_value(&reply).map_err(|e| e.to_string())?;
-            deliver(state, value).await
+            port_tx.as_ref().ok_or_else(|| "owner: stable channel closed".to_string())?
+                .unbounded_send(TransportFrame::Single(reply.into()))
+                .map_err(|_| "owner: stable channel closed".to_string())?;
+            Ok(())
         }
     }
 }
@@ -458,6 +486,15 @@ async fn on_client(
     match message {
         RawJsonRpcMessage::Request(mut request) => {
             let method = request.method.as_ref().to_string();
+            if state.closing && method != "session/close" {
+                let reply = RawJsonRpcResponse::new(
+                    request.id.clone(),
+                    Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
+                        -32000, "managed binding is closing",
+                    ))),
+                );
+                return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+            }
             // Bootstrap interception: never run a second native setup.
             if method == "initialize" {
                 if let Some(init) = &state.initialize {
@@ -469,12 +506,39 @@ async fn on_client(
                 }
             }
             if method == "session/new" {
+                let field = |key: &str| match &request.params {
+                    Some(RawJsonRpcParams::Object(o)) => o.get(key).cloned(),
+                    _ => None,
+                };
+                // Authority-free: refuse authority-bearing MCP declarations.
+                if field("mcpServers").and_then(|v| v.as_array().cloned()).is_some_and(|s| !s.is_empty()) {
+                    let reply = RawJsonRpcResponse::new(
+                        request.id.clone(),
+                        Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
+                            -32602, "managed binding is authority-free; MCP declarations refused",
+                        ))),
+                    );
+                    return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+                }
                 if let Some((_, new)) = &state.session {
+                    let cwd = field("cwd").and_then(|v| v.as_str().map(str::to_owned));
+                    if cwd.is_some_and(|c| state.session_cwd.as_deref() != Some(c.as_str())) {
+                        let reply = RawJsonRpcResponse::new(
+                            request.id.clone(),
+                            Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
+                                -32602, "managed attach workspace mismatch",
+                            ))),
+                        );
+                        return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+                    }
                     let reply = RawJsonRpcResponse::Result {
                         id: request.id.clone(),
                         result: new.clone(),
                     };
                     return deliver(state, serde_json::to_value(&reply).map_err(|e| e.to_string())?).await;
+                }
+                if let Some(c) = field("cwd").and_then(|v| v.as_str().map(str::to_owned)) {
+                    state.session_cwd = Some(c);
                 }
             }
             if matches!(method.as_str(), "session/resume" | "session/load") && state.session.is_some() {
@@ -491,6 +555,12 @@ async fn on_client(
                 state.closing = true;
             }
             let owner_id = state.fresh_owner_id();
+            if matches!(method.as_str(), "initialize" | "session/new") {
+                state.pending_bootstrap.insert(owner_id.clone(), method.clone());
+            }
+            if method == "session/close" {
+                state.close_owner_id = Some(owner_id.clone());
+            }
             if let Some(g) = state.current.as_mut() {
                 g.to_owner.insert(request.id.clone(), owner_id.clone());
             }
@@ -699,15 +769,18 @@ mod tests {
         assert!(s.snapshot(Some(s.head)).unwrap().is_empty());
     }
 
-    #[test]
-    fn detach_revokes_writer_but_keeps_inflight_origin() {
+    #[tokio::test]
+    async fn detach_revokes_writer_but_keeps_inflight_origin() {
         let mut s = OwnerState::new();
         s.next_generation += 1;
         let owner_id = s.fresh_owner_id();
         s.inflight.insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
-        s.current = None;
+        // Install a real writer, then detach it.
+        let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (_r, writer) = tokio::io::split(sock);
+        s.current = Some(Generation { id: 1, to_owner: HashMap::new(), writer });
         detach(&mut s);
-        assert!(s.current.is_none());
+        assert!(s.current.is_none(), "detach must remove the active writer");
         // The late completion still maps to its origin, not a new writer.
         assert_eq!(s.inflight.get(&owner_id).unwrap().0, 1);
     }
@@ -719,5 +792,40 @@ mod tests {
         let b = s.fresh_owner_id();
         assert_ne!(a, b);
         assert_ne!(a, RawJsonRpcId::from(1i64));
+    }
+
+    #[tokio::test]
+    async fn reverse_ask_is_settled_back_at_the_donor() {
+        let mut s = OwnerState::new();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let msg: RawJsonRpcMessage = serde_json::from_value(json!({
+            "jsonrpc":"2.0","id":"rev-1","method":"session/request_permission","params":{}
+        }))
+        .unwrap();
+        on_endpoint(&mut s, TransportFrame::Single(msg), &Some(tx)).await.unwrap();
+        // The settlement travels back toward the donor (port), not the client.
+        let frame = rx.next().await.expect("a reply to the donor");
+        let TransportFrame::Single(RawJsonRpcMessage::Response(reply)) = frame else {
+            panic!("expected a response frame to the donor");
+        };
+        assert_eq!(reply.id(), &RawJsonRpcId::from("rev-1".to_string()));
+        assert!(matches!(reply, RawJsonRpcResponse::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn close_correlates_only_the_close_request() {
+        let mut s = OwnerState::new();
+        s.closing = true;
+        s.close_owner_id = Some(RawJsonRpcId::from("close-9".to_string()));
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let other: RawJsonRpcMessage =
+            serde_json::from_value(json!({"jsonrpc":"2.0","id":"other-1","result":{"ok":true}}))
+                .unwrap();
+        on_endpoint(&mut s, TransportFrame::Single(other), &Some(tx.clone())).await.unwrap();
+        assert!(!s.close_done, "an unrelated success must not settle the close");
+        let close: RawJsonRpcMessage =
+            serde_json::from_value(json!({"jsonrpc":"2.0","id":"close-9","result":{}})).unwrap();
+        on_endpoint(&mut s, TransportFrame::Single(close), &Some(tx)).await.unwrap();
+        assert!(s.close_done, "the matching close reply settles the wait");
     }
 }
