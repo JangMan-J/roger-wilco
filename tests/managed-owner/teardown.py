@@ -98,7 +98,6 @@ class Case:
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self.env)
         q = asyncio.Queue()
         asyncio.create_task(reader(proc, q))
-        proc.stderr._drained = asyncio.create_task(proc.stderr.read()) if proc.stderr else None
         return proc, q
 
     async def send(self, proc, obj):
@@ -206,7 +205,9 @@ async def stale_binding():
     # The next adapter finds a refused socket and a dead pid: it starts a fresh owner.
     proc, q, sid = await case.bootstrap()
     if await case.reply(q, 1) is None:
-        raise AssertionError(f"adapter did not recover the stale binding: rc={proc.returncode} stderr={await proc.stderr._drained}")
+        proc.kill()
+        await proc.wait()
+        raise AssertionError(f"adapter did not recover the stale binding: stderr={ (await proc.stderr.read()).decode()[-400:] }")
     second = await wait_for(lambda: [r["identity"] for r in journal(ROOT / "stale") if r["event"] == "start" and r["identity"]["pid"] != case.ident["pid"]])
     assert second, "no fresh owner started for the stale binding"
     assert not (case.binding / "teardown.json").exists(), "a killed owner cannot record; the record belongs to the next run"
@@ -301,4 +302,6 @@ async def main():
     print("VERDICT: PASS")
 
 
-asyncio.run(asyncio.wait_for(main(), timeout=180))
+
+if __name__ == "__main__":
+    asyncio.run(asyncio.wait_for(main(), timeout=180))
