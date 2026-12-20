@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Drive the shipped `roger acpx owner` + `open --managed` with a real v1 donor.
+
+Proves the managed-ownership boundary at the process level: the donor survives
+an attachment EOF mid-turn; a second adapter rebinds to the same donor PID/start
+and session with no second native initialize/session/new; an explicit close
+reaps the donor and ends the owner. Run via tests/managed_owner.rs, which sets
+ROGER_BIN to the freshly built binary. Synthetic donor; no model inference.
+"""
+import asyncio, json, os, sys, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ROGER = os.environ["ROGER_BIN"]
+WORK = ROOT / "work"; WORK.mkdir(exist_ok=True)
+STATEBASE = ROOT / "state"; STATEBASE.mkdir(exist_ok=True)
+STATE = STATEBASE / "roger-acp"
+CONFIG = ROOT / "targets.json"
+DONOR = ROOT / "donor.py"
+KEY = "synth/m"
+
+CONFIG.write_text(json.dumps({"targets": [dict(
+    id="synth", harness_label="Synth", acp_version=1, transport="local",
+    command=[sys.executable, str(DONOR)])]}))
+
+env = dict(os.environ)
+env.update(DONOR_ROOT=str(ROOT), DONOR_WORK=str(WORK), XDG_STATE_HOME=str(STATEBASE))
+
+def donor_identity():
+    for line in (ROOT / "donor.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        if row["event"] == "start":
+            return row["identity"]
+    raise RuntimeError("no donor start")
+
+def alive(ident):
+    try:
+        fields = Path(f"/proc/{ident['pid']}/stat").read_text().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return False
+    return int(fields[19]) == ident["start_ticks"] and fields[0] != "Z"
+
+async def reader(proc, q):
+    while True:
+        raw = await proc.stdout.readline()
+        if not raw:
+            return
+        line = raw.decode().strip()
+        if not line:
+            continue
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        await q.put(frame)
+
+async def wait_resp(q, rid, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        frame = await asyncio.wait_for(q.get(), timeout=max(0.01, end - time.time()))
+        if frame.get("id") == rid and ("result" in frame or "error" in frame):
+            if "error" in frame:
+                raise RuntimeError(f"error reply {rid}: {frame['error']}")
+            return frame["result"]
+    raise RuntimeError(f"timeout waiting response {rid}")
+
+async def wait_chunk(q, substr, timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        frame = await asyncio.wait_for(q.get(), timeout=max(0.01, end - time.time()))
+        u = frame.get("params", {}).get("update", {})
+        if u.get("sessionUpdate") == "agent_message_chunk":
+            if substr in u.get("content", {}).get("text", ""):
+                return
+    raise RuntimeError(f"timeout waiting chunk {substr!r}")
+
+async def adapter():
+    proc = await asyncio.create_subprocess_exec(
+        ROGER, "acpx", "open", "--managed", KEY, "--config", str(CONFIG),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, env=env)
+    q = asyncio.Queue()
+    task = asyncio.create_task(reader(proc, q))
+    return proc, q, task
+
+async def send(proc, obj):
+    proc.stdin.write((json.dumps(obj) + "\n").encode()); await proc.stdin.drain()
+
+def req(rid, method, **params):
+    return dict(jsonrpc="2.0", id=rid, method=method, params=params)
+
+async def main():
+    owner = await asyncio.create_subprocess_exec(
+        ROGER, "acpx", "owner", "--key", KEY, "--config", str(CONFIG), "--state", str(STATE),
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, env=env)
+    for _ in range(200):
+        if list(STATE.glob("owner/*/sock")):
+            break
+        await asyncio.sleep(0.025)
+    else:
+        raise RuntimeError("owner socket never appeared")
+    for _ in range(200):
+        if (ROOT / "donor.jsonl").exists() and any(
+                json.loads(l)["event"] == "start" for l in (ROOT / "donor.jsonl").read_text().splitlines()):
+            break
+        await asyncio.sleep(0.025)
+    ident = donor_identity()
+
+    # A: bootstrap + first prompt, then detach mid-turn (stdin EOF, no close).
+    a, aq, atask = await adapter()
+    await send(a, req(1, "initialize", protocolVersion=2, clientCapabilities={}))
+    assert (await wait_resp(aq, 1)).get("protocolVersion") == 2
+    await send(a, req(2, "session/new", cwd=str(WORK), mcpServers=[]))
+    sid = (await wait_resp(aq, 2))["sessionId"]
+    await send(a, req(3, "session/prompt", sessionId=sid, prompt=[dict(type="text", text="first")]))
+    await wait_chunk(aq, "before EOF")
+    a.stdin.close()
+    await asyncio.wait_for(a.wait(), timeout=10)
+    atask.cancel()
+    assert alive(ident), "donor died on attachment EOF"
+    (ROOT / "release-detached").write_text("1")
+    (ROOT / "release-completion").write_text("1")
+    await asyncio.sleep(0.5)
+    assert alive(ident), "donor died while detached"
+
+    # B: reattach, replayed bootstrap (no native setup), new prompt, close.
+    b, bq, btask = await adapter()
+    await send(b, req(1, "initialize", protocolVersion=2, clientCapabilities={}))
+    assert (await wait_resp(bq, 1)).get("protocolVersion") == 2
+    await send(b, req(2, "session/new", cwd=str(WORK), mcpServers=[]))
+    assert (await wait_resp(bq, 2))["sessionId"] == sid, "session changed across reattach"
+    await send(b, req(4, "session/prompt", sessionId=sid, prompt=[dict(type="text", text="second")]))
+    assert (await wait_resp(bq, 4)).get("messageId"), "no prompt receipt"
+    await wait_chunk(bq, "echo:second")
+    assert alive(ident), "donor replaced across reattach"
+    await send(b, req(5, "session/close", sessionId=sid))
+    assert (await wait_resp(bq, 5)) == {}
+    b.stdin.close()
+    await asyncio.wait_for(b.wait(), timeout=10)
+    btask.cancel()
+    for _ in range(200):
+        if not alive(ident):
+            break
+        await asyncio.sleep(0.025)
+    assert not alive(ident), "donor still alive after explicit close"
+    counts = json.loads((ROOT / "counts.json").read_text())
+    assert counts["initialize"] == 1, f"second native initialize: {counts}"
+    assert counts["session_new"] == 1, f"second native session/new: {counts}"
+    assert counts["prompt"] == 2, counts
+    assert counts["close"] == 1, counts
+    await asyncio.wait_for(owner.wait(), timeout=10)
+    print("VERDICT: PASS", counts)
+
+asyncio.run(asyncio.wait_for(main(), timeout=90))

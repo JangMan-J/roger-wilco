@@ -11,6 +11,7 @@ mod hooks;
 mod http_mcp;
 mod observation;
 mod open_model;
+mod owner;
 mod probe;
 mod synthesis;
 mod target;
@@ -213,7 +214,7 @@ async fn replay_pump(real: Channel, peer: Channel, injected: Vec<TransportFrame>
 
 // Only a live endpoint gets an overlay. Discovery and advertisement rechecks
 // use the original configuration, without hook arguments or credentials.
-async fn serve_connection(
+pub(crate) async fn serve_connection(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
     mode: ServeMode,

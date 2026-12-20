@@ -14,7 +14,8 @@ use std::{io::Read, path::PathBuf};
 const USAGE: &str = "\
 usage:
   roger acpx list [--json] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
-  roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] <KEY>
+  roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--managed] <KEY>
+  roger acpx owner --key KEY [--config PATH] [--state DIR]
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
@@ -595,6 +596,27 @@ async fn run_connect(args: &[String]) -> Result<(), String> {
     connect_peer_stdio(&client, &peer).await
 }
 
+async fn run_owner_cli(args: &[String]) -> Result<(), String> {
+    let mut key = None;
+    let mut config_path = None;
+    let mut state = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--key" => key = Some(next_value(&mut it, "--key")?),
+            "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
+            "--state" => state = Some(PathBuf::from(next_value(&mut it, "--state")?)),
+            other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+        }
+    }
+    let key = key.ok_or_else(|| format!("missing --key for owner\n{USAGE}"))?;
+    let state = match state {
+        Some(s) => s,
+        None => crate::owner::state_dir()?,
+    };
+    crate::owner::run_owner(&key, config_path.as_deref(), &state).await
+}
+
 async fn run_list(args: &[String]) -> Result<(), String> {
     let mut json_out = false;
     let mut opts = ListOptions::default();
@@ -630,9 +652,11 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     let mut config_path = None;
     let mut home = HomeOptions::new();
     let mut key: Option<String> = None;
+    let mut managed = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--managed" => managed = true,
             "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
             "--data-dir" => {
                 home.data_dir = Some(PathBuf::from(next_value(&mut it, "--data-dir")?));
@@ -651,6 +675,10 @@ async fn run_open(args: &[String]) -> Result<(), String> {
         }
     }
     let key = key.ok_or_else(|| format!("missing <KEY> for open\n{USAGE}"))?;
+    if managed {
+        let state = crate::owner::state_dir()?;
+        return crate::owner::attach_stdio(&key, config_path.as_deref(), &state).await;
+    }
     let plan = catalog::resolve_open(&key, config_path.as_deref())?;
     let allow_subagents = plan.target.subagents.unwrap_or(false);
     match &plan.target.route {
@@ -798,6 +826,7 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "agent" => until_shutdown(run_agent(rest)).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
+        "owner" => until_shutdown(run_owner_cli(rest)).await,
         "hook" => run_hook(rest).await,
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
