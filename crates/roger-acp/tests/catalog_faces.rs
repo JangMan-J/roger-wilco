@@ -484,6 +484,30 @@ async fn an_offline_default_does_not_hide_later_model_discovery() {
 }
 
 #[tokio::test]
+async fn a_saved_agent_choice_stays_restorable_but_not_listed_as_a_model() {
+    let mut peer = Peer::new("mode-only");
+    let list = |listing: roger_acp::catalog::CatalogListing| serde_json::to_value(listing).unwrap();
+    assert_eq!(peer.models().await, ["local/default"]);
+    std::fs::write(peer.dir.path().join("launches.next"), "session").unwrap();
+    for cached in [false, true] {
+        peer.options.no_probe = cached;
+        let listing = list(list_catalog(&peer.options).await.unwrap());
+        assert_eq!(listing["restore_agent_defaults"], json!(["local"]));
+        assert_eq!(listing["models"].as_array().unwrap().len(), 2);
+    }
+    peer.configure(|c| c["targets"][0]["exclude_models"] = json!(["default"]));
+    assert!(list(list_catalog(&peer.options).await.unwrap())["restore_agent_defaults"].is_null());
+    peer.configure(|c| {
+        c["targets"][0]["exclude_models"] = json!([]);
+        c["targets"][0]["models"] = json!([{"id":"default","name":"Literal"}]);
+    });
+    assert!(list(list_catalog(&peer.options).await.unwrap())["restore_agent_defaults"].is_null());
+    assert_eq!(peer.launches(), 2);
+    let fresh = Peer::new("session");
+    assert!(list(list_catalog(&fresh.options).await.unwrap())["restore_agent_defaults"].is_null());
+}
+
+#[tokio::test]
 async fn a_withdrawn_default_does_not_reappear_at_startup() {
     let mut peer = Peer::new("mode-only");
     assert_eq!(peer.models().await, ["local/default"]);

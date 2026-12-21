@@ -465,6 +465,9 @@ pub struct CatalogRow {
 pub struct CatalogListing {
     pub version: u32,
     pub models: Vec<CatalogRow>,
+    /// Previously listed unpinned choices, for restoring a saved route only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restore_agent_defaults: Vec<String>,
 }
 
 /// Options controlling catalog listing.
@@ -501,6 +504,8 @@ struct CachedTarget {
     /// A fallback is usable at startup but is not a cached list of real models.
     #[serde(default)]
     agent_default: bool,
+    #[serde(default)]
+    restore_agent_default: bool,
     models: Vec<CatalogModel>,
     #[serde(default)]
     agent_caps: ModelCapabilities,
@@ -870,6 +875,14 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                         probed.models.clone()
                     };
                     if probed.agent_default || !models.is_empty() {
+                        // A picker refresh must not turn a saved agent choice into a
+                        // literal model selection. Keep that history off the model list.
+                        let restore_agent_default = !pinned_only
+                            && !probed.agent_default
+                            && cache.entries.get(&cache_key).is_some_and(|old| {
+                                old.fingerprint == fp
+                                    && (old.agent_default || old.restore_agent_default)
+                            });
                         cache.entries.insert(
                             cache_key,
                             CachedTarget {
@@ -877,6 +890,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                                 fingerprint: fp,
                                 probed_at_ms: now_ms,
                                 agent_default: probed.agent_default,
+                                restore_agent_default,
                                 models: models.clone(),
                                 agent_caps: probed.agent_caps.clone(),
                                 model_caps: probed.model_caps.clone(),
@@ -887,7 +901,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                     } else if cache
                         .entries
                         .get(&cache_key)
-                        .is_some_and(|old| old.agent_default)
+                        .is_some_and(|old| old.agent_default || old.restore_agent_default)
                     {
                         // Do not resurrect a withdrawn fallback on a later --no-probe startup.
                         cache.entries.remove(&cache_key);
@@ -909,6 +923,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
     }
 
     let mut rows = Vec::new();
+    let mut restore_agent_defaults = Vec::new();
     for (target, resolved_target) in targets.iter().zip(resolved) {
         let Some(mut res) = resolved_target else {
             continue;
@@ -944,10 +959,21 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                 capabilities,
             });
         }
+        if !seen.is_empty()
+            && target.models.is_none()
+            && target.lists_model("default")
+            && cache
+                .entries
+                .get(&format!("target/{}", target.id))
+                .is_some_and(|entry| entry.restore_agent_default)
+        {
+            restore_agent_defaults.push(target.id.clone());
+        }
     }
 
     Ok(CatalogListing {
         version: 1,
         models: rows,
+        restore_agent_defaults,
     })
 }

@@ -66,7 +66,7 @@ A group keeps its full history. Mailbox delivery and group history have [indepen
 
 Run `roger acp list --json` to get model keys. Launch `roger acp open <key>` as the client's stdio process, then select the model in the ACP session. Local targets work without `wilco`. Roger reads `~/.config/roger-acp/targets.json` unless `ROGER_ACP_CONFIG` points elsewhere.
 
-If a local agent opens a session without listing models, the picker shows **Agent default**. For a row marked `agent_default: true`, use `roger acp open --agent-default <target>/default`. This keeps the agent’s own selection even if it later offers a model literally named `default`. In Pi-ACP, `/acpx-options` shows the live settings and `/acpx-command` lists the guest’s commands. Both work before the first prompt.
+If a local agent opens a session without listing models, the picker shows **Agent default**. For a row marked `agent_default: true`, use `roger acp open --agent-default <target>/default`. This keeps the agent’s own selection even if it later offers a model literally named `default`. Pi-ACP saves that choice as `ACPx/@agent/<target>`, separate from `ACPx/<target>/default`. When the same target gains models, the JSON catalog keeps its previous choice in `restore_agent_defaults` for exact lookups, outside the picker. `/acpx-options` shows the live settings and `/acpx-command` lists the guest’s commands. Both work before the first prompt.
 
 For local targets, put the executable in `command` and each argument in its own `args` entry. Roger passes the strings directly, without shell splitting.
 
