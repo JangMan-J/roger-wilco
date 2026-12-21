@@ -64,7 +64,7 @@ A group keeps its full history. Mailbox delivery and group history have [indepen
 
 ## Connect an ACP client
 
-Run `roger acp list --json` to get model keys. Add `--target <id>` to list and probe only that target, or `--no-probe` to read pinned and cached rows without launching agents. Launch `roger acp open <key>` as the client's stdio process, then select the model in the ACP session. Local targets work without `wilco`. Roger reads `~/.config/roger-acp/targets.json` unless `ROGER_ACP_CONFIG` points elsewhere.
+Run `roger acp list --json` to get model keys. Add `--target <id>` to list and probe only that target, or `--no-probe` to read pinned and cached rows without launching agents. Concurrent probes merge their results after setup. If the cache writer stays busy for 250 ms, Roger returns the live rows without updating the cache. Launch `roger acp open <key>` as the client's stdio process, then select the model in the ACP session. Local targets work without `wilco`. Roger reads `~/.config/roger-acp/targets.json` unless `ROGER_ACP_CONFIG` points elsewhere.
 
 If a local agent opens a session without listing models, the picker shows **Agent default**. For a row marked `agent_default: true`, use `roger acp open --agent-default <target>/default`. This keeps the agent’s own selection even if it later offers a model literally named `default`. Pi-ACP saves that choice as `ACPx/@agent/<target>`, separate from `ACPx/<target>/default`. When the same target gains models, the JSON catalog keeps its previous choice in `restore_agent_defaults` for exact lookups, outside the picker. `/acpx-options` shows the live settings and `/acpx-command` lists the guest’s commands. Both work before the first prompt.
 

@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{AcpAgentConfig, hooks::HookSpec, probe};
 
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const CACHE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// One selectable model advertised by a target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,7 +669,7 @@ fn read_cache(path: &Path) -> CatalogCache {
 }
 
 // Lock a stable sibling, not the file replaced by the atomic rename.
-fn lock_cache(path: &Path) -> std::io::Result<std::fs::File> {
+async fn lock_cache(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -679,8 +680,18 @@ fn lock_cache(path: &Path) -> std::io::Result<std::fs::File> {
         .write(true)
         .truncate(false)
         .open(name)?;
-    file.lock()?;
-    Ok(file)
+    // A stopped writer should not make a successful probe unusable. Yield
+    // between attempts so other connections can progress on the same runtime.
+    let deadline = tokio::time::Instant::now() + CACHE_LOCK_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
 }
 
 fn write_cache(path: &Path, cache: &CatalogCache) -> Result<(), String> {
@@ -904,11 +915,20 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         // No lock during probes. Merge their results into the latest cache under
         // one short lock so simultaneous lookups cannot erase sibling targets.
         let results = futures::future::join_all(handles).await;
-        let writer = cache_path.as_deref().and_then(|path| {
-            let lock = lock_cache(path).ok()?;
-            cache = read_cache(path);
-            Some((path, lock))
-        });
+        let writer = if let Some(path) = cache_path.as_deref() {
+            match lock_cache(path).await {
+                Ok(lock) => {
+                    cache = read_cache(path);
+                    Some((path, lock))
+                }
+                Err(err) => {
+                    eprintln!("roger acpx: catalog not cached: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut cache_dirty = false;
         for (idx, fp, target, pinned_only, res) in results {
             match res {

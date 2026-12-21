@@ -157,14 +157,34 @@ if (root / 'concurrent').exists():
     assert!(list(&["--target", "missing"]).is_empty());
     assert_eq!(list(&["--target", "one"]), ["one/default"]);
     assert!(!home.join("one-more").exists());
+    // A stalled writer cannot hold a completed live lookup hostage. Keep the
+    // lock until the reply or our deadline, then release it even on failure.
+    std::thread::scope(|scope| {
+        let lock = std::fs::File::options()
+            .write(true)
+            .open(home.join("catalog.json.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || tx.send(list(&["--target", "one-more"])));
+        let reply = rx.recv_timeout(Duration::from_secs(2));
+        drop(lock);
+        assert_eq!(
+            reply.expect("live listing blocked on cache lock"),
+            ["one-more/default"]
+        );
+    });
+    assert_eq!(list(&["--no-probe"]), ["one/default"]);
     assert_eq!(list(&["--target", "one-more"]), ["one-more/default"]);
     assert_eq!(list(&["--no-probe"]), ["one/default", "one-more/default"]);
-    for id in ["one", "one-more"] {
-        assert_eq!(
-            std::fs::read_to_string(home.join(id)).unwrap(),
-            "initialize\n"
-        );
-    }
+    assert_eq!(
+        std::fs::read_to_string(home.join("one")).unwrap(),
+        "initialize\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join("one-more")).unwrap(),
+        "initialize\ninitialize\n"
+    );
 
     std::fs::remove_file(home.join("catalog.json")).unwrap();
     std::fs::write(home.join("concurrent"), "").unwrap();
