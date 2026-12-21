@@ -262,6 +262,11 @@ pub(super) async fn connect(
     };
     tokio::pin!(protocol);
     let supervise = async move {
+        // True only when the leader ended before any teardown signal: on
+        // its own, within the grace period or first. A leader that `settle`
+        // had to signal is recorded in the exit observer, but it is not a
+        // target failure: the connection was closing anyway.
+        let leader_self_exited;
         tokio::select! {
             result = &mut protocol => {
                 result?;
@@ -271,23 +276,27 @@ pub(super) async fn connect(
                     Ok(status) => status.ok(),
                     Err(_) => None,
                 };
+                leader_self_exited = target.exit.is_some();
             }
             status = target.child.wait() => {
                 target.exit = status.ok();
+                leader_self_exited = target.exit.is_some();
                 target.stop_group();
                 timeout(GRACE, protocol).await.unwrap_or(Ok(()))?;
             }
         }
-        Ok::<_, Error>(target.settle().await)
+        let exit = target.settle().await;
+        Ok::<_, Error>((exit, leader_self_exited))
     };
     tokio::pin!(supervise);
     let capture = stderr_tail(stderr);
     tokio::pin!(capture);
-    let (status, diagnostic) = tokio::select! {
+    let ((status, leader_self_exited), diagnostic) = tokio::select! {
         status = &mut supervise => (status?, timeout(GRACE, capture).await.unwrap_or_default()),
         diagnostic = &mut capture => (supervise.await?, diagnostic),
     };
     if let Some(status) = status
+        && leader_self_exited
         && !status.success()
     {
         return Err(acp_error(format!(
