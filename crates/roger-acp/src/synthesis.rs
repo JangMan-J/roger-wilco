@@ -26,6 +26,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::time::Instant;
+
+const STEERING_REPLY_GRACE: Duration = Duration::from_secs(10);
+const STEERING_READY_FRAMES: usize = 32;
 
 pub(crate) mod managed;
 mod setup;
@@ -66,6 +71,7 @@ pub(super) fn initial_state() -> Value {
 #[derive(Debug)]
 struct Submission {
     origin: Value,
+    steering_for: Option<String>,
     client_ids: Vec<Value>,
     key: Option<String>,
     prompt: Value,
@@ -75,6 +81,18 @@ struct Submission {
 struct Work {
     sub: Submission,
     message_id: Option<String>,
+    stopping: bool,
+    steering: Option<Steering>,
+}
+
+/// One overlapping text insertion. P1 owns the turn; neither reply alone
+/// can settle it while the other request is still outstanding.
+#[derive(Debug)]
+struct Steering {
+    native_id: String,
+    pending: Option<Submission>,
+    primary_reply: Option<(Result<Value, Value>, Instant)>,
+    cancel_sent: bool,
 }
 
 /// Record insertion evidence, not prompt text, credentials, or raw keys.
@@ -84,6 +102,8 @@ struct Receipt {
     key: Option<String>,
     id: String,
     content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steering_for: Option<String>,
 }
 
 fn digest(value: &Value) -> String {
@@ -411,7 +431,7 @@ fn usage_update(used: Option<u64>, size: Option<u64>, counts: Option<Value>) -> 
     Some(body)
 }
 
-fn missing(id: Value, sid: &str) -> Value {
+pub(crate) fn missing(id: Value, sid: &str) -> Value {
     let mut e = error(id, -32002, "Resource not found");
     e["error"]["data"] = json!({"sessionId":sid});
     e
@@ -986,6 +1006,13 @@ impl Synth {
                     return vec![Out::Agent(message)];
                 };
                 let mut out = self.drop_held(&session);
+                if let Some(work) = self
+                    .sessions
+                    .get_mut(&session)
+                    .and_then(|s| s.work.as_mut())
+                {
+                    work.stopping = true;
+                }
                 out.push(Out::Agent(message));
                 out.extend(self.withdraw(&session, false));
                 out
@@ -994,8 +1021,23 @@ impl Synth {
                 let Some(target) = params.get("requestId") else {
                     return vec![Out::Agent(message)];
                 };
-                // A held prompt is withdrawn here; it never reached the agent.
+                // Dispatched steering remains pending until the actual native reply.
                 for session in self.sessions.values_mut() {
+                    if let Some(steer) = session.work.as_mut().and_then(|w| w.steering.as_mut())
+                        && steer
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.client_ids.contains(target))
+                    {
+                        if std::mem::replace(&mut steer.cancel_sent, true) {
+                            return Vec::new();
+                        }
+                        return vec![Out::Agent(notification(
+                            method,
+                            json!({"requestId":steer.native_id}),
+                        ))];
+                    }
+                    // A held prompt is withdrawn here; it never reached the agent.
                     if let Some(at) = session
                         .held
                         .iter()
@@ -1113,13 +1155,28 @@ impl Synth {
         out
     }
 
-    fn prompt(&mut self, id: Value, params: Value) -> Vec<Out> {
+    fn prompt(&mut self, id: Value, mut params: Value) -> Vec<Out> {
+        let steering_for = match managed::steering_request(&params) {
+            Ok(primary) => primary.map(str::to_owned),
+            Err(why) => return vec![Out::Client(error(id, -32602, why))],
+        };
+        let marked = steering_for.is_some();
+        if marked && !self.managed.as_ref().is_some_and(|m| m.supports_steering()) {
+            return vec![Out::Client(error(
+                id,
+                -32000,
+                "Same-turn steering unavailable",
+            ))];
+        }
+        managed::strip_steering_marker(&mut params);
         let Some(session) = session_of(&params) else {
             return vec![Out::Client(error(id, -32602, "Invalid params"))];
         };
         let key = match params.get("idempotencyKey") {
             None | Some(Value::Null) => None,
-            Some(Value::String(k)) if (1..=255).contains(&k.chars().count()) => {
+            Some(Value::String(k))
+                if (1..=255).contains(&k.chars().count()) && (!marked || !k.trim().is_empty()) =>
+            {
                 Some(self.message_id(&session, Some(k)))
             }
             Some(_) => return vec![Out::Client(error(id, -32602, "Invalid idempotencyKey"))],
@@ -1128,9 +1185,46 @@ impl Synth {
         if self.state_dir.is_some() && !s.active {
             return vec![Out::Client(error(id, -32002, "Session not active"))];
         }
+        if marked
+            && (key.is_none()
+                || !matches!(params["prompt"].as_array().map(Vec::as_slice),
+            Some([block]) if block["type"] == "text" && block["text"].as_str().is_some_and(|t| !t.trim().is_empty())))
+        {
+            return vec![Out::Client(error(
+                id,
+                -32602,
+                "Steering requires an idempotency key and one nonempty text block",
+            ))];
+        }
         if key.is_some() {
             if let Some(receipt) = s.history.receipts.iter().find(|r| r.key == key) {
+                if receipt.steering_for != steering_for
+                    || (marked && receipt.content != content_digest(&params["prompt"]))
+                {
+                    return vec![Out::Client(error(
+                        id,
+                        -32602,
+                        "Submission retry changed steering or prompt",
+                    ))];
+                }
                 return vec![Out::Client(result(id, json!({"messageId": receipt.id})))];
+            }
+            if let Some(sub) = s
+                .work
+                .as_mut()
+                .and_then(|w| w.steering.as_mut())
+                .and_then(|steer| steer.pending.as_mut())
+                .filter(|p| p.key == key)
+            {
+                if sub.steering_for != steering_for || sub.prompt["prompt"] != params["prompt"] {
+                    return vec![Out::Client(error(
+                        id,
+                        -32602,
+                        "Steering retry changed prompt",
+                    ))];
+                }
+                sub.client_ids.push(id);
+                return Vec::new();
             }
             if let Some(sub) = s
                 .work
@@ -1139,6 +1233,13 @@ impl Synth {
                 .chain(s.held.iter_mut())
                 .find(|sub| sub.key == key)
             {
+                if marked {
+                    return vec![Out::Client(error(
+                        id,
+                        -32602,
+                        "Steering reused an ordinary submission key",
+                    ))];
+                }
                 sub.client_ids.push(id);
                 return Vec::new();
             }
@@ -1154,17 +1255,53 @@ impl Synth {
         {
             return vec![Out::Client(error(id, -32000, "Managed work still active"))];
         }
+        if marked
+            && (s.state != Some(State::Running)
+                || s.closing.is_some()
+                || !s.held.is_empty()
+                || !s.work.as_ref().is_some_and(|w| {
+                    w.message_id == steering_for && !w.stopping && w.steering.is_none()
+                }))
+        {
+            return vec![Out::Client(error(
+                id,
+                -32000,
+                "No eligible primary turn for steering",
+            ))];
+        }
         let sub = Submission {
             origin: id.clone(),
+            steering_for,
             client_ids: vec![id],
             key,
             prompt: Value::Object(v1),
         };
+        if marked {
+            return self.steer(&session, sub);
+        }
         if s.work.is_some() || s.closing.is_some() {
             s.held.push_back(sub);
             return Vec::new();
         }
         self.dispatch(&session, sub)
+    }
+
+    fn steer(&mut self, session: &str, sub: Submission) -> Vec<Out> {
+        let native_id = self.next("roger-synth-steer");
+        self.prompts.insert(native_id.clone(), session.into());
+        let frame = request(json!(native_id), "session/prompt", sub.prompt.clone());
+        let work = self
+            .sessions
+            .get_mut(session)
+            .and_then(|s| s.work.as_mut())
+            .expect("steering requires an active primary");
+        work.steering = Some(Steering {
+            native_id,
+            pending: Some(sub),
+            primary_reply: None,
+            cancel_sent: false,
+        });
+        vec![Out::Agent(frame)]
     }
 
     fn dispatch(&mut self, session: &str, sub: Submission) -> Vec<Out> {
@@ -1178,6 +1315,8 @@ impl Synth {
         s.work = Some(Work {
             sub,
             message_id: None,
+            stopping: false,
+            steering: None,
         });
         vec![Out::Agent(request(json!(v1_id), "session/prompt", params))]
     }
@@ -1215,6 +1354,7 @@ impl Synth {
             key: work.sub.key.clone(),
             id: message_id.clone(),
             content: content_digest(&content),
+            steering_for: None,
         })?;
         work.message_id = Some(message_id.clone());
         let receipts = std::mem::take(&mut work.sub.client_ids);
@@ -1226,6 +1366,114 @@ impl Synth {
         for c in receipts {
             out.push(Out::Client(result(c, json!({"messageId": message_id}))));
         }
+        Ok(out)
+    }
+
+    fn prompt_reply(
+        &mut self,
+        session: &str,
+        id: &Value,
+        reply: Result<Value, Value>,
+    ) -> io::Result<Vec<Out>> {
+        let steering = self
+            .sessions
+            .get_mut(session)
+            .and_then(|s| s.work.as_mut())
+            .and_then(|w| w.steering.as_mut());
+        let Some(steering) = steering else {
+            return self.finish_work(session, reply);
+        };
+        if id != &steering.native_id {
+            if steering.pending.is_none() {
+                return self.finish_work(session, reply);
+            }
+            steering.primary_reply = Some((reply, Instant::now() + STEERING_REPLY_GRACE));
+            return Ok(Vec::new());
+        }
+        let sub = steering.pending.take().expect("first steering reply");
+        let primary = steering.primary_reply.take();
+        let mut out = self.finish_steering(session, sub, reply)?;
+        if let Some((primary, _)) = primary {
+            out.extend(self.finish_work(session, primary)?);
+        }
+        Ok(out)
+    }
+
+    fn steering_deadline(&self) -> Option<Instant> {
+        if !self.managed.as_ref().is_some_and(|m| m.v1_steering) {
+            return None;
+        }
+        self.sessions
+            .values()
+            .filter_map(|s| {
+                s.work
+                    .as_ref()?
+                    .steering
+                    .as_ref()?
+                    .primary_reply
+                    .as_ref()
+                    .map(|(_, deadline)| *deadline)
+            })
+            .min()
+    }
+
+    fn finish_steering(
+        &mut self,
+        session: &str,
+        sub: Submission,
+        reply: Result<Value, Value>,
+    ) -> io::Result<Vec<Out>> {
+        let failure = match reply {
+            Err(error) => Some(error),
+            Ok(r) => match r["stopReason"].as_str() {
+                Some("end_turn" | "max_tokens" | "max_turn_requests" | "refusal") => None,
+                Some("cancelled") => Some(json!({"code":-32800,"message":"Steering cancelled"})),
+                // A malformed success might follow insertion. Fail the endpoint
+                // instead of inviting a retry as if nothing had been inserted.
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid native steering result",
+                    ));
+                }
+            },
+        };
+        if let Some(error) = failure {
+            return Ok(sub
+                .client_ids
+                .into_iter()
+                .map(|id| {
+                    Out::Client(json!({
+                        "jsonrpc":"2.0", "id":id, "error":error
+                    }))
+                })
+                .collect());
+        }
+        // Uncorrelated v1 stream chunks are not evidence that P2 was inserted.
+        // Publish this input only on its own success, without changing P1's state.
+        let message_id = self.message_id(session, None);
+        let content = sub.prompt["prompt"].clone();
+        self.sessions
+            .get_mut(session)
+            .unwrap()
+            .history
+            .record(Receipt {
+                key: sub.key,
+                id: message_id.clone(),
+                content: content_digest(&content),
+                steering_for: sub.steering_for,
+            })?;
+        let mut out = vec![Out::Client(update(
+            session,
+            json!({
+                "sessionUpdate":"user_message", "messageId":message_id, "content":content
+            }),
+        ))];
+        out.extend(
+            sub.client_ids
+                .into_iter()
+                .map(|id| Out::Client(result(id, json!({"messageId":message_id})))),
+        );
         Ok(out)
     }
 
@@ -1607,7 +1855,15 @@ impl Synth {
                 (Some(r), None) => Ok(r.clone()),
                 (None, None) => Ok(json!({})),
             };
-            return self.finish_work(&session, reply);
+            return self.prompt_reply(&session, &id, reply);
+        }
+        // A duplicate native steering completion is not a client response.
+        if self.managed.as_ref().is_some_and(|m| m.v1_steering)
+            && id
+                .as_str()
+                .is_some_and(|id| id.starts_with("roger-synth-steer-"))
+        {
+            return Ok(Vec::new());
         }
         let Some(pending) = self.pending.remove(&id_key(&id)) else {
             return Ok(vec![Out::Client(message)]);
@@ -2221,8 +2477,42 @@ async fn pump(
         }
         Ok(())
     };
+    let from_agent = |synth: &mut Synth,
+                      client: &Channel,
+                      agent: &Channel,
+                      frame: TransportFrame|
+     -> Result<(), Error> {
+        match to_value(&frame) {
+            Some(v) => send(
+                client,
+                agent,
+                synth.try_on_agent(v).map_err(crate::acp_error)?,
+            ),
+            None => {
+                let _ = client.tx.unbounded_send(frame);
+                Ok(())
+            }
+        }
+    };
+    let timeout_error =
+        || crate::acp_error("same-turn steering native reply timed out after primary completion");
     loop {
+        let deadline = synth.steering_deadline();
+        let check_deadline = || {
+            if deadline.is_some_and(|at| Instant::now() >= at) {
+                Err(timeout_error())
+            } else {
+                Ok(())
+            }
+        };
+        check_deadline()?;
         tokio::select! {
+            _ = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => return Err(timeout_error()),
             request=async {hooks.as_mut()?.recv().await}, if hooks.is_some()=>{
                 let Some(request)=request else {hooks=None;continue};
                 let (outcome,frames)=synth.hook(request.event);
@@ -2230,6 +2520,7 @@ async fn pump(
                 send(&client,&agent,frames)?;
             }
             frame = client.rx.next() => {
+                check_deadline()?;
                 let Some(frame) = frame else {
                     // The owner may exit while a reverse frame is crossing
                     // the channel. Settle remaining aliases before donor EOF.
@@ -2243,16 +2534,37 @@ async fn pump(
                     break;
                 };
                 match to_value(&frame) {
-                    Some(v) => send(&client, &agent, synth.on_client(v))?,
+                    Some(v) => {
+                        if v["method"] == "session/prompt"
+                            && let Some(id) = v.get("id")
+                            && matches!(managed::steering_request(&v["params"]), Ok(Some(_)))
+                            && synth.managed.as_ref().is_some_and(|m| m.supports_steering())
+                        {
+                            // Do not overtake a native completion already queued on the stable
+                            // channel. Bound this preferential drain so output cannot starve cancel.
+                            use futures::channel::mpsc::TryRecvError;
+                            let mut caught_up = false;
+                            for _ in 0..STEERING_READY_FRAMES {
+                                match agent.rx.try_recv() {
+                                    Ok(frame) => from_agent(&mut synth, &client, &agent, frame)?,
+                                    Err(TryRecvError::Empty) => { caught_up = true; break; }
+                                    Err(TryRecvError::Closed) => break,
+                                }
+                            }
+                            if !caught_up {
+                                send(&client, &agent, vec![Out::Client(error(id.clone(), -32000, "Native progress unavailable for steering"))])?;
+                                continue;
+                            }
+                        }
+                        send(&client, &agent, synth.on_client(v))?;
+                    }
                     None => { let _ = agent.tx.unbounded_send(frame); }
                 }
             }
             frame = agent.rx.next() => {
+                check_deadline()?;
                 let Some(frame) = frame else { break };
-                match to_value(&frame) {
-                    Some(v) => send(&client, &agent, synth.try_on_agent(v).map_err(crate::acp_error)?)?,
-                    None => { let _ = client.tx.unbounded_send(frame); }
-                }
+                from_agent(&mut synth, &client, &agent, frame)?;
             }
         }
     }

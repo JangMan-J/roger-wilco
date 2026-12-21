@@ -72,6 +72,7 @@ pub(crate) struct OwnerPlan {
     pub default_model: String,
     pub scope: String,
     read: Option<catalog::ManagedRead>,
+    v1_steering: bool,
 }
 
 pub(crate) fn plan(
@@ -138,6 +139,7 @@ pub(crate) fn plan(
         auth: target.auth_request(),
         default_model: plan.model_id,
         read: target.managed_read.clone(),
+        v1_steering: target.managed_v1_steering == Some(true),
         scope,
     })
 }
@@ -149,6 +151,7 @@ struct Generation {
     to_owner: HashMap<RawJsonRpcId, RawJsonRpcId>,
     writer: SocketWriter,
     initialized: bool,
+    requested_steering: bool,
     bound: bool,
     cursor: Option<u64>,
 }
@@ -178,7 +181,8 @@ struct OwnerState {
 
     initialize: Option<Value>,
     session: Option<(String, Value)>,
-    session_cwd: Option<String>,
+    // Compare workspace roots and instructions before resuming a live donor in place.
+    session_setup: Value,
     /// Forwarded bootstrap requests keyed by owner id -> method, so caching is
     /// by originating method rather than result shape.
     pending_bootstrap: HashMap<RawJsonRpcId, String>,
@@ -203,13 +207,23 @@ impl OwnerState {
             teardown_requests: Vec::new(),
             initialize: None,
             session: None,
-            session_cwd: None,
+            session_setup: Value::Null,
             pending_bootstrap: HashMap::new(),
             closing: false,
             close_owner_id: None,
             close_done: false,
             close_result: None,
         }
+    }
+
+    // Cache the endpoint's safe projection, not an attachment's opt-in.
+    // This clone is the only place where the negotiated marker is added.
+    fn initialize_for(&self, mut result: Value, requested_steering: bool) -> Value {
+        if requested_steering && self.firewall.link.supports_steering() {
+            result["capabilities"]["session"]["_meta"][crate::synthesis::managed::STEERING] =
+                json!(crate::synthesis::managed::STEERING_VERSION);
+        }
+        result
     }
 
     // Reattachment sends the setup result *after* journal replay. Keep its
@@ -381,6 +395,7 @@ async fn serve_binding(
     let mut state = OwnerState::new(store.clone());
     state.firewall = Firewall::new(plan.read.clone(), &store.epoch);
     state.firewall.resume_serial(store.initial_serial);
+    state.firewall.link.v1_steering = plan.v1_steering;
     let mut link = state.firewall.link.clone();
     link.history_root = Some(data.join("synthesis"));
     let endpoint = tokio::spawn(serve_connection(
@@ -527,7 +542,13 @@ async fn serve_binding(
     drop(reader);
     // A terminate control set shutdown without a reason of its own.
     let reason = reason.unwrap_or(Reason::Terminate);
-    let mut uncertain = reason == Reason::CloseTimeout;
+    // Closing the transport does not settle work for a detached caller.
+    // In the steering profile, a primary can still be active after both
+    // submission receipts, or a steering receipt can still be outstanding.
+    let mut uncertain = reason == Reason::CloseTimeout
+        || (plan.v1_steering
+            && !link.native_v2()
+            && (link.active().is_some() || !state.inflight.is_empty()));
     // EOF the stable channel exactly once, then let the endpoint drain.
     port_tx.take();
     let endpoint_result = match endpoint_result {
@@ -749,6 +770,7 @@ async fn handle_connection(
         to_owner: HashMap::new(),
         writer: w,
         initialized: false,
+        requested_steering: false,
         bound: false,
         cursor,
     });
@@ -822,11 +844,56 @@ async fn bind(state: &mut OwnerState, sid: &str) -> Result<(), String> {
         state.lost = true;
         return Ok(());
     }
+    bind_live(state, sid)
+}
+
+fn bind_live(state: &mut OwnerState, sid: &str) -> Result<(), String> {
+    let g = state.current.as_mut().ok_or("missing writer")?;
     state.firewall.bind(sid);
     state.store.bind(g.id, sid, state.firewall.stamp())?;
     g.bound = true;
     state.setup_deadline = None;
     Ok(())
+}
+
+/// An unbound, no-loan writer may resume this owner's session without replay.
+/// Only a fresh owner can report a missing session: a different live ID is not
+/// permission to fall back to session/new and adopt someone else's conversation.
+fn resume(state: &mut OwnerState, id: &Value, p: &Value) -> Result<Value, String> {
+    let reject = |why| firewall::error(id, why);
+    let Some(sid) = p["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(reject("Missing managed session ID"));
+    };
+    if !p["cwd"].as_str().is_some_and(|s| !s.is_empty())
+        || !p["replayFrom"].is_null()
+        || !p["configOptions"].is_null()
+        || p.get("mcpServers")
+            .is_some_and(|v| !v.as_array().is_some_and(Vec::is_empty))
+        || p.get("mcp_servers").is_some()
+    {
+        return Ok(reject("Unsupported managed resume parameters"));
+    }
+    let Some((active, setup)) = &state.session else {
+        return Ok(crate::synthesis::missing(id.clone(), sid));
+    };
+    let original = &state.session_setup;
+    let empty = json!([]);
+    if active != sid
+        || p["cwd"] != original["cwd"]
+        || p.get("additionalDirectories").unwrap_or(&empty)
+            != original.get("additionalDirectories").unwrap_or(&empty)
+        || (!p["systemPrompt"].is_null() && p["systemPrompt"] != original["systemPrompt"])
+    {
+        return Ok(reject("Managed session or workspace mismatch"));
+    }
+    let mut result = json!({});
+    for field in ["configOptions", "availableCommands", "_meta"] {
+        if let Some(value) = setup.get(field) {
+            result[field] = value.clone();
+        }
+    }
+    bind_live(state, sid)?;
+    Ok(json!({"id":id,"result":result}))
 }
 
 fn forward(state: &mut OwnerState, mut frame: Value, port: &Port) -> Result<(), String> {
@@ -881,7 +948,7 @@ async fn apply(state: &mut OwnerState, action: Action, port: &Port) -> Result<()
                 bind(state, &sid).await?;
                 deliver(state, json!({"id":frame["id"],"result":session})).await;
             } else {
-                state.session_cwd = frame["params"]["cwd"].as_str().map(String::from);
+                state.session_setup = frame["params"].clone();
                 forward(state, frame, port)?;
             }
         }
@@ -961,7 +1028,11 @@ async fn on_endpoint(
                         value["result"]["authMethods"] = json!([]);
                         state.initialize = Some(value["result"].clone());
                         if current {
-                            state.current.as_mut().unwrap().initialized = true;
+                            let generation = state.current.as_mut().unwrap();
+                            generation.initialized = true;
+                            let requested = generation.requested_steering;
+                            value["result"] =
+                                state.initialize_for(value["result"].take(), requested);
                         }
                     }
                     Some("session/new") => {
@@ -1098,19 +1169,34 @@ async fn on_client(
                             .any(|key| frame["params"].get(key).is_some_and(|v| !v.is_object()))
                     {
                         deliver(state, reject("Expected one ACP v2 initialize")).await;
-                    } else if let Some(init) = &state.initialize {
-                        let response = json!({"id":id,"result":init});
-                        state.current.as_mut().unwrap().initialized = true;
-                        deliver(state, response).await;
                     } else {
-                        // Host capabilities are not durable delegated authority.
-                        frame["params"] = crate::local_offer();
-                        forward(state, frame, port)?;
+                        let requested = frame["params"]["capabilities"]["_meta"]
+                            [crate::synthesis::managed::STEERING]
+                            == crate::synthesis::managed::STEERING_VERSION;
+                        state.current.as_mut().unwrap().requested_steering = requested;
+                        if let Some(init) = &state.initialize {
+                            let init = state.initialize_for(init.clone(), requested);
+                            state.current.as_mut().unwrap().initialized = true;
+                            deliver(state, json!({"id":id,"result":init})).await;
+                        } else {
+                            // The opt-in belongs to this writer, not the donor or future writers.
+                            frame["params"] = crate::local_offer();
+                            forward(state, frame, port)?;
+                        }
                     }
+                }
+                "session/resume"
+                    if g.initialized && !g.bound && state.firewall.ceiling.is_none() =>
+                {
+                    let reply = resume(state, &id, &frame["params"])?;
+                    deliver(state, reply).await;
                 }
                 "session/new" if g.initialized && !g.bound => {
                     let cwd = frame["params"]["cwd"].as_str();
-                    if state.session_cwd.as_deref().is_some_and(|s| Some(s) != cwd) {
+                    if state.session_setup["cwd"]
+                        .as_str()
+                        .is_some_and(|s| Some(s) != cwd)
+                    {
                         deliver(state, reject("Managed attach workspace mismatch")).await;
                     } else {
                         let action = state.firewall.begin_registration(frame);
@@ -1126,6 +1212,22 @@ async fn on_client(
                     deliver(state, reject("Managed session mismatch")).await
                 }
                 "session/prompt" => {
+                    use crate::synthesis::managed::{steering_request, strip_steering_marker};
+                    match steering_request(&frame["params"]) {
+                        Err(reason) => {
+                            deliver(state, reject(reason)).await;
+                            return Ok(());
+                        }
+                        Ok(Some(_))
+                            if !(g.requested_steering
+                                && state.firewall.link.supports_steering()) =>
+                        {
+                            deliver(state, reject("Same-turn steering not negotiated")).await;
+                            return Ok(());
+                        }
+                        Ok(None) => strip_steering_marker(&mut frame["params"]),
+                        Ok(Some(_)) => {}
+                    }
                     if state
                         .firewall
                         .submit(json!(state.next_id()), &frame["params"])
@@ -1504,6 +1606,7 @@ mod tests {
             to_owner: HashMap::new(),
             writer,
             initialized: true,
+            requested_steering: false,
             bound: true,
             cursor: None,
         });

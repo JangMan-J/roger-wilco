@@ -89,6 +89,16 @@ If the target defines `hooks`, Roger appends `hook_args` only for live sessions,
 
 To run an agent directly, use `roger acp agent -- PROGRAM [ARG]...`. With `wilco` running, `roger acp serve -- PROGRAM [ARG]...` makes it available to `roger acp connect --local` or `roger acp connect --peer ID32`.
 
+### Steer a running ACP turn
+
+For a local ACP agent that accepts overlapping v1 prompts, set `"managed_v1_steering": true` on its target. This is an opt-in, not a capability probe. Roger offers v2 first. Only a managed connection that selects v1 can negotiate one extra text instruction during a running turn. Hooks, enabled subagents and `managed_read` are incompatible with this setting.
+
+Pi-ACP opens opted-in named models with a separate Roger binding per Pi conversation. Explicit Pi tool, MCP or permission-review settings keep the ordinary route instead. **Agent default** remains unpinned and ordinary. Check `/acpx-options` for the live steering line. Without it, steering stays queued. Follow-ups remain separate turns. Summaries use an independent donor.
+
+Other clients can launch `roger acp open --managed --binding <conversation> <key>`. Set `capabilities._meta["pi.sameTurnSteering"]` to `"messageId/1"` on `initialize` and check for the same value in `capabilities.session._meta` on the reply. Send the extra `session/prompt` with a new `idempotencyKey`, one text block and `_meta["pi.sameTurnSteering"]` set to the **primary** receipt's `messageId`. A late instruction cannot steer the next turn. A confirmed insertion gets its own receipt but shares the primary turn's final idle. If the primary finishes and the second reply is still missing ten seconds later, Roger disconnects and records an uncertain outcome. Do not resend the instruction as a fresh prompt.
+
+After a client disconnect, a new writer can resume the live no-loan session by ID and workspace without replay. A different live session, changed workspace or replay cursor is refused. A fresh owner reports the old ID as missing; this permits a new session, not a retry of interrupted work.
+
 ## Connect an MCP client
 
 With `wilco` running, start `roger mcp` over stdio. Use the `identity` tool with `action: "list"` to find a local ID. For clients that support event subscriptions in `mcp.json`, this configuration follows new mail:

@@ -81,6 +81,12 @@ fn complete_v2(request: &mut RawJsonRpcRequest) {
     {
         params.entry("info").or_insert_with(client_info);
         params.entry("capabilities").or_insert_with(|| json!({}));
+        // This client opt-in terminates at a managed owner. It is never a donor capability.
+        for name in ["capabilities", "clientCapabilities"] {
+            if let Some(caps) = params.get_mut(name) {
+                synthesis::managed::strip_steering_marker(caps);
+            }
+        }
     }
 }
 
@@ -958,10 +964,14 @@ impl Ingress {
                 );
                 return None;
             }
-            managed.set_native_v2(result["protocolVersion"] == 2);
+            managed.set_native_version(result["protocolVersion"].as_u64());
         }
         match (pending, reply) {
             (Pending::Initialize(offer), RawJsonRpcResponse::Result { result, .. }) => {
+                // A native peer's metadata is not evidence of Roger's private contract.
+                if let Some(session) = result.pointer_mut("/capabilities/session") {
+                    synthesis::managed::strip_steering_marker(session);
+                }
                 if let Some(init) = &mut self.setup_init {
                     init.clone_from(result);
                 }

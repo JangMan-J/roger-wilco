@@ -208,6 +208,10 @@ pub struct TargetSpec {
     pub hooks: Option<HookSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_read: Option<ManagedRead>,
+    /// Opt in to one same-turn text insertion on managed, unlent v1 sessions.
+    /// Set only for a peer whose public v1 prompt contract supports overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_v1_steering: Option<bool>,
 }
 
 fn minimum_version() -> u8 {
@@ -260,6 +264,23 @@ impl TargetSpec {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.managed_v1_steering == Some(true)
+            && (self.managed_read.is_some()
+                || self.hooks.is_some()
+                || self.subagents == Some(true)
+                || self.acp_version != 1
+                || !matches!(
+                    self.route,
+                    TargetRoute::Local {
+                        adapter: LocalAdapter::Acp,
+                        ..
+                    }
+                ))
+        {
+            return Err(
+                "managed_v1_steering requires a local adaptive ACP target without managed_read, hooks or subagents".into(),
+            );
+        }
         if let Some(read) = &self.managed_read {
             read.validate()?;
             if !matches!(
@@ -454,6 +475,9 @@ pub struct CatalogRow {
     /// A route to the agent's own choice, distinct from a model named `default`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_default: bool,
+    /// Local launch policy, not a claim that the donor selected v1 or agreed to steer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_v1_steering: bool,
     pub display_name: String,
     pub transport: String,
     #[serde(flatten)]
@@ -954,6 +978,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                 acp_version: res.version,
                 model_id: model.id.clone(),
                 agent_default: res.agent_default,
+                managed_v1_steering: !res.agent_default && target.managed_v1_steering == Some(true),
                 display_name: model.name.clone(),
                 transport: target.transport_name().to_owned(),
                 capabilities,

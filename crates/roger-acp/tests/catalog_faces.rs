@@ -867,6 +867,25 @@ async fn stale_cache_version_reprobes_and_warm_no_probe_spawns_nothing() {
 }
 
 #[tokio::test]
+async fn steering_policy_is_visible_without_opening_a_donor_or_inventing_a_model() {
+    let mut peer = Peer::new("native");
+    peer.configure(|c| {
+        c["targets"][0]["managed_v1_steering"] = json!(true);
+        c["targets"][0]["models"] = json!([{"id":"fixed","name":"Fixed"}]);
+    });
+    peer.options.no_probe = true;
+    let listing = serde_json::to_value(list_catalog(&peer.options).await.unwrap()).unwrap();
+    assert_eq!(listing["models"][0]["managed_v1_steering"], true);
+    assert_eq!(peer.launches(), 0);
+
+    let peer = Peer::new("mode-only");
+    peer.configure(|c| c["targets"][0]["managed_v1_steering"] = json!(true));
+    let listing = serde_json::to_value(list_catalog(&peer.options).await.unwrap()).unwrap();
+    assert_eq!(listing["models"][0]["agent_default"], true);
+    assert!(listing["models"][0].get("managed_v1_steering").is_none());
+}
+
+#[tokio::test]
 async fn pinned_models_retain_the_detected_version_in_warm_listings() {
     let mut peer = Peer::new("native");
     peer.configure(|c| c["targets"][0]["models"] = json!([{"id":"fixed","name":"Fixed"}]));

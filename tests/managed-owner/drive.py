@@ -28,7 +28,8 @@ CONFIG.write_text(json.dumps({"targets": [dict(
     command=[sys.executable, str(DONOR)])]}))
 
 env = dict(os.environ)
-env.update(DONOR_ROOT=str(ROOT), DONOR_WORK=str(WORK), XDG_STATE_HOME=str(STATEBASE))
+env.update(DONOR_ROOT=str(ROOT), DONOR_WORK=str(WORK), HOME=str(ROOT), XDG_STATE_HOME=str(STATEBASE),
+           XDG_CONFIG_HOME=str(ROOT / "config"), XDG_CACHE_HOME=str(ROOT / "cache"))
 
 def donor_identity():
     for line in (ROOT / "donor.jsonl").read_text().splitlines():
@@ -114,6 +115,9 @@ async def main():
     await send(a, req(1, "initialize", protocolVersion=2, capabilities={"auth": {"terminal": {}}}))
     init = await wait_resp(aq, 1)
     assert init.get("protocolVersion") == 2
+    # No live session: tell a restoring client exactly which ID is absent.
+    await send(a, req(11, "session/resume", sessionId="retired", cwd=str(WORK), mcpServers=[]))
+    missing = await asyncio.wait_for(aq.get(), 5)
     await send(a, req(2, "session/new", cwd=str(WORK), mcpServers=[]))
     started = await wait_resp(aq, 2)
     sid = started["sessionId"]
@@ -130,6 +134,25 @@ async def main():
     (ROOT / "release-completion").write_text("1")
     await asyncio.sleep(0.5)
     assert alive(ident), "donor died while detached"
+
+    # No replay cursor means no old transcript, even after detached activity.
+    restored, rq, rtask = await adapter()
+    await send(restored, req(1, "initialize", protocolVersion=2, capabilities={}))
+    assert await wait_resp(rq, 1) == init
+    params = dict(sessionId=sid, cwd=str(WORK), mcpServers=[])
+    refusals = []
+    for change in [dict(sessionId="different"), dict(cwd=str(ROOT)), dict(replayFrom={"type":"start"}),
+                   dict(mcpServers=[dict(type="acp", name="extra", serverId="extra")]),
+                   dict(additionalDirectories=[str(ROOT)]), dict(systemPrompt={"mode":"replace", "content":[]})]:
+        await send(restored, req(11, "session/resume", **(params | change)))
+        refusals.append(await asyncio.wait_for(rq.get(), 5))
+    await send(restored, req(12, "session/resume", **params))
+    resumed = await asyncio.wait_for(rq.get(), 5)
+    await send(restored, req(13, "session/resume", **params))
+    refusals.append(await asyncio.wait_for(rq.get(), 5))
+    restored.stdin.close()
+    await asyncio.wait_for(restored.wait(), timeout=10)
+    rtask.cancel()
 
     # B: reattach, replayed bootstrap (no native setup), new prompt, close.
     b, bq, btask = await adapter()
@@ -210,6 +233,13 @@ async def main():
     if MODE != "sparse-v2":
         assert rebound["configOptions"] == selected["configOptions"]
     assert [c["name"] for c in rebound["availableCommands"]] == ["compact"], rebound
+    assert missing["id"] == 11 and missing["error"]["code"] == -32002, missing
+    assert missing["error"]["data"] == {"sessionId":"retired"}, missing
+    assert all(f.get("error", {}).get("code") == -32602 for f in refusals), refusals
+    assert resumed.get("id") == 12 and resumed.get("result") == {
+        key: rebound[key] for key in ("configOptions", "availableCommands", "_meta") if key in rebound
+    }, resumed
+    assert not any(row["event"] == "rx" and row["frame"].get("method") == "session/resume" for row in incoming)
     assert not missing_version, f"strict SDK rejects unversioned ACP frames: {missing_version}"
     print("VERDICT: PASS", counts, record["reason"], record["exit"])
 

@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "steering_tests.rs"]
+mod steering;
+
 const S: &str = "s1";
 
 fn synth() -> Synth {
