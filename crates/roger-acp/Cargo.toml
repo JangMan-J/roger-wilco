@@ -27,6 +27,9 @@ tempfile.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "signal", "process", "net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

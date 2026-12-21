@@ -1118,6 +1118,78 @@ fn updates_translate_to_v2_shapes_with_message_ids() {
 }
 
 #[test]
+fn only_an_explicit_nonretryable_resume_miss_becomes_session_not_found() {
+    for (method, code, data, missing_session) in [
+        (
+            "session/resume",
+            -32020,
+            json!({"kind":"sessionNotFound", "retryable":false, "sessionId":S}),
+            true,
+        ),
+        (
+            "session/resume",
+            -32020,
+            json!({"kind":"sessionNotFound", "retryable":false, "sessionId":"other"}),
+            false,
+        ),
+        (
+            "session/resume",
+            -32020,
+            json!({"kind":"sessionNotFound", "retryable":false}),
+            false,
+        ),
+        (
+            "session/resume",
+            -32020,
+            json!({"kind":"sessionNotFound", "retryable":true, "sessionId":S}),
+            false,
+        ),
+        (
+            "session/resume",
+            -32020,
+            json!({"kind":"sessionNotFound", "sessionId":S}),
+            false,
+        ),
+        (
+            "session/resume",
+            -32020,
+            json!({"kind":"unavailable", "retryable":false, "sessionId":S}),
+            false,
+        ),
+        (
+            "session/resume",
+            -32000,
+            json!({"kind":"sessionNotFound", "retryable":false, "sessionId":S}),
+            false,
+        ),
+        (
+            "session/new",
+            -32020,
+            json!({"kind":"sessionNotFound", "retryable":false, "sessionId":S}),
+            false,
+        ),
+    ] {
+        let mut s = synth();
+        let out = s.on_client(request(
+            json!(3),
+            method,
+            json!({"sessionId": S, "cwd":"/w"}),
+        ));
+        assert_eq!(agent(&out)[0]["method"], method);
+        let mut failure = error(json!(3), code, "session not found");
+        failure["error"]["data"] = data;
+        let out = s.on_agent(failure.clone());
+        assert!(agent(&out).is_empty());
+        let expected = if missing_session {
+            missing(json!(3), S)
+        } else {
+            failure
+        };
+        assert_eq!(client(&out)[0], expected);
+    }
+}
+
+#[test]
 fn resume_sends_a_state_snapshot_before_the_response() {
     let mut s = synth();
     let out = s.on_client(request(

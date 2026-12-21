@@ -98,6 +98,145 @@ fn opt_in_late_steer_reply_defers_primary_idle() {
     );
 }
 
+// Antigravity can answer the first native request before it streams the
+// assistant's reply. Use the actual pump so a stale sleep is observable.
+#[tokio::test(start_paused = true)]
+async fn active_steered_output_outlives_the_primary_reply_grace() {
+    let mut s = managed(true, false);
+    let first = running(&mut s);
+    let second = steering(&mut s);
+    s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
+    let (client, mut host) = Channel::duplex();
+    let (agent, peer) = Channel::duplex();
+    let task = tokio::spawn(pump(s, client, agent, None));
+    let emit = |frame| peer.tx.unbounded_send(to_frame(frame).unwrap()).unwrap();
+    for kind in ["agent_thought_chunk", "agent_message_chunk"] {
+        tokio::time::advance(Duration::from_secs(7)).await;
+        emit(agent_update(
+            json!({"sessionUpdate":kind,"content":{"type":"text","text":"progress"}}),
+        ));
+        let frame = host
+            .rx
+            .next()
+            .await
+            .expect("active steering was disconnected");
+        assert_eq!(
+            to_value(&frame).unwrap()["params"]["update"]["sessionUpdate"],
+            kind
+        );
+    }
+    emit(ok(second, json!({"stopReason":"end_turn"})));
+    for expected in ["user_message", "ok2", "state:stopped(end_turn)"] {
+        assert_eq!(
+            label(&to_value(&host.rx.next().await.unwrap()).unwrap()),
+            expected
+        );
+    }
+    drop(peer);
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_foreground_progress_on_the_pending_live_turn_extends_steering() {
+    let mut s = managed(true, false);
+    let first = running(&mut s);
+    steering(&mut s);
+    s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
+    let deadline = s.steering_deadline().unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    s.on_agent(agent_update(
+        json!({"sessionUpdate":"available_commands_update", "availableCommands":[]}),
+    ));
+    let chunk =
+        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"partial"}});
+    s.on_agent(update("other", chunk.clone()));
+    s.on_agent(agent_update(
+        json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":""}}),
+    ));
+    assert_eq!(s.steering_deadline(), Some(deadline));
+    s.on_client(notification("session/cancel", json!({"sessionId":S})));
+    s.on_agent(agent_update(chunk));
+    assert_eq!(s.steering_deadline(), Some(deadline));
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_and_request_cancel_do_not_keep_steering_alive() {
+    for stop in [
+        request(json!(5), "session/close", json!({"sessionId":S})),
+        notification("$/cancel_request", json!({"requestId":2})),
+    ] {
+        let mut s = managed(true, false);
+        let first = running(&mut s);
+        steering(&mut s);
+        s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
+        let deadline = s.steering_deadline();
+        s.on_client(stop);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        s.on_agent(agent_update(
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"late"}}),
+        ));
+        assert_eq!(s.steering_deadline(), deadline);
+    }
+}
+
+#[test]
+fn steered_turn_uses_one_complete_usage_record_in_either_order() {
+    let first = json!({"inputTokens":4,"outputTokens":5,"totalTokens":9});
+    let second = json!({"inputTokens":11,"outputTokens":2,"totalTokens":13});
+    for early in [false, true] {
+        for primary in [Value::Null, first.clone()] {
+            let mut s = managed(true, false);
+            let a = ok(
+                running(&mut s),
+                json!({"stopReason":"end_turn","usage":primary}),
+            );
+            let b = ok(
+                steering(&mut s),
+                json!({"stopReason":"end_turn","usage":second}),
+            );
+            let (a, b) = if early { (b, a) } else { (a, b) };
+            let mut out = s.on_agent(a);
+            out.extend(s.on_agent(b));
+            assert_eq!(
+                labels(&out),
+                ["user_message", "ok2", "state:stopped(end_turn)"]
+            );
+            let idle = &client(&out)[2]["params"]["update"];
+            assert_eq!(
+                &idle["usage"],
+                if primary.is_null() { &second } else { &first }
+            );
+        }
+    }
+}
+
+#[test]
+fn session_cancellation_confirmed_by_the_last_native_request_stops_the_turn() {
+    for requested in [true, false] {
+        for as_error in [true, false] {
+            let mut s = managed(true, false);
+            let first = running(&mut s);
+            let second = steering(&mut s);
+            s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
+            if requested {
+                s.on_client(notification("session/cancel", json!({"sessionId":S})));
+            }
+            let result = if as_error {
+                error(second, -32800, "cancelled")
+            } else {
+                ok(second, json!({"stopReason":"cancelled"}))
+            };
+            let out = s.on_agent(result);
+            let idle = if requested {
+                "state:stopped(cancelled)"
+            } else {
+                "state:stopped(end_turn)"
+            };
+            assert_eq!(labels(&out), ["err2:-32800", idle]);
+        }
+    }
+}
+
 #[test]
 fn opt_in_late_steer_error_does_not_invent_insertion_or_lose_idle() {
     let mut s = managed(true, false);

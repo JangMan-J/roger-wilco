@@ -92,6 +92,7 @@ struct Steering {
     native_id: String,
     pending: Option<Submission>,
     primary_reply: Option<(Result<Value, Value>, Instant)>,
+    usage: Option<Value>,
     cancel_sent: bool,
 }
 
@@ -916,14 +917,13 @@ impl Synth {
                 let Some(session) = session_of(&params) else {
                     return forward(self, Pending::Other, method, params);
                 };
-                let active = self
-                    .sessions
-                    .get(&session)
-                    .is_some_and(|s| s.work.is_some());
                 let mut out = self.drop_held(&session);
-                if active {
+                if let Some(s) = self.sessions.get_mut(&session)
+                    && let Some(work) = s.work.as_mut()
+                {
                     // Cancel first; the close goes out after the stop update.
-                    self.sessions.get_mut(&session).unwrap().closing = Some((id, params));
+                    work.stopping = true;
+                    s.closing = Some((id, params));
                     out.push(Out::Agent(notification(
                         "session/cancel",
                         json!({"sessionId": session}),
@@ -1299,6 +1299,7 @@ impl Synth {
             native_id,
             pending: Some(sub),
             primary_reply: None,
+            usage: None,
             cancel_sent: false,
         });
         vec![Out::Agent(frame)]
@@ -1375,12 +1376,12 @@ impl Synth {
         id: &Value,
         reply: Result<Value, Value>,
     ) -> io::Result<Vec<Out>> {
-        let steering = self
-            .sessions
-            .get_mut(session)
-            .and_then(|s| s.work.as_mut())
-            .and_then(|w| w.steering.as_mut());
-        let Some(steering) = steering else {
+        let Some(Work {
+            steering: Some(steering),
+            stopping,
+            ..
+        }) = self.sessions.get_mut(session).and_then(|s| s.work.as_mut())
+        else {
             return self.finish_work(session, reply);
         };
         if id != &steering.native_id {
@@ -1391,7 +1392,23 @@ impl Synth {
             return Ok(Vec::new());
         }
         let sub = steering.pending.take().expect("first steering reply");
-        let primary = steering.primary_reply.take();
+        let mut primary = steering.primary_reply.take();
+        let cancelled = match &reply {
+            Ok(result) => {
+                steering.usage = crate::observation::completed_usage(result);
+                result["stopReason"] == "cancelled"
+            }
+            Err(error) => error["code"] == -32800,
+        };
+        // A rejected insertion alone does not cancel P1. A session-wide stop
+        // confirmed by the only request still running does end the turn.
+        if *stopping
+            && cancelled
+            && let Some((Ok(result), _)) = &mut primary
+            && result["stopReason"] == "end_turn"
+        {
+            result["stopReason"] = json!("cancelled");
+        }
         let mut out = self.finish_steering(session, sub, reply)?;
         if let Some((primary, _)) = primary {
             out.extend(self.finish_work(session, primary)?);
@@ -1509,7 +1526,19 @@ impl Synth {
                 if !meta.is_empty() {
                     completion["_meta"] = Value::Object(meta);
                 }
-                if let Some(usage) = crate::observation::completed_usage(&result) {
+                // One work receipt, one charge. Some donors report counts only
+                // on the steering result; the two reports may overlap.
+                let usage = crate::observation::completed_usage(&result).or_else(|| {
+                    self.sessions
+                        .get_mut(session)?
+                        .work
+                        .as_mut()?
+                        .steering
+                        .as_mut()?
+                        .usage
+                        .take()
+                });
+                if let Some(usage) = usage {
                     completion["usage"] = usage;
                 }
                 out.extend(self.set_state(session, State::Stopped, Some(completion)));
@@ -1707,6 +1736,29 @@ impl Synth {
             return Ok(out);
         } else if kind.is_some_and(|k| EVIDENCE.contains(&k)) {
             out.extend(self.insert(&session)?);
+            // Antigravity can retire the primary request as soon as it receives
+            // steering, then stream the answer on the outstanding request. Bound
+            // silence, not answer length. Progress is not an insertion receipt.
+            let progress = match kind {
+                Some("agent_message_chunk" | "agent_thought_chunk") => params["update"]["content"]
+                    ["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty()),
+                _ => true,
+            };
+            if progress
+                && let Some(work) = self
+                    .sessions
+                    .get_mut(&session)
+                    .and_then(|s| s.work.as_mut())
+                && !work.stopping
+                && let Some(steer) = &mut work.steering
+                && !steer.cancel_sent
+                && let Some((Ok(reply), deadline)) = &mut steer.primary_reply
+                && reply["stopReason"] == "end_turn"
+            {
+                *deadline = Instant::now() + STEERING_REPLY_GRACE;
+            }
         }
         let Some(mut u) = params.get("update").cloned() else {
             out.push(Out::Client(notification("session/update", params)));
@@ -1877,6 +1929,18 @@ impl Synth {
                 s.pending_system_append = None;
                 if !s.active {
                     self.sessions.remove(&session);
+                }
+                // Muse can lose an empty session after an immediate first-turn
+                // cancellation. Only a definitive miss for this exact restore
+                // permits the editor to start a replacement. Do not retry work.
+                let failure = &message["error"];
+                let data = &failure["data"];
+                if failure["code"] == -32020
+                    && data["kind"] == "sessionNotFound"
+                    && data["retryable"] == false
+                    && data["sessionId"] == session
+                {
+                    return Ok(vec![Out::Client(missing(id, &session))]);
                 }
             }
             return Ok(vec![Out::Client(message)]);
