@@ -22,6 +22,7 @@ struct State {
 #[derive(Clone, Default)]
 pub(crate) struct ManagedLink {
     pub read: bool,
+    pub history_root: Option<std::path::PathBuf>,
     inner: Arc<Mutex<State>>,
 }
 

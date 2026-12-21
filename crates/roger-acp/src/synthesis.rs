@@ -2104,11 +2104,20 @@ pub(crate) async fn run(
     subagents: crate::Subagents,
     managed: Option<managed::ManagedLink>,
 ) -> Result<(), Error> {
+    // Separate bindings can use the same agent name and native session ID.
+    // Keep both receipt locks and session indexes in the binding partition.
+    let history_root = match managed.as_ref() {
+        Some(link) => link
+            .history_root
+            .clone()
+            .ok_or_else(|| Error::internal_error().data("Missing binding history root"))?,
+        None => state_dir()?,
+    };
     let synth = Synth {
         managed,
         subagents,
         session_stager,
-        state_dir: Some(state_dir()?),
+        state_dir: Some(history_root),
         ..Synth::default()
     };
     pump(synth, client, agent, hooks).await

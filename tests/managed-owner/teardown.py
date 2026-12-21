@@ -118,7 +118,9 @@ class Case:
         await self.send(proc, dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion=2, clientCapabilities={})))
         assert (await self.reply(q, 1))["result"]["protocolVersion"] == 2
         await self.send(proc, dict(jsonrpc="2.0", id=2, method="session/new", params=dict(cwd=str(self.d / "work"), mcpServers=[])))
-        sid = (await self.reply(q, 2))["result"]["sessionId"]
+        new = await self.reply(q, 2)
+        assert new and "result" in new, new
+        sid = new["result"]["sessionId"]
         return proc, q, sid
 
     async def finish(self, timeout=20):
@@ -352,6 +354,7 @@ async def parallel_bindings():
     for field in ["pid", "client", "enroller", "profile", "epoch"]:
         assert len({row[field] for row in owners}) == len(cases), (field, owners)
     assert len(list(base.glob("clients/*/client.redb"))) == len(cases)
+    assert len(list(base.glob("clients/*/synthesis/receipts/*"))) == len(cases)
     duplicate, _ = await cases[0].attach()
     assert await asyncio.wait_for(duplicate.wait(), 5) == 2
     assert b"writer held" in await duplicate.stderr.read()

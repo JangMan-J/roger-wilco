@@ -170,6 +170,10 @@ fn cursor_rows_are_independent_and_do_not_confer_writer_authority() {
     assert!(store.acquire(&a, None).is_err());
     store.acquire(&b, Some(1)).unwrap();
     store.bind(2, "sid", None).unwrap();
+    assert!(
+        store.terminate(&a).is_err(),
+        "retired identity cannot terminate B"
+    );
     let now = store.client.database().begin_read().unwrap();
     let before = snapshot.open_table(CURSORS).unwrap();
     let cursors = now.open_table(CURSORS).unwrap();

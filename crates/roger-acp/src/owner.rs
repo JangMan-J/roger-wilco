@@ -332,7 +332,7 @@ pub(crate) async fn run_owner(
     let exit = ExitObserver::new(Arc::new(move |pid, start, group| {
         ledger.launched(pid, start, group)
     }));
-    let outcome = serve_binding(listener, &token, store.clone(), &plan, exit.clone()).await;
+    let outcome = serve_binding(listener, &token, store.clone(), &plan, &data, exit.clone()).await;
     let mut record = teardown_record(&identity, &outcome, exit.get());
     record["previous"] = json!(store.recovery);
     let recorded = store.finish(&record).and_then(|()| {
@@ -355,6 +355,7 @@ async fn serve_binding(
     token: &str,
     store: Arc<Store>,
     plan: &OwnerPlan,
+    data: &Path,
     exit: ExitObserver,
 ) -> Outcome {
     let (stable_host, port) = Channel::duplex();
@@ -363,7 +364,8 @@ async fn serve_binding(
     let mut state = OwnerState::new(store.clone());
     state.firewall = Firewall::new(plan.read.clone(), &store.epoch);
     state.firewall.resume_serial(store.initial_serial);
-    let link = state.firewall.link.clone();
+    let mut link = state.firewall.link.clone();
+    link.history_root = Some(data.join("synthesis"));
     let endpoint = tokio::spawn(serve_connection(
         stable_host,
         plan.config.clone(),
@@ -687,8 +689,9 @@ async fn handle_connection(
     state: &mut OwnerState,
 ) -> Admission {
     if control[CONTROL] == "terminate" {
-        if let Err(e) = state.store.terminate(&client) {
-            return Admission::Failed(e);
+        if let Err(reason) = state.store.terminate(&client) {
+            write_frame(&mut w, &json!({CONTROL:"rejected","reason":reason})).await;
+            return Admission::Rejected;
         }
         write_frame(&mut w, &json!({CONTROL:"terminated"})).await;
         return Admission::Terminate;
