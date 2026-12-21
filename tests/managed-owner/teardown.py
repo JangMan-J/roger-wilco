@@ -17,18 +17,13 @@ Synthetic donor; no model inference.
 """
 import asyncio, json, os, signal, sys, time
 from pathlib import Path
+from identity import alive
 
 ROOT = Path(__file__).resolve().parent
 ROGER = os.environ["ROGER_BIN"]
 KEY = "synth/m"
 
 
-def alive(ident):
-    try:
-        fields = Path(f"/proc/{ident['pid']}/stat").read_text().rsplit(")", 1)[1].split()
-    except FileNotFoundError:
-        return False
-    return int(fields[19]) == ident["start_ticks"] and fields[0] != "Z"
 
 
 def journal(d):
@@ -145,6 +140,20 @@ class Case:
             pass
 
 
+async def forced_job():
+    case = await start_owner(ROOT / "forced-job", "stubborn-job")
+    proc, q, sid = await case.bootstrap()
+    child = next(r["identity"] for r in journal(case.d) if r["event"] == "grandchild")
+    assert alive(child)
+    await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
+    assert await case.reply(q, 5) == {"id": 5, "result": {}}, "close not acknowledged"
+    code, record = await case.finish()
+    assert code == 0 and record["reason"] == "close-acked" and record["close_settled"] == "result", record
+    assert record["signals_sent"] == ["TERMINATE_JOB"] and record["exit"] == {"code": 1}, record
+    assert record["group_empty_after"] is True and not alive(child) and not alive(case.ident), record
+    print("forced-job: close acknowledged, donor and descendant terminated")
+
+
 async def forced_term():
     case = await start_owner(ROOT / "forced-term", "stubborn")
     proc, q, sid = await case.bootstrap()
@@ -181,7 +190,7 @@ async def close_timeout():
     assert record["reason"] == "close-timeout", record
     assert record["close_settled"] == "none", record
     assert record["uncertain"] is True, record
-    assert record["signals_sent"] == ["TERM"], record
+    assert record["signals_sent"] == (["TERMINATE_JOB"] if os.name == "nt" else ["TERM"]), record
     assert record["teardown_requests"] == ["session/close"], record
     print("close-timeout: uncertain exit 2, the kill that followed is recorded")
 
@@ -241,7 +250,7 @@ async def terminate_active():
     assert code == 0 and record["reason"] == "terminate", (code, record)
     assert record["teardown_requests"] == [], record
     assert record["inflight_at_teardown"] == 1, record
-    assert record["signals_sent"] == ["TERM"], record
+    assert record["signals_sent"] == (["TERMINATE_JOB"] if os.name == "nt" else ["TERM"]), record
     native = methods(ROOT / "terminate-active")
     assert "session/cancel" not in native and "session/close" not in native, native
     print("terminate-active: no cancel or close sent, in-flight count recorded")
@@ -287,10 +296,15 @@ async def terminate_handshake():
 
 
 async def main():
-    for name, case in [("forced-term", forced_term), ("forced-kill", forced_kill), ("close-timeout", close_timeout),
-                       ("signal", owner_signal), ("stale", stale_binding), ("out-of-group", out_of_group),
-                       ("terminate-active", terminate_active), ("close-error", close_error),
-                       ("close-pipelined", close_pipelined), ("terminate-handshake", terminate_handshake)]:
+    if os.name == "nt":
+        cases = [("forced-job", forced_job)]
+    else:
+        cases = [("forced-term", forced_term), ("forced-kill", forced_kill),
+                 ("signal", owner_signal), ("stale", stale_binding), ("out-of-group", out_of_group),
+                 ("terminate-handshake", terminate_handshake)]
+    cases.extend([("close-timeout", close_timeout), ("terminate-active", terminate_active),
+                  ("close-error", close_error), ("close-pipelined", close_pipelined)])
+    for name, case in cases:
         directory = ROOT / name
         for path in directory.glob("release-*"):
             path.unlink()

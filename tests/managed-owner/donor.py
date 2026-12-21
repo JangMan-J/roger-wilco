@@ -15,16 +15,13 @@ DONOR_CLOSE_SILENT=1 leaves a close unanswered. DONOR_GATE_PROMPT=1 holds the
 prompt's reply until `release-prompt` reads 1."""
 import json, os, signal, sys, time
 from pathlib import Path
+from identity import identity
 
 ROOT = Path(os.environ["DONOR_ROOT"])
 WORK = os.environ["DONOR_WORK"]
 MODE = os.environ.get("DONOR_MODE", "")
 SESSION = "native-session-1"
 JOURNAL = ROOT / "donor.jsonl"
-
-def identity(pid):
-    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-    return dict(pid=pid, start_ticks=int(fields[19]), ppid=int(fields[1]), pgid=int(fields[2]))
 
 def journal(event, **kw):
     with JOURNAL.open("a") as f:
@@ -38,6 +35,11 @@ signal.signal(signal.SIGTERM, on_term)
 if MODE == "stubborn-ignore-term":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 journal("start", identity=identity(os.getpid()), mode=MODE)
+
+if MODE == "stubborn-job":
+    import subprocess
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(180)"])
+    journal("grandchild", identity=identity(worker.pid))
 
 if MODE in ("grandchild-inherit", "grandchild-setsid"):
     pid = os.fork()

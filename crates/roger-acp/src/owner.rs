@@ -10,18 +10,22 @@
 //! A local v1 -> v2 binding starts without host authority. An explicit
 //! read profile can negotiate one revocable provider per attachment.
 mod firewall;
+#[cfg_attr(unix, path = "owner/unix.rs")]
+#[cfg_attr(windows, path = "owner/windows.rs")]
+mod local;
 use firewall::{Action, Firewall};
 
+use crate::target::start_ticks;
 use crate::target::{ExitObserver, TargetExit};
 use crate::{AcpAgentConfig, ServeMode, catalog, serve_connection};
 use agent_client_protocol::{
     Channel, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcResponse, TransportFrame,
 };
 use futures::StreamExt;
+use local::{Client, Listener, SocketReader, SocketWriter, Stream};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::time::{Duration, Instant, timeout};
@@ -30,7 +34,6 @@ const WRITE_LIMIT: Duration = Duration::from_millis(500);
 const SETUP_LIMIT: Duration = Duration::from_secs(20);
 const FRAME_LIMIT: usize = 1 << 20;
 const JOURNAL_BYTES: usize = 8 << 20;
-use tokio::net::{UnixListener, UnixStream};
 
 /// Bounded journal of sequenced updates. Overflow is a reported
 /// gap, never a silent skip or a reason to resend a prompt.
@@ -89,7 +92,6 @@ pub(crate) fn plan(key: &str, config_path: Option<&Path>) -> Result<OwnerPlan, S
     // catalog key. Hash the effective byte strings without publishing them.
     let environment = target.managed_read.as_ref().map(|_| {
         use std::ffi::OsString;
-        use std::os::unix::ffi::OsStrExt;
         let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
         env.remove(std::ffi::OsStr::new("ROGER_ACP_OWNER_EPOCH"));
         for (k, v) in config.environment() {
@@ -98,7 +100,7 @@ pub(crate) fn plan(key: &str, config_path: Option<&Path>) -> Result<OwnerPlan, S
         let mut bytes = Vec::new();
         for (key, value) in env {
             for field in [key, value] {
-                bytes.extend_from_slice(field.as_bytes());
+                bytes.extend_from_slice(field.as_encoded_bytes());
                 bytes.push(0);
             }
         }
@@ -294,15 +296,8 @@ pub(crate) async fn run_owner(
 ) -> Result<(), String> {
     let plan = plan(key, config_path)?;
     let dir = binding_dir(state, &plan.scope);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|e| format!("owner dir: {e}"))?;
-    let directory = private_dir(&dir)?;
-    directory
-        .try_lock()
-        .map_err(|e| format!("owner binding held: {e}"))?;
+    let _binding =
+        local::lock_dir(&dir).map_err(|e| format!("owner binding held or inaccessible: {e}"))?;
     let socket_path = dir.join("sock");
     let token_path = dir.join("token");
     let pid_path = dir.join(PID_FILE);
@@ -323,7 +318,7 @@ pub(crate) async fn run_owner(
     identity["profile"] = json!(plan.scope);
     private_write(&token_path, token.as_bytes())?;
     private_write(&pid_path, identity.to_string().as_bytes())?;
-    let listener = match UnixListener::bind(&socket_path) {
+    let listener = match local::bind(&socket_path) {
         Ok(listener) => listener,
         Err(e) => {
             let _ = tokio::fs::remove_file(&pid_path).await;
@@ -348,7 +343,7 @@ pub(crate) async fn run_owner(
 /// The owner's loop. Ends with the stable channel EOFed and the endpoint
 /// joined on every path, so the donor's exit is observed and recorded.
 async fn serve_binding(
-    listener: UnixListener,
+    mut listener: Listener,
     token: &str,
     epoch: &str,
     plan: &OwnerPlan,
@@ -390,9 +385,9 @@ async fn serve_binding(
             .chain(state.firewall.deadline())
             .min();
         tokio::select! {
-            accepted = listener.accept(), if handshakes.len() < 8 => {
+            accepted = local::accept(&mut listener), if handshakes.len() < 8 => {
                 match accepted {
-                    Ok((stream, _)) => { handshakes.spawn(handshake(stream)); }
+                    Ok(stream) => { handshakes.spawn(handshake(stream)); }
                     Err(e) => {
                         reason = Some(Reason::OwnerError);
                         error = Some(format!("owner accept: {e}"));
@@ -588,49 +583,26 @@ fn exit_json(status: &std::process::ExitStatus) -> Value {
 /// The owner's own pid and start time, as written to the pid file.
 fn own_identity() -> Option<Value> {
     let pid = std::process::id();
-    live_start_ticks(pid).map(|start_ticks| json!({"pid": pid, "start_ticks": start_ticks}))
+    start_ticks(pid).map(|start_ticks| json!({"pid": pid, "start_ticks": start_ticks}))
 }
 
 /// The pid named by a pid file, when a process with that start time runs now.
 fn live_owner(pid_file: &str) -> Option<u32> {
     let value: Value = serde_json::from_str(pid_file).ok()?;
     let pid = value.get("pid").and_then(Value::as_u64)? as u32;
-    let start_ticks = value.get("start_ticks").and_then(Value::as_u64)?;
-    (live_start_ticks(pid) == Some(start_ticks)).then_some(pid)
-}
-
-/// Start time of `pid` when it exists and is not a zombie.
-#[cfg(unix)]
-fn live_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
-    if fields.next()? == "Z" {
-        return None;
-    }
-    fields.nth(18).and_then(|field| field.parse().ok())
-}
-
-#[cfg(not(unix))]
-fn live_start_ticks(_pid: u32) -> Option<u64> {
-    None
-}
-
-fn private_dir(dir: &Path) -> Result<File, String> {
-    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-    let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        return Err("owner directory must be private".into());
-    }
-    File::open(dir).map_err(|e| e.to_string())
+    let expected = value.get("start_ticks").and_then(Value::as_u64)?;
+    (start_ticks(pid) == Some(expected)).then_some(pid)
 }
 
 fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let _ = fs::remove_file(path);
-    File::options()
+    let mut options = File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
         .create_new(true)
         .write(true)
-        .mode(0o600)
         .open(path)
         .and_then(|mut file| file.write_all(bytes))
         .map_err(|e| e.to_string())
@@ -643,7 +615,6 @@ fn random_id() -> Result<String, String> {
 }
 
 type Port = Option<futures::channel::mpsc::UnboundedSender<TransportFrame>>;
-type SocketWriter = tokio::net::unix::OwnedWriteHalf;
 
 /// read_until retains partial data when the owner selects another event.
 /// A partial line at EOF is not a request.
@@ -667,7 +638,7 @@ async fn line<R: tokio::io::AsyncBufRead + Unpin>(
 
 struct Reader {
     id: u64,
-    socket: BufReader<tokio::net::unix::OwnedReadHalf>,
+    socket: BufReader<SocketReader>,
     buf: Vec<u8>,
 }
 
@@ -682,11 +653,8 @@ impl Reader {
     }
 }
 
-async fn handshake(stream: UnixStream) -> Option<((Reader, SocketWriter), Value)> {
-    if stream.peer_cred().ok()?.uid() != fs::metadata("/proc/self").ok()?.uid() {
-        return None;
-    }
-    let (read, write) = stream.into_split();
+async fn handshake(stream: Stream) -> Option<((Reader, SocketWriter), Value)> {
+    let (read, write) = local::admit(stream)?;
     let mut r = Reader {
         id: 0,
         socket: BufReader::new(read),
@@ -881,7 +849,7 @@ async fn apply(state: &mut OwnerState, action: Action, port: &Port) -> Result<()
             // A partial line is unusable; retire the transport rather than
             // queue its remainder past a cancellation.
             if !state.firewall.link.send_if_pending(&alias, || {
-                bytes.len() <= FRAME_LIMIT && g.writer.try_write(&bytes).ok() == Some(bytes.len())
+                bytes.len() <= FRAME_LIMIT && local::try_send(&mut g.writer, &bytes)
             }) {
                 state.lost = true;
             }
@@ -1182,8 +1150,8 @@ pub(crate) async fn attach_stdio(
             wait_for_socket(&socket_path).await?;
             spawned = true;
         }
-        private_dir(&dir)?;
-        let stream = match UnixStream::connect(&socket_path).await {
+        let _directory = local::private_dir(&dir).map_err(|e| format!("owner directory: {e}"))?;
+        let stream = match local::connect(&socket_path).await {
             Ok(stream) => stream,
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let holder = tokio::fs::read_to_string(&pid_path)
@@ -1255,8 +1223,8 @@ pub(crate) async fn attach_stdio(
 /// Pump local stdio <-> owner socket. After an explicit detach, retire the
 /// socket independently of the host finishing its half of stdio.
 async fn bridge_stdio(
-    mut owner_reader: BufReader<tokio::io::ReadHalf<UnixStream>>,
-    mut owner_writer: tokio::io::WriteHalf<UnixStream>,
+    mut owner_reader: BufReader<tokio::io::ReadHalf<Client>>,
+    mut owner_writer: tokio::io::WriteHalf<Client>,
 ) -> Result<(), String> {
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
@@ -1280,8 +1248,12 @@ async fn bridge_stdio(
             }
             read=line(&mut owner_reader,&mut output)=>{
                 if !read.map_err(|e|e.to_string())? {break}
-                timeout(WRITE_LIMIT,stdout.write_all(&output)).await
-                    .map_err(|_|"host write timeout")?.map_err(|e|e.to_string())?;
+                // Tokio stdout queues a blocking write. Finish it before a
+                // following socket EOF can shut down the adapter runtime.
+                timeout(WRITE_LIMIT, async {
+                    stdout.write_all(&output).await?;
+                    stdout.flush().await
+                }).await.map_err(|_|"host write timeout")?.map_err(|e|e.to_string())?;
                 output.clear();
             }
         }
@@ -1342,6 +1314,13 @@ pub(crate) fn state_dir() -> Result<PathBuf, String> {
             .map(PathBuf::from)
     };
     let root = env("XDG_STATE_HOME")
+        .or_else(|| {
+            if cfg!(windows) {
+                env("LOCALAPPDATA")
+            } else {
+                None
+            }
+        })
         .or_else(|| env("HOME").map(|p| p.join(".local/state")))
         .ok_or_else(|| "missing ACP state directory".to_string())?;
     Ok(root.join("roger-acp"))
@@ -1355,6 +1334,17 @@ mod tests {
         json!({"jsonrpc":"2.0","method":"session/update","params":{
             "sessionId":"s","update":{"sessionUpdate":"agent_message_chunk",
             "content":{"type":"text","text":seq_text}}}})
+    }
+
+    #[test]
+    fn binding_lock_excludes_a_second_owner_and_releases() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("binding");
+        let first = local::lock_dir(&dir).unwrap();
+        assert!(local::lock_dir(&dir).is_err());
+        local::private_dir(&dir).unwrap();
+        drop(first);
+        local::lock_dir(&dir).unwrap();
     }
 
     #[test]
@@ -1384,6 +1374,19 @@ mod tests {
         assert!(s.snapshot(Some(s.head)).unwrap().is_empty());
     }
 
+    async fn pair() -> (Stream, Client) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        private_write(
+            &dir.path().join(PID_FILE),
+            own_identity().unwrap().to_string().as_bytes(),
+        )
+        .unwrap();
+        let mut listener = local::bind(&path).unwrap();
+        let (server, peer) = tokio::join!(local::accept(&mut listener), local::connect(&path));
+        (server.unwrap(), peer.unwrap())
+    }
+
     #[tokio::test]
     async fn detach_revokes_writer_but_keeps_inflight_origin() {
         let mut s = OwnerState::new();
@@ -1392,8 +1395,8 @@ mod tests {
         s.inflight
             .insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
         // Install a real writer, then detach it.
-        let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
-        let (_r, writer) = sock.into_split();
+        let (sock, _peer) = pair().await;
+        let (_r, writer) = local::admit(sock).unwrap();
         s.current = Some(Generation {
             id: 1,
             to_owner: HashMap::new(),
@@ -1416,7 +1419,7 @@ mod tests {
         let control = json!({CONTROL:"attach","token":"t","profile":"p","epoch":"e"});
         let mut queued = Vec::new();
         for id in [1, 2] {
-            let (sock, mut peer) = UnixStream::pair().unwrap();
+            let (sock, mut peer) = pair().await;
             peer.write_all(format!("{control}\n").as_bytes())
                 .await
                 .unwrap();
@@ -1428,11 +1431,19 @@ mod tests {
             };
             assert_eq!(r.id, id);
             if id == 1 {
+                // Consume the ACK before closing both halves, so the queued
+                // EOF is orderly even on streams without half-close.
+                let mut ack = String::new();
+                BufReader::new(&mut peer).read_line(&mut ack).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&ack).unwrap()[CONTROL],
+                    "attached"
+                );
                 peer.write_all(b"{\"rogerOwner\":\"terminate\"}\n")
                     .await
                     .unwrap();
-                peer.shutdown().await.unwrap();
                 queued.push((r.id, r.receive().await));
+                drop(peer);
                 queued.push((r.id, r.receive().await));
                 assert!(matches!(queued[1], (_, Ok(None))));
                 detach(&mut state, id, &None).unwrap();

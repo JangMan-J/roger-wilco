@@ -548,7 +548,10 @@ fn symlink(original: &Path, link: &Path) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn symlink(_original: &Path, _link: &Path) -> std::io::Result<()> {
-    std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks are unavailable")
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks are unavailable",
+    ))
 }
 
 /// Populate a newly created directory with links to its existing siblings.

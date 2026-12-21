@@ -11,6 +11,7 @@ Synthetic donor; no model inference.
 """
 import asyncio, json, os, sys, time
 from pathlib import Path
+from identity import alive
 
 ROOT = Path(__file__).resolve().parent
 ROGER = os.environ["ROGER_BIN"]
@@ -35,12 +36,6 @@ def donor_identity():
             return row["identity"]
     raise RuntimeError("no donor start")
 
-def alive(ident):
-    try:
-        fields = Path(f"/proc/{ident['pid']}/stat").read_text().rsplit(")", 1)[1].split()
-    except FileNotFoundError:
-        return False
-    return int(fields[19]) == ident["start_ticks"] and fields[0] != "Z"
 
 async def reader(proc, q):
     while True:

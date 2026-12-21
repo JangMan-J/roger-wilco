@@ -155,7 +155,11 @@ impl ManagedRead {
             || !file.starts_with(root)
             || file == root
             || [&self.workspace, &self.path].iter().any(|s| {
-                s.contains('\0') || s.split('/').skip(1).any(|c| matches!(c, "" | "." | ".."))
+                s.contains('\0')
+                    || s.split(std::path::is_separator).skip(1).any(|c| {
+                        matches!(c, "" | "." | "..")
+                            || cfg!(windows) && (c.contains(':') || c.ends_with(['.', ' ']))
+                    })
             })
             || self.server.trim().is_empty()
             || self.server.trim() != self.server
