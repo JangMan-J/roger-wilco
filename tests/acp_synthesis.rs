@@ -233,6 +233,8 @@ for line in sys.stdin:
         if mode.startswith("-") and p["protocolVersion"] == 2:
             emit(id=i, error=dict(code=int(mode), message="unsupported"))
             continue
+        if mode == "-32602":
+            assert p['clientCapabilities']['elicitation'] == {'form': {}}, p
         info = dict(name="peer", version="1")
         if version == 1:
             r = dict(protocolVersion=1, agentInfo=info,
@@ -286,11 +288,162 @@ fn setup_request() -> Value {
 }
 
 #[tokio::test]
+async fn adaptive_preserves_notifications_before_initialize_on_either_wire() {
+    for selected in [1, 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        catalog_with(
+            &tmp,
+            &format!(
+                r#"
+import json, sys
+q = json.loads(sys.stdin.readline())
+print(json.dumps(dict(jsonrpc='2.0', method='auth/status_update', params=dict(status='pre-init'))))
+print(json.dumps(dict(jsonrpc='2.0', id=q['id'], result=dict(protocolVersion={selected}, capabilities=dict()))), flush=True)
+sys.stdin.read()
+"#
+            ),
+        );
+        let mut peer = spawn_peer(&tmp, "acpx", "py/m");
+        peer.send(init_request()).await;
+        let frames = peer.until(|v| v["id"] == 7).await;
+        assert_eq!(
+            frames[0]["method"], "auth/status_update",
+            "wire {selected}: {frames:?}"
+        );
+        assert_eq!(frames[1]["result"]["protocolVersion"], 2);
+    }
+}
+
+#[tokio::test]
+async fn strict_native_peer_gets_v2_only_on_pin_or_after_rejecting_legacy_fields() {
+    for pin in [1, 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = catalog_with(
+            &tmp,
+            r#"
+import json, sys
+offers = []
+for raw in sys.stdin:
+    q = json.loads(raw)
+    p = q['params']
+    offers.append(p['protocolVersion'])
+    if 'clientCapabilities' in p or 'clientInfo' in p:
+        out = dict(error=dict(code=-32602, message='invalid params'))
+    else:
+        assert p['info']['name'] == 'client' and p['capabilities'] == dict()
+        out = dict(result=dict(protocolVersion=2, capabilities=dict(), _meta=dict(offers=offers)))
+    print(json.dumps(dict(jsonrpc='2.0', id=q['id'], **out)), flush=True)
+"#,
+        );
+        config["targets"][0]["acp_version"] = json!(pin);
+        std::fs::write(tmp.path().join("targets.json"), config.to_string()).unwrap();
+        let mut peer = spawn_peer(&tmp, "acpx", "py/m");
+        peer.send(init_request()).await;
+        let reply = peer.until(|v| v["id"] == 7).await.pop().unwrap();
+        let expected = if pin == 2 { json!([2]) } else { json!([2, 2]) };
+        assert_eq!(
+            reply["result"]["_meta"]["offers"], expected,
+            "pin {pin}: {reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sparse_v2_uses_native_setup_and_receipts_despite_v1_catalog_label() {
+    let tmp = tempfile::tempdir().unwrap();
+    catalog_with(
+        &tmp,
+        r#"
+import json, sys
+for raw in sys.stdin:
+    q = json.loads(raw)
+    method, p = q['method'], q['params']
+    if method == 'initialize':
+        assert p['protocolVersion'] == 2
+        r = dict(protocolVersion=2, info=dict(name='sparse', version='1'), capabilities={})
+    elif method == 'session/new':
+        r = dict(sessionId='s1')
+    elif method == 'session/prompt':
+        r = dict(messageId='native:' + p.get('idempotencyKey', 'missing'))
+    print(json.dumps(dict(jsonrpc='2.0', id=q['id'], result=r)), flush=True)
+"#,
+    );
+    let mut peer = spawn_peer(&tmp, "acpx", "py/m");
+    peer.send(init_request()).await;
+    let init = peer.until(|v| v["id"] == 7).await.pop().unwrap();
+    assert_eq!(init["result"]["info"]["name"], "sparse", "{init}");
+    assert_eq!(init["result"]["capabilities"], json!({}), "{init}");
+    peer.send(setup_request()).await;
+    let new = peer.until(|v| v["id"] == 8).await.pop().unwrap();
+    assert_eq!(new["result"]["sessionId"], "s1");
+    peer.send(prompt(9, "hello", "abc")).await;
+    let receipt = peer.until(|v| v["id"] == 9).await.pop().unwrap();
+    assert_eq!(receipt["result"]["messageId"], "native:abc");
+}
+
+#[tokio::test]
+async fn synthesize_flag_offers_a_complete_v2_handshake_before_lowering() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args([
+            "acpx",
+            "agent",
+            "--synthesize",
+            "--",
+            "python3",
+            "-u",
+            "-c",
+            r#"
+import json, sys
+for raw in sys.stdin:
+    q = json.loads(raw)
+    p = q['params']
+    if p['protocolVersion'] == 2 and 'info' not in p:
+        out = dict(error=dict(code=-32602, message='missing info'))
+    else:
+        out = dict(result=dict(protocolVersion=p['protocolVersion'], info=p.get('info'),
+            capabilities=dict(session={}), _meta=dict(offer=p)))
+    print(json.dumps(dict(jsonrpc='2.0', id=q['id'], **out)), flush=True)
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut peer = Peer {
+        stdin: child.stdin.take().unwrap(),
+        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+        seen: Vec::new(),
+        _child: child,
+    };
+    peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2}}))
+        .await;
+    let reply = peer.until(|v| v["id"] == 1).await.pop().unwrap();
+    let offer = &reply["result"]["_meta"]["offer"];
+    assert_eq!(offer["protocolVersion"], 2, "{reply}");
+    assert_eq!(offer["info"]["name"], "roger-acp");
+    assert!(offer["capabilities"].is_object());
+}
+
+#[tokio::test]
+async fn initialize_failures_other_than_version_rejection_do_not_downgrade() {
+    for code in [-32000, -32603] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut peer = auth_peer(&tmp, 1, 1, &code.to_string());
+        peer.send(init_request()).await;
+        let reply = peer.until(|v| v["id"] == 7).await.pop().unwrap();
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn headless_v1_authenticates_after_success_before_http_setup() {
     for mode in ["direct", "-32022", "-32602", "no-auth"] {
         let tmp = tempfile::tempdir().unwrap();
         let mut peer = auth_peer(&tmp, 1, 1, mode);
-        peer.send(init_request()).await;
+        let mut offer = init_request();
+        offer["params"]["clientCapabilities"] = json!({"elicitation":{"form":{}}});
+        peer.send(offer).await;
         let frames = peer.until(|v| v["id"] == 7).await;
         assert_eq!(frames.len(), 1, "{mode}: {frames:?}");
         assert_eq!(
@@ -300,8 +453,11 @@ async fn headless_v1_authenticates_after_success_before_http_setup() {
         peer.send(setup_request()).await;
         let new = peer.until(|v| v["id"] == 8).await.pop().unwrap();
         let mut expected = vec!["initialize"];
+        if mode == "-32602" {
+            expected.push("initialize"); // retry without v1 aliases
+        }
         if mode.starts_with('-') {
-            expected.push("initialize");
+            expected.push("initialize"); // final v1 offer
         }
         if mode != "no-auth" {
             expected.push("authenticate");
@@ -1223,6 +1379,11 @@ for line in sys.stdin:
     let first = &received[0]["params"];
     assert_eq!(first["clientCapabilities"]["session"]["notices"], json!({}));
     assert_eq!(first["capabilities"]["elicitation"], json!({"form": {}}));
+    assert_eq!(
+        first["clientCapabilities"]["elicitation"],
+        json!({"form": {}})
+    );
+    assert_eq!(first["clientInfo"], first["info"]);
     for (frame, name) in [(&received[1], "first"), (&received[2], "second")] {
         let params = &frame["params"];
         assert_eq!(

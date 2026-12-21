@@ -235,14 +235,19 @@ async fn inspect(
     auth: Option<Json>,
 ) -> Result<Inspection, String> {
     let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
+    let mut mixed = offers == [2, 1];
     loop {
         let (mut target, mut probe) = launch(config)?;
-        let result = match probe.initialize(offers[0]).await {
+        let result = match probe.initialize(offers[0], mixed).await {
             // A rejecting peer may exit. Retry in a fresh process only for
             // negotiation errors, not an accepted downgrade or an unrelated error.
+            Err(Outcome::Rejected(-32602)) if mixed => {
+                mixed = false; // strict v2 decoder: retry without the v1 aliases
+                continue;
+            }
             Err(Outcome::Rejected(-32022 | -32602)) if offers.len() > 1 => {
                 offers = &offers[1..];
-                drop(probe);
+                mixed = false;
                 continue;
             }
             Err(why) => Err(format!("wire v{} initialize: {why}", offers[0])),
@@ -255,13 +260,13 @@ async fn inspect(
 }
 
 impl Probe {
-    async fn initialize(&mut self, version: u8) -> Result<Json, Outcome> {
-        let info = json!({"name":"roger-acp","version":env!("CARGO_PKG_VERSION")});
-        let params = if version == 1 {
-            json!({"protocolVersion":1,"clientInfo":info,"clientCapabilities":{}})
-        } else {
-            json!({"protocolVersion":2,"info":info,"capabilities":{}})
-        };
+    async fn initialize(&mut self, version: u8, mixed: bool) -> Result<Json, Outcome> {
+        let mut params = crate::local_offer();
+        if version == 1 {
+            params = crate::synthesis::initialize_params(&params);
+        } else if mixed {
+            crate::synthesis::offer_compatibility(params.as_object_mut().unwrap());
+        }
         self.request("initialize", params).await
     }
 
@@ -296,9 +301,7 @@ impl Probe {
                 .await
                 .map_err(|why| format!("{method}: {why}"))?;
         }
-        if version == 2 && !result.init["capabilities"]["session"].is_object() {
-            return Ok(result);
-        }
+        // Try the actual operation even when the peer omits its session marker.
         self.setup.clear();
         result.session = self
             .request("session/new", json!({"cwd":cwd,"mcpServers":[]}))

@@ -1719,14 +1719,20 @@ impl Synth {
 
 // ---- shape translations -------------------------------------------------
 
-fn initialize_params(v2: &Value) -> Value {
-    let mut client = v2
-        .get("clientCapabilities")
+/// A v1 peer can accept the first offer and reply 1, with no second
+/// initialize. Include its capability spelling in that same v2 offer.
+pub(super) fn offer_compatibility(params: &mut Map<String, Value>) {
+    if let Some(info) = params.get("info").cloned() {
+        params.entry("clientInfo").or_insert(info);
+    }
+    let mut client = params
+        .get("capabilities")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    if let Some(caps) = v2.get("capabilities").and_then(Value::as_object) {
-        client.extend(caps.clone());
+    if let Some(legacy) = params.get("clientCapabilities").and_then(Value::as_object) {
+        // Explicit legacy fields take precedence over derived fields.
+        client.extend(legacy.clone());
     }
     if let Some(terminal) = client.get_mut("auth").and_then(|a| a.get_mut("terminal"))
         && terminal.is_object()
@@ -1742,14 +1748,15 @@ fn initialize_params(v2: &Value) -> Value {
     {
         session.entry("notices").or_insert_with(|| json!({}));
     }
-    let mut v1 = json!({"protocolVersion": 1, "clientCapabilities": client});
-    if let Some(info) = v2.get("info") {
-        v1["clientInfo"] = info.clone();
-    }
-    if let Some(meta) = v2.get("_meta") {
-        v1["_meta"] = meta.clone();
-    }
-    v1
+    params.insert("clientCapabilities".into(), Value::Object(client));
+}
+
+pub(super) fn initialize_params(v2: &Value) -> Value {
+    let mut params = v2.as_object().cloned().unwrap_or_default();
+    offer_compatibility(&mut params);
+    params.retain(|key, _| matches!(key.as_str(), "clientInfo" | "clientCapabilities" | "_meta"));
+    params.insert("protocolVersion".into(), json!(1));
+    Value::Object(params)
 }
 
 fn initialize_result(v1: &Value) -> (Value, Native) {

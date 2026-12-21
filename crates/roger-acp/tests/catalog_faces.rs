@@ -156,6 +156,12 @@ for line in sys.stdin:
         version = msg["params"]["protocolVersion"]
         with open(os.environ["PEER_LAUNCHES"] + ".offers", "a") as log:
             print(version, file=log)
+        if mode == "strict":
+            if "clientInfo" in msg["params"] or "clientCapabilities" in msg["params"]:
+                print(json.dumps({"jsonrpc":"2.0","id":msg["id"],
+                                  "error":{"code":-32602,"message":"invalid params"}}), flush=True)
+                break
+            mode = "native"
         if version == 2 and mode.startswith("-"):
             print(json.dumps({"jsonrpc":"2.0","id":msg["id"],
                               "error":{"code":int(mode),"message":"rejected"}}), flush=True)
@@ -163,8 +169,8 @@ for line in sys.stdin:
         result = {"protocolVersion": 1, "agentCapabilities": {}}
         if mode == "stall-mcp":
             result["agentCapabilities"]["mcpCapabilities"] = {"http": True}
-        if mode == "native" and version == 2:
-            result = {"protocolVersion":2,"capabilities":{"session":{}}}
+        if mode in ("native", "sparse") and version == 2:
+            result = {"protocolVersion":2,"capabilities":{"session":{}} if mode == "native" else {}}
         if mode == "init":
             result["_meta"] = {"modelState": {"currentModelId": "m-1", "availableModels": models}}
     elif msg["method"] == "session/new":
@@ -174,7 +180,7 @@ for line in sys.stdin:
                 log.write(msg["params"]["mcpServers"][0]["type"])
             time.sleep(10)
         result = {"sessionId": "s"}
-        if mode == "native":
+        if mode in ("native", "sparse"):
             result["configOptions"] = [{"configId":"model","type":"select","currentValue":"new",
                                         "options":[{"value":"new","name":"New"}]}]
         elif mode != "init":
@@ -338,7 +344,7 @@ async fn upgraded_peer_lists_one_native_face_and_caches_the_detected_version() {
 
 #[tokio::test]
 async fn omitted_version_negotiates_both_generations() {
-    for mode in ["native", "session"] {
+    for mode in ["native", "sparse", "session"] {
         let peer = Peer::new(mode);
         peer.configure(|c| {
             c["targets"][0]
@@ -348,7 +354,7 @@ async fn omitted_version_negotiates_both_generations() {
         });
         let rows = list_with_synthesis(&peer.options).await.unwrap().models;
         let keys: Vec<_> = rows.iter().map(|row| row.key.as_str()).collect();
-        if mode == "native" {
+        if mode != "session" {
             assert_eq!(keys, ["local/new"]);
             assert_eq!(rows[0].acp_version, 2);
         } else {
@@ -361,10 +367,16 @@ async fn omitted_version_negotiates_both_generations() {
 
 #[tokio::test]
 async fn only_negotiation_rejections_retry_and_native_pins_stay_strict() {
-    for mode in ["-32022", "-32602"] {
+    for (mode, offers) in [("-32022", "2\n1\n"), ("-32602", "2\n2\n1\n")] {
         let peer = Peer::new(mode);
         assert_eq!(peer.models().await, ["local/m-1", "local/m-2"]);
-        assert_eq!(peer.offers(), "2\n1\n");
+        assert_eq!(peer.offers(), offers);
+    }
+    for (pin, offers) in [(1, "2\n2\n"), (2, "2\n")] {
+        let peer = Peer::new("strict");
+        peer.configure(|c| c["targets"][0]["acp_version"] = json!(pin));
+        assert_eq!(peer.models().await, ["local/new"]);
+        assert_eq!(peer.offers(), offers);
     }
     let peer = Peer::new("-32603");
     assert!(peer.models().await.is_empty());

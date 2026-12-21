@@ -66,6 +66,24 @@ fn acp_error(error: impl std::fmt::Display) -> Error {
     Error::internal_error().data(error.to_string())
 }
 
+fn client_info() -> Value {
+    json!({"name":"roger-acp","version":env!("CARGO_PKG_VERSION")})
+}
+
+/// Roger's own offer, independent of an attachment's optional authority.
+fn local_offer() -> Value {
+    json!({"protocolVersion":2,"info":client_info(),"capabilities":{}})
+}
+
+fn complete_v2(request: &mut RawJsonRpcRequest) {
+    if let Some(RawJsonRpcParams::Object(params)) = &mut request.params
+        && params.get("protocolVersion").and_then(Value::as_u64) == Some(2)
+    {
+        params.entry("info").or_insert_with(client_info);
+        params.entry("capabilities").or_insert_with(|| json!({}));
+    }
+}
+
 /// Serve one ACP transport, correcting only recognized native protocol errors.
 pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     transport: T,
@@ -107,14 +125,12 @@ pub async fn serve_catalog_stdio_with_auth(
     .await
 }
 
-/// Present a v1 catalog target to a v2 client: `synthesis` sits on the client
-/// side of `negotiate()`, which keeps the agent side, including the MCP
-/// bridge, on v1.
+/// Present a v2 face, synthesizing only when the live target needs v1.
 pub async fn serve_synthesized_stdio(config: AcpAgentConfig) -> Result<(), Error> {
     serve_synthesized_with_transport(Stdio::new(), config).await
 }
 
-/// Present a v1 agent to a v2 client over any transport, not only stdio.
+/// Compatibility entry point for v2-first service over any transport.
 pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
@@ -138,6 +154,7 @@ pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
 pub enum ServeMode {
     Auto,
     Pinned(u8),
+    /// Compatibility spelling of AdaptiveV2 for callers requesting synthesis.
     SynthesizeV2,
     AdaptiveV2,
 }
@@ -278,7 +295,7 @@ pub(crate) async fn serve_connection(
     } else {
         None
     };
-    if mode == ServeMode::AdaptiveV2 {
+    if matches!(mode, ServeMode::AdaptiveV2 | ServeMode::SynthesizeV2) {
         return serve_adaptive_endpoint(transport, config, auth, child, state, default_model, exit)
             .await;
     }
@@ -316,7 +333,10 @@ async fn serve_adaptive_endpoint(
             TransportFrame::Single(RawJsonRpcMessage::Request(request))
                 if request.method.as_ref() == "initialize" =>
             {
-                offer_notices(request);
+                complete_v2(request);
+                if let Some(RawJsonRpcParams::Object(params)) = &mut request.params {
+                    synthesis::offer_compatibility(params);
+                }
                 request.clone()
             }
             _ => {
@@ -327,6 +347,7 @@ async fn serve_adaptive_endpoint(
         agent.tx.unbounded_send(first).map_err(acp_error)?;
         let mut agent_buffer = Vec::new();
         let mut client_buffer = Vec::new();
+        let mut plain_retry = None;
         let reply = loop {
             tokio::select! {
                 frame = agent.rx.next() => {
@@ -334,6 +355,22 @@ async fn serve_adaptive_endpoint(
                     if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &frame
                         && response.id() == &init_request.id
                     {
+                        // A strict v2 decoder may reject v1 aliases. Try once without
+                        // them, keeping the original offer for a possible v1 retry.
+                        if plain_retry.is_none()
+                            && matches!(response, RawJsonRpcResponse::Error { error, .. } if error.code == -32602)
+                            && let Some(RawJsonRpcParams::Object(params)) = &init_request.params
+                            && params.get("protocolVersion").and_then(Value::as_u64) == Some(2)
+                        {
+                            let mut plain = init_request.clone();
+                            if let Some(RawJsonRpcParams::Object(params)) = &mut plain.params {
+                                params.remove("clientCapabilities");
+                                params.remove("clientInfo");
+                            }
+                            agent.tx.unbounded_send(TransportFrame::Single(plain.clone().into())).map_err(acp_error)?;
+                            plain_retry = Some(plain);
+                            continue;
+                        }
                         break frame;
                     }
                     agent_buffer.push(frame);
@@ -345,26 +382,32 @@ async fn serve_adaptive_endpoint(
                 }
             }
         };
-        let native_v2 = match &reply {
-            TransportFrame::Single(RawJsonRpcMessage::Response(RawJsonRpcResponse::Result {
-                result,
-                ..
-            })) => {
-                result["protocolVersion"].as_u64() == Some(2)
-                    && result["capabilities"]["session"].is_object()
-            }
-            _ => false,
+        // The selected version decides the wire, not an optional session marker.
+        // Keep malformed replies and unrelated errors on the original request.
+        let legacy = match &reply {
+            TransportFrame::Single(RawJsonRpcMessage::Response(response)) => match response {
+                RawJsonRpcResponse::Result { result, .. } => result["protocolVersion"] == 1,
+                RawJsonRpcResponse::Error { error, .. } => matches!(error.code, -32022 | -32602),
+            },
+            _ => unreachable!("matched initialize response"),
         };
-        if native_v2 {
+        if !legacy {
             state.pending.insert(
                 init_request.id.clone(),
-                Pending::Initialize(Some(init_request)),
+                Pending::Initialize(Some(plain_retry.unwrap_or(init_request))),
             );
-            let mut injected = vec![reply];
-            injected.extend(agent_buffer);
-            let wrap = replay(agent, injected);
+            agent_buffer.push(reply);
+            let wrap = replay(agent, agent_buffer);
             let client = replay(client, client_buffer);
-            negotiate(client, wrap, None, &config, state, auth).await
+            negotiate(
+                client,
+                wrap,
+                Some(&[ProtocolVersion::V2]),
+                &config,
+                state,
+                auth,
+            )
+            .await
         } else {
             // v1 reply or version error: synthesis splices in-band. A v1 Result
             // means the target already handshaked, so its lowered initialize
@@ -397,7 +440,7 @@ async fn serve_adaptive_endpoint(
                     state.hooks.take(),
                     state.session_stager.take(),
                     std::mem::take(&mut state.subagents),
-                    None
+                    state.managed.clone()
                 ),
                 negotiate(
                     inner,
@@ -418,21 +461,6 @@ async fn serve_adaptive_endpoint(
     drive_endpoint(driver, serve).await
 }
 
-fn offer_notices(request: &mut RawJsonRpcRequest) {
-    if let Some(RawJsonRpcParams::Object(params)) = &mut request.params
-        && let Some(caps) = params
-            .entry("clientCapabilities")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-        && let Some(session) = caps
-            .entry("session")
-            .or_insert_with(|| json!({}))
-            .as_object_mut()
-    {
-        session.entry("notices").or_insert_with(|| json!({}));
-    }
-}
-
 /// The target already answered the v2 offer with a v1 Result: swallow the
 /// lowered initialize synthesis emits, answer it with the tap reply re-anchored
 /// to the lowered id, then pump the live connection bidirectionally.
@@ -440,7 +468,7 @@ async fn swallow_initialize_pump(
     real: Channel,
     mut peer: Channel,
     reply: TransportFrame,
-    buffer: Vec<TransportFrame>,
+    mut buffer: Vec<TransportFrame>,
 ) {
     if let Some(frame) = peer.rx.next().await {
         let lowered_id = match &frame {
@@ -466,7 +494,9 @@ async fn swallow_initialize_pump(
                 _ => {}
             }
         }
-        let _ = peer.tx.unbounded_send(rewritten);
+        // Keep pre-initialize notifications ahead of the reply, not in the
+        // following session's setup stream.
+        buffer.push(rewritten);
         replay_pump(real, peer, buffer).await;
     }
 }
@@ -478,13 +508,13 @@ async fn serve_endpoint(
     mode: ServeMode,
     auth: Option<Value>,
     endpoint: AcpAgentConfig,
-    mut state: Ingress,
+    state: Ingress,
     default_model: Option<String>,
     exit: Option<target::ExitObserver>,
 ) -> Result<(), Error> {
     let versions: Option<&[ProtocolVersion]> = match mode {
         ServeMode::Auto => None,
-        ServeMode::SynthesizeV2 | ServeMode::Pinned(1) => Some(&[ProtocolVersion::V1]),
+        ServeMode::Pinned(1) => Some(&[ProtocolVersion::V1]),
         ServeMode::Pinned(2) => Some(&[ProtocolVersion::V2]),
         _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
     };
@@ -492,27 +522,10 @@ async fn serve_endpoint(
     let (client, observer) = Channel::duplex();
     let (agent, ingress) = Channel::duplex();
     let serve = async move {
-        if mode == ServeMode::SynthesizeV2 {
-            state.setup_init = None;
-            let (outer, inner) = Channel::duplex();
-            tokio::try_join!(
-                target::connect(endpoint, ingress, exit),
-                synthesis::run(
-                    client,
-                    outer,
-                    state.hooks.take(),
-                    state.session_stager.take(),
-                    std::mem::take(&mut state.subagents),
-                    state.managed.clone()
-                ),
-                negotiate(inner, agent, versions, &config, state, auth)
-            )?;
-        } else {
-            tokio::try_join!(
-                target::connect(endpoint, ingress, exit),
-                negotiate(client, agent, versions, &config, state, auth)
-            )?;
-        }
+        tokio::try_join!(
+            target::connect(endpoint, ingress, exit),
+            negotiate(client, agent, versions, &config, state, auth)
+        )?;
         Ok::<(), Error>(())
     };
     let serve = observation::run(host, observer, default_model, serve);
@@ -793,8 +806,11 @@ impl Ingress {
         versions: Option<&[ProtocolVersion]>,
     ) -> Result<(), Error> {
         let initializing = !self.started && request.method.as_ref() == "initialize";
-        if initializing && let Some(versions) = versions {
-            select_version(request, versions)?;
+        if initializing {
+            if let Some(versions) = versions {
+                select_version(request, versions)?;
+            }
+            complete_v2(request);
         }
         // A reused in-flight id cannot unambiguously identify a repair.
         if self.pending.remove(&request.id).is_some() {
@@ -921,14 +937,16 @@ impl Ingress {
                     id.clone(),
                     Err(Box::new(RawJsonRpcError::new(
                         -32602,
-                        "Managed read requires native MCP over ACP",
+                        if result["protocolVersion"] == 2 {
+                            "Native v2 selected; managed read requires synthesized turn correlation"
+                        } else {
+                            "Managed read requires native MCP over ACP"
+                        },
                     ))),
                 );
-            } else {
-                drop_snake_case_twins(result);
-                self.version = result["protocolVersion"].as_u64();
+                return None;
             }
-            return None;
+            managed.set_native_v2(result["protocolVersion"] == 2);
         }
         match (pending, reply) {
             (Pending::Initialize(offer), RawJsonRpcResponse::Result { result, .. }) => {
@@ -939,15 +957,18 @@ impl Ingress {
                 self.version = result["protocolVersion"].as_u64();
                 self.sessions.clear();
                 if self.version == Some(2)
+                    && result["capabilities"]["session"].is_object()
                     && result["capabilities"]["session"]["status"].is_null()
-                    && (result["capabilities"].is_null() || result["capabilities"].is_object())
-                    && (result["capabilities"]["session"].is_null()
-                        || result["capabilities"]["session"].is_object())
                 {
                     result["capabilities"]["session"]["status"] = json!({});
                     self.local_status = true;
                 } else {
                     self.local_status = false;
+                }
+                // Managed authority comes from this handshake, not an HTTP
+                // proxy or a separate probe. Keep normal setup/status handling.
+                if self.managed.is_some() {
+                    return None;
                 }
                 if self.pending.is_empty()
                     && let Some(request) = offer

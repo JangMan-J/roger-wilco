@@ -1,5 +1,4 @@
-//! Private reverse correlation for a single synthesized binding. The owner's
-//! tickets end here; only Synth can consume an alias and restore its native ID.
+//! Private wire selection and reverse correlation for one managed binding.
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,6 +14,7 @@ pub(crate) struct Occurrence {
 
 #[derive(Default)]
 struct State {
+    native_v2: bool,
     active: Option<Value>,
     pending: HashMap<Value, Occurrence>,
 }
@@ -40,6 +40,14 @@ impl ManagedLink {
             managed: Some(self.clone()),
             ..super::Synth::default()
         }
+    }
+
+    pub fn set_native_v2(&self, native: bool) {
+        self.inner.lock().unwrap().native_v2 = native;
+    }
+
+    pub fn native_v2(&self) -> bool {
+        self.inner.lock().unwrap().native_v2
     }
 
     pub fn active(&self) -> Option<Value> {

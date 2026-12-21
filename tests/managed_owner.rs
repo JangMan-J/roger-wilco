@@ -1,5 +1,5 @@
 //! Managed donor ownership, exercised through the shipped `roger acpx owner`
-//! and `open --managed` paths with a real synthetic v1 donor process.
+//! and `open --managed` paths with synthetic v1 and v2 donor processes.
 //!
 //! Asserts the decided boundary: an attachment EOF mid-prompt detaches only the
 //! client; the donor keeps its PID/start identity; a second adapter rebinds to
@@ -37,6 +37,7 @@ fn run(script: &str, name: &str) {
     let output = Command::new(python)
         .arg(root.join(script))
         .env("ROGER_BIN", env!("CARGO_BIN_EXE_roger"))
+        .env("DONOR_MODE", name)
         .output()
         .expect("python3 required for the managed-owner process test");
 
@@ -52,6 +53,16 @@ fn run(script: &str, name: &str) {
 #[test]
 fn managed_owner_survives_detach_and_reattach() {
     run("drive.py", "continuity");
+}
+
+#[test]
+fn managed_owner_preserves_native_v2_across_reattach() {
+    run("drive.py", "native-v2");
+}
+
+#[test]
+fn managed_pinned_v2_tries_sparse_setup_without_inventing_support() {
+    run("drive.py", "sparse-v2");
 }
 
 /// A forced reap, a close timeout, a signalled owner, a stale binding, a

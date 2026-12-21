@@ -7,7 +7,7 @@
 //! A later attachment rebinds to the same running donor, replays bounded missed
 //! state and continues the same session without a second native setup.
 //!
-//! A local v1 -> v2 binding starts without host authority. An explicit
+//! A local v2-first binding starts without host authority. An explicit
 //! read profile can negotiate one revocable provider per attachment.
 mod auth;
 mod firewall;
@@ -67,6 +67,7 @@ fn client_dir(state: &Path, scope: &str) -> PathBuf {
 /// Resolve the immutable managed profile before launching or attaching.
 pub(crate) struct OwnerPlan {
     pub config: AcpAgentConfig,
+    mode: ServeMode,
     pub auth: Option<Value>,
     pub default_model: String,
     pub scope: String,
@@ -96,11 +97,6 @@ pub(crate) fn plan(
         .ok_or_else(|| format!("managed open {key}: only local targets are managed"))?;
     if !matches!(adapter, catalog::LocalAdapter::Acp) {
         return Err(format!("managed open {key}: only ACP adapters are managed"));
-    }
-    if target.acp_version != 1 {
-        return Err(format!(
-            "managed open {key}: first increment manages only v1 targets synthesized to v2"
-        ));
     }
     // A lender is pinned to the donor launch environment, not just a
     // catalog key. Hash the effective byte strings without publishing them.
@@ -134,6 +130,11 @@ pub(crate) fn plan(
     };
     Ok(OwnerPlan {
         config,
+        mode: if target.acp_version == 2 {
+            ServeMode::Pinned(2)
+        } else {
+            ServeMode::AdaptiveV2
+        },
         auth: target.auth_request(),
         default_model: plan.model_id,
         read: target.managed_read.clone(),
@@ -369,7 +370,7 @@ async fn serve_binding(
     let endpoint = tokio::spawn(serve_connection(
         stable_host,
         plan.config.clone(),
-        ServeMode::SynthesizeV2,
+        plan.mode,
         plan.auth.clone(),
         None,
         false,
@@ -900,15 +901,34 @@ async fn on_endpoint(
             if let RawJsonRpcResponse::Result { result, .. } = &reply {
                 match bootstrap.as_deref() {
                     Some("initialize") => {
-                        let mcp = if state.firewall.ceiling.is_some() {
-                            json!({"acp":{}})
+                        let wire = if state.firewall.link.native_v2() {
+                            2
                         } else {
-                            json!({})
+                            1
                         };
-                        let prompt = result["capabilities"]["session"]["prompt"].clone();
-                        value["result"]["capabilities"] = json!({"session":{
-                            "mcp":mcp,"status":{},"options":{},"prompt":prompt
-                        }});
+                        let mut caps = json!({"_meta":{"roger.managed":{"protocolVersion":wire}}});
+                        // An omitted session marker doesn't prevent a setup attempt,
+                        // but isn't evidence for advertising session operations.
+                        if let Some(mut session) =
+                            result["capabilities"]["session"].as_object().cloned()
+                        {
+                            let read = state.firewall.ceiling.is_some();
+                            session.retain(|key, marker| {
+                                marker.is_object()
+                                    && (matches!(key.as_str(), "prompt" | "status" | "options")
+                                        || (!read
+                                            && matches!(
+                                                key.as_str(),
+                                                "systemPrompt" | "additionalDirectories"
+                                            )))
+                            });
+                            session.insert(
+                                "mcp".into(),
+                                if read { json!({"acp":{}}) } else { json!({}) },
+                            );
+                            caps["session"] = Value::Object(session);
+                        }
+                        value["result"]["capabilities"] = caps;
                         value["result"]["authMethods"] = json!([]);
                         state.initialize = Some(value["result"].clone());
                         if current {
@@ -1045,7 +1065,7 @@ async fn on_client(
                         deliver(state, response).await;
                     } else {
                         // Host capabilities are not durable delegated authority.
-                        frame["params"] = json!({"protocolVersion":2,"clientCapabilities":{}});
+                        frame["params"] = crate::local_offer();
                         forward(state, frame, port)?;
                     }
                 }

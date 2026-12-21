@@ -14,8 +14,9 @@ pub(crate) fn lower_setup(
     allow_subagents: bool,
 ) -> Option<String> {
     let params = params.as_object_mut()?;
-    let legacy =
-        negotiated["protocolVersion"] == 1 || negotiated.get("agentCapabilities").is_some();
+    let legacy = negotiated["protocolVersion"] == 1
+        || (negotiated.get("protocolVersion").is_none()
+            && negotiated.get("agentCapabilities").is_some());
     let (caps, session) = if legacy {
         let caps = &negotiated["agentCapabilities"];
         (caps, &caps["sessionCapabilities"])

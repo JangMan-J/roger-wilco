@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic native v1 ACP donor. Real process; logs identity and setup counts.
+"""Synthetic v1 or v2 ACP donor. Real process; logs identity and setup counts.
 Stays alive until its stdin EOFs (owner close/terminate). First prompt pauses
 mid-prompt on gate files so a client can detach while work is in flight.
 
@@ -88,10 +88,14 @@ for raw in sys.stdin:
     rid = frame.get("id")
     if method == "initialize":
         counts["initialize"] += 1
-        assert params.get("protocolVersion") == 1, f"expected v1, got {params}"
-        reply(rid, dict(protocolVersion=1, authMethods=[],
-            agentInfo=dict(name="synthetic-donor", version="1"),
-            agentCapabilities=dict(sessionCapabilities=dict(close=True))))
+        native = MODE in ("native-v2", "sparse-v2") and params.get("protocolVersion") == 2
+        if native:
+            caps = {} if MODE == "sparse-v2" else dict(session=dict(prompt=dict(image={}), mcp=dict(http={})))
+            reply(rid, dict(protocolVersion=2, info=dict(name="synthetic-donor", version="2"), capabilities=caps))
+        else:
+            reply(rid, dict(protocolVersion=1, authMethods=[],
+                agentInfo=dict(name="synthetic-donor", version="1"),
+                agentCapabilities=dict(sessionCapabilities=dict(close=True))))
     elif method == "session/new":
         counts["session_new"] += 1
         assert params.get("cwd") == WORK, f"cwd {params.get('cwd')} != {WORK}"
@@ -102,6 +106,8 @@ for raw in sys.stdin:
             gate("release-prompt")
         assert params.get("sessionId") == SESSION
         text = "".join(b.get("text", "") for b in params.get("prompt", []) if b.get("type") == "text")
+        if native:
+            reply(rid, dict(messageId="native:" + params["idempotencyKey"]))
         if first_prompt:
             first_prompt = False
             chunk("before EOF; ")
@@ -109,9 +115,12 @@ for raw in sys.stdin:
             chunk("while detached; ")
             gate("release-completion")
             chunk("completed once.")
-            reply(rid, dict(stopReason="end_turn"))
         else:
             chunk(f"echo:{text}")
+        if native:
+            send(dict(jsonrpc="2.0", method="session/update", params=dict(
+                sessionId=SESSION, update=dict(sessionUpdate="state_update", state="idle", stopReason="end_turn"))))
+        else:
             reply(rid, dict(stopReason="end_turn"))
     elif method == "session/close":
         counts["close"] += 1

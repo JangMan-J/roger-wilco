@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive the shipped `roger acpx owner` + `open --managed` with a real v1 donor.
+"""Drive the shipped `roger acpx owner` + `open --managed` with a v1 or v2 donor.
 
 Proves the managed-ownership boundary at the process level: the donor survives
 an attachment EOF mid-prompt; a second adapter rebinds to the same donor PID/start
@@ -22,8 +22,9 @@ CONFIG = ROOT / "targets.json"
 DONOR = ROOT / "donor.py"
 KEY = "synth/m"
 
+MODE = os.environ.get("DONOR_MODE", "continuity")
 CONFIG.write_text(json.dumps({"targets": [dict(
-    id="synth", harness_label="Synth", acp_version=1, transport="local",
+    id="synth", harness_label="Synth", acp_version=2 if MODE == "sparse-v2" else 1, transport="local",
     command=[sys.executable, str(DONOR)])]}))
 
 env = dict(os.environ)
@@ -106,11 +107,12 @@ async def main():
 
     # A: bootstrap + first prompt, then detach mid-prompt (stdin EOF, no close).
     a, aq, atask = await adapter()
-    await send(a, req(1, "initialize", protocolVersion=2, clientCapabilities={}))
-    assert (await wait_resp(aq, 1)).get("protocolVersion") == 2
+    await send(a, req(1, "initialize", protocolVersion=2, capabilities={"auth": {"terminal": {}}}))
+    init = await wait_resp(aq, 1)
+    assert init.get("protocolVersion") == 2
     await send(a, req(2, "session/new", cwd=str(WORK), mcpServers=[]))
     sid = (await wait_resp(aq, 2))["sessionId"]
-    await send(a, req(3, "session/prompt", sessionId=sid, prompt=[dict(type="text", text="first")]))
+    await send(a, req(3, "session/prompt", sessionId=sid, idempotencyKey="first", prompt=[dict(type="text", text="first")]))
     await wait_chunk(aq, "before EOF")
     a.stdin.close()
     await asyncio.wait_for(a.wait(), timeout=10)
@@ -124,11 +126,12 @@ async def main():
     # B: reattach, replayed bootstrap (no native setup), new prompt, close.
     b, bq, btask = await adapter()
     await send(b, req(1, "initialize", protocolVersion=2, clientCapabilities={}))
-    assert (await wait_resp(bq, 1)).get("protocolVersion") == 2
+    assert await wait_resp(bq, 1) == init, "changed negotiated result on reattach"
     await send(b, req(2, "session/new", cwd=str(WORK), mcpServers=[]))
     assert (await wait_resp(bq, 2))["sessionId"] == sid, "session changed across reattach"
-    await send(b, req(4, "session/prompt", sessionId=sid, prompt=[dict(type="text", text="second")]))
-    assert (await wait_resp(bq, 4)).get("messageId"), "no prompt receipt"
+    await send(b, req(4, "session/prompt", sessionId=sid, idempotencyKey="second", prompt=[dict(type="text", text="second")]))
+    receipt = await wait_resp(bq, 4)
+    assert receipt.get("messageId"), "no prompt receipt"
     await wait_chunk(bq, "echo:second")
     assert alive(ident), "donor replaced across reattach"
     await send(b, req(5, "session/close", sessionId=sid))
@@ -168,6 +171,29 @@ async def main():
     assert record["owner"]["pid"] == owner.pid, record["owner"]
     left = sorted(p.name for p in records[0].parent.iterdir())
     assert left == ["teardown.json"], f"binding files left behind: {left}"
+    incoming = [json.loads(line) for line in (ROOT / "donor.jsonl").read_text().splitlines()]
+    offers = [row["frame"]["params"] for row in incoming
+              if row["event"] == "rx" and row["frame"].get("method") == "initialize"]
+    assert [p["protocolVersion"] for p in offers] == [2], offers
+    assert offers[0]["info"]["name"] == "roger-acp"
+    assert offers[0]["capabilities"] == {}, offers
+    if MODE == "sparse-v2":
+        assert "clientInfo" not in offers[0] and "clientCapabilities" not in offers[0], offers
+    else:
+        assert offers[0]["clientCapabilities"] == {"session": {"notices": {}}}, offers
+    wire = 2 if MODE in ("native-v2", "sparse-v2") else 1
+    assert init["capabilities"]["_meta"]["roger.managed"]["protocolVersion"] == wire, init
+    if wire == 2:
+        assert receipt["messageId"] == "native:second", receipt
+    if MODE == "sparse-v2":
+        assert "session" not in init["capabilities"], init
+    else:
+        session = init["capabilities"]["session"]
+        assert session["mcp"] == {}, session
+        if wire == 2:
+            assert session["prompt"]["image"] == {} and "options" not in session, session
+        else:
+            assert session["options"] == {}, session
     print("VERDICT: PASS", counts, record["reason"], record["exit"])
 
 asyncio.run(asyncio.wait_for(main(), timeout=90))
