@@ -100,6 +100,55 @@ fn catalog_flags_and_normalized_keys_reach_the_acp_dispatcher() {
 }
 
 #[test]
+fn cold_local_candidate_is_filtered_without_a_probe_or_cache_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let config = home.join("targets.json");
+    let local = json!({"id":"agy", "harness_label":"Antigravity", "transport":"local",
+        "command":["python3", "-c", "import pathlib;pathlib.Path('launched').touch()"],
+        "managed_v1_steering":true, "allow_models":["carbon", "hidden-one"], "exclude_models":["hidden-*"]});
+    let list = |target: &serde_json::Value, id: &str| {
+        std::fs::write(&config, json!({"targets":[target]}).to_string()).unwrap();
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+            .current_dir(home)
+            .env("ROGER_ACP_CACHE", home.join("catalog.json"))
+            .env("ROGER_ACP_CONFIG", &config)
+            .args([
+                "acp",
+                "list",
+                "--json",
+                "--target",
+                "agy",
+                "--candidate",
+                id,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let result = list(&local, "carbon");
+    assert_eq!(result["models"], json!([]));
+    assert_eq!(result["candidate"]["key"], "agy/carbon");
+    assert_eq!(result["candidate"]["managed_v1_steering"], true);
+    for id in ["hidden-one", "unlisted"] {
+        assert!(list(&local, id).get("candidate").is_none());
+    }
+    let mut pinned = local.clone();
+    pinned["models"] = json!([]);
+    assert!(list(&pinned, "carbon").get("candidate").is_none());
+    let remote =
+        json!({"id":"agy", "harness_label":"Remote", "transport":"remote", "peer":"local"});
+    assert!(list(&remote, "carbon").get("candidate").is_none());
+    assert!(!home.join("launched").exists());
+    assert!(!home.join("catalog.json").exists());
+}
+
+#[test]
 fn targeted_listing_only_probes_the_requested_target_and_keeps_other_cached_rows() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();

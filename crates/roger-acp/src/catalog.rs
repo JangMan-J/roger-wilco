@@ -490,6 +490,9 @@ pub struct CatalogRow {
 pub struct CatalogListing {
     pub version: u32,
     pub models: Vec<CatalogRow>,
+    /// A client-supplied ID eligible for live confirmation, not an advertised model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate: Option<CatalogRow>,
     /// Previously listed unpinned choices, for restoring a saved route only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restore_agent_defaults: Vec<String>,
@@ -502,6 +505,8 @@ pub struct ListOptions {
     pub cache_path: Option<PathBuf>,
     /// Restrict discovery and output to one exact target, including its protocol twins.
     pub target: Option<String>,
+    /// An exact ID from the client's catalog, for one cold local target only.
+    pub candidate: Option<String>,
     pub refresh: bool,
     pub no_probe: bool,
 }
@@ -813,6 +818,12 @@ pub use list_catalog as list_with_synthesis;
 
 /// Probe uncached local targets on demand, or all local targets on refresh.
 pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, String> {
+    if let Some(id) = &options.candidate
+        && (id.is_empty() || options.target.is_none() || options.refresh)
+    {
+        return Err("--candidate needs a model ID and --target, without --refresh".into());
+    }
+    let mut candidate = None;
     let mut targets = load_targets(options.config_path.as_deref())?;
     if let Some(id) = &options.target {
         targets.retain(|target| target.id == *id);
@@ -874,7 +885,9 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         if !options.refresh
             && let Some(entry) = cache.entries.get(&cache_key)
             && entry.fingerprint == fp
-            && (options.no_probe || (entry.detected_acp_version.is_some() && !entry.agent_default))
+            && (options.no_probe
+                || options.candidate.is_some()
+                || (entry.detected_acp_version.is_some() && !entry.agent_default))
         {
             let version = entry.detected_acp_version.unwrap_or(target.acp_version);
             resolved[idx] = Some(ResolvedTarget {
@@ -887,7 +900,28 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
             });
             continue;
         }
-        if !options.no_probe && matches!(target.route, TargetRoute::Local { .. }) {
+        if !matches!(target.route, TargetRoute::Local { .. }) {
+            continue;
+        }
+        // Skip the throwaway discovery session. The real session must still select
+        // and confirm this ID. Never publish it in the picker or the shared cache.
+        if let Some(id) = &options.candidate {
+            if target.lists_model(id) {
+                candidate = Some(CatalogRow {
+                    key: format!("{}/{}", target.id, id),
+                    target: target.id.clone(),
+                    harness: target.harness_name().to_owned(),
+                    harness_label: target.harness_label.clone(),
+                    acp_version: target.acp_version,
+                    model_id: id.clone(),
+                    agent_default: false,
+                    managed_v1_steering: target.managed_v1_steering == Some(true),
+                    display_name: id.clone(),
+                    transport: target.transport_name().to_owned(),
+                    capabilities: ModelCapabilities::default(),
+                });
+            }
+        } else if !options.no_probe {
             to_probe.push((idx, fp, target.clone(), false));
         }
     }
@@ -1045,6 +1079,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
     Ok(CatalogListing {
         version: 1,
         models: rows,
+        candidate,
         restore_agent_defaults,
     })
 }

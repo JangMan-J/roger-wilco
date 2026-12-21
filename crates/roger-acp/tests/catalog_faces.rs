@@ -662,6 +662,7 @@ async fn list_with(
         config_path: Some(config.to_path_buf()),
         cache_path: Some(cache.to_path_buf()),
         target: None,
+        candidate: None,
         refresh,
         no_probe,
     })

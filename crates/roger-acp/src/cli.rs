@@ -13,7 +13,7 @@ use std::{io::Read, path::PathBuf};
 
 const USAGE: &str = "\
 usage:
-  roger acpx list [--json] [--target ID] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
+  roger acpx list [--json] [--target ID [--candidate MODEL]] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
   roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--agent-default | --managed [--binding NAME]] <KEY>
   roger acpx owner --key KEY [--config PATH] [--state DIR] [--binding NAME] [--terminate]
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
@@ -642,6 +642,15 @@ async fn run_list(args: &[String]) -> Result<(), String> {
             "--json" => json_out = true,
             "--refresh" => opts.refresh = true,
             "--no-probe" => opts.no_probe = true,
+            "--candidate" => {
+                if opts
+                    .candidate
+                    .replace(next_value(&mut it, "--candidate")?)
+                    .is_some()
+                {
+                    return Err("list expects one --candidate MODEL".into());
+                }
+            }
             "--target" => {
                 let id = next_value(&mut it, "--target")?;
                 if id.is_empty() || opts.target.is_some() {
@@ -653,6 +662,9 @@ async fn run_list(args: &[String]) -> Result<(), String> {
             "--cache" => opts.cache_path = Some(PathBuf::from(next_value(&mut it, "--cache")?)),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
+    }
+    if opts.candidate.is_some() && !json_out {
+        return Err("--candidate requires --json".into());
     }
     let listing = catalog::list_with_synthesis(&opts).await?;
     if json_out {
