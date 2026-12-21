@@ -1,11 +1,11 @@
 //! `roger acpx`: local ACP agent/client face over the home Roger peer.
 
 use crate::{
-    AcpAgentConfig, HookSpec, ProcessLauncher, ServeMode, Stdio,
+    AcpAgentConfig, HookSpec, ProcessLauncher, ServeMode,
     catalog::{self, ListOptions, LocalAdapter, TargetRoute},
     connect_peer_stdio,
     hooks::{self, HOOK_BODY_LIMIT, HookEndpoint},
-    serve_connection, serve_local,
+    serve_connection, serve_local, stdio,
 };
 use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms};
 use std::time::Duration;
@@ -344,7 +344,7 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
         ServeMode::Auto
     };
     let served = serve_connection(
-        Stdio::new(),
+        stdio(),
         config,
         mode,
         auth,
@@ -730,7 +730,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 LocalAdapter::Acp => ServeMode::Pinned(plan.target.acp_version),
             };
             serve_connection(
-                Stdio::new(),
+                stdio(),
                 config,
                 mode,
                 plan.target.auth_request(),

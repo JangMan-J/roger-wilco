@@ -219,6 +219,40 @@ fn spawn_peer(tmp: &tempfile::TempDir, command: &str, key: &str) -> Peer {
     }
 }
 
+#[tokio::test]
+async fn donor_exit_ends_an_idle_open_without_waiting_for_more_client_input() {
+    for version in [1, 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        catalog_with(
+            &tmp,
+            &format!(
+                r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    init = req["method"] == "initialize"
+    result = dict(protocolVersion={version}, capabilities={{}}, agentCapabilities={{}}) if init else dict(sessionId="s")
+    print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)
+    if not init:
+        break
+"#
+            ),
+        );
+        let mut peer = spawn_peer(&tmp, "acpx", "py/default");
+        peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"capabilities":{}}})).await;
+        peer.until(|v| v["id"] == 1).await;
+        peer.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/","mcpServers":[]}})).await;
+        peer.until(|v| v["id"] == 2 && v["result"]["sessionId"] == "s")
+            .await;
+        // Keep the controller's writer alive, as it would be in an idle editor.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while peer.lines.next_line().await.unwrap().is_some() {}
+        })
+        .await
+        .unwrap_or_else(|_| panic!("wire v{version}: donor EOF hidden from the editor"));
+    }
+}
+
 const AUTH_PEER: &str = r#"
 import json, sys
 version, mode = int(sys.argv[1]), sys.argv[2]

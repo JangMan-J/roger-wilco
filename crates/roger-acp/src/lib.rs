@@ -20,7 +20,7 @@ pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::{
     Agent, BoxFuture, ByteStreams, Channel, ConnectTo, Error, RawJsonRpcError, RawJsonRpcId,
     RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcRequest,
-    RawJsonRpcResponse, Role, Stdio, TransportFrame,
+    RawJsonRpcResponse, Role, TransportFrame,
     schema::{MaybeUndefined, ProtocolVersion},
     v2,
 };
@@ -102,6 +102,18 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     .await
 }
 
+// The SDK's Stdio wrapper hides the line driver's cooperative finish hook.
+// Use its byte transport directly so donor EOF drains replies and closes the
+// editor's input even when the editor has not closed its own writer.
+fn stdio() -> impl ConnectTo<Agent> {
+    // Keep the SDK's I/O adapters: a blocking stdin read on Tokio's pool
+    // would hold an embedding application's runtime open during shutdown.
+    ByteStreams::new(
+        blocking::Unblock::new(std::io::stdout()),
+        blocking::Unblock::new(std::io::stdin()),
+    )
+}
+
 /// Keep the catalog key's protocol on repeated initialization as well as the first offer.
 pub async fn serve_catalog_stdio(config: AcpAgentConfig, version: u8) -> Result<(), Error> {
     serve_catalog_stdio_with_auth(config, version, None).await
@@ -113,7 +125,7 @@ pub async fn serve_catalog_stdio_with_auth(
     auth: Option<Value>,
 ) -> Result<(), Error> {
     serve_connection(
-        Stdio::new(),
+        stdio(),
         config,
         ServeMode::Pinned(version),
         auth,
@@ -127,7 +139,7 @@ pub async fn serve_catalog_stdio_with_auth(
 
 /// Present a v2 face, synthesizing only when the live target needs v1.
 pub async fn serve_synthesized_stdio(config: AcpAgentConfig) -> Result<(), Error> {
-    serve_synthesized_with_transport(Stdio::new(), config).await
+    serve_synthesized_with_transport(stdio(), config).await
 }
 
 /// Compatibility entry point for v2-first service over any transport.
@@ -188,7 +200,7 @@ pub async fn serve_adaptive_v2_stdio_with_auth(
     auth: Option<Value>,
 ) -> Result<(), Error> {
     serve_connection(
-        Stdio::new(),
+        stdio(),
         config,
         ServeMode::AdaptiveV2,
         auth,
@@ -1370,7 +1382,7 @@ fn select_version(
 
 /// Serve a local ACP agent process over stdio.
 pub async fn serve_agent_stdio(config: AcpAgentConfig) -> Result<(), Error> {
-    serve_agent_with_transport(Stdio::new(), config).await
+    serve_agent_with_transport(stdio(), config).await
 }
 
 /// ACP transport over one ACP stream tunneled through the home peer.
