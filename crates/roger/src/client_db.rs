@@ -119,13 +119,16 @@ impl ClientDb {
         Self::initialize(Database::create(path).map_err(db_err)?)
     }
 
-    pub(super) fn open_local(path:&Path) -> io::Result<Self>{
+    pub(super) fn open_local(path: &Path) -> io::Result<Self> {
         // Local services may run N isolated databases in parallel.
-        let db=Database::builder().set_cache_size(16 << 20).create(path).map_err(db_err)?;
+        let db = Database::builder()
+            .set_cache_size(16 << 20)
+            .create(path)
+            .map_err(db_err)?;
         Self::initialize(db)
     }
 
-    fn initialize(db:Database)->io::Result<Self>{
+    fn initialize(db: Database) -> io::Result<Self> {
         let txn = db.begin_write().map_err(db_err)?;
         txn.open_table(CLIENT_META).map_err(db_err)?;
         txn.open_table(PENDING_SENDS).map_err(db_err)?;

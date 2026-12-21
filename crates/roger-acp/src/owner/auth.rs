@@ -76,14 +76,17 @@ pub(super) async fn handshake(
             return None;
         }
         let answer = reader.receive().await.ok()??;
-        let home=store.client.home_peer();
-        verify(&store.enroller,home,&nonce,&answer["enrollment"]).ok()?;
-        let chain=roger::parse_json_value(&answer["client"]["chain"].to_string()).ok()?;
-        let client=KeyChain::from_value(&chain).ok()?;
-        if control["client"]!=client.id32() || client.id32()==store.enroller.id32() || client.id32()==store.client.id() {
+        let home = store.client.home_peer();
+        verify(&store.enroller, home, &nonce, &answer["enrollment"]).ok()?;
+        let chain = roger::parse_json_value(&answer["client"]["chain"].to_string()).ok()?;
+        let client = KeyChain::from_value(&chain).ok()?;
+        if control["client"] != client.id32()
+            || client.id32() == store.enroller.id32()
+            || client.id32() == store.client.id()
+        {
             return None;
         }
-        verify(&client,home,&nonce,&answer["client"]).ok()?;
+        verify(&client, home, &nonce, &answer["client"]).ok()?;
         Some(Authenticated {
             client,
             reader,
@@ -114,8 +117,7 @@ pub(super) async fn request(
     write: &mut (impl AsyncWrite + Unpin),
 ) -> Result<Value, String> {
     let _private = local::private_dir(dir).map_err(|e| e.to_string())?;
-    let enroller =
-        SecretIdentity::load(&dir.join("enroller.key")).map_err(|e| e.to_string())?;
+    let enroller = SecretIdentity::load(&dir.join("enroller.key")).map_err(|e| e.to_string())?;
     let peer = enroller.chain().home_peer().ok_or("unhomed enroller")?;
     let chain = std::fs::read(dir.join("client.pub")).map_err(|e| e.to_string())?;
     let owner = KeyChain::from_canon_bytes(&chain).map_err(|e| e.to_string())?;
@@ -125,8 +127,8 @@ pub(super) async fn request(
     {
         return Err("owner ID32 mismatch".into());
     }
-    let client=SecretIdentity::create_client(peer).map_err(|e|e.to_string())?;
-    control["client"]=json!(client.id32());
+    let client = SecretIdentity::create_client(peer).map_err(|e| e.to_string())?;
+    control["client"] = json!(client.id32());
     control["nonce"] = json!(random_id()?);
     write
         .write_all(format!("{control}\n").as_bytes())
@@ -138,15 +140,15 @@ pub(super) async fn request(
     }
     let nonce = challenge(&control, greeting["salt"].as_str().ok_or("missing salt")?)?;
     verify(&owner, peer, &nonce, &greeting["proof"])?;
-    let sign=|who|encode(roger::local::proof(who,peer,&nonce).map_err(|e|e.to_string())?);
-    let answer=json!({"enrollment":sign(&enroller)?,"client":sign(&client)?});
+    let sign = |who| encode(roger::local::proof(who, peer, &nonce).map_err(|e| e.to_string())?);
+    let answer = json!({"enrollment":sign(&enroller)?,"client":sign(&client)?});
     write
         .write_all(format!("{answer}\n").as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    let reply=receive(read).await?;
-    if reply[CONTROL]=="attached" && reply["client"]!=client.id32(){
-        return Err("attachment client mismatch".into())
+    let reply = receive(read).await?;
+    if reply[CONTROL] == "attached" && reply["client"] != client.id32() {
+        return Err("attachment client mismatch".into());
     }
     Ok(reply)
 }

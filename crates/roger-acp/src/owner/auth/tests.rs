@@ -12,7 +12,7 @@ async fn attempt(
     let check = tokio::spawn(handshake(stream, store.clone(), "token".into()));
     let (read, mut write) = tokio::io::split(peer);
     let mut read = BufReader::new(read);
-    let actor=SecretIdentity::create_client(store.client.home_peer()).unwrap();
+    let actor = SecretIdentity::create_client(store.client.home_peer()).unwrap();
     let control = json!({CONTROL:op,"client":actor.id32(),"epoch":store.epoch,"profile":store.profile,
         "token":"token","cursor":0,"nonce":random_id().unwrap()});
     write
@@ -24,8 +24,8 @@ async fn attempt(
     let nonce = challenge(&control, salt).unwrap();
     let home = store.client.home_peer();
     verify(store.client.chain(), home, &nonce, &greeting["proof"]).unwrap();
-    let sign=|who| encode(roger::local::proof(who,home,&nonce).unwrap()).unwrap();
-    let answer=replay.unwrap_or_else(||json!({"enrollment":sign(key),"client":sign(&actor)}));
+    let sign = |who| encode(roger::local::proof(who, home, &nonce).unwrap()).unwrap();
+    let answer = replay.unwrap_or_else(|| json!({"enrollment":sign(key),"client":sign(&actor)}));
     write
         .write_all(format!("{answer}\n").as_bytes())
         .await

@@ -600,14 +600,14 @@ async fn run_connect(args: &[String]) -> Result<(), String> {
 async fn run_owner_cli(args: &[String]) -> Result<(), String> {
     let mut key = None;
     let mut config_path = None;
-    let mut binding=None;
+    let mut binding = None;
     let mut terminate = false;
     let mut state = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--terminate" => terminate = true,
-            "--binding" => binding=Some(next_value(&mut it,"--binding")?),
+            "--binding" => binding = Some(next_value(&mut it, "--binding")?),
             "--key" => key = Some(next_value(&mut it, "--key")?),
             "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
             "--state" => state = Some(PathBuf::from(next_value(&mut it, "--state")?)),
@@ -620,9 +620,16 @@ async fn run_owner_cli(args: &[String]) -> Result<(), String> {
         None => crate::owner::state_dir()?,
     };
     if terminate {
-        return crate::owner::connect_owner(&key, config_path.as_deref(), &state,binding.as_deref(), true).await;
+        return crate::owner::connect_owner(
+            &key,
+            config_path.as_deref(),
+            &state,
+            binding.as_deref(),
+            true,
+        )
+        .await;
     }
-    crate::owner::run_owner(&key, config_path.as_deref(), &state,binding.as_deref()).await
+    crate::owner::run_owner(&key, config_path.as_deref(), &state, binding.as_deref()).await
 }
 
 async fn run_list(args: &[String]) -> Result<(), String> {
@@ -661,12 +668,12 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     let mut home = HomeOptions::new();
     let mut key: Option<String> = None;
     let mut managed = false;
-    let mut binding=None;
+    let mut binding = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--managed" => managed = true,
-            "--binding" => binding=Some(next_value(&mut it,"--binding")?),
+            "--binding" => binding = Some(next_value(&mut it, "--binding")?),
             "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
             "--data-dir" => {
                 home.data_dir = Some(PathBuf::from(next_value(&mut it, "--data-dir")?));
@@ -687,9 +694,18 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     let key = key.ok_or_else(|| format!("missing <KEY> for open\n{USAGE}"))?;
     if managed {
         let state = crate::owner::state_dir()?;
-        return crate::owner::connect_owner(&key, config_path.as_deref(), &state,binding.as_deref(), false).await;
+        return crate::owner::connect_owner(
+            &key,
+            config_path.as_deref(),
+            &state,
+            binding.as_deref(),
+            false,
+        )
+        .await;
     }
-    if binding.is_some(){return Err("--binding requires --managed".into())}
+    if binding.is_some() {
+        return Err("--binding requires --managed".into());
+    }
     let plan = catalog::resolve_open(&key, config_path.as_deref())?;
     let allow_subagents = plan.target.subagents.unwrap_or(false);
     match &plan.target.route {
@@ -848,9 +864,10 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
 
 /// Run `roger acpx` with the arguments after the subcommand and return its exit status.
 pub fn run(args: &[String]) -> i32 {
-    let mut runtime=tokio::runtime::Builder::new_multi_thread();
-    if args.first().is_some_and(|command| command=="owner" ||
-        (command=="open" && args.iter().any(|arg|arg=="--managed"))) {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if args.first().is_some_and(|command| {
+        command == "owner" || (command == "open" && args.iter().any(|arg| arg == "--managed"))
+    }) {
         // One process per connection: do not multiply host CPU count by N.
         runtime.worker_threads(2);
     }

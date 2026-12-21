@@ -73,7 +73,11 @@ pub(crate) struct OwnerPlan {
     read: Option<catalog::ManagedRead>,
 }
 
-pub(crate) fn plan(key: &str, config_path: Option<&Path>, binding:Option<&str>) -> Result<OwnerPlan, String> {
+pub(crate) fn plan(
+    key: &str,
+    config_path: Option<&Path>,
+    binding: Option<&str>,
+) -> Result<OwnerPlan, String> {
     let plan = catalog::resolve_open(key, config_path)?;
     let target = &plan.target;
     target.validate()?;
@@ -123,10 +127,10 @@ pub(crate) fn plan(key: &str, config_path: Option<&Path>, binding:Option<&str>) 
     );
     // The full binding fingerprint is the partition key. Default opens
     // retain the existing scope. A name is data, not a filesystem path.
-    let scope=match binding {
-        None=>scope,
-        Some(name) if name.trim().is_empty()=>return Err("empty managed binding".into()),
-        Some(name)=>roger::sha256_hex(json!(["binding/1",scope,name]).to_string().as_bytes()),
+    let scope = match binding {
+        None => scope,
+        Some(name) if name.trim().is_empty() => return Err("empty managed binding".into()),
+        Some(name) => roger::sha256_hex(json!(["binding/1", scope, name]).to_string().as_bytes()),
     };
     Ok(OwnerPlan {
         config,
@@ -276,9 +280,9 @@ pub(crate) async fn run_owner(
     key: &str,
     config_path: Option<&Path>,
     state: &Path,
-    binding:Option<&str>,
+    binding: Option<&str>,
 ) -> Result<(), String> {
-    let plan = plan(key, config_path,binding)?;
+    let plan = plan(key, config_path, binding)?;
     let dir = binding_dir(state, &plan.scope);
     let _binding = local::create_dir(&dir).map_err(|e| format!("owner directory: {e}"))?;
     let data = client_dir(state, &plan.scope);
@@ -683,8 +687,7 @@ async fn handle_connection(
     state: &mut OwnerState,
 ) -> Admission {
     if control[CONTROL] == "terminate" {
-        if let Err(e) = state.store.terminate(&client)
-        {
+        if let Err(e) = state.store.terminate(&client) {
             return Admission::Failed(e);
         }
         write_frame(&mut w, &json!({CONTROL:"terminated"})).await;
@@ -698,7 +701,7 @@ async fn handle_connection(
     } else if !control["cursor"].is_null() && cursor.is_none() {
         Err("invalid cursor".into())
     } else {
-        state.store.acquire(&client,cursor)
+        state.store.acquire(&client, cursor)
     };
     let (id, head) = match claim {
         Ok(lease) => lease,
@@ -804,7 +807,7 @@ async fn bind(state: &mut OwnerState, sid: &str) -> Result<(), String> {
         return Ok(());
     }
     state.firewall.bind(sid);
-    state.store.bind(g.id,sid,state.firewall.stamp())?;
+    state.store.bind(g.id, sid, state.firewall.stamp())?;
     g.bound = true;
     state.setup_deadline = None;
     Ok(())
@@ -1132,10 +1135,10 @@ pub(crate) async fn connect_owner(
     key: &str,
     config_path: Option<&Path>,
     state: &Path,
-    binding:Option<&str>,
+    binding: Option<&str>,
     terminate: bool,
 ) -> Result<(), String> {
-    let plan = plan(key, config_path,binding)?;
+    let plan = plan(key, config_path, binding)?;
     let dir = binding_dir(state, &plan.scope);
     let socket_path = dir.join("sock");
     let pid_path = dir.join(PID_FILE);
@@ -1281,7 +1284,7 @@ fn spawn_owner(
     key: &str,
     config_path: Option<&Path>,
     state: &Path,
-    binding:Option<&str>,
+    binding: Option<&str>,
 ) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("owner exe: {e}"))?;
     let mut command = std::process::Command::new(exe);
@@ -1304,7 +1307,7 @@ fn spawn_owner(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    if let Some(name)=binding {
+    if let Some(name) = binding {
         command.arg("--binding").arg(name);
     }
     command.spawn().map_err(|e| format!("owner spawn: {e}"))?;
@@ -1418,8 +1421,10 @@ mod tests {
     #[tokio::test]
     async fn detach_revokes_writer_but_keeps_inflight_origin() {
         let (_dir, mut s) = test_state();
-        let actor=roger_crypto::keychain::SecretIdentity::create_client(s.store.client.home_peer()).unwrap();
-        s.store.acquire(actor.chain(),None).unwrap();
+        let actor =
+            roger_crypto::keychain::SecretIdentity::create_client(s.store.client.home_peer())
+                .unwrap();
+        s.store.acquire(actor.chain(), None).unwrap();
         let owner_id = s.fresh_owner_id();
         s.inflight
             .insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
@@ -1456,7 +1461,12 @@ mod tests {
                 buf: Vec::new(),
             };
             let authenticated = auth::Authenticated {
-                client:roger_crypto::keychain::SecretIdentity::create_client(state.store.client.home_peer()).unwrap().chain().clone(),
+                client: roger_crypto::keychain::SecretIdentity::create_client(
+                    state.store.client.home_peer(),
+                )
+                .unwrap()
+                .chain()
+                .clone(),
                 reader,
                 writer,
                 control: control.clone(),

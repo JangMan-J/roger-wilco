@@ -87,9 +87,12 @@ class Case:
         self.proc, self.binding, self.ident = proc, binding, ident
         self.config, self.env, self.d = config, env, d
 
+    slot = None
+
     async def attach(self):
+        slot = ["--binding", self.slot] if self.slot else []
         proc = await asyncio.create_subprocess_exec(
-            ROGER, "acpx", "open", "--managed", KEY, "--config", str(self.config),
+            ROGER, "acpx", "open", "--managed", *slot, KEY, "--config", str(self.config),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=self.env)
         q = asyncio.Queue()
         asyncio.create_task(reader(proc, q))
@@ -331,6 +334,46 @@ async def terminate_handshake():
     print("terminate-handshake: donor exited on EOF, nothing signalled")
 
 
+async def parallel_bindings():
+    # Same key, config, state root, workspace, and donor-reported session ID.
+    # Only the explicit binding name distinguishes these connections.
+    root = ROOT / "n"
+    config = write_config(root)
+    state = root / "state"
+    env = dict(os.environ, DONOR_ROOT=str(root), DONOR_WORK=str(root / "work"),
+               DONOR_MODE="", XDG_STATE_HOME=str(state))
+    cases = [Case(None, None, None, config, env, root) for _ in range(4)]
+    for i, case in enumerate(cases):
+        case.slot = f"connection-{i}"
+    sessions = await asyncio.gather(*(case.bootstrap() for case in cases))
+    assert len({sid for _, _, sid in sessions}) == 1
+    base = state / "roger-acp"
+    owners = [json.loads(p.read_text()) for p in base.glob("owner/*/pid")]
+    for field in ["pid", "client", "enroller", "profile", "epoch"]:
+        assert len({row[field] for row in owners}) == len(cases), (field, owners)
+    assert len(list(base.glob("clients/*/client.redb"))) == len(cases)
+    duplicate, _ = await cases[0].attach()
+    assert await asyncio.wait_for(duplicate.wait(), 5) == 2
+    assert b"writer held" in await duplicate.stderr.read()
+
+    async def close(i):
+        proc, q, sid = sessions[i]
+        await cases[i].send(proc, dict(jsonrpc="2.0", id=3, method="session/close", params=dict(sessionId=sid)))
+        assert (await cases[i].reply(q, 3))["result"] == {}
+        assert await asyncio.wait_for(proc.wait(), 5) == 0
+
+    await close(0)
+    assert await wait_for(lambda: len(list(base.glob("owner/*/sock"))) == 3)
+    assert sum(alive(row) for row in owners) >= 3
+    await asyncio.gather(*(close(i) for i in range(1, len(cases))))
+    assert await wait_for(lambda: not list(base.glob("owner/*/sock")))
+    records = [json.loads(p.read_text()) for p in base.glob("owner/*/teardown.json")]
+    assert len(records) == len(cases)
+    assert len({r["child"]["pid"] for r in records}) == len(cases)
+    assert all(r["reason"] == "close-acked" and r["generations"] == 1 for r in records)
+    print("parallel: four owners, clients, leases, databases, donors and close records")
+
+
 async def main():
     if os.name == "nt":
         cases = [("forced-job", forced_job)]
@@ -338,7 +381,7 @@ async def main():
         cases = [("forced-term", forced_term), ("forced-kill", forced_kill),
                  ("signal", owner_signal), ("stale", stale_binding), ("out-of-group", out_of_group),
                  ("terminate-handshake", terminate_handshake)]
-    cases.extend([("close-timeout", close_timeout), ("terminate-active", terminate_active),
+    cases.extend([("parallel", parallel_bindings), ("close-timeout", close_timeout), ("terminate-active", terminate_active),
                   ("close-error", close_error), ("close-pipelined", close_pipelined)])
     for name, case in cases:
         directory = ROOT / name
