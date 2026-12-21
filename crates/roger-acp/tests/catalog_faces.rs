@@ -661,6 +661,7 @@ async fn list_with(
     list_catalog(&ListOptions {
         config_path: Some(config.to_path_buf()),
         cache_path: Some(cache.to_path_buf()),
+        target: None,
         refresh,
         no_probe,
     })

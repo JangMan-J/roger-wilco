@@ -99,6 +99,83 @@ fn catalog_flags_and_normalized_keys_reach_the_acp_dispatcher() {
     }
 }
 
+#[test]
+fn targeted_listing_only_probes_the_requested_target_and_keeps_other_cached_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let config = home.join("targets.json");
+    // In the concurrent phase, both processes must have read the old cache before either can commit.
+    let peer = format!(
+        r#"
+import os, pathlib, time
+root = pathlib.Path(os.environ['HOME'])
+if (root / 'concurrent').exists():
+    pathlib.Path(os.environ['PEER_COUNT_FILE'] + '.ready').touch()
+    deadline = time.monotonic() + 4
+    while len(list(root.glob('*.ready'))) < 2:
+        assert time.monotonic() < deadline, 'probes serialized or missing'
+        time.sleep(.01)
+{STRICT_V1_PEER}"#
+    );
+    let local = |id: &str| {
+        json!({
+            "id": id, "harness_label": id, "acp_version": 1, "transport": "local",
+            "command": ["python3", "-u", "-c", peer],
+            "env": {"PEER_COUNT_FILE": home.join(id)}
+        })
+    };
+    std::fs::write(
+        &config,
+        json!({"targets": [local("one"), local("one-more")]}).to_string(),
+    )
+    .unwrap();
+    let list = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("ROGER_ACP_CACHE", home.join("catalog.json"))
+            .env("ROGER_ACP_CONFIG", &config)
+            .args(["acp", "list", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let listing: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        listing["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["key"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(list(&["--target", "missing"]).is_empty());
+    assert_eq!(list(&["--target", "one"]), ["one/default"]);
+    assert!(!home.join("one-more").exists());
+    assert_eq!(list(&["--target", "one-more"]), ["one-more/default"]);
+    assert_eq!(list(&["--no-probe"]), ["one/default", "one-more/default"]);
+    for id in ["one", "one-more"] {
+        assert_eq!(
+            std::fs::read_to_string(home.join(id)).unwrap(),
+            "initialize\n"
+        );
+    }
+
+    std::fs::remove_file(home.join("catalog.json")).unwrap();
+    std::fs::write(home.join("concurrent"), "").unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| list(&["--target", "one"]));
+        assert_eq!(list(&["--target", "one-more"]), ["one-more/default"]);
+        assert_eq!(first.join().unwrap(), ["one/default"]);
+    });
+    assert_eq!(list(&["--no-probe"]), ["one/default", "one-more/default"]);
+}
+
 fn check_catalog_command(command: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("targets.json");

@@ -499,6 +499,8 @@ pub struct CatalogListing {
 pub struct ListOptions {
     pub config_path: Option<PathBuf>,
     pub cache_path: Option<PathBuf>,
+    /// Restrict discovery and output to one exact target, including its protocol twins.
+    pub target: Option<String>,
     pub refresh: bool,
     pub no_probe: bool,
 }
@@ -665,11 +667,23 @@ fn read_cache(path: &Path) -> CatalogCache {
         })
 }
 
-fn write_cache(path: &Path, cache: &CatalogCache) -> Result<(), String> {
+// Lock a stable sibling, not the file replaced by the atomic rename.
+fn lock_cache(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create cache dir {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent)?;
     }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(name)?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn write_cache(path: &Path, cache: &CatalogCache) -> Result<(), String> {
     let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
     let body = serde_json::to_string_pretty(cache).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -788,7 +802,10 @@ pub use list_catalog as list_with_synthesis;
 
 /// Probe uncached local targets on demand, or all local targets on refresh.
 pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, String> {
-    let targets = load_targets(options.config_path.as_deref())?;
+    let mut targets = load_targets(options.config_path.as_deref())?;
+    if let Some(id) = &options.target {
+        targets.retain(|target| target.id == *id);
+    }
     // Select ownership before probing: twins share a cache key, and a filtered
     // or unreachable v2 target must not fall back to its v1 sibling.
     let native_v2: HashSet<_> = targets
@@ -884,9 +901,16 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
+        // No lock during probes. Merge their results into the latest cache under
+        // one short lock so simultaneous lookups cannot erase sibling targets.
+        let results = futures::future::join_all(handles).await;
+        let writer = cache_path.as_deref().and_then(|path| {
+            let lock = lock_cache(path).ok()?;
+            cache = read_cache(path);
+            Some((path, lock))
+        });
         let mut cache_dirty = false;
-        // Keep probes concurrent without detaching them on cancellation.
-        for (idx, fp, target, pinned_only, res) in futures::future::join_all(handles).await {
+        for (idx, fp, target, pinned_only, res) in results {
             match res {
                 Ok(probed) => {
                     let cache_key = format!("target/{}", target.id);
@@ -941,7 +965,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                 }
             }
         }
-        if cache_dirty && let Some(path) = cache_path.as_deref() {
+        if cache_dirty && let Some((path, _lock)) = writer {
             let _ = write_cache(path, &cache);
         }
     }
@@ -990,7 +1014,9 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
             && cache
                 .entries
                 .get(&format!("target/{}", target.id))
-                .is_some_and(|entry| entry.restore_agent_default)
+                .is_some_and(|entry| {
+                    entry.restore_agent_default && entry.fingerprint == target.fingerprint()
+                })
         {
             restore_agent_defaults.push(target.id.clone());
         }
