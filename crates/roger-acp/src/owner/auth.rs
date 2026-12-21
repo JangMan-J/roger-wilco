@@ -1,6 +1,6 @@
-//! Authenticate a private control stream before it can contend for the lease.
-//! Both principals prove their pinned Roger keys against the same transcript.
-//! No caller-selected peer, key, or bare bearer admission.
+//! Private local control handshake. A fresh client signs in its own right;
+//! the epoch enrollment key separately admits that ID to this binding.
+//! Neither proof authorizes an ACP action without the owner lease.
 use super::{CONTROL, Reader, SocketWriter, Store, Stream, local, random_id, write_frame};
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ pub(super) struct Authenticated {
     pub reader: Reader,
     pub writer: SocketWriter,
     pub control: Value,
+    pub client: KeyChain,
 }
 
 pub(super) async fn handshake(
@@ -75,8 +76,16 @@ pub(super) async fn handshake(
             return None;
         }
         let answer = reader.receive().await.ok()??;
-        verify(&store.controller, store.client.home_peer(), &nonce, &answer).ok()?;
+        let home=store.client.home_peer();
+        verify(&store.enroller,home,&nonce,&answer["enrollment"]).ok()?;
+        let chain=roger::parse_json_value(&answer["client"]["chain"].to_string()).ok()?;
+        let client=KeyChain::from_value(&chain).ok()?;
+        if control["client"]!=client.id32() || client.id32()==store.enroller.id32() || client.id32()==store.client.id() {
+            return None;
+        }
+        verify(&client,home,&nonce,&answer["client"]).ok()?;
         Some(Authenticated {
+            client,
             reader,
             writer,
             control,
@@ -105,17 +114,19 @@ pub(super) async fn request(
     write: &mut (impl AsyncWrite + Unpin),
 ) -> Result<Value, String> {
     let _private = local::private_dir(dir).map_err(|e| e.to_string())?;
-    let controller =
-        SecretIdentity::load(&dir.join("controller.key")).map_err(|e| e.to_string())?;
-    let peer = controller.chain().home_peer().ok_or("unhomed controller")?;
+    let enroller =
+        SecretIdentity::load(&dir.join("enroller.key")).map_err(|e| e.to_string())?;
+    let peer = enroller.chain().home_peer().ok_or("unhomed enroller")?;
     let chain = std::fs::read(dir.join("client.pub")).map_err(|e| e.to_string())?;
     let owner = KeyChain::from_canon_bytes(&chain).map_err(|e| e.to_string())?;
     if identity["client"] != owner.id32()
-        || identity["controller"] != controller.id32()
+        || identity["enroller"] != enroller.id32()
         || identity["peer"] != peer
     {
         return Err("owner ID32 mismatch".into());
     }
+    let client=SecretIdentity::create_client(peer).map_err(|e|e.to_string())?;
+    control["client"]=json!(client.id32());
     control["nonce"] = json!(random_id()?);
     write
         .write_all(format!("{control}\n").as_bytes())
@@ -127,11 +138,15 @@ pub(super) async fn request(
     }
     let nonce = challenge(&control, greeting["salt"].as_str().ok_or("missing salt")?)?;
     verify(&owner, peer, &nonce, &greeting["proof"])?;
-    let answer =
-        encode(roger::local::proof(&controller, peer, &nonce).map_err(|e| e.to_string())?)?;
+    let sign=|who|encode(roger::local::proof(who,peer,&nonce).map_err(|e|e.to_string())?);
+    let answer=json!({"enrollment":sign(&enroller)?,"client":sign(&client)?});
     write
         .write_all(format!("{answer}\n").as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    receive(read).await
+    let reply=receive(read).await?;
+    if reply[CONTROL]=="attached" && reply["client"]!=client.id32(){
+        return Err("attachment client mismatch".into())
+    }
+    Ok(reply)
 }

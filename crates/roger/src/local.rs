@@ -67,7 +67,7 @@ impl LocalClient {
     /// Register once in a private directory, or prove possession of the
     /// existing registered key. A missing or changed key cannot replace a pin.
     pub fn register(dir: &Path) -> io::Result<Self> {
-        let db = ClientDb::open(&dir.join("client.redb"))?;
+        let db = ClientDb::open_local(&dir.join("client.redb"))?;
         let key = dir.join("client.key");
         let txn = db.db.begin_write().map_err(io::Error::other)?;
         let identity = {

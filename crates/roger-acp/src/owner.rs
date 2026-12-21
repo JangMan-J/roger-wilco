@@ -73,7 +73,7 @@ pub(crate) struct OwnerPlan {
     read: Option<catalog::ManagedRead>,
 }
 
-pub(crate) fn plan(key: &str, config_path: Option<&Path>) -> Result<OwnerPlan, String> {
+pub(crate) fn plan(key: &str, config_path: Option<&Path>, binding:Option<&str>) -> Result<OwnerPlan, String> {
     let plan = catalog::resolve_open(key, config_path)?;
     let target = &plan.target;
     target.validate()?;
@@ -121,6 +121,13 @@ pub(crate) fn plan(key: &str, config_path: Option<&Path>) -> Result<OwnerPlan, S
             .to_string()
             .as_bytes(),
     );
+    // The full binding fingerprint is the partition key. Default opens
+    // retain the existing scope. A name is data, not a filesystem path.
+    let scope=match binding {
+        None=>scope,
+        Some(name) if name.trim().is_empty()=>return Err("empty managed binding".into()),
+        Some(name)=>roger::sha256_hex(json!(["binding/1",scope,name]).to_string().as_bytes()),
+    };
     Ok(OwnerPlan {
         config,
         auth: target.auth_request(),
@@ -269,8 +276,9 @@ pub(crate) async fn run_owner(
     key: &str,
     config_path: Option<&Path>,
     state: &Path,
+    binding:Option<&str>,
 ) -> Result<(), String> {
-    let plan = plan(key, config_path)?;
+    let plan = plan(key, config_path,binding)?;
     let dir = binding_dir(state, &plan.scope);
     let _binding = local::create_dir(&dir).map_err(|e| format!("owner directory: {e}"))?;
     let data = client_dir(state, &plan.scope);
@@ -297,7 +305,7 @@ pub(crate) async fn run_owner(
     identity["profile"] = json!(plan.scope);
     identity["client"] = json!(store.client.id());
     identity["peer"] = json!(store.client.home_peer());
-    identity["controller"] = json!(store.controller.id32());
+    identity["enroller"] = json!(store.enroller.id32());
     private_write(
         &data.join("client.pub"),
         &store
@@ -331,7 +339,7 @@ pub(crate) async fn run_owner(
     let _ = tokio::fs::remove_file(&socket_path).await;
     let _ = tokio::fs::remove_file(&pid_path).await;
     let _ = tokio::fs::remove_file(&token_path).await;
-    let _ = tokio::fs::remove_file(data.join("controller.key")).await;
+    let _ = tokio::fs::remove_file(data.join("enroller.key")).await;
     recorded.map_err(|e| format!("owner: teardown record: {e}"))?;
     outcome.error.map_or(Ok(()), Err)
 }
@@ -670,12 +678,12 @@ async fn handle_connection(
         reader: mut r,
         writer: mut w,
         control,
+        client,
     }: auth::Authenticated,
     state: &mut OwnerState,
 ) -> Admission {
     if control[CONTROL] == "terminate" {
-        if let Some(g) = &state.current
-            && let Err(e) = state.store.revoke(g.id)
+        if let Err(e) = state.store.terminate(&client)
         {
             return Admission::Failed(e);
         }
@@ -690,7 +698,7 @@ async fn handle_connection(
     } else if !control["cursor"].is_null() && cursor.is_none() {
         Err("invalid cursor".into())
     } else {
-        state.store.acquire(cursor)
+        state.store.acquire(&client,cursor)
     };
     let (id, head) = match claim {
         Ok(lease) => lease,
@@ -703,7 +711,7 @@ async fn handle_connection(
     r.id = id;
     if !write_frame(
         &mut w,
-        &json!({CONTROL:"attached","epoch":state.store.epoch,"generation":r.id,"cursor":head}),
+        &json!({CONTROL:"attached","epoch":state.store.epoch,"client":client.id32(),"generation":r.id,"cursor":head}),
     )
     .await
     {
@@ -796,9 +804,7 @@ async fn bind(state: &mut OwnerState, sid: &str) -> Result<(), String> {
         return Ok(());
     }
     state.firewall.bind(sid);
-    if let Some(stamp) = state.firewall.stamp() {
-        state.store.registration(g.id, Some(stamp))?;
-    }
+    state.store.bind(g.id,sid,state.firewall.stamp())?;
     g.bound = true;
     state.setup_deadline = None;
     Ok(())
@@ -1126,9 +1132,10 @@ pub(crate) async fn connect_owner(
     key: &str,
     config_path: Option<&Path>,
     state: &Path,
+    binding:Option<&str>,
     terminate: bool,
 ) -> Result<(), String> {
-    let plan = plan(key, config_path)?;
+    let plan = plan(key, config_path,binding)?;
     let dir = binding_dir(state, &plan.scope);
     let socket_path = dir.join("sock");
     let pid_path = dir.join(PID_FILE);
@@ -1146,7 +1153,7 @@ pub(crate) async fn connect_owner(
             if existing || spawned {
                 return Err("managed owner absent; reattach refused".into());
             }
-            spawn_owner(key, config_path, state, &dir)?;
+            spawn_owner(key, config_path, state, binding)?;
             wait_for_socket(&socket_path, None).await?;
             spawned = true;
         }
@@ -1170,7 +1177,7 @@ pub(crate) async fn connect_owner(
                     ),
                     None => {
                         let prior = fs::read(&pid_path).ok();
-                        spawn_owner(key, config_path, state, &dir)?;
+                        spawn_owner(key, config_path, state, binding)?;
                         wait_for_socket(&socket_path, prior.as_deref()).await?;
                         spawned = true;
                         continue;
@@ -1274,7 +1281,7 @@ fn spawn_owner(
     key: &str,
     config_path: Option<&Path>,
     state: &Path,
-    dir: &Path,
+    binding:Option<&str>,
 ) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("owner exe: {e}"))?;
     let mut command = std::process::Command::new(exe);
@@ -1297,7 +1304,9 @@ fn spawn_owner(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let _ = dir;
+    if let Some(name)=binding {
+        command.arg("--binding").arg(name);
+    }
     command.spawn().map_err(|e| format!("owner spawn: {e}"))?;
     Ok(())
 }
@@ -1409,7 +1418,8 @@ mod tests {
     #[tokio::test]
     async fn detach_revokes_writer_but_keeps_inflight_origin() {
         let (_dir, mut s) = test_state();
-        s.store.acquire(None).unwrap();
+        let actor=roger_crypto::keychain::SecretIdentity::create_client(s.store.client.home_peer()).unwrap();
+        s.store.acquire(actor.chain(),None).unwrap();
         let owner_id = s.fresh_owner_id();
         s.inflight
             .insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
@@ -1446,6 +1456,7 @@ mod tests {
                 buf: Vec::new(),
             };
             let authenticated = auth::Authenticated {
+                client:roger_crypto::keychain::SecretIdentity::create_client(state.store.client.home_peer()).unwrap().chain().clone(),
                 reader,
                 writer,
                 control: control.clone(),

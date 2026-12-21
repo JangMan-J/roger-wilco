@@ -208,7 +208,7 @@ async def owner_signal():
 async def stale_binding():
     case = await start_owner(ROOT / "stale", "stubborn")
     first = json.loads((case.binding / "pid").read_text())
-    assert len(first["client"]) == 64 and first["client"] != first["controller"]
+    assert len(first["client"]) == 64 and first["client"] != first["enroller"]
     proc, q, sid = await case.bootstrap()
     case.proc.send_signal(signal.SIGKILL)
     await asyncio.wait_for(case.proc.wait(), 10)
@@ -230,7 +230,7 @@ async def stale_binding():
     assert not (case.binding / "teardown.json").exists(), "a killed owner cannot record; the record belongs to the next run"
     current = json.loads((case.binding / "pid").read_text())
     assert current["client"] == first["client"] and current["peer"] == first["peer"]
-    assert current["controller"] != first["controller"] and current["epoch"] != first["epoch"]
+    assert current["enroller"] != first["enroller"] and current["epoch"] != first["epoch"]
     await refuse_old_epoch()
     await case.send(proc, {"rogerOwner": "terminate"})
     report = await wait_for(lambda: json.loads((case.binding / "teardown.json").read_text())
@@ -245,7 +245,7 @@ async def stale_binding():
     else:
         assert prior["orphan"] == "unconfirmed", prior
         case.cleanup()
-    print("stale: stable client, retired lease, rotated epoch and controller", prior["orphan"])
+    print("stale: stable client, retired lease, rotated epoch and enroller", prior["orphan"])
 
 
 async def out_of_group():

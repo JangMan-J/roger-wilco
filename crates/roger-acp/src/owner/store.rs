@@ -11,6 +11,34 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
+// redb serializes write transactions. One controller is owner policy, not
+// a redb client limit. A cursor row is not a grant or a writer lease.
+const CLIENTS: TableDefinition<&str,&[u8]> = TableDefinition::new("ACP_CLIENTS_V1");
+const CURSORS: TableDefinition<(&str,&str,u64),u64> = TableDefinition::new("ACP_CURSORS_V1");
+
+#[derive(Serialize,Deserialize,PartialEq,Debug)]
+enum Role { Reader, Controller, Terminate, Retired }
+
+#[derive(Serialize,Deserialize)]
+struct Participant {
+    chain: Value,
+    role: Role,
+    generation: u64,
+}
+
+impl Participant {
+    fn enroll(txn:&WriteTransaction, client:&KeyChain, generation:u64, role:Role)->Result<(),String>{
+        let mut clients=txn.open_table(CLIENTS).map_err(err)?;
+        if clients.get(client.id32()).map_err(err)?.is_some() {
+            return Err("attachment ID already used".into())
+        }
+        let chain=serde_json::from_slice(&client.to_canon_bytes().map_err(err)?).map_err(err)?;
+        let entry=Self{chain,role,generation};
+        clients.insert(client.id32(),serde_json::to_vec(&entry).map_err(err)?.as_slice()).map_err(err)?;
+        Ok(())
+    }
+}
+
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("ACP_BINDING_V1");
 const JOURNAL: TableDefinition<u64, &[u8]> = TableDefinition::new("ACP_UPDATES_V1");
 const PREVIOUS: TableDefinition<u64, &[u8]> = TableDefinition::new("ACP_PREVIOUS_UPDATES_V1");
@@ -20,7 +48,9 @@ struct Binding {
     profile: String,
     epoch: String,
     owner: String,
-    controller: String,
+    #[serde(alias="controller")]
+    enroller: String,
+    session: Option<String>,
     generation: u64,
     writer: Option<Writer>,
     serial: u64,
@@ -34,7 +64,8 @@ struct Binding {
 #[derive(Serialize, Deserialize)]
 struct Writer {
     generation: u64,
-    controller: String,
+    #[serde(alias="controller")]
+    client: String,
     cursor: u64,
     registration: Option<Registration>,
 }
@@ -76,7 +107,7 @@ fn err(e: impl std::fmt::Display) -> String {
 
 pub(super) struct Store {
     pub client: LocalClient,
-    pub controller: KeyChain,
+    pub enroller: KeyChain,
     pub epoch: String,
     pub profile: String,
     pub initial_serial: u64,
@@ -111,7 +142,7 @@ impl Store {
             let summary = json!({"epoch":old.epoch,"finished":old.finished,"child":old.child,
                 "leader_identity_matches":live,"generation":old.generation,
                 "orphan":if old.finished {"not-applicable"} else {"unconfirmed"},
-                "revoked":old.writer,"head":old.head,"floor":old.floor,
+                "session":old.session,"revoked":old.writer,"head":old.head,"floor":old.floor,
                 "outcome": if old.finished {"recorded"} else {"interrupted-uncertain"}});
             meta.insert("previous", summary.to_string().as_bytes())
                 .map_err(err)?;
@@ -120,15 +151,19 @@ impl Store {
             }
             recovery = Some(summary);
         }
-        let controller = SecretIdentity::create_client(client.home_peer()).map_err(err)?;
-        controller
-            .save_0600(&dir.join("controller.key"))
+        let enroller = SecretIdentity::create_client(client.home_peer()).map_err(err)?;
+        enroller
+            .save_0600(&dir.join("enroller.key"))
             .map_err(err)?;
+        // Old clients and cursors cannot move into a fresh epoch.
+        txn.delete_table(CLIENTS).map_err(err)?;
+        txn.delete_table(CURSORS).map_err(err)?;
         let run = Binding {
+            session:None,
             profile: profile.into(),
             epoch: epoch.into(),
             owner: client.id().into(),
-            controller: controller.id32().into(),
+            enroller: enroller.id32().into(),
             generation: 0,
             writer: None,
             serial,
@@ -164,7 +199,7 @@ impl Store {
         }
         Ok(Arc::new(Self {
             client,
-            controller: controller.chain().clone(),
+            enroller: enroller.chain().clone(),
             epoch: epoch.into(),
             profile: profile.into(),
             initial_serial: serial,
@@ -186,7 +221,7 @@ impl Store {
             || run.owner != self.client.id()
             || run.epoch != self.epoch
             || run.profile != self.profile
-            || run.controller != self.controller.id32()
+            || run.enroller != self.enroller.id32()
         {
             return Err("inactive owner epoch".into());
         }
@@ -216,8 +251,8 @@ impl Store {
         })
     }
 
-    pub fn acquire(&self, cursor: Option<u64>) -> Result<(u64, u64), String> {
-        self.update(|run, _| {
+    pub fn acquire(&self, client:&KeyChain,cursor: Option<u64>) -> Result<(u64, u64), String> {
+        self.update(|run, txn| {
             if run.writer.is_some() {
                 return Err("writer held".into());
             }
@@ -226,9 +261,10 @@ impl Store {
                 .generation
                 .checked_add(1)
                 .ok_or("generation exhausted")?;
+            Participant::enroll(txn,client,run.generation,Role::Controller)?;
             run.writer = Some(Writer {
                 generation: run.generation,
-                controller: run.controller.clone(),
+                client: client.id32().into(),
                 cursor,
                 registration: None,
             });
@@ -247,34 +283,62 @@ impl Store {
                 .as_mut()
                 .filter(|w| w.generation == generation)
                 .ok_or("stale writer")?;
-            if let Some(reg) = &registration {
-                match &writer.registration {
-                    None if reg.sid.is_none() && Some(reg.serial) == run.serial.checked_add(1) => {
-                        run.serial = reg.serial
-                    }
-                    Some(old)
-                        if old.serial == reg.serial
-                            && old.provider == reg.provider
-                            && old.sid.is_none()
-                            && reg.sid.is_some() => {}
-                    _ => return Err("stale registration".into()),
+            if let Some(reg)=&registration {
+                if writer.registration.is_some() || reg.sid.is_some() || Some(reg.serial)!=run.serial.checked_add(1) {
+                    return Err("stale registration".into())
                 }
+                run.serial=reg.serial;
             }
-            writer.registration = registration;
+            writer.registration=registration;
             Ok(())
         })
     }
 
-    pub fn revoke(&self, generation: u64) -> Result<(), String> {
-        self.update(|run, _| {
-            if run
-                .writer
-                .as_ref()
-                .is_some_and(|w| w.generation == generation)
-            {
-                run.writer = None;
+    /// Atomically associate the proven ID, generation, proposed replay cut
+    /// and validated registration with the donor's actual session. A client
+    /// cursor is its requested position, not an acknowledgement of delivery.
+    pub(super) fn bind(&self,generation:u64,sid:&str,registration:Option<Registration>)->Result<(),String>{
+        self.update(|run,txn|{
+            let writer=run.writer.as_mut().filter(|w|w.generation==generation).ok_or("stale writer")?;
+            if run.session.as_deref().is_some_and(|old|old!=sid) {return Err("session mismatch".into())}
+            match (&writer.registration,&registration) {
+                (None,None)=>{},
+                (Some(old),Some(new)) if old.serial==new.serial && old.provider==new.provider &&
+                    old.sid.is_none() && new.sid.as_deref()==Some(sid)=>{},
+                _=>return Err("stale registration".into()),
+            }
+            writer.registration=registration;
+            run.session=Some(sid.into());
+            txn.open_table(CURSORS).map_err(err)?.insert((sid,writer.client.as_str(),generation),writer.cursor).map_err(err)?;
+            Ok(())
+        })
+    }
+
+    fn retire(run:&mut Binding,txn:&WriteTransaction)->Result<(),String>{
+        let Some(lease)=run.writer.take() else {return Ok(())};
+        let mut clients=txn.open_table(CLIENTS).map_err(err)?;
+        let mut client:Participant=serde_json::from_slice(clients.get(lease.client.as_str()).map_err(err)?.ok_or("unknown writer")?.value()).map_err(err)?;
+        if client.generation!=lease.generation || client.role!=Role::Controller {
+            return Err("stale client role".into());
+        }
+        client.role=Role::Retired;
+        clients.insert(lease.client.as_str(),serde_json::to_vec(&client).map_err(err)?.as_slice()).map_err(err)?;
+        Ok(())
+    }
+
+    pub fn revoke(&self,generation:u64)->Result<(),String>{
+        self.update(|run,txn|{
+            if run.writer.as_ref().is_some_and(|w|w.generation==generation){
+                Self::retire(run,txn)?;
             }
             Ok(())
+        })
+    }
+
+    pub fn terminate(&self,client:&KeyChain)->Result<(),String>{
+        self.update(|run,txn|{
+            Participant::enroll(txn,client,run.generation,Role::Terminate)?;
+            Self::retire(run,txn)
         })
     }
 
@@ -320,7 +384,7 @@ impl Store {
 
     pub fn finish(&self, record: &Value) -> Result<(), String> {
         self.update(|run, txn| {
-            run.writer = None;
+            Self::retire(run,txn)?;
             run.finished = true;
             txn.open_table(META)
                 .map_err(err)?
