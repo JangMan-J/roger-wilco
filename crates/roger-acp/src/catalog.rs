@@ -451,6 +451,9 @@ pub struct CatalogRow {
     /// Upstream protocol evidence, not the requested host face.
     pub acp_version: u8,
     pub model_id: String,
+    /// A route to the agent's own choice, distinct from a model named `default`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_default: bool,
     pub display_name: String,
     pub transport: String,
     #[serde(flatten)]
@@ -495,6 +498,9 @@ struct CachedTarget {
     detected_acp_version: Option<u8>,
     fingerprint: String,
     probed_at_ms: u64,
+    /// A fallback is usable at startup but is not a cached list of real models.
+    #[serde(default)]
+    agent_default: bool,
     models: Vec<CatalogModel>,
     #[serde(default)]
     agent_caps: ModelCapabilities,
@@ -508,6 +514,7 @@ struct CachedTarget {
 #[derive(Clone, Debug)]
 struct ResolvedTarget {
     version: u8,
+    agent_default: bool,
     models: Vec<CatalogModel>,
     agent_caps: ModelCapabilities,
     model_caps: ModelCapabilities,
@@ -641,17 +648,19 @@ fn write_cache(path: &Path, cache: &CatalogCache) -> Result<(), String> {
     Ok(())
 }
 
+fn model_selector(session: &Json, version: u8) -> Option<&Json> {
+    let key = if version == 1 { "id" } else { "configId" };
+    session["configOptions"].as_array()?.iter().find(|option| {
+        option["type"] == "select"
+            && option["category"].as_str().or_else(|| option[key].as_str()) == Some("model")
+    })
+}
+
 /// Extract base model choices from an ACP `session/new` response, unfiltered.
 /// When a `category: model` select exists, that list is the catalog. Legacy
 /// `models.availableModels` (which can list model and effort pairs) is not consulted.
 pub fn extract_session_models(session: &Json, version: u8) -> Vec<CatalogModel> {
-    let key = if version == 1 { "id" } else { "configId" };
-    let selector = session["configOptions"].as_array().and_then(|options| {
-        options.iter().find(|option| {
-            option["type"] == "select"
-                && option["category"].as_str().or_else(|| option[key].as_str()) == Some("model")
-        })
-    });
+    let selector = model_selector(session, version);
     let mut models = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |choice: &Json, field: &str| {
@@ -713,8 +722,20 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<ResolvedTarg
     let models = extract_catalog_models(&result.init, &result.session, result.version);
     let (agent_caps, model_caps, current_model) =
         capabilities_from_inspection(&result.init, &result.session, result.version);
+    // A session can have modes and commands but no model selector. Only the
+    // picker needs a route key: do not invent a selector on the wire or treat
+    // a failed setup or a deliberately empty model list as a usable default.
+    let agent_default = target.models.is_none()
+        && models.is_empty()
+        && result.session["sessionId"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        && model_selector(&result.session, result.version).is_none()
+        && result.session["models"]["availableModels"].is_null()
+        && result.init["_meta"]["modelState"]["availableModels"].is_null();
     Ok(ResolvedTarget {
         version: result.version,
+        agent_default,
         models,
         agent_caps,
         model_caps,
@@ -769,6 +790,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
             // still enrich them with capability evidence.
             let mut entry = ResolvedTarget {
                 version: target.acp_version,
+                agent_default: false,
                 models: pinned.clone(),
                 agent_caps: ModelCapabilities::default(),
                 model_caps: ModelCapabilities::default(),
@@ -795,11 +817,12 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         if !options.refresh
             && let Some(entry) = cache.entries.get(&cache_key)
             && entry.fingerprint == fp
-            && (entry.detected_acp_version.is_some() || options.no_probe)
+            && (options.no_probe || (entry.detected_acp_version.is_some() && !entry.agent_default))
         {
             let version = entry.detected_acp_version.unwrap_or(target.acp_version);
             resolved[idx] = Some(ResolvedTarget {
                 version,
+                agent_default: entry.agent_default,
                 models: entry.models.clone(),
                 agent_caps: entry.agent_caps.clone(),
                 model_caps: entry.model_caps.clone(),
@@ -846,13 +869,14 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                     } else {
                         probed.models.clone()
                     };
-                    if !models.is_empty() {
+                    if probed.agent_default || !models.is_empty() {
                         cache.entries.insert(
                             cache_key,
                             CachedTarget {
                                 detected_acp_version: Some(probed.version),
                                 fingerprint: fp,
                                 probed_at_ms: now_ms,
+                                agent_default: probed.agent_default,
                                 models: models.clone(),
                                 agent_caps: probed.agent_caps.clone(),
                                 model_caps: probed.model_caps.clone(),
@@ -860,14 +884,16 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                             },
                         );
                         cache_dirty = true;
+                    } else if cache
+                        .entries
+                        .get(&cache_key)
+                        .is_some_and(|old| old.agent_default)
+                    {
+                        // Do not resurrect a withdrawn fallback on a later --no-probe startup.
+                        cache.entries.remove(&cache_key);
+                        cache_dirty = true;
                     }
-                    resolved[idx] = Some(ResolvedTarget {
-                        version: probed.version,
-                        models,
-                        agent_caps: probed.agent_caps,
-                        model_caps: probed.model_caps,
-                        current_model: probed.current_model,
-                    });
+                    resolved[idx] = Some(ResolvedTarget { models, ..probed });
                 }
                 Err(err) => {
                     eprintln!(
@@ -884,9 +910,16 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
 
     let mut rows = Vec::new();
     for (target, resolved_target) in targets.iter().zip(resolved) {
-        let Some(res) = resolved_target else {
+        let Some(mut res) = resolved_target else {
             continue;
         };
+        if res.agent_default {
+            res.current_model = Some("default".into());
+            res.models.push(CatalogModel {
+                id: "default".into(),
+                name: "Agent default".into(),
+            });
+        }
         let mut seen = HashSet::new();
         for model in &res.models {
             if model.id.is_empty() || !target.lists_model(&model.id) || !seen.insert(&model.id) {
@@ -905,6 +938,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                 harness_label: target.harness_label.clone(),
                 acp_version: res.version,
                 model_id: model.id.clone(),
+                agent_default: res.agent_default,
                 display_name: model.name.clone(),
                 transport: target.transport_name().to_owned(),
                 capabilities,

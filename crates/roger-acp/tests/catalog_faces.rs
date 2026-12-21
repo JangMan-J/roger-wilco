@@ -143,6 +143,9 @@ import json, os, sys
 with open(os.environ["PEER_LAUNCHES"], "a") as log:
     log.write("launch\n")
 mode = os.environ["PEER_MODELS"]
+if mode == "mode-only" and os.path.exists(os.environ["PEER_LAUNCHES"] + ".next"):
+    with open(os.environ["PEER_LAUNCHES"] + ".next") as f:
+        mode = f.read()
 if mode == "silent":
     import time
     time.sleep(12)
@@ -169,7 +172,7 @@ for line in sys.stdin:
         result = {"protocolVersion": 1, "agentCapabilities": {}}
         if mode == "stall-mcp":
             result["agentCapabilities"]["mcpCapabilities"] = {"http": True}
-        if mode in ("native", "sparse") and version == 2:
+        if mode in ("native", "sparse", "mode-only-v2") and version == 2:
             result = {"protocolVersion":2,"capabilities":{"session":{}} if mode == "native" else {}}
         if mode == "init":
             result["_meta"] = {"modelState": {"currentModelId": "m-1", "availableModels": models}}
@@ -180,7 +183,17 @@ for line in sys.stdin:
                 log.write(msg["params"]["mcpServers"][0]["type"])
             time.sleep(10)
         result = {"sessionId": "s"}
-        if mode in ("native", "sparse"):
+        if mode == "setup-error":
+            print(json.dumps({"jsonrpc":"2.0","id":msg["id"],
+                              "error":{"code":-32000,"message":"setup failed"}}), flush=True)
+            continue
+        if mode in ("mode-only", "mode-only-v2", "empty-models"):
+            key = "configId" if mode == "mode-only-v2" else "id"
+            result["configOptions"] = [{key:"mode", "type":"select", "currentValue":"ask",
+                                        "options":[{"value":"ask","name":"Ask"}]}]
+            if mode == "empty-models":
+                result["configOptions"].append({key:"model", "type":"select", "options":[]})
+        elif mode in ("native", "sparse"):
             result["configOptions"] = [{"configId":"model","type":"select","currentValue":"new",
                                         "options":[{"value":"new","name":"New"}]}]
         elif mode != "init":
@@ -427,6 +440,58 @@ async fn a_changed_target_executable_is_probed_again_without_refresh() {
     );
     assert_eq!(peer.models().await, expected);
     assert_eq!(peer.launches(), 3);
+}
+
+#[tokio::test]
+async fn mode_only_sessions_expose_the_agent_default_without_claiming_a_model() {
+    for (mode, version) in [("mode-only", 1), ("mode-only-v2", 2)] {
+        let mut peer = Peer::new(mode);
+        let listing = list_catalog(&peer.options).await.unwrap();
+        assert_eq!(listing.models.len(), 1, "{mode}");
+        let row = &listing.models[0];
+        assert_eq!(row.key, "local/default");
+        assert_eq!(row.display_name, "Agent default");
+        assert!(row.agent_default);
+        assert_eq!(row.acp_version, version);
+        assert_eq!(row.capabilities.modes.as_ref().unwrap()[0].id, "ask");
+        peer.options.no_probe = true;
+        assert_eq!(list_catalog(&peer.options).await.unwrap(), listing);
+        assert_eq!(peer.offers(), "2\n");
+        peer.configure(|c| c["targets"][0]["exclude_models"] = json!(["default"]));
+        assert!(peer.models().await.is_empty());
+    }
+    for mode in ["setup-error", "empty-models"] {
+        assert!(Peer::new(mode).models().await.is_empty(), "{mode}");
+    }
+    let peer = Peer::new("mode-only");
+    peer.configure(|c| {
+        c["targets"][0]["models"] = json!([{"id":"default", "name":"Agent default"}])
+    });
+    assert!(!list_catalog(&peer.options).await.unwrap().models[0].agent_default);
+    peer.configure(|c| c["targets"][0]["models"] = json!([]));
+    assert!(peer.models().await.is_empty());
+    assert_eq!(peer.launches(), 0);
+}
+
+#[tokio::test]
+async fn an_offline_default_does_not_hide_later_model_discovery() {
+    let peer = Peer::new("mode-only");
+    assert_eq!(peer.models().await, ["local/default"]);
+    std::fs::write(peer.dir.path().join("launches.next"), "session").unwrap();
+    assert_eq!(peer.models().await, ["local/m-1", "local/m-2"]);
+    assert_eq!(peer.models().await, ["local/m-1", "local/m-2"]);
+    assert_eq!(peer.launches(), 2, "real models still get cached");
+}
+
+#[tokio::test]
+async fn a_withdrawn_default_does_not_reappear_at_startup() {
+    let mut peer = Peer::new("mode-only");
+    assert_eq!(peer.models().await, ["local/default"]);
+    std::fs::write(peer.dir.path().join("launches.next"), "empty-models").unwrap();
+    assert!(peer.models().await.is_empty());
+    peer.options.no_probe = true;
+    assert!(peer.models().await.is_empty());
+    assert_eq!(peer.launches(), 2);
 }
 
 #[tokio::test]

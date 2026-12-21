@@ -14,7 +14,7 @@ use std::{io::Read, path::PathBuf};
 const USAGE: &str = "\
 usage:
   roger acpx list [--json] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
-  roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--managed [--binding NAME]] <KEY>
+  roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--agent-default | --managed [--binding NAME]] <KEY>
   roger acpx owner --key KEY [--config PATH] [--state DIR] [--binding NAME] [--terminate]
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [--synthesize] [-- PROGRAM [ARG]...]
@@ -28,6 +28,7 @@ roger acp remains accepted as an alias for roger acpx.
 list/open work directly against local agents without wilco; remote entries
 in targets.json use peer/target routes on demand.
 Use <target>/<model> or acpx/<target>/<model> for open.
+For a local row with agent_default:true, open --agent-default <target>/default leaves model selection to the agent.
 The subagents setting defaults to false for open and true for agent and serve.
 --local routes to roger acpx serve on this peer.sock without pairing.
 agent and serve default to the local peer and `ROGER_ACP_AGENT`.
@@ -668,11 +669,13 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     let mut home = HomeOptions::new();
     let mut key: Option<String> = None;
     let mut managed = false;
+    let mut agent_default = false;
     let mut binding = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--managed" => managed = true,
+            "--agent-default" => agent_default = true,
             "--binding" => binding = Some(next_value(&mut it, "--binding")?),
             "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
             "--data-dir" => {
@@ -693,6 +696,9 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     }
     let key = key.ok_or_else(|| format!("missing <KEY> for open\n{USAGE}"))?;
     if managed {
+        if agent_default {
+            return Err("--agent-default cannot be combined with --managed".into());
+        }
         let state = crate::owner::state_dir()?;
         return crate::owner::connect_owner(
             &key,
@@ -707,6 +713,11 @@ async fn run_open(args: &[String]) -> Result<(), String> {
         return Err("--binding requires --managed".into());
     }
     let plan = catalog::resolve_open(&key, config_path.as_deref())?;
+    if agent_default
+        && (plan.model_id != "default" || !matches!(plan.target.route, TargetRoute::Local { .. }))
+    {
+        return Err("--agent-default requires a local <target>/default route".into());
+    }
     let allow_subagents = plan.target.subagents.unwrap_or(false);
     match &plan.target.route {
         TargetRoute::Local { .. } => {
@@ -725,7 +736,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 plan.target.auth_request(),
                 plan.target.hooks.as_ref(),
                 allow_subagents,
-                Some(plan.model_id),
+                (!agent_default).then_some(plan.model_id),
                 None,
             )
             .await
