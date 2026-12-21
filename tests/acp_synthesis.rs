@@ -1089,6 +1089,174 @@ async fn open_model_surfaces_setter_failure_instead_of_claiming_the_default() {
 }
 
 #[tokio::test]
+async fn open_model_translates_donor_aliases_prefixes_and_warms_catalog_cache() {
+    const DONOR: &str = r#"
+import json, pathlib, sys
+kind = sys.argv[1]
+narrow = len(sys.argv) > 2 and pathlib.Path(sys.argv[2]).exists()
+sets = []
+current = "default" if kind == "alias" else "suite-code/coder-fast"
+def options():
+    if kind == "alias":
+        opts = [
+            dict(value="default", name="Default (recommended)"),
+            dict(value="alpha", name="Alpha 5.5"),
+        ] + ([] if narrow else [dict(value="beta", name="Beta 5.2")])
+    else:
+        opts = [
+            dict(value="suite-code/coder-pro", name="Coder Pro"),
+            dict(value="suite-code/coder-fast", name="Coder Fast"),
+        ]
+    return [dict(configId="model", category="model", type="select", name="Model", currentValue=current, options=opts)]
+
+for line in sys.stdin:
+    q = json.loads(line)
+    m, p = q["method"], q["params"]
+    if m == "initialize":
+        r = dict(protocolVersion=2, capabilities=dict(session={}), info=dict(name="donor", version="1"))
+    elif m == "session/new":
+        r = dict(sessionId="s1", configOptions=options())
+    elif m == "session/set_config_option":
+        assert p["configId"] == "model", p
+        sets.append(p["value"])
+        current = p["value"]
+        r = dict(configOptions=options())
+    elif m == "_audit":
+        r = dict(sets=sets)
+    else:
+        raise AssertionError(q)
+    print(json.dumps(dict(jsonrpc="2.0", id=q["id"], result=r)), flush=True)
+"#;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("donor.py");
+    let narrow_flag = tmp.path().join("narrow");
+    std::fs::write(&script, DONOR).unwrap();
+    let cache = tmp.path().join("cache.json");
+    std::fs::write(
+        tmp.path().join("targets.json"),
+        json!({"targets": [
+            {
+                "id": "va",
+                "harness_label": "Vendor A",
+                "acp_version": 2,
+                "transport": "local",
+                "command": ["python3", "-u", &script, "alias", &narrow_flag]
+            },
+            {
+                "id": "vb",
+                "harness_label": "Vendor B",
+                "acp_version": 2,
+                "transport": "local",
+                "command": ["python3", "-u", &script, "prefix"]
+            }
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    // Structural versioned display-name translation without explicit target aliases:
+    // opening canonical `vendor-alpha-5-5` selects wire `alpha` ("Alpha 5.5"),
+    // projects `vendor-alpha-5-5` back to the client, translates a subsequent
+    // switch to `vendor-beta-5-2` -> wire `beta`, and warms the catalog cache.
+    let mut peer = spawn_peer(&tmp, "acpx", "va/vendor-alpha-5-5");
+    peer.send(init_request()).await;
+    peer.until(|v| v["id"] == 7).await;
+    peer.send(json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/tmp"}}))
+        .await;
+    let setup = &peer.until(|v| v["id"] == 8).await[0]["result"];
+    assert_eq!(
+        setup["configOptions"][0]["currentValue"],
+        "vendor-alpha-5-5"
+    );
+
+    peer.send(json!({
+        "jsonrpc":"2.0","id":9,"method":"session/set_config_option",
+        "params":{"sessionId":"s1","configId":"model","type":"id","value":"vendor-beta-5-2"}
+    }))
+    .await;
+    let switched = &peer.until(|v| v["id"] == 9).await[0]["result"];
+    assert_eq!(
+        switched["configOptions"][0]["currentValue"],
+        "vendor-beta-5-2"
+    );
+
+    peer.send(json!({"jsonrpc":"2.0","id":10,"method":"_audit","params":{}}))
+        .await;
+    assert_eq!(
+        peer.until(|v| v["id"] == 10).await[0]["result"]["sets"],
+        json!(["alpha", "beta"])
+    );
+    drop(peer);
+
+    // Structural `<namespace>/<requested>` prefix translation:
+    let mut peer2 = spawn_peer(&tmp, "acpx", "vb/coder-pro");
+    peer2.send(init_request()).await;
+    peer2.until(|v| v["id"] == 7).await;
+    peer2
+        .send(json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/tmp"}}))
+        .await;
+    let setup2 = &peer2.until(|v| v["id"] == 8).await[0]["result"];
+    assert_eq!(setup2["configOptions"][0]["currentValue"], "coder-pro");
+    peer2
+        .send(json!({"jsonrpc":"2.0","id":10,"method":"_audit","params":{}}))
+        .await;
+    assert_eq!(
+        peer2.until(|v| v["id"] == 10).await[0]["result"]["sets"],
+        json!(["suite-code/coder-pro"])
+    );
+    drop(peer2);
+
+    // Both live opens warmed `cache.json`, so `--no-probe` now lists both targets without probes!
+    let warm = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acpx", "list", "--json", "--no-probe", "--config"])
+        .arg(tmp.path().join("targets.json"))
+        .arg("--cache")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    assert!(warm.status.success());
+    let listing: serde_json::Value = serde_json::from_slice(&warm.stdout).unwrap();
+    assert!(listing.get("unprobed_targets").is_none());
+    let targets: std::collections::BTreeSet<_> = listing["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["target"].as_str())
+        .collect();
+    assert_eq!(targets, ["va", "vb"].into_iter().collect());
+
+    // When a subsequent live open observes a narrowed model list, the withdrawn
+    // model is replaced rather than retained in the cache:
+    std::fs::write(&narrow_flag, "1").unwrap();
+    let mut peer3 = spawn_peer(&tmp, "acpx", "va/vendor-alpha-5-5");
+    peer3.send(init_request()).await;
+    peer3.until(|v| v["id"] == 7).await;
+    peer3
+        .send(json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/tmp"}}))
+        .await;
+    peer3.until(|v| v["id"] == 8).await;
+    drop(peer3);
+
+    let narrowed = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acpx", "list", "--json", "--no-probe", "--config"])
+        .arg(tmp.path().join("targets.json"))
+        .arg("--cache")
+        .arg(&cache)
+        .output()
+        .unwrap();
+    let narrowed_listing: serde_json::Value = serde_json::from_slice(&narrowed.stdout).unwrap();
+    let va_keys: Vec<_> = narrowed_listing["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["target"] == "va")
+        .filter_map(|m| m["key"].as_str())
+        .collect();
+    assert_eq!(va_keys, ["va/default", "va/vendor-alpha-5-5"]);
+}
+
+#[tokio::test]
 async fn legacy_peer_exposes_selectors_and_metadata_over_stdio() {
     const LEGACY: &str = r#"
 import json, sys

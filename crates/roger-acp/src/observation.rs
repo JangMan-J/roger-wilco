@@ -12,6 +12,7 @@ use agent_client_protocol::{
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, atomic::AtomicU8};
 
 type Fields = Map<String, Value>;
 const MCP: &str = "roger/mcp";
@@ -22,20 +23,21 @@ const WORK: &str = "roger/workUsage";
 pub(super) async fn run(
     mut host: Channel,
     mut peer: Channel,
-    default_model: Option<String>,
+    open_policy: crate::open_model::OpenPolicy,
+    detected_version: Option<Arc<AtomicU8>>,
     serve: impl Future<Output = Result<(), Error>>,
 ) -> Result<(), Error> {
     let pump = async move {
         let mut state = Accounting::default();
-        let mut model = crate::open_model::OpenModel::new(default_model);
+        let mut model = crate::open_model::OpenModel::new(open_policy, detected_version);
         let mut reading = true;
         // A piped client can half-close before setup responds. Keep the
         // request side alive for any setter still owed by session/new.
         while reading || model.awaiting_setup() {
             tokio::select! {
                 frame = host.rx.next(), if reading => {
-                    let Some(frame) = frame else { reading = false; continue };
-                    if let Single(Message::Request(request)) = &frame {
+                    let Some(mut frame) = frame else { reading = false; continue };
+                    if let Single(Message::Request(request)) = &mut frame {
                         model.request(request);
                     }
                     state.client(&frame);
@@ -44,20 +46,25 @@ pub(super) async fn run(
                 frame = peer.rx.next() => {
                     let Some(mut frame) = frame else { break };
                     if let Single(Message::Response(reply)) = &frame
-                        && let Some(next) = model.response(reply)
+                        && let Some(next) = model.response(reply).await
                     {
                         if matches!(next, Message::Request(_)) {
                             peer.tx.unbounded_send(Single(next)).map_err(acp_error)?;
                             continue;
                         }
                         frame = Single(next);
+                    } else if let Single(Message::Notification(note)) = &mut frame {
+                        model.notification(note);
                     }
                     state.deliver(&host, frame)?;
                 }
             }
         }
         drop(peer.tx);
-        while let Some(frame) = peer.rx.next().await {
+        while let Some(mut frame) = peer.rx.next().await {
+            if let Single(Message::Notification(note)) = &mut frame {
+                model.notification(note);
+            }
             state.deliver(&host, frame)?;
         }
         Ok::<_, Error>(())

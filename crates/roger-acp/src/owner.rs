@@ -69,7 +69,7 @@ pub(crate) struct OwnerPlan {
     pub config: AcpAgentConfig,
     mode: ServeMode,
     pub auth: Option<Value>,
-    pub default_model: String,
+    pub open_policy: crate::open_model::OpenPolicy,
     pub scope: String,
     read: Option<catalog::ManagedRead>,
     v1_steering: bool,
@@ -129,6 +129,7 @@ pub(crate) fn plan(
         Some(name) if name.trim().is_empty() => return Err("empty managed binding".into()),
         Some(name) => roger::sha256_hex(json!(["binding/1", scope, name]).to_string().as_bytes()),
     };
+    let open_policy = target.open_policy(Some(plan.model_id), config_path);
     Ok(OwnerPlan {
         config,
         mode: if target.acp_version == 2 {
@@ -137,7 +138,7 @@ pub(crate) fn plan(
             ServeMode::AdaptiveV2
         },
         auth: target.auth_request(),
-        default_model: plan.model_id,
+        open_policy,
         read: target.managed_read.clone(),
         v1_steering: target.managed_v1_steering == Some(true),
         scope,
@@ -405,7 +406,7 @@ async fn serve_binding(
         plan.auth.clone(),
         None,
         false,
-        Some(plan.default_model.clone()),
+        plan.open_policy.clone(),
         Some(crate::ManagedEndpoint {
             exit,
             link: link.clone(),

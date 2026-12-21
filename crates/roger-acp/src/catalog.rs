@@ -213,6 +213,15 @@ pub struct TargetSpec {
     /// Set only for a peer whose public v1 prompt contract supports overlap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_v1_steering: Option<bool>,
+    /// Optional donor wire prefix stripped in catalog keys and restored on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_prefix: Option<String>,
+    /// Optional canonical -> donor wire model ID map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_aliases: BTreeMap<String, String>,
+    /// Permit model selection to pass unlisted canonical IDs to the donor setter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlisted_models: Option<bool>,
 }
 
 fn minimum_version() -> u8 {
@@ -241,20 +250,40 @@ impl TargetSpec {
         self.harness.as_deref().unwrap_or(&self.id)
     }
 
+    /// Canonicalize a donor wire model ID using configured target aliases or prefix.
+    pub fn canonical_model_id<'a>(&'a self, wire_id: &'a str) -> &'a str {
+        if let Some((canon, _)) = self
+            .model_aliases
+            .iter()
+            .find(|(_, wire)| wire.as_str() == wire_id)
+        {
+            return canon.as_str();
+        }
+        if let Some(prefix) = &self.model_prefix
+            && let Some(stripped) = wire_id.strip_prefix(prefix.as_str())
+            && !stripped.is_empty()
+        {
+            return stripped;
+        }
+        wire_id
+    }
+
     /// Whether the user's model filters for this target keep `id`.
     pub fn lists_model(&self, id: &str) -> bool {
+        let canonical = self.canonical_model_id(id);
+        let matches_rule = |candidate: &str, rule: &str| match rule.strip_suffix('*') {
+            Some(prefix) => candidate.starts_with(prefix),
+            None => candidate == rule,
+        };
         let excluded = self
             .exclude_models
             .iter()
-            .any(|rule| match rule.strip_suffix('*') {
-                Some(prefix) => id.starts_with(prefix),
-                None => id == rule,
-            });
+            .any(|rule| matches_rule(canonical, rule) || matches_rule(id, rule));
         !excluded
             && self
                 .allow_models
                 .as_ref()
-                .is_none_or(|allowed| allowed.iter().any(|m| m == id))
+                .is_none_or(|allowed| allowed.iter().any(|m| m == canonical || m == id))
     }
 
     pub fn transport_name(&self) -> &'static str {
@@ -330,6 +359,33 @@ impl TargetSpec {
                 self.id
             ));
         }
+        if let Some(prefix) = &self.model_prefix
+            && (prefix.trim().is_empty() || prefix.trim() != prefix)
+        {
+            return Err(format!(
+                "target {:?}: model_prefix must be a nonempty trimmed string",
+                self.id
+            ));
+        }
+        let mut seen_wires = HashSet::new();
+        for (canon, wire) in &self.model_aliases {
+            if canon.trim().is_empty()
+                || canon.trim() != canon
+                || wire.trim().is_empty()
+                || wire.trim() != wire
+            {
+                return Err(format!(
+                    "target {:?}: model_aliases entries must be nonempty trimmed strings",
+                    self.id
+                ));
+            }
+            if !seen_wires.insert(wire.as_str()) {
+                return Err(format!(
+                    "target {:?}: duplicate wire target {:?} in model_aliases",
+                    self.id, wire
+                ));
+            }
+        }
         match &self.route {
             TargetRoute::Local { command, .. } => {
                 if command.is_empty() || command[0].trim().is_empty() {
@@ -389,7 +445,7 @@ impl TargetSpec {
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_nanos().to_string());
-        let payload = json!({
+        let mut payload = json!({
             "id": self.id,
             "acp_version": self.acp_version,
             "route": self.route,
@@ -399,8 +455,44 @@ impl TargetSpec {
             "bin_len": meta.as_ref().map(std::fs::Metadata::len),
             "bin_mtime_ns": mtime_ns,
         });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(prefix) = &self.model_prefix {
+                obj.insert("model_prefix".into(), json!(prefix));
+            }
+            if !self.model_aliases.is_empty() {
+                obj.insert("model_aliases".into(), json!(self.model_aliases));
+            }
+            if let Some(unlisted) = self.unlisted_models {
+                obj.insert("unlisted_models".into(), json!(unlisted));
+            }
+        }
         roger::sha256_hex(payload.to_string().as_bytes())
     }
+
+    pub(crate) fn open_policy(
+        &self,
+        default_model: Option<String>,
+        config_path: Option<&Path>,
+    ) -> crate::open_model::OpenPolicy {
+        let live_cache = matches!(self.route, TargetRoute::Local { .. })
+            .then(|| live_cache_path(config_path))
+            .flatten()
+            .map(|path| (self.clone(), path));
+        crate::open_model::OpenPolicy {
+            default_model,
+            model_prefix: self.model_prefix.clone(),
+            model_aliases: self.model_aliases.clone(),
+            unlisted_models: self.unlisted_models == Some(true),
+            live_cache,
+        }
+    }
+}
+
+fn live_cache_path(config_path: Option<&Path>) -> Option<PathBuf> {
+    if config_path.is_some() && std::env::var_os("ROGER_ACP_CACHE").is_none_or(|v| v.is_empty()) {
+        return None;
+    }
+    default_cache_path()
 }
 
 /// User-owned catalog file (`~/.config/roger-acp/targets.json` or `$ROGER_ACP_CONFIG`).
@@ -485,6 +577,21 @@ pub struct CatalogRow {
     pub capabilities: ModelCapabilities,
 }
 
+/// One local unpinned target without a cached model inventory under `--no-probe`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogTarget {
+    pub target: String,
+    pub harness: String,
+    pub harness_label: String,
+    pub acp_version: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub managed_v1_steering: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_models: Vec<String>,
+}
+
 /// Top-level JSON output of `roger acpx list --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogListing {
@@ -493,9 +600,12 @@ pub struct CatalogListing {
     /// A client-supplied ID eligible for live confirmation, not an advertised model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<CatalogRow>,
-    /// Previously listed unpinned choices, for restoring a saved route only.
+    ///Previously listed unpinned choices, for restoring a saved route only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restore_agent_defaults: Vec<String>,
+    /// Local unpinned targets skipped under `--no-probe`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprobed_targets: Vec<CatalogTarget>,
 }
 
 /// Options controlling catalog listing.
@@ -692,11 +802,70 @@ async fn lock_cache(path: &Path) -> std::io::Result<std::fs::File> {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                // no-poll: bounded lock-contention backoff for advisory file lock
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             Err(err) => return Err(err.into()),
         }
     }
+}
+
+/// Opportunistically enrich the shared catalog cache from a real live session's
+/// initial setup reply, without blocking or failing the session if contended.
+pub(crate) async fn record_live_session(
+    target: &TargetSpec,
+    cache_path: &Path,
+    detected_version: u8,
+    init: &Json,
+    session: &Json,
+) {
+    if session["sessionId"].as_str().is_none_or(str::is_empty) {
+        return;
+    }
+    let probed_models = extract_catalog_models(init, session, 2);
+    let (agent_caps, model_caps, current_model) = capabilities_from_inspection(init, session, 2);
+    let agent_default = target.models.is_none()
+        && probed_models.is_empty()
+        && model_selector(session, 2).is_none()
+        && session["models"]["availableModels"].is_null()
+        && init["_meta"]["modelState"]["availableModels"].is_null();
+    let models = match &target.models {
+        Some(pinned) => pinned.clone(),
+        None => probed_models,
+    };
+    if !agent_default && models.is_empty() {
+        return;
+    }
+    let Ok(_lock) = lock_cache(cache_path).await else {
+        return;
+    };
+    let mut cache = read_cache(cache_path);
+    let cache_key = format!("target/{}", target.id);
+    let fp = target.fingerprint();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let restore_agent_default = target.models.is_none()
+        && !agent_default
+        && cache.entries.get(&cache_key).is_some_and(|old| {
+            old.fingerprint == fp && (old.agent_default || old.restore_agent_default)
+        });
+    cache.entries.insert(
+        cache_key,
+        CachedTarget {
+            detected_acp_version: Some(detected_version),
+            fingerprint: fp,
+            probed_at_ms: now_ms,
+            agent_default,
+            restore_agent_default,
+            models,
+            agent_caps,
+            model_caps,
+            current_model,
+        },
+    );
+    let _ = write_cache(cache_path, &cache);
 }
 
 fn write_cache(path: &Path, cache: &CatalogCache) -> Result<(), String> {
@@ -846,6 +1015,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
 
     let mut to_probe: Vec<(usize, String, TargetSpec, bool)> = Vec::new();
     let mut resolved: Vec<Option<ResolvedTarget>> = vec![None; targets.len()];
+    let mut unprobed = Vec::new();
 
     for (idx, target) in targets.iter().enumerate() {
         if target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
@@ -907,22 +1077,33 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         // and confirm this ID. Never publish it in the picker or the shared cache.
         if let Some(id) = &options.candidate {
             if target.lists_model(id) {
+                let canonical = target.canonical_model_id(id).to_owned();
                 candidate = Some(CatalogRow {
-                    key: format!("{}/{}", target.id, id),
+                    key: format!("{}/{}", target.id, canonical),
                     target: target.id.clone(),
                     harness: target.harness_name().to_owned(),
                     harness_label: target.harness_label.clone(),
                     acp_version: target.acp_version,
-                    model_id: id.clone(),
+                    model_id: canonical.clone(),
                     agent_default: false,
                     managed_v1_steering: target.managed_v1_steering == Some(true),
-                    display_name: id.clone(),
+                    display_name: canonical,
                     transport: target.transport_name().to_owned(),
                     capabilities: ModelCapabilities::default(),
                 });
             }
         } else if !options.no_probe {
             to_probe.push((idx, fp, target.clone(), false));
+        } else if options.candidate.is_none() {
+            unprobed.push(CatalogTarget {
+                target: target.id.clone(),
+                harness: target.harness_name().to_owned(),
+                harness_label: target.harness_label.clone(),
+                acp_version: target.acp_version,
+                managed_v1_steering: target.managed_v1_steering == Some(true),
+                allow_models: target.allow_models.clone(),
+                exclude_models: target.exclude_models.clone(),
+            });
         }
     }
 
@@ -1037,24 +1218,43 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
                 name: "Agent default".into(),
             });
         }
+        let current_canonical = res
+            .current_model
+            .as_deref()
+            .map(|id| {
+                if res.agent_default {
+                    "default"
+                } else {
+                    target.canonical_model_id(id)
+                }
+            })
+            .map(str::to_owned);
         let mut seen = HashSet::new();
         for model in &res.models {
-            if model.id.is_empty() || !target.lists_model(&model.id) || !seen.insert(&model.id) {
+            let canonical_id = if res.agent_default {
+                "default"
+            } else {
+                target.canonical_model_id(&model.id)
+            };
+            if canonical_id.is_empty()
+                || !target.lists_model(&model.id)
+                || !seen.insert(canonical_id.to_owned())
+            {
                 continue;
             }
             let capabilities = ModelCapabilities::for_model(
                 &res.agent_caps,
                 &res.model_caps,
-                res.current_model.as_deref(),
-                &model.id,
+                current_canonical.as_deref(),
+                canonical_id,
             );
             rows.push(CatalogRow {
-                key: format!("{}/{}", target.id, model.id),
+                key: format!("{}/{}", target.id, canonical_id),
                 target: target.id.clone(),
                 harness: target.harness_name().to_owned(),
                 harness_label: target.harness_label.clone(),
                 acp_version: res.version,
-                model_id: model.id.clone(),
+                model_id: canonical_id.to_owned(),
                 agent_default: res.agent_default,
                 managed_v1_steering: !res.agent_default && target.managed_v1_steering == Some(true),
                 display_name: model.name.clone(),
@@ -1081,5 +1281,6 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         models: rows,
         candidate,
         restore_agent_defaults,
+        unprobed_targets: unprobed,
     })
 }

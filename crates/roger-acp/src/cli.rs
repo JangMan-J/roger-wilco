@@ -748,6 +748,10 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 LocalAdapter::Acp if plan.target.acp_version == 1 => ServeMode::AdaptiveV2,
                 LocalAdapter::Acp => ServeMode::Pinned(plan.target.acp_version),
             };
+            let open_policy = plan.target.open_policy(
+                (!agent_default).then_some(plan.model_id),
+                config_path.as_deref(),
+            );
             serve_connection(
                 stdio(),
                 config,
@@ -755,7 +759,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 plan.target.auth_request(),
                 plan.target.hooks.as_ref(),
                 allow_subagents,
-                (!agent_default).then_some(plan.model_id),
+                open_policy,
                 None,
             )
             .await

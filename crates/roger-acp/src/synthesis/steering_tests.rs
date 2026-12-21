@@ -341,7 +341,11 @@ fn opted_in_control_still_queues_before_running_and_during_requires_action() {
         "session/request_permission",
         json!({"sessionId":S,"toolCall":{"toolCallId":"test"},"options":[]}),
     );
-    assert!(labels(&s.on_agent(action)).contains(&"state:requires_action".to_string()));
+    assert!(
+        labels(&s.on_agent(action))
+            .iter()
+            .any(|i| i == "state:requires_action")
+    );
     assert!(
         s.on_client(prompt(3, "not actionable", Some("k3")))
             .is_empty()

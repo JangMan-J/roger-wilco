@@ -286,9 +286,10 @@ pub(crate) async fn serve_connection(
     auth: Option<Value>,
     spec: Option<&HookSpec>,
     allow_subagents: bool,
-    default_model: Option<String>,
+    open_policy: impl Into<open_model::OpenPolicy>,
     managed: Option<ManagedEndpoint>,
 ) -> Result<(), Error> {
+    let open_policy = open_policy.into();
     let mut state = Ingress::native(allow_subagents);
     let exit = managed.map(|ctx| {
         state.managed = Some(ctx.link);
@@ -314,7 +315,7 @@ pub(crate) async fn serve_connection(
         None
     };
     if matches!(mode, ServeMode::AdaptiveV2 | ServeMode::SynthesizeV2) {
-        return serve_adaptive_endpoint(transport, config, auth, child, state, default_model, exit)
+        return serve_adaptive_endpoint(transport, config, auth, child, state, open_policy, exit)
             .await;
     }
     serve_endpoint(
@@ -324,7 +325,7 @@ pub(crate) async fn serve_connection(
         auth,
         child,
         state,
-        default_model,
+        open_policy,
         exit,
     )
     .await
@@ -336,9 +337,11 @@ async fn serve_adaptive_endpoint(
     auth: Option<Value>,
     endpoint: AcpAgentConfig,
     mut state: Ingress,
-    default_model: Option<String>,
+    open_policy: open_model::OpenPolicy,
     exit: Option<target::ExitObserver>,
 ) -> Result<(), Error> {
+    let detected = Arc::new(std::sync::atomic::AtomicU8::new(2));
+    let detected_for_serve = detected.clone();
     let (host, driver) = transport.into_channel_and_future();
     let (mut client, observer) = Channel::duplex();
     let (mut agent, ingress) = Channel::duplex();
@@ -410,6 +413,7 @@ async fn serve_adaptive_endpoint(
             _ => unreachable!("matched initialize response"),
         };
         if !legacy {
+            detected_for_serve.store(2, std::sync::atomic::Ordering::Relaxed);
             state.pending.insert(
                 init_request.id.clone(),
                 Pending::Initialize(Some(plain_retry.unwrap_or(init_request))),
@@ -427,6 +431,7 @@ async fn serve_adaptive_endpoint(
             )
             .await
         } else {
+            detected_for_serve.store(1, std::sync::atomic::Ordering::Relaxed);
             // v1 reply or version error: synthesis splices in-band. A v1 Result
             // means the target already handshaked, so its lowered initialize
             // must never reach the wire again; an Error reply keeps the single
@@ -472,7 +477,7 @@ async fn serve_adaptive_endpoint(
             Ok(())
         }
     };
-    let serve = observation::run(host, observer, default_model, async {
+    let serve = observation::run(host, observer, open_policy, Some(detected), async {
         tokio::try_join!(connect, serve)?;
         Ok(())
     });
@@ -527,9 +532,13 @@ async fn serve_endpoint(
     auth: Option<Value>,
     endpoint: AcpAgentConfig,
     state: Ingress,
-    default_model: Option<String>,
+    open_policy: open_model::OpenPolicy,
     exit: Option<target::ExitObserver>,
 ) -> Result<(), Error> {
+    let detected = Arc::new(std::sync::atomic::AtomicU8::new(match mode {
+        ServeMode::Pinned(1) => 1,
+        _ => 2,
+    }));
     let versions: Option<&[ProtocolVersion]> = match mode {
         ServeMode::Auto => None,
         ServeMode::Pinned(1) => Some(&[ProtocolVersion::V1]),
@@ -546,7 +555,7 @@ async fn serve_endpoint(
         )?;
         Ok::<(), Error>(())
     };
-    let serve = observation::run(host, observer, default_model, serve);
+    let serve = observation::run(host, observer, open_policy, Some(detected), serve);
     drive_endpoint(driver, serve).await
 }
 
@@ -1564,9 +1573,11 @@ impl RemotePolicy {
         let Ok(RawJsonRpcMessage::Request(mut request)) = serde_json::from_str(&line) else {
             return Ok(line);
         };
-        self.model.request(&request);
+        let before = request.params.clone();
+        self.model.request(&mut request);
+        let rewritten_by_model = request.params != before;
         if request.method.as_ref() == "initialize" {
-            self.initialize = Some(request.id);
+            self.initialize = Some(request.id.clone());
             self.caps = Value::Null;
         } else if !self.subagents.allowed()
             && matches!(
@@ -1576,6 +1587,9 @@ impl RemotePolicy {
             && let Some(RawJsonRpcParams::Object(params)) = &mut request.params
             && synthesis::restrict_subagents(&self.caps, params)
         {
+            return Ok(serde_json::to_string(&RawJsonRpcMessage::Request(request))?);
+        }
+        if rewritten_by_model {
             return Ok(serde_json::to_string(&RawJsonRpcMessage::Request(request))?);
         }
         Ok(line)
@@ -1603,7 +1617,7 @@ impl RemotePolicy {
                     };
                 }
             }
-            if let Some(next) = self.model.response(reply) {
+            if let Some(next) = self.model.response(reply).await {
                 let text = serde_json::to_string(&next)?;
                 if matches!(next, RawJsonRpcMessage::Request(_)) {
                     stream
@@ -1638,7 +1652,7 @@ async fn bridge_with_policy(
     default_model: Option<String>,
 ) -> std::io::Result<()> {
     let mut policy = RemotePolicy {
-        model: open_model::OpenModel::new(default_model),
+        model: open_model::OpenModel::new(default_model.into(), None),
         subagents: Subagents::new(allow_subagents),
         initialize: None,
         caps: Value::Null,

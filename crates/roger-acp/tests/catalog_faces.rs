@@ -980,3 +980,117 @@ async fn optional_auth_method_runs_headless_step_before_session_new() {
         listing.models.iter().map(|r| r.target.as_str()).collect();
     assert_eq!(observed, ["with-v1", "with-v2"].into_iter().collect());
 }
+
+#[tokio::test]
+async fn no_probe_reports_unprobed_local_targets_and_maps_configured_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let peer_script = tmp.path().join("donor.py");
+    std::fs::write(
+        &peer_script,
+        r#"import json, os, sys
+kind = os.environ["DONOR_KIND"]
+for line in sys.stdin:
+    q = json.loads(line)
+    m = q["method"]
+    if m == "initialize":
+        r = dict(protocolVersion=2, capabilities=dict(session={}), info=dict(name="d", version="1"))
+    elif m == "session/new":
+        if kind == "aliased":
+            opts = [dict(value="default", name="Default"), dict(value="alpha", name="Alpha 5.5"), dict(value="beta", name="Beta 5.2")]
+            cur = "alpha"
+        else:
+            opts = [dict(value="suite-code/coder-pro", name="Coder Pro"), dict(value="suite-code/coder-fast", name="Coder Fast")]
+            cur = "suite-code/coder-pro"
+        r = dict(sessionId="s1", configOptions=[dict(configId="model", category="model", type="select", name="Model", currentValue=cur, options=opts)])
+    else:
+        r = {}
+    print(json.dumps(dict(jsonrpc="2.0", id=q["id"], result=r)), flush=True)
+"#,
+    )
+    .unwrap();
+    let config = tmp.path().join("targets.json");
+    std::fs::write(
+        &config,
+        json!({"targets": [
+            {
+                "id": "aliased",
+                "harness": "vendor-a",
+                "harness_label": "Vendor A",
+                "acp_version": 2,
+                "transport": "local",
+                "command": ["python3", "-u", peer_script],
+                "env": {"DONOR_KIND": "aliased"},
+                "model_aliases": {"vendor-alpha-5-5": "alpha", "vendor-beta-5-2": "beta"},
+                "exclude_models": ["vendor-beta-*"]
+            },
+            {
+                "id": "prefixed",
+                "harness": "vendor-b",
+                "harness_label": "Vendor B",
+                "acp_version": 1,
+                "transport": "local",
+                "command": ["python3", "-u", peer_script],
+                "env": {"DONOR_KIND": "prefixed"},
+                "managed_v1_steering": false,
+                "model_prefix": "suite-code/",
+                "allow_models": ["coder-pro"]
+            },
+            {
+                "id": "pinned",
+                "harness_label": "Pinned",
+                "acp_version": 1,
+                "transport": "local",
+                "command": ["not-launched"],
+                "models": [{"id": "exact", "name": "Exact"}]
+            },
+            {
+                "id": "remote",
+                "harness_label": "Remote",
+                "acp_version": 1,
+                "transport": "remote",
+                "peer": "local"
+            }
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let cache = tmp.path().join("cache.json");
+
+    let cold = list_with(&config, &cache, false, true).await;
+    assert_eq!(
+        cold.models
+            .iter()
+            .map(|r| r.key.as_str())
+            .collect::<Vec<_>>(),
+        ["pinned/exact"]
+    );
+    let unprobed = cold.unprobed_targets;
+    assert_eq!(
+        unprobed
+            .iter()
+            .map(|t| (t.target.as_str(), t.harness.as_str(), t.acp_version))
+            .collect::<Vec<_>>(),
+        [("aliased", "vendor-a", 2), ("prefixed", "vendor-b", 1)]
+    );
+    assert_eq!(unprobed[0].exclude_models, ["vendor-beta-*"]);
+    assert_eq!(unprobed[1].allow_models, Some(vec!["coder-pro".to_owned()]));
+
+    let probed = list_with(&config, &cache, false, false).await;
+    assert!(probed.unprobed_targets.is_empty());
+    assert_eq!(
+        probed
+            .models
+            .iter()
+            .map(|r| (r.key.as_str(), r.display_name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("aliased/default", "Default"),
+            ("aliased/vendor-alpha-5-5", "Alpha 5.5"),
+            ("prefixed/coder-pro", "Coder Pro"),
+            ("pinned/exact", "Exact"),
+        ]
+    );
+
+    let warm = list_with(&config, &cache, false, true).await;
+    assert_eq!(warm, probed);
+}
