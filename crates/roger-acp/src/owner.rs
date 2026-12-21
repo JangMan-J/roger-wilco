@@ -789,12 +789,8 @@ async fn deliver(state: &mut OwnerState, mut frame: Value) {
     if let Some(g) = &mut state.current
         && !state.lost
     {
-        if state.firewall.ceiling.is_none() && frame.get("method").is_none() {
-            // Keep the original managed response envelope for no-loan clients.
-            frame.as_object_mut().unwrap().remove("jsonrpc");
-        } else {
-            frame["jsonrpc"] = json!("2.0");
-        }
+        // The ACP envelope is independent of this attachment's tool grants.
+        frame["jsonrpc"] = json!("2.0");
         if !write_frame(&mut g.writer, &frame).await {
             state.lost = true;
         }

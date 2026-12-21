@@ -538,7 +538,10 @@ for line in sys.stdin:
             json!([{"rel_path": "notes/{session_id}.dat", "content": "session={session_id}\n"}]),
         );
         spec.extra_args.clear();
-        let config = AcpAgentConfig::new("python3").args(["-u", "-c", PEER, proto, sid]);
+        // Concurrent test processes may share XDG_STATE_HOME. Their synthesized
+        // sessions need distinct receipt locks even though their cwd differs.
+        let sid = format!("{sid}-{}", std::process::id());
+        let config = AcpAgentConfig::new("python3").args(["-u", "-c", PEER, proto, sid.as_str()]);
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (srv_read, srv_write) = tokio::io::split(server_io);

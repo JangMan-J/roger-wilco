@@ -38,6 +38,8 @@ def donor_identity():
     raise RuntimeError("no donor start")
 
 
+missing_version = []
+
 async def reader(proc, q):
     while True:
         raw = await proc.stdout.readline()
@@ -50,6 +52,8 @@ async def reader(proc, q):
             frame = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if frame.get("jsonrpc") != "2.0":
+            missing_version.append(frame.get("method", frame.get("id")))
         await q.put(frame)
 
 async def wait_resp(q, rid, timeout=20):
@@ -206,6 +210,7 @@ async def main():
     if MODE != "sparse-v2":
         assert rebound["configOptions"] == selected["configOptions"]
     assert [c["name"] for c in rebound["availableCommands"]] == ["compact"], rebound
+    assert not missing_version, f"strict SDK rejects unversioned ACP frames: {missing_version}"
     print("VERDICT: PASS", counts, record["reason"], record["exit"])
 
 asyncio.run(asyncio.wait_for(main(), timeout=90))

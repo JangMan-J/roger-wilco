@@ -151,7 +151,7 @@ async def forced_job():
     child = next(r["identity"] for r in journal(case.d) if r["event"] == "grandchild")
     assert alive(child)
     await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
-    assert await case.reply(q, 5) == {"id": 5, "result": {}}, "close not acknowledged"
+    assert await case.reply(q, 5) == {"jsonrpc": "2.0", "id": 5, "result": {}}, "close not acknowledged"
     code, record = await case.finish()
     assert code == 0 and record["reason"] == "close-acked" and record["close_settled"] == "result", record
     assert record["signals_sent"] == ["TERMINATE_JOB"] and record["exit"] == {"code": 1}, record
@@ -163,7 +163,7 @@ async def forced_term():
     case = await start_owner(ROOT / "forced-term", "stubborn")
     proc, q, sid = await case.bootstrap()
     await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
-    assert await case.reply(q, 5) == {"id": 5, "result": {}}, "close not acknowledged"
+    assert await case.reply(q, 5) == {"jsonrpc": "2.0", "id": 5, "result": {}}, "close not acknowledged"
     code, record = await case.finish()
     assert code == 0 and record["reason"] == "close-acked", (code, record)
     assert record["signals_sent"] == ["TERM"], record
@@ -176,7 +176,7 @@ async def forced_kill():
     case = await start_owner(ROOT / "forced-kill", "stubborn-ignore-term")
     proc, q, sid = await case.bootstrap()
     await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
-    assert await case.reply(q, 5) == {"id": 5, "result": {}}, "close not acknowledged"
+    assert await case.reply(q, 5) == {"jsonrpc": "2.0", "id": 5, "result": {}}, "close not acknowledged"
     code, record = await case.finish()
     assert code == 0 and record["reason"] == "close-acked", (code, record)
     assert record["signals_sent"] == ["TERM", "KILL"], record
@@ -292,7 +292,7 @@ async def close_error():
     proc, q, sid = await case.bootstrap()
     await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
     reply = await case.reply(q, 5)
-    assert reply and reply["error"]["code"] == -32002, reply
+    assert reply and reply["jsonrpc"] == "2.0" and reply["error"]["code"] == -32002, reply
     code, record = await case.finish()
     assert code == 0 and record["reason"] == "close-error", (code, record)
     assert record["close_settled"] == "error" and record["signals_sent"] == [], record
@@ -306,8 +306,8 @@ async def close_pipelined():
     await case.send(proc, dict(jsonrpc="2.0", id=5, method="session/close", params=dict(sessionId=sid)))
     await asyncio.sleep(0.5)
     (ROOT / "close-pipelined" / "release-config").write_text("1")
-    assert await case.reply(q, 4) == {"id": 4, "result": {}}, "config reply lost"
-    assert await case.reply(q, 5) == {"id": 5, "result": {}}, "close reply lost"
+    assert await case.reply(q, 4) == {"jsonrpc": "2.0", "id": 4, "result": {}}, "config reply lost"
+    assert await case.reply(q, 5) == {"jsonrpc": "2.0", "id": 5, "result": {}}, "close reply lost"
     code, record = await case.finish()
     assert code == 0 and record["reason"] == "close-acked" and record["signals_sent"] == [], (code, record)
     print("close-pipelined: an earlier reply does not settle the close")
