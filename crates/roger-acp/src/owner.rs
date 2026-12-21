@@ -153,6 +153,12 @@ struct Generation {
     cursor: Option<u64>,
 }
 
+struct Inflight {
+    generation: u64,
+    client: RawJsonRpcId,
+    config_setter: bool,
+}
+
 /// Owner-side state for the single binding. Kept in one loop, not shared across
 /// tasks, so revocation and replay are serialized against endpoint output.
 struct OwnerState {
@@ -161,9 +167,9 @@ struct OwnerState {
     next_owner_id: u64,
     /// Transport and correlation for the committed lease, not admission state.
     current: Option<Generation>,
-    /// owner request id -> (generation, original client id). Survives detach so
-    /// a late completion is matched to its origin, not delivered to a new writer.
-    inflight: HashMap<RawJsonRpcId, (u64, RawJsonRpcId)>,
+    /// Survives detach so a late completion is matched to its origin, not
+    /// delivered to a new writer.
+    inflight: HashMap<RawJsonRpcId, Inflight>,
 
     firewall: Firewall,
     setup_deadline: Option<Instant>,
@@ -203,6 +209,16 @@ impl OwnerState {
             close_owner_id: None,
             close_done: false,
             close_result: None,
+        }
+    }
+
+    // Reattachment sends the setup result *after* journal replay. Keep its
+    // replaceable fields current, including explicit empty inventories.
+    fn replace_inventory(&mut self, source: &Value, key: &str) {
+        if let Some((_, setup)) = self.session.as_mut()
+            && source[key].is_array()
+        {
+            setup[key] = source[key].clone();
         }
     }
 
@@ -833,7 +849,14 @@ fn forward(state: &mut OwnerState, mut frame: Value, port: &Port) -> Result<(), 
         state.teardown_requests.push("session/close");
     }
     g.to_owner.insert(client.clone(), owner.clone());
-    state.inflight.insert(owner.clone(), (g.id, client));
+    state.inflight.insert(
+        owner.clone(),
+        Inflight {
+            generation: g.id,
+            client,
+            config_setter: method == "session/set_config_option",
+        },
+    );
     frame["id"] = json!(owner);
     endpoint(port, frame)
 }
@@ -890,7 +913,12 @@ async fn on_endpoint(
                     state.close_result = Some(result.clone());
                 }
             }
-            let Some((generation, client)) = state.inflight.remove(id) else {
+            let Some(Inflight {
+                generation,
+                client,
+                config_setter,
+            }) = state.inflight.remove(id)
+            else {
                 return Ok(());
             };
             let current = state.current.as_ref().is_some_and(|g| g.id == generation);
@@ -899,6 +927,11 @@ async fn on_endpoint(
                 state.setup_deadline = None;
             }
             if let RawJsonRpcResponse::Result { result, .. } = &reply {
+                // A successful setter may be the only report of a model's new
+                // options. A session/options preview does not change the session.
+                if config_setter {
+                    state.replace_inventory(result, "configOptions");
+                }
                 match bootstrap.as_deref() {
                     Some("initialize") => {
                         let wire = if state.firewall.link.native_v2() {
@@ -971,6 +1004,16 @@ async fn on_endpoint(
                     return Ok(());
                 }
                 state.store.append(&value)?;
+                let update = &value["params"]["update"];
+                match update["sessionUpdate"].as_str() {
+                    Some("config_option_update") => {
+                        state.replace_inventory(update, "configOptions")
+                    }
+                    Some("available_commands_update") => {
+                        state.replace_inventory(update, "availableCommands")
+                    }
+                    _ => {}
+                }
                 if state.current.as_ref().is_some_and(|g| g.bound) {
                     deliver(state, value).await;
                 }
@@ -1449,8 +1492,14 @@ mod tests {
                 .unwrap();
         s.store.acquire(actor.chain(), None).unwrap();
         let owner_id = s.fresh_owner_id();
-        s.inflight
-            .insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
+        s.inflight.insert(
+            owner_id.clone(),
+            Inflight {
+                generation: 1,
+                client: RawJsonRpcId::from(7i64),
+                config_setter: false,
+            },
+        );
         // Install a real writer, then detach it.
         let (sock, _peer) = pair().await;
         let (_r, writer) = local::admit(sock).unwrap();
@@ -1466,7 +1515,7 @@ mod tests {
         detach(&mut s, 1, &None).unwrap();
         assert!(s.current.is_none(), "detach must remove the active writer");
         // The late completion still maps to its origin, not a new writer.
-        assert_eq!(s.inflight.get(&owner_id).unwrap().0, 1);
+        assert_eq!(s.inflight.get(&owner_id).unwrap().generation, 1);
     }
 
     #[tokio::test]

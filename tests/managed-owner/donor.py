@@ -66,6 +66,11 @@ def chunk(text):
         sessionId=SESSION, update=dict(sessionUpdate="agent_message_chunk",
         content=dict(type="text", text=text)))))
 
+def choices(level):
+    key = "configId" if native else "id"
+    return [{key: "effort", "category": "thought_level", "type": "select", "name": "Reasoning effort",
+             "currentValue": level, "options": [dict(name=v, value=v) for v in ("low", "high")]}]
+
 def gate(name):
     p = ROOT / name
     for _ in range(2000):
@@ -99,7 +104,10 @@ for raw in sys.stdin:
     elif method == "session/new":
         counts["session_new"] += 1
         assert params.get("cwd") == WORK, f"cwd {params.get('cwd')} != {WORK}"
-        reply(rid, dict(sessionId=SESSION))
+        setup = dict(sessionId=SESSION)
+        if MODE in ("continuity", "native-v2", "sparse-v2"):
+            setup["configOptions"] = choices("low")
+        reply(rid, setup)
     elif method == "session/prompt":
         counts["prompt"] += 1
         if os.environ.get("DONOR_GATE_PROMPT") == "1":
@@ -112,6 +120,16 @@ for raw in sys.stdin:
             first_prompt = False
             chunk("before EOF; ")
             gate("release-detached")
+            if MODE == "sparse-v2":
+                send(dict(jsonrpc="2.0", method="session/update", params=dict(sessionId=SESSION,
+                    update=dict(sessionUpdate="config_option_update", configOptions=choices("high")))))
+            cmd = dict(name="compact", description="Compact the conversation")
+            if native:
+                cmd["type"] = "command"
+            send(dict(jsonrpc="2.0", method="session/update", params=dict(sessionId=SESSION,
+                update=dict(sessionUpdate="available_commands_update", availableCommands=[cmd]))))
+            send(dict(jsonrpc="2.0", method="session/update", params=dict(sessionId="another-session",
+                update=dict(sessionUpdate="config_option_update", configOptions=[]))))
             chunk("while detached; ")
             gate("release-completion")
             chunk("completed once.")
@@ -133,7 +151,11 @@ for raw in sys.stdin:
     elif method in ("session/set_config_option", "session/set_mode"):
         if MODE == "config-gate":
             gate("release-config")
-        reply(rid, {})
+        if params.get("configId") == "effort":
+            assert params.get("type") == ("id" if native else None)
+            reply(rid, dict(configOptions=choices(params["value"])))
+        else:
+            reply(rid, {})
     elif rid is not None:
         reply(rid, {})
     # notifications ignored

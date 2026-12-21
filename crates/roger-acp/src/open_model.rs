@@ -153,7 +153,7 @@ fn explicit(options: &Value, key: &str) -> bool {
     }
 }
 
-fn accepts_unlisted(value: &Value) -> bool {
+pub(super) fn accepts_unlisted(value: &Value) -> bool {
     value["acceptsUnlistedModelIds"] == true
         || value["_meta"]["acceptsUnlistedModelIds"] == true
         || value["_meta"]["modelState"]["_meta"]["acceptsUnlistedModelIds"] == true

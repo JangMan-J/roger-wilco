@@ -267,8 +267,9 @@ struct Session {
     pending_system_append: Option<String>,
     compaction_id: Option<String>,
     config: Config,
-    /// Drop replayed updates of a resume served by v1 `session/load`.
-    suppress: bool,
+    /// A silent v1 load suppresses history but can supply the new session's
+    /// inventories via notifications. Commit them only if the load succeeds.
+    silent_load: Option<Map<String, Value>>,
 }
 
 impl Session {
@@ -298,6 +299,7 @@ enum Pending {
         replay: bool,
         cwd: Option<Value>,
     },
+    Options,
     Config(Option<String>),
     Legacy {
         session: String,
@@ -831,7 +833,7 @@ impl Synth {
                     ))];
                 };
                 s.pending_system_append = append;
-                s.suppress = !replay && v1_method == "session/load";
+                s.silent_load = (!replay && v1_method == "session/load").then(Map::new);
                 s.replay = replay.then(Replay::default);
                 s.chunk = None;
                 forward(
@@ -879,6 +881,11 @@ impl Synth {
                         json!({"sessionId":sid, (field):value}),
                     );
                 }
+                if let Some(s) = session.as_ref().and_then(|sid| self.sessions.get(sid))
+                    && !s.config.accepts(&params)
+                {
+                    return vec![Out::Client(error(id, -32602, "Invalid selector or value"))];
+                }
                 let mut v1 = params;
                 if let Some(o) = v1.as_object_mut() {
                     o.remove("type");
@@ -924,7 +931,10 @@ impl Synth {
                     ))]
                 }
             }
-            "session/options" if !self.native.options => {
+            "session/options" if self.native.options => {
+                forward(self, Pending::Options, method, params)
+            }
+            "session/options" => {
                 if params["sessionId"].is_null() {
                     return vec![Out::Client(result(id, json!({"configOptions":[]})))];
                 }
@@ -1393,14 +1403,27 @@ impl Synth {
         let Some(session) = session_of(&params) else {
             return Ok(vec![Out::Client(notification("session/update", params))]);
         };
-        if self.sessions.get(&session).is_some_and(|s| s.suppress)
-            || !self.subagents.retain_params(&mut params)
-        {
+        if !self.subagents.retain_params(&mut params) {
             return Ok(Vec::new());
         }
         let kind = params
             .pointer("/update/sessionUpdate")
             .and_then(Value::as_str);
+        if let Some(inventory) = self
+            .sessions
+            .get_mut(&session)
+            .and_then(|s| s.silent_load.as_mut())
+        {
+            let field = match kind {
+                Some("config_option_update") => "configOptions",
+                Some("available_commands_update") => "availableCommands",
+                _ => return Ok(Vec::new()),
+            };
+            if params["update"][field].is_array() {
+                inventory.insert(field.into(), params["update"][field].take());
+            }
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         if let Some(replay) = self.sessions.get(&session).and_then(|s| s.replay.as_ref()) {
             let chunk = kind == Some("user_message_chunk");
@@ -1564,11 +1587,9 @@ impl Synth {
         }
         if let Some(s) = session.and_then(|id| self.sessions.get_mut(id)) {
             s.config.bind(&mut res, self.unlisted_model);
-            if let Some(commands) = &s.commands {
-                res["availableCommands"] = commands.clone();
-            } else if let Some(commands) = res.get_mut("availableCommands") {
+            if let Some(commands) = res.get_mut("availableCommands").filter(|v| v.is_array()) {
                 available_commands(commands);
-            } else if let Some(commands) = &self.default_commands {
+            } else if let Some(commands) = s.commands.as_ref().or(self.default_commands.as_ref()) {
                 res["availableCommands"] = commands.clone();
             }
             s.commands = res
@@ -1595,7 +1616,7 @@ impl Synth {
             if let Pending::Resume { session, .. } = pending
                 && let Some(s) = self.sessions.get_mut(&session)
             {
-                s.suppress = false;
+                s.silent_load = None;
                 s.replay = None;
                 s.pending_system_append = None;
                 if !s.active {
@@ -1619,9 +1640,7 @@ impl Synth {
                 if let Some(commands) = &mut self.default_commands {
                     available_commands(commands);
                 }
-                self.unlisted_model = res
-                    .pointer("/_meta/modelState/_meta/acceptsUnlistedModelIds")
-                    == Some(&Value::Bool(true));
+                self.unlisted_model = crate::open_model::accepts_unlisted(&res);
                 self.native = native;
                 self.negotiated = res;
                 vec![Out::Client(result(id, v2))]
@@ -1666,7 +1685,16 @@ impl Synth {
                 let s = self.sessions.entry(session.clone()).or_default();
                 s.activate(cwd)?;
                 s.replay = None;
-                s.suppress = false;
+                let mut res = res;
+                if let Some(inventory) = s.silent_load.take()
+                    && (res.is_object() || res.is_null())
+                {
+                    for (key, values) in inventory {
+                        if res[key.as_str()].is_null() {
+                            res[key] = values;
+                        }
+                    }
+                }
                 if replay {
                     out.push(Out::Client(update(
                         &session,
@@ -1680,6 +1708,15 @@ impl Synth {
                     self.session_result(Some(&session), res),
                 )));
                 out
+            }
+            Pending::Options => {
+                // A preview describes a potential setup, not the live session.
+                let mut preview = res;
+                Config::default().bind(&mut preview, self.unlisted_model);
+                if let Some(commands) = preview.get_mut("availableCommands") {
+                    available_commands(commands);
+                }
+                vec![Out::Client(result(id, preview))]
             }
             Pending::Config(session) => {
                 let mut r = res;
@@ -1912,6 +1949,7 @@ fn environment(
 #[derive(Debug, Default)]
 struct Config {
     native: Vec<Value>,
+    has_snapshot: bool,
     legacy: Vec<Value>,
     unlisted_model: bool,
 }
@@ -1921,11 +1959,40 @@ impl Config {
         Value::Array(self.native.iter().chain(&self.legacy).cloned().collect())
     }
 
+    /// Only a complete, live configOptions snapshot can withdraw a selector.
+    /// Do not guess about unknown extension types or a peer with no inventory.
+    fn accepts(&self, params: &Value) -> bool {
+        let Some(option) = self
+            .native
+            .iter()
+            .find(|o| o["configId"] == params["configId"])
+        else {
+            return !self.has_snapshot;
+        };
+        let value = &params["value"];
+        match option["type"].as_str() {
+            Some("select") => {
+                let Some(id) = value.as_str() else {
+                    return false;
+                };
+                let model = option["configId"] == "model" || option["category"] == "model";
+                !option["options"].is_array()
+                    || model && (self.unlisted_model || crate::open_model::accepts_unlisted(option))
+                    || crate::probe::flatten_values(option)
+                        .iter()
+                        .any(|choice| choice == id)
+            }
+            Some("boolean") => value.is_boolean(),
+            _ => true,
+        }
+    }
+
     fn snapshot(&mut self, options: &mut Value) {
         config_options(options);
         let Some(items) = options.as_array_mut() else {
             return;
         };
+        self.has_snapshot = true;
         self.native.clone_from(items);
         self.legacy
             .retain(|option| !has_select(&self.native, &option["configId"]));
@@ -1938,7 +2005,8 @@ impl Config {
             self.snapshot(options);
         }
         self.unlisted_model = unlisted_model
-            || res.pointer("/models/_meta/acceptsUnlistedModelIds") == Some(&Value::Bool(true));
+            || crate::open_model::accepts_unlisted(res)
+            || crate::open_model::accepts_unlisted(&res["models"]);
         let Some(r) = res.as_object_mut() else { return };
         for (key, name, field, list, id, current) in [
             (
@@ -2001,7 +2069,13 @@ impl Config {
     }
 
     fn set(&mut self, key: &str, value: &str) -> bool {
-        let Some(option) = self.legacy.iter_mut().find(|o| o["configId"] == key) else {
+        // A peer can expose a config selector and still send v1 mode updates.
+        let Some(option) = self
+            .legacy
+            .iter_mut()
+            .chain(&mut self.native)
+            .find(|o| o["type"] == "select" && (o["configId"] == key || o["category"] == key))
+        else {
             return false;
         };
         option["currentValue"] = json!(value);

@@ -722,8 +722,17 @@ fn missing_baseline_methods_are_synthesized_per_primitive() {
     let out = s.on_agent(agent_update(json!({"sessionUpdate": "user_message_chunk",
         "content": {"type": "text", "text": "old"}})));
     assert!(out.is_empty(), "replay suppressed when not requested");
+    for snapshot in [
+        json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]}),
+        json!({"sessionUpdate":"config_option_update","configOptions":[{"id":"thought_level","type":"select","currentValue":"high"}]}),
+    ] {
+        assert!(s.on_agent(agent_update(snapshot)).is_empty());
+    }
     let out = s.on_agent(ok(json!(3), json!({})));
     assert_eq!(labels(&out), ["state:stopped", "ok3"]);
+    let setup = &client(&out)[1]["result"];
+    assert_eq!(setup["availableCommands"][0]["type"], "command");
+    assert_eq!(setup["configOptions"][0]["configId"], "thought_level");
 
     let out = s.on_client(request(json!(4), "session/close", json!({"sessionId": S})));
     assert!(agent(&out).is_empty());
@@ -1270,6 +1279,106 @@ fn native_selectors_win_and_native_snapshots_keep_legacy_choices() {
     );
     assert_eq!(
         agent(&s.on_client(select(4, "mode", "x")))[0]["method"],
+        "session/set_config_option"
+    );
+}
+
+#[test]
+fn conditional_selectors_only_accept_current_choices() {
+    let mut s = synth();
+    init_with(&mut s, json!({}));
+    let model = json!({"id":"engine","category":"model","type":"select","name":"Model",
+        "currentValue":"large","options":[{"value":"large","name":"Large"}],
+        "_meta":{"acceptsUnlistedModelIds":true}});
+    let effort = json!({"id":"effort","category":"thought_level","type":"select","name":"Effort",
+        "currentValue":"low","options":[{"group":"levels","name":"Levels","options":[
+            {"value":"low","name":"Low"},{"value":"high","name":"High"}]}]});
+    s.on_client(request(json!(1), "session/new", json!({})));
+    s.on_agent(ok(
+        json!(1),
+        json!({"sessionId":S,"configOptions":[model,effort]}),
+    ));
+    for value in [json!("ultra"), json!(true), json!(3), Value::Null] {
+        let mut req = select(2, "effort", "high");
+        req["params"]["value"] = value;
+        let out = s.on_client(req);
+        assert_eq!(labels(&out), ["err2:-32602"]);
+        assert!(agent(&out).is_empty());
+    }
+    assert_eq!(
+        agent(&s.on_client(select(3, "effort", "high")))[0]["params"]["value"],
+        "high"
+    );
+    s.on_agent(ok(json!(3), json!({"configOptions":[model,effort]})));
+    assert_eq!(
+        agent(&s.on_client(select(4, "engine", "custom")))[0]["params"]["value"],
+        "custom"
+    );
+    s.on_agent(ok(json!(4), json!({"configOptions":[model]})));
+    assert_eq!(
+        labels(&s.on_client(select(5, "effort", "low"))),
+        ["err5:-32602"]
+    );
+    s.on_agent(agent_update(
+        json!({"sessionUpdate":"config_option_update","configOptions":[model,effort]}),
+    ));
+    assert_eq!(
+        agent(&s.on_client(select(6, "effort", "low")))[0]["params"]["value"],
+        "low"
+    );
+}
+
+#[test]
+fn dual_mode_updates_keep_the_native_selector_and_setter() {
+    let mut s = synth();
+    init_with(&mut s, json!({}));
+    let mut setup = legacy_state();
+    setup["sessionId"] = json!(S);
+    setup["configOptions"] = json!([{"type":"select","id":"approval","category":"mode",
+        "name":"Approval","currentValue":"ask","options":[{"value":"ask","name":"Ask"},
+        {"value":"plan","name":"Plan"}]}]);
+    s.on_client(request(json!(1), "session/new", json!({})));
+    s.on_agent(ok(json!(1), setup));
+    let updates = client(&s.on_agent(agent_update(json!({
+        "sessionUpdate":"current_mode_update", "currentModeId":"plan"
+    }))));
+    assert_eq!(updates.len(), 1);
+    let options = &updates[0]["params"]["update"]["configOptions"];
+    assert_eq!(options[0]["currentValue"], "plan");
+    assert_eq!(options[0]["configId"], "approval");
+    assert_eq!(options[1]["category"], "model");
+    assert_eq!(
+        local(&mut s, "session/options", json!({"sessionId":S}))["result"]["configOptions"],
+        *options
+    );
+    assert_eq!(
+        agent(&s.on_client(select(2, "approval", "ask")))[0]["method"],
+        "session/set_config_option"
+    );
+}
+
+#[test]
+fn native_v1_options_are_translated_without_changing_live_selectors() {
+    let mut s = synth();
+    init_with(&mut s, json!({"sessionCapabilities":{"options":{}}}));
+    open(&mut s, S, "/w");
+    let req = request(
+        json!(8),
+        "session/options",
+        json!({"sessionId":S,"cwd":"/w"}),
+    );
+    assert_eq!(agent(&s.on_client(req.clone())), [req]);
+    let mut state = legacy_state();
+    state["configOptions"] = json!([{"id":"thought_level","type":"select","name":"Effort",
+        "currentValue":"max","options":[{"group":"g","name":"Effort","options":[{"value":"max","name":"Max"}]}]}]);
+    let response = client(&s.on_agent(ok(json!(8), state)));
+    let r = &response[0]["result"];
+    assert_eq!(r["configOptions"][0]["configId"], "thought_level");
+    assert_eq!(r["configOptions"][0]["options"][0]["groupId"], "g");
+    assert_eq!(r["configOptions"][2]["currentValue"], "ask");
+    assert!(r.get("modes").is_none());
+    assert_eq!(
+        agent(&s.on_client(select(9, "mode", "plan")))[0]["method"],
         "session/set_config_option"
     );
 }

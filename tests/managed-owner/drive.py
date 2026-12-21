@@ -111,7 +111,11 @@ async def main():
     init = await wait_resp(aq, 1)
     assert init.get("protocolVersion") == 2
     await send(a, req(2, "session/new", cwd=str(WORK), mcpServers=[]))
-    sid = (await wait_resp(aq, 2))["sessionId"]
+    started = await wait_resp(aq, 2)
+    sid = started["sessionId"]
+    if MODE != "sparse-v2":
+        await send(a, req(8, "session/set_config_option", sessionId=sid, configId="effort", type="id", value="high"))
+        selected = await wait_resp(aq, 8)
     await send(a, req(3, "session/prompt", sessionId=sid, idempotencyKey="first", prompt=[dict(type="text", text="first")]))
     await wait_chunk(aq, "before EOF")
     a.stdin.close()
@@ -128,7 +132,8 @@ async def main():
     await send(b, req(1, "initialize", protocolVersion=2, clientCapabilities={}))
     assert await wait_resp(bq, 1) == init, "changed negotiated result on reattach"
     await send(b, req(2, "session/new", cwd=str(WORK), mcpServers=[]))
-    assert (await wait_resp(bq, 2))["sessionId"] == sid, "session changed across reattach"
+    rebound = await wait_resp(bq, 2)
+    assert rebound["sessionId"] == sid, "session changed across reattach"
     await send(b, req(4, "session/prompt", sessionId=sid, idempotencyKey="second", prompt=[dict(type="text", text="second")]))
     receipt = await wait_resp(bq, 4)
     assert receipt.get("messageId"), "no prompt receipt"
@@ -194,6 +199,13 @@ async def main():
             assert session["prompt"]["image"] == {} and "options" not in session, session
         else:
             assert session["options"] == {}, session
+    # The bootstrap is sent after replay: it must not roll selectors or commands back.
+    assert started["configOptions"][0]["currentValue"] == "low", started
+    assert rebound["configOptions"][0]["currentValue"] == "high", rebound
+    assert rebound["configOptions"][0]["configId"] == "effort", rebound
+    if MODE != "sparse-v2":
+        assert rebound["configOptions"] == selected["configOptions"]
+    assert [c["name"] for c in rebound["availableCommands"]] == ["compact"], rebound
     print("VERDICT: PASS", counts, record["reason"], record["exit"])
 
 asyncio.run(asyncio.wait_for(main(), timeout=90))
