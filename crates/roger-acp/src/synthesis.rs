@@ -27,6 +27,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod managed;
 mod setup;
 pub(crate) use setup::{lower_setup, restrict_subagents};
 
@@ -64,6 +65,7 @@ pub(super) fn initial_state() -> Value {
 /// A submission waiting for insertion. Retries with the same key share it.
 #[derive(Debug)]
 struct Submission {
+    origin: Value,
     client_ids: Vec<Value>,
     key: Option<String>,
     prompt: Value,
@@ -318,6 +320,7 @@ enum Reverse {
 }
 
 pub(crate) struct Synth {
+    managed: Option<managed::ManagedLink>,
     subagents: crate::Subagents,
     session_stager: Option<SessionStager>,
     sessions: HashMap<String, Session>,
@@ -460,6 +463,7 @@ impl Synth {
             pending: HashMap::new(),
             prompts: HashMap::new(),
             reverse: HashMap::new(),
+            managed: None,
             state_dir: None,
             agent_name: String::new(),
             default_commands: None,
@@ -1006,6 +1010,13 @@ impl Synth {
             // Already settled locally. A late grant must not reach the agent.
             return Vec::new();
         };
+        let mut message = message;
+        if let Some(link) = &self.managed {
+            let Some(occurrence) = link.take(&id) else {
+                return Vec::new();
+            };
+            message["id"] = occurrence.native;
+        }
         let mut out = vec![Out::Agent(message)];
         if let Reverse::Action {
             session,
@@ -1029,7 +1040,27 @@ impl Synth {
 
     /// A v1 peer may wait for an answer even after receiving session/cancel.
     /// Settle its request once, independently of the client's UI dismissal.
+    fn cancel_alias(&mut self, alias: Value) -> Vec<Out> {
+        let Some(call) = self.managed.as_ref().and_then(|m| m.take(&alias)) else {
+            return Vec::new();
+        };
+        self.reverse.remove(&alias);
+        vec![
+            Out::Client(notification("$/cancel_request", json!({"requestId":alias}))),
+            Out::Agent(managed::cancelled(call.native, &call.method)),
+        ]
+    }
+
     fn withdraw(&mut self, session: &str, closing: bool) -> Vec<Out> {
+        // Managed endpoints have exactly one session. Include MCP, setup
+        // callbacks and reverse requests without session attribution.
+        if self.managed.is_some() {
+            let aliases = self.reverse.keys().cloned().collect::<Vec<_>>();
+            return aliases
+                .into_iter()
+                .flat_map(|id| self.cancel_alias(id))
+                .collect();
+        }
         let mut out = Vec::new();
         self.reverse.retain(|id, pending| {
             let Reverse::Action {
@@ -1108,7 +1139,13 @@ impl Synth {
                 v1.insert((*field).into(), value.clone());
             }
         }
+        if self.managed.as_ref().is_some_and(|m| m.read)
+            && (s.work.is_some() || s.closing.is_some())
+        {
+            return vec![Out::Client(error(id, -32000, "Managed work still active"))];
+        }
         let sub = Submission {
+            origin: id.clone(),
             client_ids: vec![id],
             key,
             prompt: Value::Object(v1),
@@ -1121,6 +1158,9 @@ impl Synth {
     }
 
     fn dispatch(&mut self, session: &str, sub: Submission) -> Vec<Out> {
+        if let Some(link) = &self.managed {
+            link.activate(Some(sub.origin.clone()));
+        }
         let v1_id = self.next("roger-synth-prompt");
         let params = sub.prompt.clone();
         self.prompts.insert(v1_id.clone(), session.to_owned());
@@ -1235,6 +1275,9 @@ impl Synth {
         }
         let s = self.sessions.get_mut(session).expect("session exists");
         s.work = None;
+        if let Some(link) = &self.managed {
+            link.activate(None);
+        }
         s.chunk = None;
         if let Some((id, params)) = s.closing.take() {
             if self.native.close {
@@ -1258,7 +1301,7 @@ impl Synth {
     // ---- agent -> client -------------------------------------------------
 
     #[cfg(test)]
-    fn on_agent(&mut self, message: Value) -> Vec<Out> {
+    pub(crate) fn on_agent(&mut self, message: Value) -> Vec<Out> {
         self.try_on_agent(message).unwrap()
     }
 
@@ -1273,6 +1316,12 @@ impl Synth {
             (Some(method), Some(id)) => self.agent_request(id, method, params),
             (Some("session/update"), None) => self.agent_update(params),
             (Some("$/cancel_request"), None) => {
+                if let Some(link) = &self.managed {
+                    return Ok(match link.find(&params["requestId"]) {
+                        Some(alias) => self.cancel_alias(alias),
+                        None => Vec::new(),
+                    });
+                }
                 let Some(pending) = params
                     .get("requestId")
                     .and_then(|id| self.reverse.get_mut(id))
@@ -1297,6 +1346,17 @@ impl Synth {
         if method.starts_with("fs/") || method.starts_with("terminal/") {
             return Ok(vec![Out::Agent(error(id, -32601, "Method not found"))]);
         }
+        let id = if let Some(link) = self.managed.clone() {
+            let origin = session_of(&params)
+                .and_then(|sid| self.sessions.get(&sid))
+                .and_then(|s| s.work.as_ref())
+                .map(|w| w.sub.origin.clone());
+            let alias = json!(self.next("managed-reverse"));
+            link.issue(alias.clone(), id, method, origin, &params)?;
+            alias
+        } else {
+            id
+        };
         let reverse = matches!(method, "session/request_permission" | "elicitation/create");
         let session = session_of(&params);
         let mut out = Vec::new();
@@ -2042,8 +2102,10 @@ pub(crate) async fn run(
     hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
     session_stager: Option<SessionStager>,
     subagents: crate::Subagents,
+    managed: Option<managed::ManagedLink>,
 ) -> Result<(), Error> {
     let synth = Synth {
+        managed,
         subagents,
         session_stager,
         state_dir: Some(state_dir()?),
@@ -2078,7 +2140,18 @@ async fn pump(
                 send(&client,&agent,frames)?;
             }
             frame = client.rx.next() => {
-                let Some(frame) = frame else { break };
+                let Some(frame) = frame else {
+                    // The owner may exit while a reverse frame is crossing
+                    // the channel. Settle remaining aliases before donor EOF.
+                    if synth.managed.is_some() {
+                        for out in synth.withdraw("", true) {
+                            if let Out::Agent(v) = out {
+                                send(&client, &agent, vec![Out::Agent(v)])?;
+                            }
+                        }
+                    }
+                    break;
+                };
                 match to_value(&frame) {
                     Some(v) => send(&client, &agent, synth.on_client(v))?,
                     None => { let _ = agent.tx.unbounded_send(frame); }

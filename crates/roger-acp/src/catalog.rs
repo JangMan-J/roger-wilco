@@ -138,6 +138,37 @@ fn read_command<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, 
     })
 }
 
+/// Opt-in ceiling for a single mediated, foreground-only read provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedRead {
+    pub workspace: String,
+    pub server: String,
+    pub path: String,
+}
+
+impl ManagedRead {
+    fn validate(&self) -> Result<(), String> {
+        let root = Path::new(&self.workspace);
+        let file = Path::new(&self.path);
+        if !root.is_absolute()
+            || !file.starts_with(root)
+            || file == root
+            || [&self.workspace, &self.path].iter().any(|s| {
+                s.contains('\0') || s.split('/').skip(1).any(|c| matches!(c, "" | "." | ".."))
+            })
+            || self.server.trim().is_empty()
+            || self.server.trim() != self.server
+        {
+            return Err(
+                "managed_read needs a named server and an exact file under an absolute workspace"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// One explicit target entry in the catalog configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetSpec {
@@ -171,6 +202,8 @@ pub struct TargetSpec {
     /// Optional declarative target hooks served over a private loopback sideband.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HookSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_read: Option<ManagedRead>,
 }
 
 fn minimum_version() -> u8 {
@@ -223,6 +256,23 @@ impl TargetSpec {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(read) = &self.managed_read {
+            read.validate()?;
+            if !matches!(
+                self.route,
+                TargetRoute::Local {
+                    adapter: LocalAdapter::Acp,
+                    ..
+                }
+            ) || self.acp_version != 1
+                || self.hooks.is_some()
+                || self.subagents.unwrap_or(false)
+            {
+                return Err(
+                    "managed_read requires a local v1 ACP target without hooks or subagents".into(),
+                );
+            }
+        }
         if reserved_target(&self.id) {
             return Err(format!(
                 "target id {:?} is a reserved route prefix",
@@ -300,7 +350,7 @@ impl TargetSpec {
         }
     }
 
-    fn fingerprint(&self) -> String {
+    pub(crate) fn fingerprint(&self) -> String {
         let resolved = match &self.route {
             TargetRoute::Local { command, .. } => command.first().and_then(|p| find_executable(p)),
             TargetRoute::Remote { .. } => None,

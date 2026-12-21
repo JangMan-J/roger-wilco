@@ -7,25 +7,32 @@
 //! A later attachment rebinds to the same running donor, replays bounded missed
 //! state and continues the same session without a second native setup.
 //!
-//! First increment: one local v1->v2 synthesized binding, one authenticated
-//! writer, an authority-free profile. Plain `open`/`serve` and explicit ACP
-//! `session/close` semantics are unchanged; an explicit close is terminal even
-//! if its sender drops. Targets with unmediated authority (hooks or subagents)
-//! are declined until the grant firewall exists.
+//! A local v1 -> v2 binding starts without host authority. An explicit
+//! read profile can negotiate one revocable provider per attachment.
+mod firewall;
+use firewall::{Action, Firewall};
 
 use crate::target::{ExitObserver, TargetExit};
 use crate::{AcpAgentConfig, ServeMode, catalog, serve_connection};
 use agent_client_protocol::{
-    Channel, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcResponse, TransportFrame,
+    Channel, RawJsonRpcId, RawJsonRpcMessage, RawJsonRpcResponse, TransportFrame,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::time::{Duration, Instant, timeout};
+
+const WRITE_LIMIT: Duration = Duration::from_millis(500);
+const SETUP_LIMIT: Duration = Duration::from_secs(20);
+const FRAME_LIMIT: usize = 1 << 20;
+const JOURNAL_BYTES: usize = 8 << 20;
 use tokio::net::{UnixListener, UnixStream};
 
-/// Bounded journal of sequenced updates and receipts. Overflow is a reported
+/// Bounded journal of sequenced updates. Overflow is a reported
 /// gap, never a silent skip or a reason to resend a prompt.
 const JOURNAL_LIMIT: usize = 4096;
 /// Bound on an explicit close before the outcome is recorded as uncertain.
@@ -39,26 +46,27 @@ const CONTROL: &str = "rogerOwner";
 /// Directory holding one binding's socket and bearer token, keyed by scope.
 pub(crate) fn binding_dir(state: &Path, scope: &str) -> PathBuf {
     // Unix socket paths are bounded by SUN_LEN (~108 bytes); a 16-hex digest
-    // keeps the directory short while remaining collision-free for local use.
+    // locates the socket. Admission compares the full profile separately.
     let digest = roger::sha256_hex(scope.as_bytes());
     state.join("owner").join(&digest[..16])
 }
 
-/// Resolve a managed binding plan from a catalog key. Only authority-free,
-/// local, synthesizable targets are admitted in the first increment.
+/// Resolve the immutable managed profile before launching or attaching.
 pub(crate) struct OwnerPlan {
     pub config: AcpAgentConfig,
     pub auth: Option<Value>,
     pub default_model: String,
     pub scope: String,
+    read: Option<catalog::ManagedRead>,
 }
 
 pub(crate) fn plan(key: &str, config_path: Option<&Path>) -> Result<OwnerPlan, String> {
     let plan = catalog::resolve_open(key, config_path)?;
     let target = &plan.target;
+    target.validate()?;
     if target.hooks.is_some() {
         return Err(format!(
-            "managed open {key}: target has hooks; managed mode admits only authority-free profiles until the grant firewall exists"
+            "managed open {key}: target has hooks; managed mode admits no hook authority"
         ));
     }
     if target.subagents.unwrap_or(false) {
@@ -77,16 +85,35 @@ pub(crate) fn plan(key: &str, config_path: Option<&Path>) -> Result<OwnerPlan, S
             "managed open {key}: first increment manages only v1 targets synthesized to v2"
         ));
     }
-    let scope = format!(
-        "{}\u{1f}{}\u{1f}{}",
-        target.id,
-        config.command().display(),
-        config.arguments().join("\u{1f}")
+    // A lender is pinned to the donor launch environment, not just a
+    // catalog key. Hash the effective byte strings without publishing them.
+    let environment = target.managed_read.as_ref().map(|_| {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStrExt;
+        let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+        env.remove(std::ffi::OsStr::new("ROGER_ACP_OWNER_EPOCH"));
+        for (k, v) in config.environment() {
+            env.insert(OsString::from(k), OsString::from(v));
+        }
+        let mut bytes = Vec::new();
+        for (key, value) in env {
+            for field in [key, value] {
+                bytes.extend_from_slice(field.as_bytes());
+                bytes.push(0);
+            }
+        }
+        roger::sha256_hex(&bytes)
+    });
+    let scope = roger::sha256_hex(
+        json!([target, target.fingerprint(), plan.model_id, environment])
+            .to_string()
+            .as_bytes(),
     );
     Ok(OwnerPlan {
         config,
         auth: target.auth_request(),
         default_model: plan.model_id,
+        read: target.managed_read.clone(),
         scope,
     })
 }
@@ -96,7 +123,10 @@ pub(crate) fn plan(key: &str, config_path: Option<&Path>) -> Result<OwnerPlan, S
 struct Generation {
     id: u64,
     to_owner: HashMap<RawJsonRpcId, RawJsonRpcId>,
-    writer: tokio::io::WriteHalf<UnixStream>,
+    writer: SocketWriter,
+    initialized: bool,
+    bound: bool,
+    cursor: Option<u64>,
 }
 
 /// Owner-side state for the single binding. Kept in one loop, not shared across
@@ -108,7 +138,12 @@ struct OwnerState {
     /// owner request id -> (generation, original client id). Survives detach so
     /// a late completion is matched to its origin, not delivered to a new writer.
     inflight: HashMap<RawJsonRpcId, (u64, RawJsonRpcId)>,
-    journal: VecDeque<Value>,
+    journal: VecDeque<(Value, usize)>,
+    retained_bytes: usize,
+    firewall: Firewall,
+    setup_deadline: Option<Instant>,
+    lost: bool,
+    teardown_requests: Vec<&'static str>,
     /// Total frames ever journaled; a cursor is an index into this stream.
     head: u64,
     initialize: Option<Value>,
@@ -131,6 +166,11 @@ impl OwnerState {
             current: None,
             inflight: HashMap::new(),
             journal: VecDeque::new(),
+            retained_bytes: 0,
+            firewall: Firewall::default(),
+            setup_deadline: None,
+            lost: false,
+            teardown_requests: Vec::new(),
             head: 0,
             initialize: None,
             session: None,
@@ -143,16 +183,23 @@ impl OwnerState {
         }
     }
 
+    fn next_id(&self) -> RawJsonRpcId {
+        RawJsonRpcId::from(format!("roger-owner-{}", self.next_owner_id + 1))
+    }
+
     fn fresh_owner_id(&mut self) -> RawJsonRpcId {
+        let id = self.next_id();
         self.next_owner_id += 1;
-        RawJsonRpcId::from(format!("roger-owner-{}", self.next_owner_id))
+        id
     }
 
     fn journal(&mut self, value: Value) {
-        self.journal.push_back(value);
+        let size = value.to_string().len() + 1;
+        self.retained_bytes += size;
+        self.journal.push_back((value, size));
         self.head += 1;
-        if self.journal.len() > JOURNAL_LIMIT {
-            self.journal.pop_front();
+        while self.journal.len() > JOURNAL_LIMIT || self.retained_bytes > JOURNAL_BYTES {
+            self.retained_bytes -= self.journal.pop_front().unwrap().1;
         }
     }
 
@@ -167,8 +214,16 @@ impl OwnerState {
                 "cursor {start} predates retained journal from {retained_from}; gap"
             ));
         }
+        if start > self.head {
+            return Err("future cursor".into());
+        }
         let skip = (start - retained_from) as usize;
-        Ok(self.journal.iter().skip(skip).cloned().collect())
+        Ok(self
+            .journal
+            .iter()
+            .skip(skip)
+            .map(|(v, _)| v.clone())
+            .collect())
     }
 }
 
@@ -225,8 +280,8 @@ struct Outcome {
     generations: u64,
     /// Client requests still without a reply when the stable channel was EOFed.
     inflight: usize,
-    /// Session methods the owner itself sent for teardown. It never sends a
-    /// cancel; only a client's forwarded `session/close` appears here.
+    /// Outstanding reverse occurrences after the endpoint drain.
+    reverse_pending: usize,
     teardown_requests: Vec<&'static str>,
 }
 
@@ -239,13 +294,19 @@ pub(crate) async fn run_owner(
 ) -> Result<(), String> {
     let plan = plan(key, config_path)?;
     let dir = binding_dir(state, &plan.scope);
-    tokio::fs::create_dir_all(&dir)
-        .await
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
         .map_err(|e| format!("owner dir: {e}"))?;
+    let directory = private_dir(&dir)?;
+    directory
+        .try_lock()
+        .map_err(|e| format!("owner binding held: {e}"))?;
     let socket_path = dir.join("sock");
     let token_path = dir.join("token");
     let pid_path = dir.join(PID_FILE);
-    let identity = own_identity()
+    let mut identity = own_identity()
         .ok_or_else(|| "owner: cannot read its own process start time".to_string())?;
     if let Ok(text) = tokio::fs::read_to_string(&pid_path).await
         && let Some(pid) = live_owner(&text)
@@ -256,17 +317,12 @@ pub(crate) async fn run_owner(
     }
     // No live owner holds the binding: a leftover socket must not block it.
     let _ = tokio::fs::remove_file(&socket_path).await;
-    let token = roger::sha256_hex(format!("{}\u{1f}{}", plan.scope, std::process::id()).as_bytes());
-    // Token and pid exist before the socket, so an adapter that sees the
-    // socket finds both.
-    tokio::fs::write(&token_path, &token)
-        .await
-        .map_err(|e| format!("owner token: {e}"))?;
-    set_private(&token_path);
-    tokio::fs::write(&pid_path, identity.to_string())
-        .await
-        .map_err(|e| format!("owner pid file: {e}"))?;
-    set_private(&pid_path);
+    let token = random_id()?;
+    let epoch = random_id()?;
+    identity["epoch"] = json!(epoch);
+    identity["profile"] = json!(plan.scope);
+    private_write(&token_path, token.as_bytes())?;
+    private_write(&pid_path, identity.to_string().as_bytes())?;
     let listener = match UnixListener::bind(&socket_path) {
         Ok(listener) => listener,
         Err(e) => {
@@ -276,11 +332,11 @@ pub(crate) async fn run_owner(
         }
     };
     let exit = ExitObserver::new();
-    let outcome = serve_binding(listener, &token, &plan, exit.clone()).await;
+    let outcome = serve_binding(listener, &token, &epoch, &plan, exit.clone()).await;
     let record = teardown_record(&identity, &outcome, exit.get());
     let recorded = serde_json::to_vec_pretty(&record)
         .map_err(|e| e.to_string())
-        .and_then(|bytes| std::fs::write(dir.join(RECORD), bytes).map_err(|e| e.to_string()));
+        .and_then(|bytes| private_write(&dir.join(RECORD), &bytes));
     // The record exists before anything that identifies the binding is removed.
     let _ = tokio::fs::remove_file(&socket_path).await;
     let _ = tokio::fs::remove_file(&pid_path).await;
@@ -294,12 +350,16 @@ pub(crate) async fn run_owner(
 async fn serve_binding(
     listener: UnixListener,
     token: &str,
+    epoch: &str,
     plan: &OwnerPlan,
     exit: ExitObserver,
 ) -> Outcome {
     let (stable_host, port) = Channel::duplex();
     let (mut port_rx, port_tx) = port.into_parts();
     let mut port_tx = Some(port_tx);
+    let mut state = OwnerState::new();
+    state.firewall = Firewall::new(plan.read.clone(), epoch);
+    let link = state.firewall.link.clone();
     let endpoint = tokio::spawn(serve_connection(
         stable_host,
         plan.config.clone(),
@@ -308,13 +368,15 @@ async fn serve_binding(
         None,
         false,
         Some(plan.default_model.clone()),
-        Some(exit),
+        Some(crate::ManagedEndpoint {
+            exit,
+            link: link.clone(),
+        }),
     ));
     tokio::pin!(endpoint);
 
-    let mut state = OwnerState::new();
-    let mut reader: Option<BufReader<tokio::io::ReadHalf<UnixStream>>> = None;
-    let mut line = String::new();
+    let mut reader: Option<Reader> = None;
+    let mut handshakes = tokio::task::JoinSet::new();
     let mut close_deadline: Option<tokio::time::Instant> = None;
     let mut shutdown = false;
     let mut reason: Option<Reason> = None;
@@ -322,19 +384,42 @@ async fn serve_binding(
     let mut endpoint_result: Option<String> = None;
 
     loop {
+        let lease_deadline = state
+            .setup_deadline
+            .into_iter()
+            .chain(state.firewall.deadline())
+            .min();
         tokio::select! {
-            accepted = listener.accept(), if !shutdown => {
+            accepted = listener.accept(), if handshakes.len() < 8 => {
                 match accepted {
-                    Ok((stream, _)) => {
-                        // A rejected connection is closed by dropping it; the binding lives on.
-                        let _ = handle_connection(stream, &mut state, &mut reader, &mut line, token, &mut shutdown).await;
-                        // A terminate handshake sets shutdown and reaches the join below.
-                    }
+                    Ok((stream, _)) => { handshakes.spawn(handshake(stream)); }
                     Err(e) => {
-                        reason.get_or_insert(Reason::OwnerError);
+                        reason = Some(Reason::OwnerError);
                         error = Some(format!("owner accept: {e}"));
+                        break;
                     }
                 }
+            }
+            Some(incoming) = handshakes.join_next(), if !handshakes.is_empty() => {
+                if let Ok(Some((stream,control))) = incoming {
+                    match handle_connection(stream,control,&mut state,token,epoch,&plan.scope).await {
+                        Admission::Rejected => {}
+                        Admission::Writer(r) => reader=Some(r),
+                        Admission::Terminate => shutdown=true,
+                    }
+                }
+            }
+            _ = async {
+                // no-poll: expire the earliest pending setup or callback once.
+                if let Some(d)=lease_deadline {tokio::time::sleep_until(d).await;}
+                else {std::future::pending::<()>().await;}
+            } => {
+                if !state.pending_bootstrap.is_empty() {
+                    reason=Some(Reason::OwnerError);
+                    error=Some("owner: native setup timed out".into());
+                    break;
+                }
+                state.lost=true;
             }
             frame = port_rx.next() => {
                 let Some(frame) = frame else {
@@ -357,36 +442,17 @@ async fn serve_binding(
             }
             read = async {
                 match reader.as_mut() {
-                    Some(r) => r.read_line(&mut line).await,
+                    Some(r) => (r.id, r.receive().await),
                     None => std::future::pending().await,
                 }
-            }, if reader.is_some() => {
-                match read {
-                    Err(e) => {
-                        reason.get_or_insert(Reason::OwnerError);
-                        error = Some(format!("owner read: {e}"));
-                        break;
-                    }
-                    Ok(0) => {
-                        // Attachment EOF: revoke this generation only. Keep port.tx
-                        // and the endpoint alive so detached work continues.
-                        detach(&mut state);
-                        reader = None;
-                        line.clear();
-                        continue;
-                    }
-                    Ok(_) => {
-                        let text = line.trim_end_matches(['\n', '\r']).to_string();
-                        line.clear();
-                        if let Err(e) = on_client(&mut state, &text, &port_tx, &mut shutdown).await {
-                            reason.get_or_insert(Reason::OwnerError);
-                            error = Some(e);
-                            break;
-                        }
-                        if state.closing && close_deadline.is_none() {
-                            close_deadline = Some(tokio::time::Instant::now() + CLOSE_DEADLINE);
-                        }
-                    }
+            } => {
+                if let Err(e) = on_client(&mut state, read, &port_tx, &mut shutdown).await {
+                    reason = Some(Reason::OwnerError);
+                    error = Some(e);
+                    break;
+                }
+                if state.closing && close_deadline.is_none() {
+                    close_deadline = Some(Instant::now() + CLOSE_DEADLINE);
                 }
             }
             result = &mut endpoint => {
@@ -417,7 +483,24 @@ async fn serve_binding(
         if shutdown {
             break;
         }
+        if state.lost {
+            if let Some(old) = reader.take()
+                && let Err(e) = detach(&mut state, old.id, &port_tx)
+            {
+                reason = Some(Reason::OwnerError);
+                error = Some(e);
+                break;
+            }
+            state.lost = false;
+        }
     }
+    handshakes.abort_all();
+    if let Some(generation) = state.current.as_ref().map(|g| g.id)
+        && let Err(e) = detach(&mut state, generation, &port_tx)
+    {
+        error.get_or_insert(e);
+    }
+    drop(reader);
     // A terminate control set shutdown without a reason of its own.
     let reason = reason.unwrap_or(Reason::Terminate);
     let mut uncertain = reason == Reason::CloseTimeout;
@@ -435,18 +518,16 @@ async fn serve_binding(
             }
         },
     };
+    let reverse_pending = link.outstanding();
     Outcome {
         reason,
-        uncertain,
+        uncertain: uncertain || reverse_pending > 0 || endpoint_result != "ok",
         error,
         endpoint_result,
         generations: state.next_generation,
         inflight: state.inflight.len(),
-        teardown_requests: if state.closing {
-            vec!["session/close"]
-        } else {
-            Vec::new()
-        },
+        reverse_pending,
+        teardown_requests: state.teardown_requests,
     }
 }
 
@@ -483,6 +564,8 @@ fn teardown_record(identity: &Value, outcome: &Outcome, exit: Option<TargetExit>
         "endpoint_result": outcome.endpoint_result,
         "generations": outcome.generations,
         "inflight_at_teardown": outcome.inflight,
+        "reverse_pending_after_drain": outcome.reverse_pending,
+        "reverse_delivery": "no-donor-ack",
         "teardown_requests": outcome.teardown_requests,
         "uncertain": outcome.uncertain,
         "error": outcome.error,
@@ -532,383 +615,541 @@ fn live_start_ticks(_pid: u32) -> Option<u64> {
     None
 }
 
-fn set_private(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+fn private_dir(dir: &Path) -> Result<File, String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    let uid = fs::metadata("/proc/self").map_err(|e| e.to_string())?.uid();
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return Err("owner directory must be private".into());
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    File::open(dir).map_err(|e| e.to_string())
 }
 
-/// Read the first control line of a new connection and either attach a writer,
-/// reject it, or begin an authenticated terminate.
-async fn handle_connection(
-    stream: UnixStream,
-    state: &mut OwnerState,
-    reader: &mut Option<BufReader<tokio::io::ReadHalf<UnixStream>>>,
-    line: &mut String,
-    token: &str,
-    shutdown: &mut bool,
-) -> Result<(), String> {
-    let (read, mut write) = tokio::io::split(stream);
-    let mut buf = BufReader::new(read);
-    let mut first = String::new();
-    let n = tokio::time::timeout(std::time::Duration::from_secs(5), buf.read_line(&mut first))
-        .await
-        .map_err(|_| "owner: attach handshake timed out".to_string())?
-        .map_err(|e| format!("owner handshake read: {e}"))?;
-    if n == 0 {
-        return Ok(());
+fn private_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let _ = fs::remove_file(path);
+    File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| e.to_string())
+}
+
+fn random_id() -> Result<String, String> {
+    let mut bytes = [0; 32];
+    roger::fill_os_random(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(roger::hex_encode(&bytes))
+}
+
+type Port = Option<futures::channel::mpsc::UnboundedSender<TransportFrame>>;
+type SocketWriter = tokio::net::unix::OwnedWriteHalf;
+
+/// read_until retains partial data when the owner selects another event.
+/// A partial line at EOF is not a request.
+async fn line<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let room = FRAME_LIMIT.saturating_sub(buf.len());
+    let n = r.take(room as u64).read_until(b'\n', buf).await?;
+    if n == 0 && buf.is_empty() {
+        return Ok(false);
     }
-    let control: Value = serde_json::from_str(first.trim())
-        .map_err(|_| "owner: first message must be a control object".to_string())?;
-    if control.get(CONTROL).and_then(Value::as_str) != Some("attach")
-        && control.get(CONTROL).and_then(Value::as_str) != Some("terminate")
-    {
-        let _ = write
-            .write_all(
-                b"{\"rogerOwner\":\"rejected\",\"reason\":\"expected attach or terminate\"}\n",
-            )
-            .await;
-        return Ok(());
+    if buf.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "oversized or incomplete frame",
+        ));
     }
-    if control.get("token").and_then(Value::as_str) != Some(token) {
-        let _ = write
-            .write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"bad token\"}\n")
-            .await;
-        return Ok(());
-    }
-    if control[CONTROL].as_str() == Some("terminate") {
-        let _ = write.write_all(b"{\"rogerOwner\":\"terminated\"}\n").await;
-        *shutdown = true;
-        return Ok(());
-    }
-    if state.closing {
-        let _ = write
-            .write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"binding is closing\"}\n")
-            .await;
-        return Ok(());
-    }
-    if state.current.is_some() {
-        let _ = write
-            .write_all(b"{\"rogerOwner\":\"rejected\",\"reason\":\"writer held\"}\n")
-            .await;
-        return Ok(());
-    }
-    let cursor = control.get("cursor").and_then(Value::as_u64);
-    let snapshot = match state.snapshot(cursor) {
-        Ok(s) => s,
-        Err(reason) => {
-            let reply = json!({CONTROL: "rejected", "reason": reason});
-            let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
-            return Ok(());
+    Ok(true)
+}
+
+struct Reader {
+    id: u64,
+    socket: BufReader<tokio::net::unix::OwnedReadHalf>,
+    buf: Vec<u8>,
+}
+
+impl Reader {
+    async fn receive(&mut self) -> std::io::Result<Option<Value>> {
+        if !line(&mut self.socket, &mut self.buf).await? {
+            return Ok(None);
         }
+        let value = serde_json::from_slice(&self.buf)?;
+        self.buf.clear();
+        Ok(Some(value))
+    }
+}
+
+async fn handshake(stream: UnixStream) -> Option<((Reader, SocketWriter), Value)> {
+    if stream.peer_cred().ok()?.uid() != fs::metadata("/proc/self").ok()?.uid() {
+        return None;
+    }
+    let (read, write) = stream.into_split();
+    let mut r = Reader {
+        id: 0,
+        socket: BufReader::new(read),
+        buf: Vec::new(),
     };
-    state.next_generation += 1;
-    let gen_id = state.next_generation;
-    let attached = json!({CONTROL: "attached", "generation": gen_id, "cursor": state.head});
-    if write
-        .write_all(format!("{attached}\n").as_bytes())
+    let control = timeout(Duration::from_secs(5), r.receive())
         .await
-        .is_err()
+        .ok()?
+        .ok()??;
+    Some(((r, write), control))
+}
+
+enum Admission {
+    Rejected,
+    Writer(Reader),
+    Terminate,
+}
+
+async fn write_frame(w: &mut SocketWriter, frame: &Value) -> bool {
+    let mut bytes = frame.to_string().into_bytes();
+    bytes.push(b'\n');
+    bytes.len() <= FRAME_LIMIT
+        && matches!(timeout(WRITE_LIMIT, w.write_all(&bytes)).await, Ok(Ok(())))
+}
+
+async fn handle_connection(
+    (mut r, mut w): (Reader, SocketWriter),
+    control: Value,
+    state: &mut OwnerState,
+    token: &str,
+    epoch: &str,
+    profile: &str,
+) -> Admission {
+    let cursor = control.get("cursor").and_then(Value::as_u64);
+    let pinned = control[CONTROL] != "terminate" || state.firewall.ceiling.is_some();
+    let reason = if control["token"] != token {
+        Some("bad token")
+    } else if pinned && control["epoch"] != epoch {
+        Some("owner epoch mismatch")
+    } else if pinned && control["profile"] != profile {
+        Some("owner profile mismatch")
+    } else if control[CONTROL] == "terminate" {
+        write_frame(&mut w, &json!({CONTROL:"terminated"})).await;
+        return Admission::Terminate;
+    } else if control[CONTROL] != "attach" {
+        Some("expected attach")
+    } else if state.closing {
+        Some("binding is closing")
+    } else if state.current.is_some() {
+        Some("writer held")
+    } else if !state.pending_bootstrap.is_empty() {
+        Some("native setup pending")
+    } else if (!control["cursor"].is_null() && cursor.is_none()) || state.snapshot(cursor).is_err()
     {
+        Some("invalid cursor or journal gap")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        write_frame(&mut w, &json!({CONTROL:"rejected","reason":reason})).await;
+        return Admission::Rejected;
+    }
+    state.next_generation += 1;
+    r.id = state.next_generation;
+    if !write_frame(
+        &mut w,
+        &json!({CONTROL:"attached","epoch":epoch,"generation":r.id,"cursor":state.head}),
+    )
+    .await
+    {
+        return Admission::Rejected;
+    }
+    state.firewall.attach(r.id);
+    state.current = Some(Generation {
+        id: r.id,
+        to_owner: HashMap::new(),
+        writer: w,
+        initialized: false,
+        bound: false,
+        cursor,
+    });
+    state.setup_deadline = Some(Instant::now() + SETUP_LIMIT);
+    Admission::Writer(r)
+}
+
+fn endpoint(port: &Port, frame: Value) -> Result<(), String> {
+    let frame = crate::synthesis::to_frame(frame).map_err(|e| e.to_string())?;
+    port.as_ref()
+        .ok_or("owner: stable channel closed")?
+        .unbounded_send(frame)
+        .map_err(|_| "owner: stable channel closed".into())
+}
+
+fn detach(state: &mut OwnerState, generation: u64, port: &Port) -> Result<(), String> {
+    if state.current.as_ref().is_none_or(|g| g.id != generation) {
         return Ok(());
     }
-    for value in snapshot {
-        if write
-            .write_all(format!("{value}\n").as_bytes())
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
+    state.current = None;
+    if state.pending_bootstrap.is_empty() {
+        state.setup_deadline = None;
     }
-    let _ = write.flush().await;
-    state.current = Some(Generation {
-        id: gen_id,
-        to_owner: HashMap::new(),
-        writer: write,
-    });
-    *reader = Some(buf);
-    line.clear();
-    Ok(())
-}
-
-fn detach(state: &mut OwnerState) {
-    if let Some(gen_id) = state.current.take() {
-        // Revoke this generation's authority. In-flight owner IDs stay mapped to
-        // their origin so late completions are not delivered to a new writer.
-        let _ = gen_id;
-    }
-}
-
-async fn deliver(state: &mut OwnerState, value: Value) -> Result<(), String> {
-    if let Some(gen_id) = state.current.as_mut() {
-        let text = format!("{value}\n");
-        if gen_id.writer.write_all(text.as_bytes()).await.is_err() {
-            // A failed output send is an attachment loss, not an endpoint error.
-            detach(state);
+    for action in state.firewall.revoke() {
+        if let Action::Endpoint(frame) = action {
+            if frame["method"] == "session/cancel" {
+                state.teardown_requests.push("session/cancel");
+            }
+            endpoint(port, frame)?;
         }
     }
     Ok(())
 }
 
-/// Endpoint output: cache bootstrap, journal updates/receipts, translate IDs
-/// back to the owning generation, and answer reverse asks with typed denial
-/// (the first increment admits no client authority).
+async fn deliver(state: &mut OwnerState, mut frame: Value) {
+    if let Some(g) = &mut state.current
+        && !state.lost
+    {
+        if state.firewall.ceiling.is_none() && frame.get("method").is_none() {
+            // Keep the original managed response envelope for no-loan clients.
+            frame.as_object_mut().unwrap().remove("jsonrpc");
+        } else {
+            frame["jsonrpc"] = json!("2.0");
+        }
+        if !write_frame(&mut g.writer, &frame).await {
+            state.lost = true;
+        }
+    }
+}
+
+/// Replay and live cutover are serialized with endpoint output. One deadline
+/// bounds the whole replay, not a separate timeout per retained update.
+async fn bind(state: &mut OwnerState, sid: &str) {
+    let cursor = state.current.as_ref().and_then(|g| g.cursor);
+    let Ok(snapshot) = state.snapshot(cursor) else {
+        state.lost = true;
+        return;
+    };
+    let Some(g) = state.current.as_mut() else {
+        return;
+    };
+    if !matches!(
+        timeout(WRITE_LIMIT, async {
+            for frame in snapshot {
+                if !write_frame(&mut g.writer, &frame).await {
+                    return false;
+                }
+            }
+            true
+        })
+        .await,
+        Ok(true)
+    ) {
+        state.lost = true;
+        return;
+    }
+    g.bound = true;
+    state.setup_deadline = None;
+    state.firewall.bind(sid);
+}
+
+fn forward(state: &mut OwnerState, mut frame: Value, port: &Port) -> Result<(), String> {
+    let method = frame["method"].as_str().ok_or("missing method")?;
+    let client: RawJsonRpcId =
+        serde_json::from_value(frame["id"].clone()).map_err(|e| e.to_string())?;
+    let owner = state.fresh_owner_id();
+    let g = state.current.as_mut().ok_or("missing writer")?;
+    if matches!(method, "initialize" | "session/new") {
+        state.pending_bootstrap.insert(owner.clone(), method.into());
+        state.setup_deadline = Some(Instant::now() + SETUP_LIMIT);
+    }
+    if method == "session/close" {
+        state.closing = true;
+        state.close_owner_id = Some(owner.clone());
+        state.teardown_requests.push("session/close");
+    }
+    g.to_owner.insert(client.clone(), owner.clone());
+    state.inflight.insert(owner.clone(), (g.id, client));
+    frame["id"] = json!(owner);
+    endpoint(port, frame)
+}
+
+async fn apply(state: &mut OwnerState, action: Action, port: &Port) -> Result<(), String> {
+    match action {
+        Action::Endpoint(frame) => endpoint(port, frame)?,
+        Action::Host(frame) => deliver(state, frame).await,
+        Action::Callback(alias, frame) => {
+            let Some(g) = state.current.as_mut() else {
+                return Ok(());
+            };
+            let mut bytes = frame.to_string().into_bytes();
+            bytes.push(b'\n');
+            // Serialize the single nonblocking send with Synth withdrawal.
+            // A partial line is unusable; retire the transport rather than
+            // queue its remainder past a cancellation.
+            if !state.firewall.link.send_if_pending(&alias, || {
+                bytes.len() <= FRAME_LIMIT && g.writer.try_write(&bytes).ok() == Some(bytes.len())
+            }) {
+                state.lost = true;
+            }
+        }
+        Action::Ready(frame) => {
+            if let Some((sid, session)) = state.session.clone() {
+                bind(state, &sid).await;
+                deliver(state, json!({"id":frame["id"],"result":session})).await;
+            } else {
+                state.session_cwd = frame["params"]["cwd"].as_str().map(String::from);
+                forward(state, frame, port)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn on_endpoint(
     state: &mut OwnerState,
     frame: TransportFrame,
-    port_tx: &Option<futures::channel::mpsc::UnboundedSender<TransportFrame>>,
+    port: &Port,
 ) -> Result<(), String> {
     let TransportFrame::Single(message) = frame else {
-        return Ok(());
+        return Err("managed batches unsupported".into());
     };
+    let mut value = serde_json::to_value(&message).map_err(|e| e.to_string())?;
+    value["jsonrpc"] = json!("2.0");
     match message {
         RawJsonRpcMessage::Response(reply) => {
-            let owner_id = reply.id().clone();
-            let origin = state.inflight.remove(&owner_id);
-            let bootstrap = state.pending_bootstrap.remove(&owner_id);
-            let mut value = serde_json::to_value(&reply).map_err(|e| e.to_string())?;
-            // Cache bootstrap by originating method, not result shape.
-            if let RawJsonRpcResponse::Result { result, .. } = &reply {
-                match bootstrap.as_deref() {
-                    Some("initialize") => state.initialize = Some(result.clone()),
-                    Some("session/new") => {
-                        if let Some(sid) = result.get("sessionId").and_then(Value::as_str) {
-                            state.session = Some((sid.to_string(), result.clone()));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // Correlate the specific close request: an unrelated success while
-            // closing must not end the wait; a close error still settles it.
-            if state.close_owner_id.as_ref() == Some(&owner_id) {
+            let id = reply.id();
+            state.firewall.receipt(&json!(id));
+            if state.close_owner_id.as_ref() == Some(id) {
                 state.close_done = true;
                 if let RawJsonRpcResponse::Result { result, .. } = &reply {
                     state.close_result = Some(result.clone());
                 }
             }
-            if let Some((gen_id, client_id)) = origin {
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert(
-                        "id".into(),
-                        serde_json::to_value(&client_id).map_err(|e| e.to_string())?,
-                    );
-                }
-                if state.current.as_ref().is_some_and(|g| g.id == gen_id) {
-                    deliver(state, value).await?;
+            let Some((generation, client)) = state.inflight.remove(id) else {
+                return Ok(());
+            };
+            let current = state.current.as_ref().is_some_and(|g| g.id == generation);
+            let bootstrap = state.pending_bootstrap.remove(id);
+            if bootstrap.is_some() && state.current.is_none() {
+                state.setup_deadline = None;
+            }
+            if let RawJsonRpcResponse::Result { result, .. } = &reply {
+                match bootstrap.as_deref() {
+                    Some("initialize") => {
+                        let mcp = if state.firewall.ceiling.is_some() {
+                            json!({"acp":{}})
+                        } else {
+                            json!({})
+                        };
+                        let prompt = result["capabilities"]["session"]["prompt"].clone();
+                        value["result"]["capabilities"] = json!({"session":{
+                            "mcp":mcp,"status":{},"options":{},"prompt":prompt
+                        }});
+                        value["result"]["authMethods"] = json!([]);
+                        state.initialize = Some(value["result"].clone());
+                        if current {
+                            state.current.as_mut().unwrap().initialized = true;
+                        }
+                    }
+                    Some("session/new") => {
+                        let sid = result["sessionId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .ok_or("missing session ID")?;
+                        state.session = Some((sid.into(), result.clone()));
+                        if current {
+                            bind(state, sid).await;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Ok(())
+            if current {
+                state.current.as_mut().unwrap().to_owner.remove(&client);
+                value["id"] = json!(client);
+                deliver(state, value).await;
+                if bootstrap.is_some() && matches!(reply, RawJsonRpcResponse::Error { .. }) {
+                    state.lost = true;
+                }
+            }
         }
         RawJsonRpcMessage::Notification(note) => {
-            let value = serde_json::to_value(&note).map_err(|e| e.to_string())?;
-            if note.method.as_ref() == "session/update" {
+            if note.method.as_ref() == "$/cancel_request" {
+                if let Some(action) = state.firewall.withdraw(&value["params"]["requestId"]) {
+                    apply(state, action, port).await?;
+                }
+            } else if note.method.as_ref() == "session/update" {
+                if state
+                    .session
+                    .as_ref()
+                    .is_some_and(|(sid, _)| value["params"]["sessionId"] != *sid)
+                {
+                    return Ok(());
+                }
                 state.journal(value.clone());
-            }
-            deliver(state, value).await
-        }
-        RawJsonRpcMessage::Request(request) => {
-            // Authority-free profile: no attachment may decide a reverse ask.
-            // Settle it once, back at the donor, with the terminal result its
-            // method defines, so a donor waiting for the reply can continue.
-            let settled: Result<Value, Box<agent_client_protocol::RawJsonRpcError>> = match request
-                .method
-                .as_ref()
+                if state.current.as_ref().is_some_and(|g| g.bound) {
+                    deliver(state, value).await;
+                }
+            } else if note.method.as_ref() != "mcp/message"
+                && state.current.as_ref().is_some_and(|g| g.bound)
             {
-                "session/request_permission" => Ok(json!({"outcome": {"outcome": "cancelled"}})),
-                "elicitation/create" => Ok(json!({"action": "cancel"})),
-                _ => Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                    -32800,
-                    "managed binding is authority-free; reverse request cancelled",
-                ))),
-            };
-            let reply = RawJsonRpcResponse::new(request.id.clone(), settled);
-            port_tx
-                .as_ref()
-                .ok_or_else(|| "owner: stable channel closed".to_string())?
-                .unbounded_send(TransportFrame::Single(reply.into()))
-                .map_err(|_| "owner: stable channel closed".to_string())?;
-            Ok(())
+                deliver(state, value).await;
+            }
+        }
+        RawJsonRpcMessage::Request(_) => {
+            let action = state.firewall.endpoint_request(value);
+            apply(state, action, port).await?;
         }
     }
+    Ok(())
 }
 
-/// Client input: intercept bootstrap to replay cached state, translate and
-/// forward live requests, latch explicit close, and honor owner controls.
 async fn on_client(
     state: &mut OwnerState,
-    text: &str,
-    port_tx: &Option<futures::channel::mpsc::UnboundedSender<TransportFrame>>,
+    (generation, message): (u64, std::io::Result<Option<Value>>),
+    port: &Port,
     shutdown: &mut bool,
 ) -> Result<(), String> {
-    let value: Value = serde_json::from_str(text).map_err(|e| format!("owner parse: {e}"))?;
-    if let Some(control) = value.get(CONTROL).and_then(Value::as_str) {
-        match control {
-            "detach" => {
-                detach(state);
-                return Ok(());
-            }
-            "terminate" => {
-                *shutdown = true;
-                return Ok(());
-            }
-            _ => {}
-        }
-    }
-    let message: RawJsonRpcMessage =
-        serde_json::from_value(value).map_err(|e| format!("owner decode: {e}"))?;
-    let gen_id = match state.current.as_ref() {
-        Some(g) => g.id,
-        None => return Ok(()), // detached; drop until a writer reattaches
+    let Some(g) = &state.current else {
+        return Ok(());
     };
-    match message {
-        RawJsonRpcMessage::Request(mut request) => {
-            let method = request.method.as_ref().to_string();
-            if state.closing && method != "session/close" {
-                let reply = RawJsonRpcResponse::new(
-                    request.id.clone(),
-                    Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                        -32000,
-                        "managed binding is closing",
-                    ))),
-                );
-                return deliver(
-                    state,
-                    serde_json::to_value(&reply).map_err(|e| e.to_string())?,
-                )
-                .await;
-            }
-            // Bootstrap interception: never run a second native setup.
-            if method == "initialize"
-                && let Some(init) = &state.initialize
-            {
-                let reply = RawJsonRpcResponse::Result {
-                    id: request.id.clone(),
-                    result: init.clone(),
-                };
-                return deliver(
-                    state,
-                    serde_json::to_value(&reply).map_err(|e| e.to_string())?,
-                )
-                .await;
-            }
-            if method == "session/new" {
-                let field = |key: &str| match &request.params {
-                    Some(RawJsonRpcParams::Object(o)) => o.get(key).cloned(),
-                    _ => None,
-                };
-                // Authority-free: refuse authority-bearing MCP declarations.
-                if field("mcpServers")
-                    .and_then(|v| v.as_array().cloned())
-                    .is_some_and(|s| !s.is_empty())
-                {
-                    let reply = RawJsonRpcResponse::new(
-                        request.id.clone(),
-                        Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                            -32602,
-                            "managed binding is authority-free; MCP declarations refused",
-                        ))),
-                    );
-                    return deliver(
-                        state,
-                        serde_json::to_value(&reply).map_err(|e| e.to_string())?,
-                    )
-                    .await;
-                }
-                if let Some((_, new)) = &state.session {
-                    let cwd = field("cwd").and_then(|v| v.as_str().map(str::to_owned));
-                    if cwd.is_some_and(|c| state.session_cwd.as_deref() != Some(c.as_str())) {
-                        let reply = RawJsonRpcResponse::new(
-                            request.id.clone(),
-                            Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                                -32602,
-                                "managed attach workspace mismatch",
-                            ))),
-                        );
-                        return deliver(
-                            state,
-                            serde_json::to_value(&reply).map_err(|e| e.to_string())?,
-                        )
-                        .await;
-                    }
-                    let reply = RawJsonRpcResponse::Result {
-                        id: request.id.clone(),
-                        result: new.clone(),
-                    };
-                    return deliver(
-                        state,
-                        serde_json::to_value(&reply).map_err(|e| e.to_string())?,
-                    )
-                    .await;
-                }
-                if let Some(c) = field("cwd").and_then(|v| v.as_str().map(str::to_owned)) {
-                    state.session_cwd = Some(c);
-                }
-            }
-            if matches!(method.as_str(), "session/resume" | "session/load")
-                && state.session.is_some()
-            {
-                let reply = RawJsonRpcResponse::new(
-                    request.id.clone(),
-                    Err(Box::new(agent_client_protocol::RawJsonRpcError::new(
-                        -32601,
-                        "managed attach replays session state; native resume/load is not forwarded",
-                    ))),
-                );
-                return deliver(
-                    state,
-                    serde_json::to_value(&reply).map_err(|e| e.to_string())?,
-                )
-                .await;
-            }
-            if method == "session/close" {
-                state.closing = true;
-            }
-            let owner_id = state.fresh_owner_id();
-            if matches!(method.as_str(), "initialize" | "session/new") {
-                state
-                    .pending_bootstrap
-                    .insert(owner_id.clone(), method.clone());
-            }
-            if method == "session/close" {
-                state.close_owner_id = Some(owner_id.clone());
-            }
-            if let Some(g) = state.current.as_mut() {
-                g.to_owner.insert(request.id.clone(), owner_id.clone());
-            }
-            state
-                .inflight
-                .insert(owner_id.clone(), (gen_id, request.id.clone()));
-            request.id = owner_id;
-            let frame = TransportFrame::Single(RawJsonRpcMessage::Request(request));
-            port_tx
-                .as_ref()
-                .ok_or_else(|| "owner: stable channel closed".to_string())?
-                .unbounded_send(frame)
-                .map_err(|_| "owner: stable channel closed".to_string())?;
-            Ok(())
+    if generation != g.id {
+        return Ok(());
+    }
+    let Ok(Some(mut frame)) = message else {
+        state.lost = true;
+        return Ok(());
+    };
+    if state
+        .firewall
+        .deadline()
+        .is_some_and(|d| Instant::now() >= d)
+    {
+        state.lost = true;
+        return Ok(());
+    }
+    if let Some(ctrl) = frame.get(CONTROL) {
+        if ctrl == "terminate" {
+            *shutdown = true;
+        } else {
+            state.lost = true;
         }
-        RawJsonRpcMessage::Notification(note) => {
-            // Client notifications (e.g. v2 session/cancel) pass through unchanged.
-            let frame = TransportFrame::Single(RawJsonRpcMessage::Notification(note));
-            port_tx
-                .as_ref()
-                .ok_or_else(|| "owner: stable channel closed".to_string())?
-                .unbounded_send(frame)
-                .map_err(|_| "owner: stable channel closed".to_string())?;
-            Ok(())
+        return Ok(());
+    }
+    if frame.get("jsonrpc").is_some_and(|v| v != "2.0")
+        || frame.get("method").is_some()
+            == (frame.get("result").is_some() || frame.get("error").is_some())
+        || (frame.get("result").is_some() && frame.get("error").is_some())
+    {
+        state.lost = true;
+        return Ok(());
+    }
+    let Ok(message) = serde_json::from_value::<RawJsonRpcMessage>(frame.clone()) else {
+        state.lost = true;
+        return Ok(());
+    };
+    let sid_matches = state
+        .session
+        .as_ref()
+        .is_some_and(|(sid, _)| frame["params"]["sessionId"] == *sid);
+    match message {
+        RawJsonRpcMessage::Request(request) => {
+            let id = frame["id"].clone();
+            let reject = |why| firewall::error(&id, why);
+            let method = request.method.as_ref();
+            if state.closing
+                || state.inflight.len() >= 256
+                || g.to_owner.contains_key(&request.id)
+                || !state.pending_bootstrap.is_empty()
+                || state.firewall.registering()
+            {
+                deliver(state, reject("Managed request unavailable")).await;
+                return Ok(());
+            }
+            match method {
+                "initialize" => {
+                    if g.initialized
+                        || frame["params"]["protocolVersion"] != 2
+                        || ["clientCapabilities", "capabilities"]
+                            .iter()
+                            .any(|key| frame["params"].get(key).is_some_and(|v| !v.is_object()))
+                    {
+                        deliver(state, reject("Expected one ACP v2 initialize")).await;
+                    } else if let Some(init) = &state.initialize {
+                        let response = json!({"id":id,"result":init});
+                        state.current.as_mut().unwrap().initialized = true;
+                        deliver(state, response).await;
+                    } else {
+                        // Host capabilities are not durable delegated authority.
+                        frame["params"] = json!({"protocolVersion":2,"clientCapabilities":{}});
+                        forward(state, frame, port)?;
+                    }
+                }
+                "session/new" if g.initialized && !g.bound => {
+                    let cwd = frame["params"]["cwd"].as_str();
+                    if state.session_cwd.as_deref().is_some_and(|s| Some(s) != cwd) {
+                        deliver(state, reject("Managed attach workspace mismatch")).await;
+                    } else {
+                        let action = state.firewall.begin_registration(frame);
+                        apply(state, action, port).await?;
+                    }
+                }
+                _ if !g.bound || !sid_matches => {
+                    deliver(state, reject("Managed session mismatch")).await
+                }
+                "session/prompt" => {
+                    if state
+                        .firewall
+                        .submit(json!(state.next_id()), &frame["params"])
+                    {
+                        forward(state, frame, port)?;
+                    } else {
+                        deliver(state, reject("Managed work still active")).await;
+                    }
+                }
+                "session/cancel" | "session/close" => {
+                    let dismiss = state.firewall.cancel();
+                    if method == "session/close" {
+                        state.firewall.revoke();
+                    }
+                    forward(state, frame, port)?;
+                    for action in dismiss {
+                        apply(state, action, port).await?;
+                    }
+                }
+                "session/status" | "session/options" => forward(state, frame, port)?,
+                "session/set_config_option" if state.firewall.ceiling.is_none() => {
+                    forward(state, frame, port)?
+                }
+                _ => deliver(state, reject("Unsupported managed method")).await,
+            }
         }
         RawJsonRpcMessage::Response(_) => {
-            // A client reply to a reverse ask; the authority-free profile issues
-            // none, so there is nothing to route. Drop rather than forward stale.
-            Ok(())
+            if !state.closing
+                && let Some(action) = state.firewall.host_reply(frame)
+            {
+                apply(state, action, port).await?;
+            }
         }
+        RawJsonRpcMessage::Notification(note) if !state.closing => match note.method.as_ref() {
+            "session/cancel" if g.bound && sid_matches => {
+                let dismiss = state.firewall.cancel();
+                endpoint(port, frame)?;
+                for action in dismiss {
+                    apply(state, action, port).await?;
+                }
+            }
+            "$/cancel_request" => {
+                if let Ok(id) =
+                    serde_json::from_value::<RawJsonRpcId>(frame["params"]["requestId"].clone())
+                    && let Some(owner) = g.to_owner.get(&id)
+                {
+                    frame["params"]["requestId"] = json!(owner);
+                    endpoint(port, frame)?;
+                }
+            }
+            "mcp/message" if frame["params"]["method"] == "notifications/tools/list_changed" => {
+                state.lost = true
+            }
+            _ => {}
+        },
+        _ => {}
     }
+    Ok(())
 }
 
 /// Adapter side: ensure an owner exists for the scope, attach, then bridge the
@@ -926,13 +1167,22 @@ pub(crate) async fn attach_stdio(
     // One respawn is allowed: for a socket left behind by an owner that is
     // no longer running. An owner this adapter started and then lost is an
     // error, not a reason to start another.
+    let pin = std::env::var("ROGER_ACP_OWNER_EPOCH").ok();
+    if plan.read.is_some() && pin.is_none() {
+        return Err("managed read requires an explicit ROGER_ACP_OWNER_EPOCH".into());
+    }
+    let existing = pin.is_some();
     let mut spawned = false;
     loop {
         if !socket_path.exists() {
+            if existing || spawned {
+                return Err("managed owner absent; reattach refused".into());
+            }
             spawn_owner(key, config_path, state, &dir)?;
             wait_for_socket(&socket_path).await?;
             spawned = true;
         }
+        private_dir(&dir)?;
         let stream = match UnixStream::connect(&socket_path).await {
             Ok(stream) => stream,
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
@@ -947,7 +1197,7 @@ pub(crate) async fn attach_stdio(
                     Some(pid) => format!(
                         "owner connect: {e}; pid file names live owner pid {pid}, which is not serving; not respawning"
                     ),
-                    None if spawned => format!(
+                    None if spawned || existing => format!(
                         "owner connect: {e}; owner started by this adapter exited before serving"
                     ),
                     None => {
@@ -966,19 +1216,26 @@ pub(crate) async fn attach_stdio(
         let token = tokio::fs::read_to_string(dir.join("token"))
             .await
             .map_err(|e| format!("owner token read: {e}"))?;
-        let attach = json!({CONTROL: "attach", "token": token.trim(), "cursor": Value::Null});
+        let identity: Value =
+            serde_json::from_slice(&fs::read(&pid_path).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+        let epoch = identity["epoch"].as_str().ok_or("missing owner epoch")?;
+        if pin.as_deref().is_some_and(|s| s != epoch) || identity["profile"] != plan.scope {
+            return Err("owner epoch or profile mismatch".into());
+        }
+        let attach = json!({CONTROL:"attach","token":token.trim(),"epoch":epoch,
+            "profile":plan.scope,"cursor":Value::Null});
         write
             .write_all(format!("{attach}\n").as_bytes())
             .await
             .map_err(|e| format!("owner attach write: {e}"))?;
         let mut owner_reader = BufReader::new(read);
-        let mut first = String::new();
-        owner_reader
-            .read_line(&mut first)
+        let mut first = Vec::new();
+        timeout(Duration::from_secs(6), line(&mut owner_reader, &mut first))
             .await
-            .map_err(|e| format!("owner attach read: {e}"))?;
-        let reply: Value =
-            serde_json::from_str(first.trim()).map_err(|e| format!("owner attach reply: {e}"))?;
+            .map_err(|_| "attach timeout")?
+            .map_err(|e| e.to_string())?;
+        let reply: Value = serde_json::from_slice(&first).map_err(|e| e.to_string())?;
         if reply.get(CONTROL).and_then(Value::as_str) != Some("attached") {
             return Err(format!(
                 "owner attach rejected: {}",
@@ -988,49 +1245,45 @@ pub(crate) async fn attach_stdio(
                     .unwrap_or("unknown")
             ));
         }
+        if reply["epoch"] != epoch {
+            return Err("owner epoch changed".into());
+        }
         return bridge_stdio(owner_reader, write).await;
     }
 }
 
-/// Pump local stdio <-> owner socket. Snapshot frames already queued by the
-/// owner are delivered to the client before live traffic; both directions
-/// half-close independently.
+/// Pump local stdio <-> owner socket. After an explicit detach, retire the
+/// socket independently of the host finishing its half of stdio.
 async fn bridge_stdio(
     mut owner_reader: BufReader<tokio::io::ReadHalf<UnixStream>>,
     mut owner_writer: tokio::io::WriteHalf<UnixStream>,
 ) -> Result<(), String> {
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin = BufReader::new(tokio::io::stdin());
     let mut stdout = tokio::io::stdout();
-    let mut owner_line = String::new();
-    let mut reading_stdin = true;
+    let mut input = Vec::new();
+    let mut output = Vec::new();
     loop {
         tokio::select! {
-            read = stdin.next_line(), if reading_stdin => {
-                match read.map_err(|e| format!("stdin: {e}"))? {
-                    None => {
-                        reading_stdin = false;
-                        // Signal detach without terminating the binding.
-                        let _ = owner_writer.write_all(b"{\"rogerOwner\":\"detach\"}\n").await;
-                        let _ = owner_writer.flush().await;
-                    }
-                    Some(line) => {
-                        owner_writer.write_all(line.as_bytes()).await.map_err(|e| format!("owner write: {e}"))?;
-                        owner_writer.write_all(b"\n").await.map_err(|e| format!("owner write: {e}"))?;
-                    }
+            read=line(&mut stdin,&mut input)=>{
+                if !read.map_err(|e|e.to_string())? {
+                    let _=timeout(WRITE_LIMIT,owner_writer.write_all(b"{\"rogerOwner\":\"detach\"}\n")).await;
+                    break;
                 }
+                timeout(WRITE_LIMIT,owner_writer.write_all(&input)).await
+                    .map_err(|_|"owner write timeout")?.map_err(|e|e.to_string())?;
+                if serde_json::from_slice::<Value>(&input).is_ok_and(|v|v[CONTROL]=="detach") {
+                    drop((owner_reader, owner_writer));
+                    let _ = timeout(SETUP_LIMIT, tokio::io::copy(&mut stdin, &mut tokio::io::sink())).await;
+                    break;
+                }
+                input.clear();
             }
-            read = owner_reader.read_line(&mut owner_line) => {
-                let n = read.map_err(|e| format!("owner read: {e}"))?;
-                if n == 0 { break; }
-                let text = owner_line.trim_end_matches(['\n', '\r']);
-                stdout.write_all(text.as_bytes()).await.map_err(|e| format!("stdout: {e}"))?;
-                stdout.write_all(b"\n").await.map_err(|e| format!("stdout: {e}"))?;
-                owner_line.clear();
+            read=line(&mut owner_reader,&mut output)=>{
+                if !read.map_err(|e|e.to_string())? {break}
+                timeout(WRITE_LIMIT,stdout.write_all(&output)).await
+                    .map_err(|_|"host write timeout")?.map_err(|e|e.to_string())?;
+                output.clear();
             }
-        }
-        if !reading_stdin {
-            // After detach, drain any final owner output then exit; the donor lives on.
-            break;
         }
     }
     Ok(())
@@ -1140,16 +1393,64 @@ mod tests {
             .insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
         // Install a real writer, then detach it.
         let (sock, _peer) = tokio::net::UnixStream::pair().unwrap();
-        let (_r, writer) = tokio::io::split(sock);
+        let (_r, writer) = sock.into_split();
         s.current = Some(Generation {
             id: 1,
             to_owner: HashMap::new(),
             writer,
+            initialized: true,
+            bound: true,
+            cursor: None,
         });
-        detach(&mut s);
+        s.firewall.attach(1);
+        detach(&mut s, 1, &None).unwrap();
         assert!(s.current.is_none(), "detach must remove the active writer");
         // The late completion still maps to its origin, not a new writer.
         assert_eq!(s.inflight.get(&owner_id).unwrap().0, 1);
+    }
+
+    #[tokio::test]
+    async fn queued_old_socket_control_and_eof_cannot_retire_b() {
+        let mut state = OwnerState::new();
+        let mut shutdown = false;
+        let control = json!({CONTROL:"attach","token":"t","profile":"p","epoch":"e"});
+        let mut queued = Vec::new();
+        for id in [1, 2] {
+            let (sock, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(format!("{control}\n").as_bytes())
+                .await
+                .unwrap();
+            let (parts, control) = handshake(sock).await.unwrap();
+            let Admission::Writer(mut r) =
+                handle_connection(parts, control, &mut state, "t", "e", "p").await
+            else {
+                panic!()
+            };
+            assert_eq!(r.id, id);
+            if id == 1 {
+                peer.write_all(b"{\"rogerOwner\":\"terminate\"}\n")
+                    .await
+                    .unwrap();
+                peer.shutdown().await.unwrap();
+                queued.push((r.id, r.receive().await));
+                queued.push((r.id, r.receive().await));
+                assert!(matches!(queued[1], (_, Ok(None))));
+                detach(&mut state, id, &None).unwrap();
+            } else {
+                for event in queued.drain(..) {
+                    on_client(&mut state, event, &None, &mut shutdown)
+                        .await
+                        .unwrap();
+                }
+                assert!(!state.lost && !shutdown);
+                assert_eq!(state.current.as_ref().unwrap().id, 2);
+                deliver(&mut state, json!({"id":7,"result":{}})).await;
+                let mut lines = BufReader::new(peer).lines();
+                lines.next_line().await.unwrap().unwrap();
+                let reply = lines.next_line().await.unwrap().unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["id"], 7);
+            }
+        }
     }
 
     #[test]
@@ -1258,6 +1559,7 @@ mod tests {
                     endpoint_result: "ok".to_string(),
                     generations: 2,
                     inflight: 1,
+                    reverse_pending: 0,
                     teardown_requests: if client_closed {
                         vec!["session/close"]
                     } else {
