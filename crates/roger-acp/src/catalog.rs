@@ -9,7 +9,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::{AcpAgentConfig, hooks::HookSpec, probe};
+use crate::{
+    AcpAgentConfig,
+    hooks::HookSpec,
+    outcome::{DiagnosticRule, OutcomeSpec},
+    probe,
+};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CACHE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
@@ -222,6 +227,17 @@ pub struct TargetSpec {
     /// Permit model selection to pass unlisted canonical IDs to the donor setter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlisted_models: Option<bool>,
+    /// Declarative session-log check for post-completion failure outcomes.
+    // vocab-allow: declarative TargetSpec schema field name
+    #[serde(
+        rename = "turn_outcome",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub outcome_check: Option<OutcomeSpec>,
+    /// Declarative error-to-class and quota rules evaluated on failed outcomes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostic_rules: Vec<DiagnosticRule>,
 }
 
 fn minimum_version() -> u8 {
@@ -351,6 +367,15 @@ impl TargetSpec {
         if let Some(hooks) = &self.hooks {
             hooks
                 .validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
+        }
+        if let Some(outcome) = &self.outcome_check {
+            outcome
+                .validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
+        }
+        for rule in &self.diagnostic_rules {
+            rule.validate()
                 .map_err(|message| format!("target {:?}: {message}", self.id))?;
         }
         if self.harness_label.trim().is_empty() {
@@ -484,6 +509,8 @@ impl TargetSpec {
             model_aliases: self.model_aliases.clone(),
             unlisted_models: self.unlisted_models == Some(true),
             live_cache,
+            outcome_check: self.outcome_check.clone(),
+            diagnostic_rules: self.diagnostic_rules.clone(),
         }
     }
 }

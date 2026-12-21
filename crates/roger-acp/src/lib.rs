@@ -11,6 +11,7 @@ mod hooks;
 mod http_mcp;
 mod observation;
 mod open_model;
+pub mod outcome;
 mod owner;
 mod probe;
 mod synthesis;

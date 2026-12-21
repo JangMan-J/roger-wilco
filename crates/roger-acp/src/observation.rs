@@ -29,6 +29,10 @@ pub(super) async fn run(
 ) -> Result<(), Error> {
     let pump = async move {
         let mut state = Accounting::default();
+        let mut outcomes = crate::outcome::OutcomeTracker::new(
+            open_policy.outcome_check.clone(),
+            open_policy.diagnostic_rules.clone(),
+        );
         let mut model = crate::open_model::OpenModel::new(open_policy, detected_version);
         let mut reading = true;
         // A piped client can half-close before setup responds. Keep the
@@ -38,6 +42,12 @@ pub(super) async fn run(
                 frame = host.rx.next(), if reading => {
                     let Some(mut frame) = frame else { reading = false; continue };
                     if let Single(Message::Request(request)) = &mut frame {
+                        if request.method.as_ref() == "session/prompt"
+                            && let Some(Object(params)) = &request.params
+                            && let Some(sid) = params.get("sessionId").and_then(Value::as_str)
+                        {
+                            outcomes.begin_prompt(sid);
+                        }
                         model.request(request);
                     }
                     state.client(&frame);
@@ -55,6 +65,18 @@ pub(super) async fn run(
                         frame = Single(next);
                     } else if let Single(Message::Notification(note)) = &mut frame {
                         model.notification(note);
+                        if outcomes.enabled()
+                            && note.method.as_ref() == "session/update"
+                            && let Some(Object(params)) = &mut note.params
+                            && let Some(sid) = params
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                            && let Some(update) = params.get_mut("update")
+                            && let Some(quota_note) = outcomes.inspect_completion(&sid, update).await
+                        {
+                            let _ = host.tx.unbounded_send(Single(Message::Notification(quota_note)));
+                        }
                     }
                     state.deliver(&host, frame)?;
                 }
@@ -64,6 +86,20 @@ pub(super) async fn run(
         while let Some(mut frame) = peer.rx.next().await {
             if let Single(Message::Notification(note)) = &mut frame {
                 model.notification(note);
+                if outcomes.enabled()
+                    && note.method.as_ref() == "session/update"
+                    && let Some(Object(params)) = &mut note.params
+                    && let Some(sid) = params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                    && let Some(update) = params.get_mut("update")
+                    && let Some(quota_note) = outcomes.inspect_completion(&sid, update).await
+                {
+                    let _ = host
+                        .tx
+                        .unbounded_send(Single(Message::Notification(quota_note)));
+                }
             }
             state.deliver(&host, frame)?;
         }

@@ -182,6 +182,7 @@ struct OwnerState {
 
     initialize: Option<Value>,
     session: Option<(String, Value)>,
+    latest_quota: Option<Value>,
     // Compare workspace roots and instructions before resuming a live donor in place.
     session_setup: Value,
     /// Forwarded bootstrap requests keyed by owner id -> method, so caching is
@@ -208,6 +209,7 @@ impl OwnerState {
             teardown_requests: Vec::new(),
             initialize: None,
             session: None,
+            latest_quota: None,
             session_setup: Value::Null,
             pending_bootstrap: HashMap::new(),
             closing: false,
@@ -948,6 +950,9 @@ async fn apply(state: &mut OwnerState, action: Action, port: &Port) -> Result<()
             if let Some((sid, session)) = state.session.clone() {
                 bind(state, &sid).await?;
                 deliver(state, json!({"id":frame["id"],"result":session})).await;
+                if let Some(quota) = state.latest_quota.clone() {
+                    deliver(state, quota).await;
+                }
             } else {
                 state.session_setup = frame["params"].clone();
                 forward(state, frame, port)?;
@@ -1055,6 +1060,10 @@ async fn on_endpoint(
                 deliver(state, value).await;
                 if bootstrap.is_some() && matches!(reply, RawJsonRpcResponse::Error { .. }) {
                     state.lost = true;
+                } else if bootstrap.as_deref() == Some("session/new")
+                    && let Some(quota) = state.latest_quota.clone()
+                {
+                    deliver(state, quota).await;
                 }
             }
         }
@@ -1082,6 +1091,11 @@ async fn on_endpoint(
                     }
                     _ => {}
                 }
+                if state.current.as_ref().is_some_and(|g| g.bound) {
+                    deliver(state, value).await;
+                }
+            } else if note.method.as_ref() == "quota/status_update" {
+                state.latest_quota = Some(value.clone());
                 if state.current.as_ref().is_some_and(|g| g.bound) {
                     deliver(state, value).await;
                 }
@@ -1190,8 +1204,13 @@ async fn on_client(
                     if g.initialized && !g.bound && state.firewall.ceiling.is_none() =>
                 {
                     let reply = resume(state, &id, &frame["params"])?;
+                    let bound_now = state.current.as_ref().is_some_and(|g| g.bound);
                     deliver(state, reply).await;
+                    if bound_now && let Some(quota) = state.latest_quota.clone() {
+                        deliver(state, quota).await;
+                    }
                 }
+                "quota/status" | "auth/status" if g.initialized => forward(state, frame, port)?,
                 "session/new" if g.initialized && !g.bound => {
                     let cwd = frame["params"]["cwd"].as_str();
                     if state.session_setup["cwd"]
@@ -1249,8 +1268,12 @@ async fn on_client(
                         apply(state, action, port).await?;
                     }
                 }
-                "session/status" | "session/options" => forward(state, frame, port)?,
-                "session/set_config_option" if state.firewall.ceiling.is_none() => {
+                "session/status" | "session/options" | "tool_call/cancel" | "terminal/cancel" => {
+                    forward(state, frame, port)?
+                }
+                "session/set_config_option" | "session/fork" | "session/set_title"
+                    if state.firewall.ceiling.is_none() =>
+                {
                     forward(state, frame, port)?
                 }
                 _ => deliver(state, reject("Unsupported managed method")).await,

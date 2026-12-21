@@ -1725,3 +1725,128 @@ async fn close_withdraws_pending_permission_and_elicitation_before_reply() {
     let frames = close(&mut peer).await;
     assert_withdrawn(&frames);
 }
+
+#[tokio::test]
+async fn outcome_log_converts_delayed_failure_into_error_and_quota_notice() {
+    const LOG_DONOR: &str = r#"
+import json, os, pathlib, sys, threading, time
+home = pathlib.Path(os.environ["SYNTH_HOME"])
+sid = "s-log-1"
+wire = home / "sessions/ws-1" / sid / "agents/main/wire.jsonl"
+def send(**obj):
+    print(json.dumps(dict(jsonrpc="2.0", **obj)), flush=True)
+def write_later(rec):
+    def run():
+        time.sleep(0.04)
+        with wire.open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+    t = threading.Thread(target=run)
+    t.start()
+for line in sys.stdin:
+    q = json.loads(line)
+    m, rid, p = q["method"], q.get("id"), q.get("params", {})
+    if m == "initialize":
+        send(id=rid, result=dict(protocolVersion=1, agentCapabilities={}, agentInfo=dict(name="d", version="1")))
+    elif m == "session/new":
+        wire.parent.mkdir(parents=True, exist_ok=True)
+        wire.touch()
+        send(id=rid, result=dict(sessionId=sid))
+    elif m == "session/prompt":
+        txt = p["prompt"][0]["text"]
+        if txt == "LIMIT":
+            # vocab-allow: ACP stopReason wire value
+            send(id=rid, result=dict(stopReason="end_turn"))
+            write_later(dict(event="ended", scope="main", status="failed",
+                             err=dict(code="provider.rate_limit", msg="Quota exhausted", retry=False)))
+        else:
+            send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text="ok"))))
+            # vocab-allow: ACP stopReason wire value
+            send(id=rid, result=dict(stopReason="end_turn"))
+            write_later(dict(event="ended", scope="main", status="completed"))
+    elif m == "session/close":
+        send(id=rid, result={})
+"#;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("donor.py");
+    std::fs::write(&script, LOG_DONOR).unwrap();
+    let synth_home = tmp.path().join("synth-home");
+    std::fs::create_dir_all(&synth_home).unwrap();
+    // vocab-allow: declarative TargetSpec schema field name
+    let cfg = json!({"targets": [{
+        "id": "logged",
+        "harness_label": "Logged",
+        "acp_version": 1,
+        "transport": "local",
+        "command": ["python3", "-u", &script],
+        "env": {"SYNTH_HOME": &synth_home},
+        "turn_outcome": {
+            "source": "session_log",
+            "base_env": "SYNTH_HOME",
+            "path_glob": "sessions/*/{session_id}/agents/main/wire.jsonl",
+            "match_pointer": "/event",
+            "match_equals": "ended",
+            "filter_pointer": "/scope",
+            "filter_equals": "main",
+            "outcome_pointer": "/status",
+            "failure_values": ["failed"],
+            "error_code_pointer": "/err/code",
+            "error_message_pointer": "/err/msg",
+            "retryable_pointer": "/err/retry",
+            "settle_timeout_ms": 2000
+        },
+        "diagnostic_rules": [{
+            "code_equals": "provider.rate_limit",
+            "class": "usage_limit",
+            "quota_pool_id": "pool-1",
+            "quota_label": "Pool 1"
+        }]
+    }]});
+    std::fs::write(tmp.path().join("targets.json"), cfg.to_string()).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acpx", "open", "--config"])
+        .arg(tmp.path().join("targets.json"))
+        .arg("logged/default")
+        .env("SYNTH_HOME", &synth_home)
+        .env("ROGER_ACP_CACHE", tmp.path().join("cache.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut peer = Peer {
+        stdin: child.stdin.take().unwrap(),
+        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+        seen: Vec::new(),
+        _child: child,
+    };
+    peer.send(init_request()).await;
+    peer.until(|v| v["id"] == 7).await;
+    peer.send(json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/tmp"}}))
+        .await;
+    peer.until(|v| v["id"] == 8).await;
+
+    peer.send(json!({
+        "jsonrpc":"2.0","id":9,"method":"session/prompt",
+        "params":{"sessionId":"s-log-1","idempotencyKey":"k-limit-1","prompt":[{"type":"text","text":"LIMIT"}]}
+    }))
+    .await;
+    // vocab-allow: ACP state_update wire value
+    let frames = peer
+        .until(|v| v["method"] == "session/update" && v["params"]["update"]["state"] == "idle")
+        .await;
+    assert!(
+        frames.iter().any(|f| {
+            f["method"] == "quota/status_update"
+                && f["params"]["pools"][0]["state"] == "exhausted"
+                && f["params"]["pools"][0]["poolId"] == "pool-1"
+        }),
+        "{frames:#?}"
+    );
+    let terminal = &frames.last().unwrap()["params"]["update"];
+    assert_eq!(terminal["stopReason"], "error");
+    assert_eq!(terminal["error"]["message"], "Quota exhausted");
+    assert_eq!(terminal["error"]["data"]["class"], "usage_limit");
+}

@@ -21,6 +21,8 @@ pub(crate) struct OpenPolicy {
     pub model_aliases: BTreeMap<String, String>,
     pub unlisted_models: bool,
     pub live_cache: Option<(crate::catalog::TargetSpec, PathBuf)>,
+    pub outcome_check: Option<crate::outcome::OutcomeSpec>,
+    pub diagnostic_rules: Vec<crate::outcome::DiagnosticRule>,
 }
 
 impl From<Option<String>> for OpenPolicy {
