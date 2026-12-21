@@ -207,19 +207,45 @@ async def owner_signal():
 
 async def stale_binding():
     case = await start_owner(ROOT / "stale", "stubborn")
+    first = json.loads((case.binding / "pid").read_text())
+    assert len(first["client"]) == 64 and first["client"] != first["controller"]
+    proc, q, sid = await case.bootstrap()
     case.proc.send_signal(signal.SIGKILL)
     await asyncio.wait_for(case.proc.wait(), 10)
     assert alive(case.ident), "donor should outlive a killed owner"
+    assert await asyncio.wait_for(proc.wait(), 5) == 0
+    pinned = dict(case.env, ROGER_ACP_OWNER_EPOCH=first["epoch"])
+    async def refuse_old_epoch():
+        adapter = await asyncio.create_subprocess_exec(
+            ROGER, "acpx", "open", "--managed", KEY, "--config", str(case.config),
+            env=pinned, stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        _, stderr = await asyncio.wait_for(adapter.communicate(), 5)
+        assert adapter.returncode == 2 and b"owner" in stderr, stderr
+    await refuse_old_epoch()
     assert sorted(p.name for p in case.binding.iterdir()) == ["pid", "sock", "token"], "killed owner left no binding"
     # The next adapter finds a refused socket and a dead pid: it starts a fresh owner.
     proc, q, sid = await case.bootstrap()  # bootstrap fails if no reply arrives
     second = await wait_for(lambda: [r["identity"] for r in journal(ROOT / "stale") if r["event"] == "start" and r["identity"]["pid"] != case.ident["pid"]])
     assert second, "no fresh owner started for the stale binding"
     assert not (case.binding / "teardown.json").exists(), "a killed owner cannot record; the record belongs to the next run"
-    print("stale: dead owner named, fresh owner started", [i["pid"] for i in second])
-    # Clean up: stop the fresh owner and the orphaned donor.
-    os.kill(second[0]["pid"], signal.SIGTERM)
-    case.cleanup()
+    current = json.loads((case.binding / "pid").read_text())
+    assert current["client"] == first["client"] and current["peer"] == first["peer"]
+    assert current["controller"] != first["controller"] and current["epoch"] != first["epoch"]
+    await refuse_old_epoch()
+    await case.send(proc, {"rogerOwner": "terminate"})
+    report = await wait_for(lambda: json.loads((case.binding / "teardown.json").read_text())
+                            if not (case.binding / "sock").exists() else None)
+    assert report and report["reason"] == "terminate"
+    prior = report["previous"]
+    assert prior["epoch"] == first["epoch"] and prior["outcome"] == "interrupted-uncertain", prior
+    assert prior["child"]["pid"] == case.ident["pid"] and prior["revoked"]["generation"] == 1
+    assert prior["leader_identity_matches"] is True
+    if sys.platform == "linux" and prior["orphan"] == "leader-exited":
+        assert not alive(case.ident), "reported exit of a live orphan"
+    else:
+        assert prior["orphan"] == "unconfirmed", prior
+        case.cleanup()
+    print("stale: stable client, retired lease, rotated epoch and controller", prior["orphan"])
 
 
 async def out_of_group():
@@ -284,11 +310,21 @@ async def close_pipelined():
 
 async def terminate_handshake():
     case = await start_owner(ROOT / "terminate-handshake")
+    run = json.loads((case.binding / "pid").read_text())
     token = (case.binding / "token").read_text().strip()
     reader, writer = await asyncio.open_unix_connection(str(case.binding / "sock"))
-    writer.write((json.dumps({"rogerOwner": "terminate", "token": token}) + "\n").encode())
+    writer.write((json.dumps(dict(rogerOwner="terminate", token=token, epoch=run["epoch"],
+                                  profile=run["profile"])) + "\n").encode())
     await writer.drain()
-    assert json.loads(await asyncio.wait_for(reader.readline(), 5)) == {"rogerOwner": "terminated"}
+    assert json.loads(await asyncio.wait_for(reader.readline(), 5))["rogerOwner"] == "rejected"
+    writer.close()
+    await writer.wait_closed()
+    assert case.proc.returncode is None, "a bearer alone terminated the owner"
+    control = await asyncio.create_subprocess_exec(
+        ROGER, "acpx", "owner", "--terminate", "--key", KEY, "--config", str(case.config),
+        "--state", str(case.binding.parent.parent), env=case.env, stderr=asyncio.subprocess.PIPE)
+    _, stderr = await asyncio.wait_for(control.communicate(), 8)
+    assert control.returncode == 0, stderr
     code, record = await case.finish(timeout=8)
     assert code == 0 and record["reason"] == "terminate", (code, record)
     assert record["signals_sent"] == [] and record["exit"] == {"code": 0}, record

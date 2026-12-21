@@ -30,22 +30,31 @@ pub(super) struct TargetExit {
     pub group_empty_after: Option<bool>,
 }
 
-/// Shared cell the supervisor reads after `connect` returned or was dropped.
-#[derive(Clone, Default)]
-pub(super) struct ExitObserver(Arc<Mutex<Option<TargetExit>>>);
+/// The owner records the launch before protocol setup, and reads the
+/// terminal observation after `connect` returns or is dropped.
+type RecordLaunch = dyn Fn(u32, Option<u64>, Option<i32>) -> Result<(), String> + Send + Sync;
+
+#[derive(Clone)]
+pub(super) struct ExitObserver {
+    exit: Arc<Mutex<Option<TargetExit>>>,
+    launch: Arc<RecordLaunch>,
+}
 
 impl ExitObserver {
-    pub(super) fn new() -> Self {
-        Self::default()
+    pub(super) fn new(launch: Arc<RecordLaunch>) -> Self {
+        Self {
+            exit: Default::default(),
+            launch,
+        }
     }
 
     /// The record, once the child lifetime has been released.
     pub(super) fn get(&self) -> Option<TargetExit> {
-        self.0.lock().ok().and_then(|slot| slot.clone())
+        self.exit.lock().ok().and_then(|slot| slot.clone())
     }
 
     fn record(&self, exit: TargetExit) {
-        if let Ok(mut slot) = self.0.lock() {
+        if let Ok(mut slot) = self.exit.lock() {
             slot.get_or_insert(exit);
         }
     }
@@ -96,6 +105,13 @@ impl Target {
             .kill_on_drop(true)
             .spawn()?;
         let start = child.id().and_then(start_ticks);
+        if let Some(observer) = &observer {
+            let pid = child
+                .id()
+                .ok_or_else(|| std::io::Error::other("missing donor pid"))?;
+            (observer.launch)(pid, start, if cfg!(unix) { Some(pid as i32) } else { None })
+                .map_err(std::io::Error::other)?;
+        }
         #[cfg(windows)]
         if let Some(job) = &job {
             job.assign_and_resume(&child)?;

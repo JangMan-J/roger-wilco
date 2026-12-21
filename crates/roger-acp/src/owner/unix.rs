@@ -26,14 +26,12 @@ pub(super) fn private_dir(dir: &Path) -> io::Result<File> {
     File::open(dir)
 }
 
-pub(super) fn lock_dir(dir: &Path) -> io::Result<File> {
+pub(super) fn create_dir(dir: &Path) -> io::Result<File> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    let directory = private_dir(dir)?;
-    directory.try_lock()?;
-    Ok(directory)
+    private_dir(dir)
 }
 
 pub(super) fn bind(path: &Path) -> io::Result<Listener> {

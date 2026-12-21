@@ -104,6 +104,20 @@ impl Firewall {
         }
     }
 
+    pub fn resume_serial(&mut self, serial: u64) {
+        self.serial = serial;
+    }
+
+    pub fn stamp(&self) -> Option<super::store::Registration> {
+        self.registration
+            .as_ref()
+            .map(|r| super::store::Registration {
+                serial: r.lease.serial,
+                provider: r.server.clone(),
+                sid: r.sid.clone(),
+            })
+    }
+
     pub fn attach(&mut self, generation: u64) {
         debug_assert!(self.registration.is_none() && self.calls.is_empty());
         self.writer = Some(generation);
@@ -156,7 +170,10 @@ impl Firewall {
         {
             return refuse();
         }
-        self.serial += 1;
+        let Some(serial) = self.serial.checked_add(1) else {
+            return refuse();
+        };
+        self.serial = serial;
         self.registration = Some(Registration {
             lease: Lease {
                 generation: self.writer.expect("attached"),

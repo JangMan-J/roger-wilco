@@ -4,9 +4,8 @@
 //! by `req` (`protocol.md` §§1, 6).
 
 use crate::{Error, Result};
-use roger_crypto::ed25519_strict::b64_encode;
 use roger_crypto::keychain::{KeyChain, SecretIdentity};
-use roger_crypto::sig::local_auth_signing_input;
+
 use roger_wire::canon::{Value, parse_control_frame};
 use roger_wire::wire::{
     IPC_VERSION, MAX_CONTROL_FRAME_BYTES, RPP_PROTOCOL, encode_control_line, strip_control_line,
@@ -245,22 +244,13 @@ impl Greeted {
 
     /// Send client-role `wilco` proving control of `who`'s active key.
     pub async fn authenticate(mut self, who: &SecretIdentity, nick: Option<&str>) -> Result<Ipc> {
-        let key_seq = who.active_key_seq();
-        let input = local_auth_signing_input(who.id32(), self.home.id32(), key_seq, &self.nonce)?;
-        let mut pairs = vec![
-            ("auth_sig", Value::str(b64_encode(&who.sign(&input)))),
-            ("chain", who.chain().to_value()),
-            ("id", Value::str(who.id32())),
-            ("ipc_version", Value::Int(IPC_VERSION)),
-            ("key_seq", Value::Int(key_seq as i64)),
-            ("proto", Value::str(RPP_PROTOCOL)),
-            ("role", Value::str("client")),
-            ("type", Value::str("wilco")),
-        ];
+        let Value::Obj(mut pairs) = crate::local::proof(who, self.home.id32(), &self.nonce)? else {
+            unreachable!()
+        };
         if let Some(n) = nick {
-            pairs.push(("nick", Value::str(n)));
+            pairs.push(("nick".into(), Value::str(n)));
         }
-        let line = encode_control_line(&obj(pairs))?;
+        let line = encode_control_line(&Value::Obj(pairs))?;
         self.writer.write_all(&line).await?;
         self.writer.flush().await?;
 

@@ -2089,6 +2089,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "redb",
  "roger-client",
  "roger-crypto",
  "serde",

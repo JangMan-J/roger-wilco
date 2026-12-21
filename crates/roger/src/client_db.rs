@@ -10,7 +10,7 @@ use roger_wire::wire::now_unix_ms;
 use std::io;
 use std::path::Path;
 
-const CLIENT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("CLIENT_META");
+pub(super) const CLIENT_META: TableDefinition<&str, &[u8]> = TableDefinition::new("CLIENT_META");
 /// `(target_peer, order)` -> `C({blob_source,envelope_sha256,from,mail,send_frame})`.
 const PENDING_SENDS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("PENDING_SENDS");
 /// `(from, mail)` -> `(target_peer, order)`.
@@ -41,7 +41,7 @@ const TRANSFER_EVENTS: TableDefinition<u64, (&str, &[u8])> =
     TableDefinition::new("TRANSFER_EVENTS");
 const TRANSFER_HISTORY: u64 = 1024;
 
-const META_CHAIN: &str = "chain";
+pub(super) const META_CHAIN: &str = "chain";
 const META_HLC_LAST: &str = "hlc_last";
 const META_NEXT_OUT_ORDER: &str = "next_out_order";
 
@@ -111,7 +111,7 @@ pub(crate) struct PendingOp {
 }
 
 pub(crate) struct ClientDb {
-    db: Database,
+    pub(super) db: Database,
 }
 
 impl ClientDb {

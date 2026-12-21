@@ -9,7 +9,11 @@
 //!
 //! A local v1 -> v2 binding starts without host authority. An explicit
 //! read profile can negotiate one revocable provider per attachment.
+mod auth;
 mod firewall;
+mod store;
+use std::sync::Arc;
+use store::Store;
 #[cfg_attr(unix, path = "owner/unix.rs")]
 #[cfg_attr(windows, path = "owner/windows.rs")]
 mod local;
@@ -24,7 +28,7 @@ use agent_client_protocol::{
 use futures::StreamExt;
 use local::{Client, Listener, SocketReader, SocketWriter, Stream};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -52,6 +56,12 @@ pub(crate) fn binding_dir(state: &Path, scope: &str) -> PathBuf {
     // locates the socket. Admission compares the full profile separately.
     let digest = roger::sha256_hex(scope.as_bytes());
     state.join("owner").join(&digest[..16])
+}
+
+fn client_dir(state: &Path, scope: &str) -> PathBuf {
+    state
+        .join("clients")
+        .join(&roger::sha256_hex(scope.as_bytes())[..16])
 }
 
 /// Resolve the immutable managed profile before launching or attaching.
@@ -134,20 +144,20 @@ struct Generation {
 /// Owner-side state for the single binding. Kept in one loop, not shared across
 /// tasks, so revocation and replay are serialized against endpoint output.
 struct OwnerState {
-    next_generation: u64,
+    store: Arc<Store>,
+    generations: u64,
     next_owner_id: u64,
+    /// Transport and correlation for the committed lease, not admission state.
     current: Option<Generation>,
     /// owner request id -> (generation, original client id). Survives detach so
     /// a late completion is matched to its origin, not delivered to a new writer.
     inflight: HashMap<RawJsonRpcId, (u64, RawJsonRpcId)>,
-    journal: VecDeque<(Value, usize)>,
-    retained_bytes: usize,
+
     firewall: Firewall,
     setup_deadline: Option<Instant>,
     lost: bool,
     teardown_requests: Vec<&'static str>,
-    /// Total frames ever journaled; a cursor is an index into this stream.
-    head: u64,
+
     initialize: Option<Value>,
     session: Option<(String, Value)>,
     session_cwd: Option<String>,
@@ -161,19 +171,18 @@ struct OwnerState {
 }
 
 impl OwnerState {
-    fn new() -> Self {
+    fn new(store: Arc<Store>) -> Self {
         Self {
-            next_generation: 0,
+            store,
+            generations: 0,
             next_owner_id: 0,
             current: None,
             inflight: HashMap::new(),
-            journal: VecDeque::new(),
-            retained_bytes: 0,
+
             firewall: Firewall::default(),
             setup_deadline: None,
             lost: false,
             teardown_requests: Vec::new(),
-            head: 0,
             initialize: None,
             session: None,
             session_cwd: None,
@@ -193,39 +202,6 @@ impl OwnerState {
         let id = self.next_id();
         self.next_owner_id += 1;
         id
-    }
-
-    fn journal(&mut self, value: Value) {
-        let size = value.to_string().len() + 1;
-        self.retained_bytes += size;
-        self.journal.push_back((value, size));
-        self.head += 1;
-        while self.journal.len() > JOURNAL_LIMIT || self.retained_bytes > JOURNAL_BYTES {
-            self.retained_bytes -= self.journal.pop_front().unwrap().1;
-        }
-    }
-
-    /// Replay normalized updates after `cursor`. Bootstrap is answered locally
-    /// to the attaching client's own requests, not replayed as raw replies.
-    /// A cursor older than the retained window is a gap, reported honestly.
-    fn snapshot(&self, cursor: Option<u64>) -> Result<Vec<Value>, String> {
-        let start = cursor.unwrap_or(0);
-        let retained_from = self.head.saturating_sub(self.journal.len() as u64);
-        if start < retained_from {
-            return Err(format!(
-                "cursor {start} predates retained journal from {retained_from}; gap"
-            ));
-        }
-        if start > self.head {
-            return Err("future cursor".into());
-        }
-        let skip = (start - retained_from) as usize;
-        Ok(self
-            .journal
-            .iter()
-            .skip(skip)
-            .map(|(v, _)| v.clone())
-            .collect())
     }
 }
 
@@ -296,8 +272,9 @@ pub(crate) async fn run_owner(
 ) -> Result<(), String> {
     let plan = plan(key, config_path)?;
     let dir = binding_dir(state, &plan.scope);
-    let _binding =
-        local::lock_dir(&dir).map_err(|e| format!("owner binding held or inaccessible: {e}"))?;
+    let _binding = local::create_dir(&dir).map_err(|e| format!("owner directory: {e}"))?;
+    let data = client_dir(state, &plan.scope);
+    let _private = local::create_dir(&data).map_err(|e| format!("owner data directory: {e}"))?;
     let socket_path = dir.join("sock");
     let token_path = dir.join("token");
     let pid_path = dir.join(PID_FILE);
@@ -310,12 +287,25 @@ pub(crate) async fn run_owner(
             "owner: binding already held by live owner pid {pid}"
         ));
     }
-    // No live owner holds the binding: a leftover socket must not block it.
-    let _ = tokio::fs::remove_file(&socket_path).await;
     let token = random_id()?;
     let epoch = random_id()?;
+    let store = Store::open(&data, &plan.scope, &epoch)?;
+    // Only the exclusive redb holder can remove stale readiness markers.
+    let _ = tokio::fs::remove_file(&socket_path).await;
+    let _ = tokio::fs::remove_file(dir.join(RECORD)).await;
     identity["epoch"] = json!(epoch);
     identity["profile"] = json!(plan.scope);
+    identity["client"] = json!(store.client.id());
+    identity["peer"] = json!(store.client.home_peer());
+    identity["controller"] = json!(store.controller.id32());
+    private_write(
+        &data.join("client.pub"),
+        &store
+            .client
+            .chain()
+            .to_canon_bytes()
+            .map_err(|e| e.to_string())?,
+    )?;
     private_write(&token_path, token.as_bytes())?;
     private_write(&pid_path, identity.to_string().as_bytes())?;
     let listener = match local::bind(&socket_path) {
@@ -326,16 +316,22 @@ pub(crate) async fn run_owner(
             return Err(format!("owner bind: {e}"));
         }
     };
-    let exit = ExitObserver::new();
-    let outcome = serve_binding(listener, &token, &epoch, &plan, exit.clone()).await;
-    let record = teardown_record(&identity, &outcome, exit.get());
-    let recorded = serde_json::to_vec_pretty(&record)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| private_write(&dir.join(RECORD), &bytes));
-    // The record exists before anything that identifies the binding is removed.
+    let ledger = store.clone();
+    let exit = ExitObserver::new(Arc::new(move |pid, start, group| {
+        ledger.launched(pid, start, group)
+    }));
+    let outcome = serve_binding(listener, &token, store.clone(), &plan, exit.clone()).await;
+    let mut record = teardown_record(&identity, &outcome, exit.get());
+    record["previous"] = json!(store.recovery);
+    let recorded = store.finish(&record).and_then(|()| {
+        let bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+        private_write(&dir.join(RECORD), &bytes)
+    });
+    // Commit before publishing the mirror and retiring the readiness files.
     let _ = tokio::fs::remove_file(&socket_path).await;
     let _ = tokio::fs::remove_file(&pid_path).await;
     let _ = tokio::fs::remove_file(&token_path).await;
+    let _ = tokio::fs::remove_file(data.join("controller.key")).await;
     recorded.map_err(|e| format!("owner: teardown record: {e}"))?;
     outcome.error.map_or(Ok(()), Err)
 }
@@ -345,15 +341,16 @@ pub(crate) async fn run_owner(
 async fn serve_binding(
     mut listener: Listener,
     token: &str,
-    epoch: &str,
+    store: Arc<Store>,
     plan: &OwnerPlan,
     exit: ExitObserver,
 ) -> Outcome {
     let (stable_host, port) = Channel::duplex();
     let (mut port_rx, port_tx) = port.into_parts();
     let mut port_tx = Some(port_tx);
-    let mut state = OwnerState::new();
-    state.firewall = Firewall::new(plan.read.clone(), epoch);
+    let mut state = OwnerState::new(store.clone());
+    state.firewall = Firewall::new(plan.read.clone(), &store.epoch);
+    state.firewall.resume_serial(store.initial_serial);
     let link = state.firewall.link.clone();
     let endpoint = tokio::spawn(serve_connection(
         stable_host,
@@ -387,7 +384,7 @@ async fn serve_binding(
         tokio::select! {
             accepted = local::accept(&mut listener), if handshakes.len() < 8 => {
                 match accepted {
-                    Ok(stream) => { handshakes.spawn(handshake(stream)); }
+                    Ok(stream) => { handshakes.spawn(auth::handshake(stream,store.clone(),token.into())); }
                     Err(e) => {
                         reason = Some(Reason::OwnerError);
                         error = Some(format!("owner accept: {e}"));
@@ -396,9 +393,10 @@ async fn serve_binding(
                 }
             }
             Some(incoming) = handshakes.join_next(), if !handshakes.is_empty() => {
-                if let Ok(Some((stream,control))) = incoming {
-                    match handle_connection(stream,control,&mut state,token,epoch,&plan.scope).await {
+                if let Ok(Some(incoming)) = incoming {
+                    match handle_connection(incoming,&mut state).await {
                         Admission::Rejected => {}
+                        Admission::Failed(e) => { reason=Some(Reason::OwnerError); error=Some(e); break; }
                         Admission::Writer(r) => reader=Some(r),
                         Admission::Terminate => shutdown=true,
                     }
@@ -519,7 +517,7 @@ async fn serve_binding(
         uncertain: uncertain || reverse_pending > 0 || endpoint_result != "ok",
         error,
         endpoint_result,
-        generations: state.next_generation,
+        generations: state.generations,
         inflight: state.inflight.len(),
         reverse_pending,
         teardown_requests: state.teardown_requests,
@@ -653,22 +651,9 @@ impl Reader {
     }
 }
 
-async fn handshake(stream: Stream) -> Option<((Reader, SocketWriter), Value)> {
-    let (read, write) = local::admit(stream)?;
-    let mut r = Reader {
-        id: 0,
-        socket: BufReader::new(read),
-        buf: Vec::new(),
-    };
-    let control = timeout(Duration::from_secs(5), r.receive())
-        .await
-        .ok()?
-        .ok()??;
-    Some(((r, write), control))
-}
-
 enum Admission {
     Rejected,
+    Failed(String),
     Writer(Reader),
     Terminate,
 }
@@ -681,51 +666,51 @@ async fn write_frame(w: &mut SocketWriter, frame: &Value) -> bool {
 }
 
 async fn handle_connection(
-    (mut r, mut w): (Reader, SocketWriter),
-    control: Value,
+    auth::Authenticated {
+        reader: mut r,
+        writer: mut w,
+        control,
+    }: auth::Authenticated,
     state: &mut OwnerState,
-    token: &str,
-    epoch: &str,
-    profile: &str,
 ) -> Admission {
-    let cursor = control.get("cursor").and_then(Value::as_u64);
-    let pinned = control[CONTROL] != "terminate" || state.firewall.ceiling.is_some();
-    let reason = if control["token"] != token {
-        Some("bad token")
-    } else if pinned && control["epoch"] != epoch {
-        Some("owner epoch mismatch")
-    } else if pinned && control["profile"] != profile {
-        Some("owner profile mismatch")
-    } else if control[CONTROL] == "terminate" {
+    if control[CONTROL] == "terminate" {
+        if let Some(g) = &state.current
+            && let Err(e) = state.store.revoke(g.id)
+        {
+            return Admission::Failed(e);
+        }
         write_frame(&mut w, &json!({CONTROL:"terminated"})).await;
         return Admission::Terminate;
-    } else if control[CONTROL] != "attach" {
-        Some("expected attach")
-    } else if state.closing {
-        Some("binding is closing")
-    } else if state.current.is_some() {
-        Some("writer held")
-    } else if !state.pending_bootstrap.is_empty() {
-        Some("native setup pending")
-    } else if (!control["cursor"].is_null() && cursor.is_none()) || state.snapshot(cursor).is_err()
-    {
-        Some("invalid cursor or journal gap")
-    } else {
-        None
-    };
-    if let Some(reason) = reason {
-        write_frame(&mut w, &json!({CONTROL:"rejected","reason":reason})).await;
-        return Admission::Rejected;
     }
-    state.next_generation += 1;
-    r.id = state.next_generation;
+    let cursor = control.get("cursor").and_then(Value::as_u64);
+    let claim = if state.closing {
+        Err("binding is closing".into())
+    } else if !state.pending_bootstrap.is_empty() {
+        Err("native setup pending".into())
+    } else if !control["cursor"].is_null() && cursor.is_none() {
+        Err("invalid cursor".into())
+    } else {
+        state.store.acquire(cursor)
+    };
+    let (id, head) = match claim {
+        Ok(lease) => lease,
+        Err(reason) => {
+            write_frame(&mut w, &json!({CONTROL:"rejected","reason":reason})).await;
+            return Admission::Rejected;
+        }
+    };
+    state.generations = id;
+    r.id = id;
     if !write_frame(
         &mut w,
-        &json!({CONTROL:"attached","epoch":epoch,"generation":r.id,"cursor":state.head}),
+        &json!({CONTROL:"attached","epoch":state.store.epoch,"generation":r.id,"cursor":head}),
     )
     .await
     {
-        return Admission::Rejected;
+        return match state.store.revoke(id) {
+            Ok(()) => Admission::Rejected,
+            Err(e) => Admission::Failed(e),
+        };
     }
     state.firewall.attach(r.id);
     state.current = Some(Generation {
@@ -756,7 +741,9 @@ fn detach(state: &mut OwnerState, generation: u64, port: &Port) -> Result<(), St
     if state.pending_bootstrap.is_empty() {
         state.setup_deadline = None;
     }
-    for action in state.firewall.revoke() {
+    let dismiss = state.firewall.revoke();
+    state.store.revoke(generation)?;
+    for action in dismiss {
         if let Action::Endpoint(frame) = action {
             if frame["method"] == "session/cancel" {
                 state.teardown_requests.push("session/cancel");
@@ -785,14 +772,13 @@ async fn deliver(state: &mut OwnerState, mut frame: Value) {
 
 /// Replay and live cutover are serialized with endpoint output. One deadline
 /// bounds the whole replay, not a separate timeout per retained update.
-async fn bind(state: &mut OwnerState, sid: &str) {
-    let cursor = state.current.as_ref().and_then(|g| g.cursor);
-    let Ok(snapshot) = state.snapshot(cursor) else {
-        state.lost = true;
-        return;
-    };
+async fn bind(state: &mut OwnerState, sid: &str) -> Result<(), String> {
     let Some(g) = state.current.as_mut() else {
-        return;
+        return Ok(());
+    };
+    let Ok(snapshot) = state.store.snapshot(g.cursor) else {
+        state.lost = true;
+        return Ok(());
     };
     if !matches!(
         timeout(WRITE_LIMIT, async {
@@ -807,11 +793,15 @@ async fn bind(state: &mut OwnerState, sid: &str) {
         Ok(true)
     ) {
         state.lost = true;
-        return;
+        return Ok(());
+    }
+    state.firewall.bind(sid);
+    if let Some(stamp) = state.firewall.stamp() {
+        state.store.registration(g.id, Some(stamp))?;
     }
     g.bound = true;
     state.setup_deadline = None;
-    state.firewall.bind(sid);
+    Ok(())
 }
 
 fn forward(state: &mut OwnerState, mut frame: Value, port: &Port) -> Result<(), String> {
@@ -856,7 +846,7 @@ async fn apply(state: &mut OwnerState, action: Action, port: &Port) -> Result<()
         }
         Action::Ready(frame) => {
             if let Some((sid, session)) = state.session.clone() {
-                bind(state, &sid).await;
+                bind(state, &sid).await?;
                 deliver(state, json!({"id":frame["id"],"result":session})).await;
             } else {
                 state.session_cwd = frame["params"]["cwd"].as_str().map(String::from);
@@ -920,7 +910,7 @@ async fn on_endpoint(
                             .ok_or("missing session ID")?;
                         state.session = Some((sid.into(), result.clone()));
                         if current {
-                            bind(state, sid).await;
+                            bind(state, sid).await?;
                         }
                     }
                     _ => {}
@@ -948,7 +938,7 @@ async fn on_endpoint(
                 {
                     return Ok(());
                 }
-                state.journal(value.clone());
+                state.store.append(&value)?;
                 if state.current.as_ref().is_some_and(|g| g.bound) {
                     deliver(state, value).await;
                 }
@@ -1053,6 +1043,11 @@ async fn on_client(
                         deliver(state, reject("Managed attach workspace mismatch")).await;
                     } else {
                         let action = state.firewall.begin_registration(frame);
+                        if state.firewall.registering() {
+                            state
+                                .store
+                                .registration(generation, state.firewall.stamp())?;
+                        }
                         apply(state, action, port).await?;
                     }
                 }
@@ -1073,6 +1068,7 @@ async fn on_client(
                     let dismiss = state.firewall.cancel();
                     if method == "session/close" {
                         state.firewall.revoke();
+                        state.store.revoke(generation)?;
                     }
                     forward(state, frame, port)?;
                     for action in dismiss {
@@ -1087,10 +1083,14 @@ async fn on_client(
             }
         }
         RawJsonRpcMessage::Response(_) => {
-            if !state.closing
-                && let Some(action) = state.firewall.host_reply(frame)
-            {
-                apply(state, action, port).await?;
+            if !state.closing {
+                let registering = state.firewall.registering();
+                if let Some(action) = state.firewall.host_reply(frame) {
+                    if registering && state.firewall.stamp().is_none() {
+                        state.store.registration(generation, None)?;
+                    }
+                    apply(state, action, port).await?;
+                }
             }
         }
         RawJsonRpcMessage::Notification(note) if !state.closing => match note.method.as_ref() {
@@ -1120,13 +1120,13 @@ async fn on_client(
     Ok(())
 }
 
-/// Adapter side: ensure an owner exists for the scope, attach, then bridge the
-/// local stdio ACP client to the owner socket. Detach on stdio EOF; the donor
-/// survives this adapter's exit.
-pub(crate) async fn attach_stdio(
+/// Authenticate either an attachment or a one-shot terminate request.
+/// Termination only targets an existing owner; it does not spawn a donor.
+pub(crate) async fn connect_owner(
     key: &str,
     config_path: Option<&Path>,
     state: &Path,
+    terminate: bool,
 ) -> Result<(), String> {
     let plan = plan(key, config_path)?;
     let dir = binding_dir(state, &plan.scope);
@@ -1139,7 +1139,7 @@ pub(crate) async fn attach_stdio(
     if plan.read.is_some() && pin.is_none() {
         return Err("managed read requires an explicit ROGER_ACP_OWNER_EPOCH".into());
     }
-    let existing = pin.is_some();
+    let existing = pin.is_some() || terminate;
     let mut spawned = false;
     loop {
         if !socket_path.exists() {
@@ -1147,7 +1147,7 @@ pub(crate) async fn attach_stdio(
                 return Err("managed owner absent; reattach refused".into());
             }
             spawn_owner(key, config_path, state, &dir)?;
-            wait_for_socket(&socket_path).await?;
+            wait_for_socket(&socket_path, None).await?;
             spawned = true;
         }
         let _directory = local::private_dir(&dir).map_err(|e| format!("owner directory: {e}"))?;
@@ -1169,11 +1169,10 @@ pub(crate) async fn attach_stdio(
                         "owner connect: {e}; owner started by this adapter exited before serving"
                     ),
                     None => {
-                        // Stale socket, token and pid file from a dead owner:
-                        // clear them and start a fresh owner for this binding.
-                        for name in ["sock", "token", PID_FILE] {
-                            let _ = tokio::fs::remove_file(dir.join(name)).await;
-                        }
+                        let prior = fs::read(&pid_path).ok();
+                        spawn_owner(key, config_path, state, &dir)?;
+                        wait_for_socket(&socket_path, prior.as_deref()).await?;
+                        spawned = true;
                         continue;
                     }
                 });
@@ -1191,19 +1190,29 @@ pub(crate) async fn attach_stdio(
         if pin.as_deref().is_some_and(|s| s != epoch) || identity["profile"] != plan.scope {
             return Err("owner epoch or profile mismatch".into());
         }
-        let attach = json!({CONTROL:"attach","token":token.trim(),"epoch":epoch,
+        let op = if terminate { "terminate" } else { "attach" };
+        let control = json!({CONTROL:op,"token":token.trim(),"epoch":epoch,
             "profile":plan.scope,"cursor":Value::Null});
-        write
-            .write_all(format!("{attach}\n").as_bytes())
-            .await
-            .map_err(|e| format!("owner attach write: {e}"))?;
         let mut owner_reader = BufReader::new(read);
-        let mut first = Vec::new();
-        timeout(Duration::from_secs(6), line(&mut owner_reader, &mut first))
-            .await
-            .map_err(|_| "attach timeout")?
-            .map_err(|e| e.to_string())?;
-        let reply: Value = serde_json::from_slice(&first).map_err(|e| e.to_string())?;
+        let reply = timeout(
+            Duration::from_secs(6),
+            auth::request(
+                &client_dir(state, &plan.scope),
+                &identity,
+                control,
+                &mut owner_reader,
+                &mut write,
+            ),
+        )
+        .await
+        .map_err(|_| "attach timeout")??;
+        if terminate {
+            return if reply == json!({CONTROL:"terminated"}) {
+                Ok(())
+            } else {
+                Err("terminate rejected".into())
+            };
+        }
         if reply.get(CONTROL).and_then(Value::as_str) != Some("attached") {
             return Err(format!(
                 "owner attach rejected: {}",
@@ -1293,11 +1302,13 @@ fn spawn_owner(
     Ok(())
 }
 
-async fn wait_for_socket(socket: &Path) -> Result<(), String> {
+async fn wait_for_socket(socket: &Path, prior: Option<&[u8]>) -> Result<(), String> {
     // no-poll: bounded startup handshake waiting for the owner to bind its
     // socket after spawn, not polling for protocol state progression.
     for _ in 0..200 {
-        if socket.exists() {
+        if socket.exists()
+            && fs::read(socket.with_file_name(PID_FILE)).is_ok_and(|p| Some(p.as_slice()) != prior)
+        {
             return Ok(());
         }
         // no-poll: same bounded startup handshake; retry until the socket binds.
@@ -1336,45 +1347,53 @@ mod tests {
             "content":{"type":"text","text":seq_text}}}})
     }
 
+    fn test_state() -> (tempfile::TempDir, OwnerState) {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path(), "p", "e").unwrap();
+        (root, OwnerState::new(store))
+    }
+
     #[test]
     fn binding_lock_excludes_a_second_owner_and_releases() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("binding");
-        let first = local::lock_dir(&dir).unwrap();
-        assert!(local::lock_dir(&dir).is_err());
-        local::private_dir(&dir).unwrap();
+        let (root, first) = test_state();
+        assert!(Store::open(root.path(), "p", "other").is_err());
         drop(first);
-        local::lock_dir(&dir).unwrap();
+        Store::open(root.path(), "p", "other").unwrap();
     }
 
     #[test]
     fn snapshot_replays_only_updates_after_cursor() {
-        let mut s = OwnerState::new();
+        let (_dir, mut s) = test_state();
         s.initialize = Some(json!({"protocolVersion":2}));
         s.session = Some(("s".into(), json!({"sessionId":"s"})));
-        s.journal(update("a"));
-        s.journal(update("b"));
-        s.journal(update("c"));
+        s.store.append(&update("a")).unwrap();
+        s.store.append(&update("b")).unwrap();
+        s.store.append(&update("c")).unwrap();
         // Bootstrap is answered to the client's own requests, not replayed raw.
-        let all = s.snapshot(None).unwrap();
+        let all = s.store.snapshot(None).unwrap();
         assert_eq!(all.len(), 3);
-        let after = s.snapshot(Some(2)).unwrap();
+        let after = s.store.snapshot(Some(2)).unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0]["params"]["update"]["content"]["text"], "c");
     }
 
     #[test]
     fn stale_cursor_is_a_reported_gap() {
-        let mut s = OwnerState::new();
+        let (_dir, s) = test_state();
         for i in 0..(JOURNAL_LIMIT + 10) {
-            s.journal(update(&i.to_string()));
+            s.store.append(&update(&i.to_string())).unwrap();
         }
         // head advanced past the retained window; cursor 0 predates it.
-        assert!(s.snapshot(Some(0)).is_err());
-        assert!(s.snapshot(Some(s.head)).unwrap().is_empty());
+        assert!(s.store.snapshot(Some(0)).is_err());
+        assert!(
+            s.store
+                .snapshot(Some((JOURNAL_LIMIT + 10) as u64))
+                .unwrap()
+                .is_empty()
+        );
     }
 
-    async fn pair() -> (Stream, Client) {
+    pub(super) async fn pair() -> (Stream, Client) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sock");
         private_write(
@@ -1389,8 +1408,8 @@ mod tests {
 
     #[tokio::test]
     async fn detach_revokes_writer_but_keeps_inflight_origin() {
-        let mut s = OwnerState::new();
-        s.next_generation += 1;
+        let (_dir, mut s) = test_state();
+        s.store.acquire(None).unwrap();
         let owner_id = s.fresh_owner_id();
         s.inflight
             .insert(owner_id.clone(), (1, RawJsonRpcId::from(7i64)));
@@ -1414,18 +1433,24 @@ mod tests {
 
     #[tokio::test]
     async fn queued_old_socket_control_and_eof_cannot_retire_b() {
-        let mut state = OwnerState::new();
+        let (_dir, mut state) = test_state();
         let mut shutdown = false;
         let control = json!({CONTROL:"attach","token":"t","profile":"p","epoch":"e"});
         let mut queued = Vec::new();
         for id in [1, 2] {
             let (sock, mut peer) = pair().await;
-            peer.write_all(format!("{control}\n").as_bytes())
-                .await
-                .unwrap();
-            let (parts, control) = handshake(sock).await.unwrap();
-            let Admission::Writer(mut r) =
-                handle_connection(parts, control, &mut state, "t", "e", "p").await
+            let (read, writer) = local::admit(sock).unwrap();
+            let reader = Reader {
+                id: 0,
+                socket: BufReader::new(read),
+                buf: Vec::new(),
+            };
+            let authenticated = auth::Authenticated {
+                reader,
+                writer,
+                control: control.clone(),
+            };
+            let Admission::Writer(mut r) = handle_connection(authenticated, &mut state).await
             else {
                 panic!()
             };
@@ -1466,7 +1491,7 @@ mod tests {
 
     #[test]
     fn owner_ids_are_fresh_and_disjoint() {
-        let mut s = OwnerState::new();
+        let (_dir, mut s) = test_state();
         let a = s.fresh_owner_id();
         let b = s.fresh_owner_id();
         assert_ne!(a, b);
@@ -1475,7 +1500,7 @@ mod tests {
 
     #[tokio::test]
     async fn reverse_ask_is_settled_back_at_the_donor() {
-        let mut s = OwnerState::new();
+        let (_dir, mut s) = test_state();
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let msg: RawJsonRpcMessage = serde_json::from_value(json!({
             "jsonrpc":"2.0","id":"rev-1","method":"session/request_permission","params":{}
@@ -1500,7 +1525,7 @@ mod tests {
     #[tokio::test]
     async fn reverse_asks_get_the_typed_terminal_result() {
         async fn settle(method: &str) -> Value {
-            let mut s = OwnerState::new();
+            let (_dir, mut s) = test_state();
             let (tx, mut rx) = futures::channel::mpsc::unbounded();
             let msg: RawJsonRpcMessage = serde_json::from_value(json!({
                 "jsonrpc":"2.0","id":"rev-7","method":method,"params":{}
@@ -1619,7 +1644,7 @@ mod tests {
 
     #[tokio::test]
     async fn close_correlates_only_the_close_request() {
-        let mut s = OwnerState::new();
+        let (_dir, mut s) = test_state();
         s.closing = true;
         s.close_owner_id = Some(RawJsonRpcId::from("close-9".to_string()));
         let (tx, _rx) = futures::channel::mpsc::unbounded();

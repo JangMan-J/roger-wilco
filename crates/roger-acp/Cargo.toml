@@ -15,7 +15,9 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 getrandom.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+redb = "5.0"
 roger.workspace = true
+roger-crypto.workspace = true
 serde = { version = "1", features = ["derive"] }
 sha2.workspace = true
 # ACP usage_update.cost.amount must survive an f64 -> JSON -> f64 round trip.
@@ -28,7 +30,6 @@ tokio-util = { version = "0.7", features = ["compat"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-roger-crypto.workspace = true
 windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

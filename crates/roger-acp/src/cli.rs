@@ -15,7 +15,7 @@ const USAGE: &str = "\
 usage:
   roger acpx list [--json] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
   roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--managed] <KEY>
-  roger acpx owner --key KEY [--config PATH] [--state DIR]
+  roger acpx owner --key KEY [--config PATH] [--state DIR] [--terminate]
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
@@ -600,10 +600,12 @@ async fn run_connect(args: &[String]) -> Result<(), String> {
 async fn run_owner_cli(args: &[String]) -> Result<(), String> {
     let mut key = None;
     let mut config_path = None;
+    let mut terminate = false;
     let mut state = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--terminate" => terminate = true,
             "--key" => key = Some(next_value(&mut it, "--key")?),
             "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
             "--state" => state = Some(PathBuf::from(next_value(&mut it, "--state")?)),
@@ -615,6 +617,9 @@ async fn run_owner_cli(args: &[String]) -> Result<(), String> {
         Some(s) => s,
         None => crate::owner::state_dir()?,
     };
+    if terminate {
+        return crate::owner::connect_owner(&key, config_path.as_deref(), &state, true).await;
+    }
     crate::owner::run_owner(&key, config_path.as_deref(), &state).await
 }
 
@@ -678,7 +683,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     let key = key.ok_or_else(|| format!("missing <KEY> for open\n{USAGE}"))?;
     if managed {
         let state = crate::owner::state_dir()?;
-        return crate::owner::attach_stdio(&key, config_path.as_deref(), &state).await;
+        return crate::owner::connect_owner(&key, config_path.as_deref(), &state, false).await;
     }
     let plan = catalog::resolve_open(&key, config_path.as_deref())?;
     let allow_subagents = plan.target.subagents.unwrap_or(false);

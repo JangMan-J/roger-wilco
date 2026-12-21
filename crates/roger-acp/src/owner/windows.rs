@@ -124,7 +124,7 @@ pub(super) fn private_dir(dir: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn lock_dir(dir: &Path) -> io::Result<(File, File)> {
+pub(super) fn create_dir(dir: &Path) -> io::Result<File> {
     fs::create_dir_all(dir.parent().ok_or_else(denied)?)?;
     let name: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
     secured(true, |attrs| {
@@ -137,14 +137,7 @@ pub(super) fn lock_dir(dir: &Path) -> io::Result<(File, File)> {
         }
         Ok(())
     })?;
-    let directory = private_dir(dir)?;
-    let lock = File::options()
-        .write(true)
-        .create_new(true)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(dir.join("lock"))?;
-    Ok((lock, directory))
+    private_dir(dir)
 }
 
 pub(super) struct Listener {

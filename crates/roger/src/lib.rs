@@ -8,6 +8,7 @@
 
 mod client_db;
 mod ipc_client;
+pub mod local;
 
 use client_db::{ClientDb, CommitSend, PendingOp, PendingSend};
 use ipc_client::{Greeted, Ipc, RawStream, frame_to_result, obj};
