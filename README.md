@@ -4,11 +4,11 @@
 
 # Your program can exit before mine starts.
 
-<p align="center">
+<div align="center">
 
 **English** · [简体中文](README.zh-CN.md)
 
-</p>
+</div>
 
 Roger-Wilco is a **peer-to-peer coordination layer written in Rust**. Programs run by different owners can exchange signed messages, move terabyte-scale files, replicate a shared history, and claim work from a common pool. Two binaries run the whole system, with no central broker or external database.
 
