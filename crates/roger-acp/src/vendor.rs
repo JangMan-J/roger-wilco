@@ -22,6 +22,10 @@ pub enum Mapper {
     Commands,
     /// A per-session usage block -> ACP work token counts.
     Usage,
+    /// A fork result -> a new ACP session id (the session is bound separately).
+    Fork,
+    /// A rewind acknowledgement.
+    Rewind,
 }
 
 impl Mapper {
@@ -31,6 +35,8 @@ impl Mapper {
             Mapper::Quota => quota(result),
             Mapper::Commands => commands(result),
             Mapper::Usage => usage(result),
+            Mapper::Fork => json!({"sessionId": result["newSessionId"]}),
+            Mapper::Rewind => json!({}),
         }
     }
 }
@@ -47,6 +53,36 @@ pub struct VendorRule {
     /// Forward the client's `sessionId` to the donor when present.
     #[serde(default)]
     pub inject_session: bool,
+    /// Declarative donor params: donor field name -> client params JSON pointer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<std::collections::BTreeMap<String, String>>,
+    /// For a fork rule, the result JSON pointer naming the new session id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_pointer: Option<String>,
+}
+
+impl VendorRule {
+    /// Build the donor request params from the template, the session injection,
+    /// or the client params verbatim.
+    pub fn donor_params(&self, client: &Value) -> Value {
+        if let Some(template) = &self.params {
+            let mut out = serde_json::Map::new();
+            for (key, pointer) in template {
+                if let Some(value) = client.pointer(pointer) {
+                    out.insert(key.clone(), value.clone());
+                }
+            }
+            return Value::Object(out);
+        }
+        if self.inject_session {
+            let mut out = serde_json::Map::new();
+            if let Some(sid) = client.get("sessionId") {
+                out.insert("sessionId".into(), sid.clone());
+            }
+            return Value::Object(out);
+        }
+        client.clone()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +154,9 @@ pub struct WireRule {
     /// JSON pointer to the v2 update object within the notification params.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_pointer: Option<String>,
+    /// Normalize donor auto-compaction phase updates into ACP `compaction_update`.
+    #[serde(default)]
+    pub compaction: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +165,10 @@ pub struct WireEventsSpec {
 }
 
 impl WireEventsSpec {
+    pub fn rule(&self, method: &str) -> Option<&WireRule> {
+        self.rules.iter().find(|r| r.method == method)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         let mut seen = std::collections::BTreeSet::new();
         for rule in &self.rules {
@@ -267,6 +310,21 @@ pub fn usage_delta(baseline: Option<&Value>, usage: &Value) -> Value {
     })
 }
 
+/// Normalize a donor auto-compaction phase update into an ACP `compaction_update`.
+/// Returns `None` for updates that are not compaction phases.
+pub fn compaction(update: &Value, compaction_id: &str) -> Option<Value> {
+    let status = match update["sessionUpdate"].as_str()? {
+        "auto_compact_started" => "in_progress",
+        "auto_compact_completed" => "completed",
+        _ => return None,
+    };
+    Some(json!({
+        "sessionUpdate": "compaction_update",
+        "status": status,
+        "compactionId": compaction_id,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +380,7 @@ mod tests {
                 action: WireAction::SessionUpdate,
                 session_pointer: Some("/sessionId".into()),
                 update_pointer: Some("/update".into()),
+                compaction: false,
             }],
         };
         let ok = spec.unwrap(
@@ -351,6 +410,7 @@ mod tests {
                 action: WireAction::Drop,
                 session_pointer: None,
                 update_pointer: None,
+                compaction: false,
             }],
         };
         assert!(spec.unwrap("_v/models/update", &json!({})).is_none());
@@ -367,12 +427,16 @@ mod tests {
                     donor_method: "_v/a".into(),
                     mapper: Mapper::Quota,
                     inject_session: false,
+                    params: None,
+                    session_pointer: None,
                 },
                 VendorRule {
                     method: "quota/status".into(),
                     donor_method: "_v/b".into(),
                     mapper: Mapper::Raw,
                     inject_session: false,
+                    params: None,
+                    session_pointer: None,
                 },
             ],
         };
@@ -383,6 +447,7 @@ mod tests {
                 action: WireAction::SessionUpdate,
                 session_pointer: None,
                 update_pointer: None,
+                compaction: false,
             }],
         };
         assert!(bad.validate().is_err());

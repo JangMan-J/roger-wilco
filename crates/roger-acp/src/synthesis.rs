@@ -339,6 +339,14 @@ enum Pending {
     VendorUsage {
         session: String,
     },
+    VendorFork {
+        cwd: Option<Value>,
+        session_pointer: String,
+    },
+    VendorRewind {
+        session: String,
+        cursor_id: Value,
+    },
     Other,
 }
 
@@ -820,15 +828,30 @@ impl Synth {
         if let Some(vendor) = &self.vendor_rpc
             && let Some(rule) = vendor.lookup(method)
         {
-            let mut donor_params = params.clone();
-            if rule.inject_session
-                && let Some(sid) = params.get("sessionId")
-            {
-                donor_params["sessionId"] = sid.clone();
-            }
-            self.pending
-                .insert(id_key(&id), Pending::Vendor(rule.mapper));
-            return vec![Out::Agent(request(id, &rule.donor_method, donor_params))];
+            let donor_params = rule.donor_params(&params);
+            let donor_method = rule.donor_method.clone();
+            let pending = if rule.mapper == crate::vendor::Mapper::Fork {
+                Pending::VendorFork {
+                    cwd: params.get("cwd").cloned(),
+                    session_pointer: rule
+                        .session_pointer
+                        .clone()
+                        .unwrap_or_else(|| "/newSessionId".into()),
+                }
+            } else if rule.mapper == crate::vendor::Mapper::Rewind {
+                Pending::VendorRewind {
+                    session: params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    cursor_id: params.get("cursorId").cloned().unwrap_or(Value::Null),
+                }
+            } else {
+                Pending::Vendor(rule.mapper)
+            };
+            self.pending.insert(id_key(&id), pending);
+            return vec![Out::Agent(request(id, &donor_method, donor_params))];
         }
         let forward = |synth: &mut Self, pending: Pending, method: &str, params: Value| {
             synth.pending.insert(id_key(&id), pending);
@@ -1701,9 +1724,31 @@ impl Synth {
                 Ok(vec![Out::Client(message)])
             }
             (Some(m), None) => {
-                if let Some(wire) = &self.wire_events
-                    && let Some(update_params) = wire.unwrap(m, &params)
-                {
+                let unwrapped = self.wire_events.as_ref().and_then(|w| {
+                    w.unwrap(m, &params)
+                        .map(|p| (p, w.rule(m).is_some_and(|r| r.compaction)))
+                });
+                if let Some((mut update_params, compaction)) = unwrapped {
+                    if compaction {
+                        let sid = update_params["sessionId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let id = self
+                            .sessions
+                            .get(&sid)
+                            .and_then(|s| s.compaction_id.clone())
+                            .unwrap_or_else(|| self.next("compaction"));
+                        if let Some(mapped) =
+                            crate::vendor::compaction(&update_params["update"], &id)
+                        {
+                            let done = mapped["status"] == "completed";
+                            if let Some(s) = self.sessions.get_mut(&sid) {
+                                s.compaction_id = if done { None } else { Some(id) };
+                            }
+                            update_params["update"] = mapped;
+                        }
+                    }
                     return self.agent_update(update_params);
                 }
                 Ok(vec![Out::Client(message)])
@@ -2060,6 +2105,13 @@ impl Synth {
                 }) {
                     v2["capabilities"]["quota"] = json!({"status":{}});
                 }
+                if self.vendor_rpc.as_ref().is_some_and(|v| {
+                    v.rules
+                        .iter()
+                        .any(|r| r.mapper == crate::vendor::Mapper::Fork)
+                }) {
+                    v2["capabilities"]["session"]["fork"] = json!({});
+                }
                 vec![Out::Client(result(id, v2))]
             }
             Pending::List { filter_cwd } => vec![Out::Client(result(
@@ -2186,6 +2238,48 @@ impl Synth {
                 completion["usage"] = delta;
                 let out = self.set_state(&session, State::Stopped, Some(completion));
                 self.close_work(&session, out)
+            }
+            Pending::VendorFork {
+                cwd,
+                session_pointer,
+            } => {
+                let Some(new_sid) = res
+                    .pointer(&session_pointer)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return Ok(vec![Out::Client(error(
+                        id,
+                        -32603,
+                        "Fork returned no session id",
+                    ))]);
+                };
+                {
+                    let Ok(s) = self.attach(&new_sid, true) else {
+                        return Ok(vec![Out::Client(error(
+                            id,
+                            -32603,
+                            "Cannot create session receipts",
+                        ))]);
+                    };
+                    s.activate(cwd)?;
+                }
+                vec![Out::Client(result(
+                    id,
+                    self.session_result(Some(&new_sid), json!({"sessionId": new_sid})),
+                ))]
+            }
+            Pending::VendorRewind { session, cursor_id } => {
+                if res.get("success").and_then(Value::as_bool) == Some(false) {
+                    return Ok(vec![Out::Client(error(id, -32603, "Rewind was refused"))]);
+                }
+                // vocab-allow: ACP session_rewound wire value
+                let mut out = vec![Out::Client(update(
+                    &session,
+                    json!({"sessionUpdate":"session_rewound","cursorId":cursor_id}),
+                ))];
+                out.push(Out::Client(result(id, json!({}))));
+                out
             }
             Pending::Other => vec![Out::Client(message)],
         })

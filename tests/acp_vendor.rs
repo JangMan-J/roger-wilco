@@ -13,3 +13,8 @@ fn run(script: &str) {
 fn vendor_extensions() {
     run("tests/acp_vendor.py");
 }
+
+#[test]
+fn vendor_lifecycle() {
+    run("tests/acp_vendor_lifecycle.py");
+}
