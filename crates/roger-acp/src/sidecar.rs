@@ -42,6 +42,8 @@ pub struct SetupMetaSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub additional_roots_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_append_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_point_key: Option<String>,
 }
 
@@ -58,6 +60,7 @@ impl SetupMetaSpec {
             ("force_eager_mcp_tools_key", &self.force_eager_mcp_tools_key),
             ("eager_mcp_servers_key", &self.eager_mcp_servers_key),
             ("additional_roots_key", &self.additional_roots_key),
+            ("system_prompt_append_key", &self.system_prompt_append_key),
             ("fork_point_key", &self.fork_point_key),
         ] {
             if value.as_ref().is_some_and(|s| s.trim().is_empty()) {
@@ -99,6 +102,22 @@ impl SetupMetaSpec {
             .filter(|dirs| !dirs.is_empty())
             .cloned();
 
+        let append_prompt = self.system_prompt_append_key.as_ref().and_then(|_| {
+            let prompt = params.get("systemPrompt")?;
+            if prompt.get("mode").and_then(Value::as_str) != Some("append") {
+                return None;
+            }
+            let text = prompt
+                .get("content")?
+                .as_array()?
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            (!text.is_empty()).then_some(text)
+        });
+
         let fork_cursor = (method == "session/fork")
             .then(|| {
                 params
@@ -115,9 +134,10 @@ impl SetupMetaSpec {
                 || self.force_eager_mcp_tools_key.is_some()
                 || (self.eager_mcp_servers_key.is_some() && !mcp_names.is_empty()));
         let want_roots = self.additional_roots_key.is_some() && additional_dirs.is_some();
+        let want_prompt = self.system_prompt_append_key.is_some() && append_prompt.is_some();
         let want_fork = self.fork_point_key.is_some() && fork_cursor.is_some();
 
-        if !want_mcp_keys && !want_roots && !want_fork {
+        if !want_mcp_keys && !want_roots && !want_prompt && !want_fork {
             return;
         }
 
@@ -158,6 +178,19 @@ impl SetupMetaSpec {
         if let (Some(key), Some(cursor)) = (&self.fork_point_key, fork_cursor) {
             ns.entry(key.clone())
                 .or_insert_with(|| json!({ "messageId": cursor }));
+        }
+        let lowered_prompt =
+            if let (Some(key), Some(text)) = (&self.system_prompt_append_key, append_prompt) {
+                let slot = ns.entry(key.clone()).or_insert_with(|| json!({}));
+                slot.as_object_mut().is_some_and(|prompt| {
+                    prompt.entry("append").or_insert_with(|| json!(text));
+                    true
+                })
+            } else {
+                false
+            };
+        if lowered_prompt {
+            params.remove("systemPrompt");
         }
     }
 }
@@ -780,6 +813,7 @@ mod tests {
             force_eager_mcp_tools_key: Some("forceAllToolsEager".into()),
             eager_mcp_servers_key: Some("eagerMcpServers".into()),
             additional_roots_key: Some("additionalRoots".into()),
+            system_prompt_append_key: Some("systemPrompt".into()),
             fork_point_key: Some("forkPoint".into()),
         };
         spec.validate().unwrap();
@@ -794,7 +828,11 @@ mod tests {
         let mut with_mcp = json!({
             "cwd": "/w",
             "mcpServers": [{"name": "host"}, {"name": "host"}, {"name": "aux"}],
-            "additionalDirectories": ["/extra"]
+            "additionalDirectories": ["/extra"],
+            "systemPrompt": {"mode":"append","content":[
+                {"type":"text","text":"one"},
+                {"type":"text","text":"two"}
+            ]}
         })
         .as_object()
         .cloned()
@@ -806,9 +844,11 @@ mod tests {
                 "disableBuiltInTools": true,
                 "forceAllToolsEager": true,
                 "eagerMcpServers": ["host", "aux"],
-                "additionalRoots": ["/extra"]
+                "additionalRoots": ["/extra"],
+                "systemPrompt": {"append":"one\n\ntwo"}
             })
         );
+        assert!(with_mcp.get("systemPrompt").is_none());
 
         let mut fork = json!({
             "sessionId": "s1",
