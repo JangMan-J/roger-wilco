@@ -14,6 +14,7 @@ use crate::{
     hooks::HookSpec,
     outcome::{DiagnosticRule, OutcomeSpec},
     probe,
+    sidecar::{SetupMetaSpec, SidecarRpcSpec},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -238,6 +239,12 @@ pub struct TargetSpec {
     /// Declarative error-to-class and quota rules evaluated on failed outcomes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostic_rules: Vec<DiagnosticRule>,
+    /// Declarative `_meta.<namespace>` lowering for setup and fork requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_meta: Option<SetupMetaSpec>,
+    /// Declarative loopback HTTP JSON RPC control endpoints owned by the donor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_rpc: Option<SidecarRpcSpec>,
 }
 
 fn minimum_version() -> u8 {
@@ -378,6 +385,16 @@ impl TargetSpec {
             rule.validate()
                 .map_err(|message| format!("target {:?}: {message}", self.id))?;
         }
+        if let Some(setup_meta) = &self.setup_meta {
+            setup_meta
+                .validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
+        }
+        if let Some(sidecar) = &self.sidecar_rpc {
+            sidecar
+                .validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
+        }
         if self.harness_label.trim().is_empty() {
             return Err(format!(
                 "target {:?}: harness_label cannot be empty",
@@ -511,6 +528,9 @@ impl TargetSpec {
             live_cache,
             outcome_check: self.outcome_check.clone(),
             diagnostic_rules: self.diagnostic_rules.clone(),
+            setup_meta: self.setup_meta.clone(),
+            sidecar_rpc: self.sidecar_rpc.clone(),
+            sidecar_client: None,
         }
     }
 }

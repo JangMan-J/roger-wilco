@@ -273,11 +273,12 @@ pub(super) async fn connect(
     config: AcpAgentConfig,
     ingress: Channel,
     observer: Option<ExitObserver>,
+    pid_slot: Option<Arc<std::sync::atomic::AtomicU32>>,
 ) -> Result<(), Error> {
     // Plain Windows sessions retain the SDK's process transport. Only a
     // managed session needs a suspended launch and job-backed observer.
     #[cfg(windows)]
-    if observer.is_none() {
+    if observer.is_none() && pid_slot.is_none() {
         return ConnectTo::<Client>::connect_to(
             agent_client_protocol::AcpAgent::new(config),
             ingress,
@@ -292,6 +293,9 @@ pub(super) async fn connect(
 
     const GRACE: Duration = Duration::from_secs(1);
     let mut target = Target::launch(&config, Stdio::piped(), observer).map_err(acp_error)?;
+    if let (Some(slot), Some(pid)) = (&pid_slot, target.pid) {
+        slot.store(pid, std::sync::atomic::Ordering::Release);
+    }
     let child = &mut target.child;
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");

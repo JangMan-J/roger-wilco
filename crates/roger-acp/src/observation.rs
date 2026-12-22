@@ -9,10 +9,14 @@ use agent_client_protocol::{
     RawJsonRpcResponse as Reply,
     TransportFrame::{self, Single},
 };
-use futures::StreamExt;
+use futures::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, atomic::AtomicU8};
+use std::pin::Pin;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+};
 
 type Fields = Map<String, Value>;
 const MCP: &str = "roger/mcp";
@@ -27,21 +31,79 @@ pub(super) async fn run(
     detected_version: Option<Arc<AtomicU8>>,
     serve: impl Future<Output = Result<(), Error>>,
 ) -> Result<(), Error> {
-    let pump = async move {
+    let pump = Box::pin(async move {
         let mut state = Accounting::default();
         let mut outcomes = crate::outcome::OutcomeTracker::new(
             open_policy.outcome_check.clone(),
             open_policy.diagnostic_rules.clone(),
         );
+        let setup_meta = open_policy.setup_meta.clone();
+        let sidecar = open_policy.sidecar_client.clone();
+        let detected_for_sidecar = detected_version.clone();
+        let is_v1 = move || {
+            detected_for_sidecar
+                .as_ref()
+                .is_some_and(|v| v.load(Ordering::Relaxed) == 1)
+        };
+        let mut init_ids: HashSet<Id> = HashSet::new();
+        let mut setup_ids: HashSet<Id> = HashSet::new();
+        let mut sidecar_tasks: FuturesUnordered<
+            Pin<Box<dyn Future<Output = Vec<Message>> + Send>>,
+        > = FuturesUnordered::new();
         let mut model = crate::open_model::OpenModel::new(open_policy, detected_version);
         let mut reading = true;
         // A piped client can half-close before setup responds. Keep the
         // request side alive for any setter still owed by session/new.
-        while reading || model.awaiting_setup() {
+        while reading || model.awaiting_setup() || !sidecar_tasks.is_empty() {
             tokio::select! {
+                Some(messages) = sidecar_tasks.next(), if !sidecar_tasks.is_empty() => {
+                    for msg in messages {
+                        if host.tx.unbounded_send(Single(msg)).is_err() {
+                            break;
+                        }
+                    }
+                }
                 frame = host.rx.next(), if reading => {
                     let Some(mut frame) = frame else { reading = false; continue };
                     if let Single(Message::Request(request)) = &mut frame {
+                        if request.method.as_ref() == "initialize" {
+                            init_ids.insert(request.id.clone());
+                        } else if matches!(
+                            request.method.as_ref(),
+                            "session/new" | "session/resume" | "session/load"
+                        ) {
+                            setup_ids.insert(request.id.clone());
+                        }
+                        if let Some(meta_spec) = &setup_meta
+                            && let Some(Object(params)) = &mut request.params
+                        {
+                            meta_spec.apply_request(request.method.as_ref(), params);
+                        }
+                        if is_v1() && let Some(sc) = &sidecar {
+                            if request.method.as_ref() == "tool_call/cancel"
+                                && sc.has_step_cancel()
+                            {
+                                let id = request.id.clone();
+                                let params = match request.params.take() {
+                                    Some(Object(map)) => Some(map),
+                                    None => Some(Map::new()),
+                                    _ => None,
+                                };
+                                let sc = sc.clone();
+                                sidecar_tasks.push(Box::pin(async move {
+                                    vec![sc.handle_cancel_request(id, params).await]
+                                }));
+                                continue;
+                            }
+                            if request.method.as_ref() == "quota/status" && sc.has_quota() {
+                                let id = request.id.clone();
+                                let sc = sc.clone();
+                                sidecar_tasks.push(Box::pin(async move {
+                                    sc.handle_quota_request(id).await
+                                }));
+                                continue;
+                            }
+                        }
                         if request.method.as_ref() == "session/prompt"
                             && let Some(Object(params)) = &request.params
                             && let Some(sid) = params.get("sessionId").and_then(Value::as_str)
@@ -63,19 +125,57 @@ pub(super) async fn run(
                             continue;
                         }
                         frame = Single(next);
+                    }
+                    if let Single(Message::Response(Reply::Result { id, result })) = &mut frame {
+                        let was_init = init_ids.remove(id);
+                        let was_setup = setup_ids.remove(id);
+                        if is_v1() && let Some(sc) = &sidecar {
+                            if was_init {
+                                sc.annotate_initialize(result);
+                            }
+                            if was_setup && sc.has_quota() {
+                                let sc = sc.clone();
+                                sidecar_tasks.push(Box::pin(async move {
+                                    sc.background_quota_notification().await.into_iter().collect()
+                                }));
+                            }
+                        }
+                    } else if let Single(Message::Response(Reply::Error { id, .. })) = &frame {
+                        init_ids.remove(id);
+                        setup_ids.remove(id);
                     } else if let Single(Message::Notification(note)) = &mut frame {
                         model.notification(note);
-                        if outcomes.enabled()
-                            && note.method.as_ref() == "session/update"
+                        if note.method.as_ref() == "session/update"
                             && let Some(Object(params)) = &mut note.params
-                            && let Some(sid) = params
+                        {
+                            let sid = params
                                 .get("sessionId")
                                 .and_then(Value::as_str)
-                                .map(str::to_owned)
-                            && let Some(update) = params.get_mut("update")
-                            && let Some(quota_note) = outcomes.inspect_completion(&sid, update).await
-                        {
-                            let _ = host.tx.unbounded_send(Single(Message::Notification(quota_note)));
+                                .map(str::to_owned);
+                            if let Some(update) = params.get_mut("update") {
+                                if is_v1() && let Some(sc) = &sidecar {
+                                    sc.annotate_tool_update(update);
+                                    if sc.has_quota()
+                                        && update.get("sessionUpdate").and_then(Value::as_str)
+                                            == Some("state_update")
+                                        && update.get("stopReason").is_some_and(|v| !v.is_null())
+                                    {
+                                        let sc = sc.clone();
+                                        sidecar_tasks.push(Box::pin(async move {
+                                            sc.background_quota_notification()
+                                                .await
+                                                .into_iter()
+                                                .collect()
+                                        }));
+                                    }
+                                }
+                                if outcomes.enabled()
+                                    && let Some(sid) = &sid
+                                    && let Some(quota_note) = outcomes.inspect_completion(sid, update).await
+                                {
+                                    let _ = host.tx.unbounded_send(Single(Message::Notification(quota_note)));
+                                }
+                            }
                         }
                     }
                     state.deliver(&host, frame)?;
@@ -86,26 +186,40 @@ pub(super) async fn run(
         while let Some(mut frame) = peer.rx.next().await {
             if let Single(Message::Notification(note)) = &mut frame {
                 model.notification(note);
-                if outcomes.enabled()
-                    && note.method.as_ref() == "session/update"
+                if note.method.as_ref() == "session/update"
                     && let Some(Object(params)) = &mut note.params
-                    && let Some(sid) = params
+                {
+                    let sid = params
                         .get("sessionId")
                         .and_then(Value::as_str)
-                        .map(str::to_owned)
-                    && let Some(update) = params.get_mut("update")
-                    && let Some(quota_note) = outcomes.inspect_completion(&sid, update).await
-                {
-                    let _ = host
-                        .tx
-                        .unbounded_send(Single(Message::Notification(quota_note)));
+                        .map(str::to_owned);
+                    if let Some(update) = params.get_mut("update") {
+                        if is_v1()
+                            && let Some(sc) = &sidecar
+                        {
+                            sc.annotate_tool_update(update);
+                        }
+                        if outcomes.enabled()
+                            && let Some(sid) = &sid
+                            && let Some(quota_note) = outcomes.inspect_completion(sid, update).await
+                        {
+                            let _ = host
+                                .tx
+                                .unbounded_send(Single(Message::Notification(quota_note)));
+                        }
+                    }
                 }
             }
             state.deliver(&host, frame)?;
         }
+        while let Some(messages) = sidecar_tasks.next().await {
+            for msg in messages {
+                let _ = host.tx.unbounded_send(Single(msg));
+            }
+        }
         Ok::<_, Error>(())
-    };
-    tokio::try_join!(serve, pump)?;
+    });
+    tokio::try_join!(Box::pin(serve), pump)?;
     Ok(())
 }
 

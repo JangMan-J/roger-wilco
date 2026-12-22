@@ -1850,3 +1850,303 @@ for line in sys.stdin:
     assert_eq!(terminal["error"]["message"], "Quota exhausted");
     assert_eq!(terminal["error"]["data"]["class"], "usage_limit");
 }
+
+#[tokio::test]
+async fn sidecar_rpc_cancels_v1_tool_step_reports_quota_and_lowers_setup_meta() {
+    const SIDECAR_DONOR: &str = r#"
+import http.server, json, os, pathlib, sys, threading
+
+token = os.environ["SYNTH_SIDECAR_TOKEN"]
+assert len(token) >= 16
+journal = pathlib.Path(os.environ["SYNTH_JOURNAL"])
+sid = "s-sidecar-1"
+cancel_event = threading.Event()
+
+def record(item):
+    with journal.open("a") as f:
+        f.write(json.dumps(item) + "\n")
+
+def send(**obj):
+    print(json.dumps(dict(jsonrpc="2.0", **obj)), flush=True)
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        if self.headers.get("x-synth-csrf") != token or self.headers.get("Connect-Protocol-Version") != "1":
+            self.send_response(403)
+            self.end_headers()
+            return
+        n = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(n).decode() or "{}")
+        record({"http": self.path, "body": body})
+        if self.path == "/rpc/Steps":
+            out = {"steps": [
+                {"kind": "input"},
+                {"metadata": {"toolCall": {"id": "call-step-1"}}},
+                {"metadata": {"toolCall": {"id": "call-step-2"}}},
+            ]}
+        elif self.path == "/rpc/CancelSteps":
+            out = {}
+            cancel_event.set()
+        elif self.path == "/rpc/Quota":
+            out = {"response": {"groups": [{"displayName": "Core Pool", "buckets": [
+                {"bucketId": "p-weekly", "displayName": "Weekly", "window": "weekly",
+                 "remainingFraction": 0.25, "resetTime": "2026-12-25T00:00:00Z"},
+                {"bucketId": "p-5h", "window": "5h", "remainingFraction": 0.0}
+            ]}]}}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = json.dumps(out).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+class DummyHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        self.send_response(404)
+        self.end_headers()
+
+dummy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DummyHandler)
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=dummy.serve_forever, daemon=True).start()
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+def handle_prompt(rid):
+    send(method="session/update", params=dict(sessionId=sid, update=dict(
+        sessionUpdate="tool_call", toolCallId="call-step-2", name="exec_cmd", status="in_progress")))
+    cancelled = cancel_event.wait(timeout=5.0)
+    send(method="session/update", params=dict(sessionId=sid, update=dict(
+        sessionUpdate="tool_call_update", toolCallId="call-step-2",
+        status="failed" if cancelled else "completed")))
+    send(method="session/update", params=dict(sessionId=sid, update=dict(
+        sessionUpdate="agent_message_chunk",
+        content=dict(type="text", text="cancelled-step-only" if cancelled else "not-cancelled"))))
+    # vocab-allow: ACP stopReason wire value
+    send(id=rid, result=dict(stopReason="end_turn"))
+
+for line in sys.stdin:
+    q = json.loads(line)
+    m, rid, p = q["method"], q.get("id"), q.get("params", {})
+    if m == "initialize":
+        send(id=rid, result=dict(
+            protocolVersion=1,
+            agentCapabilities=dict(sessionCapabilities=dict(fork={}, additionalDirectories={}), mcpCapabilities=dict(http=True)),
+            agentInfo=dict(name="d", version="1")))
+    elif m == "session/new":
+        record({"new_meta": p.get("_meta")})
+        send(id=rid, result=dict(sessionId=sid))
+    elif m == "session/fork":
+        record({"fork_meta": p.get("_meta")})
+        send(id=rid, result=dict(sessionId="s-forked-1"))
+    elif m == "session/prompt":
+        threading.Thread(target=handle_prompt, args=(rid,), daemon=True).start()
+    elif m == "session/close":
+        send(id=rid, result={})
+"#;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("donor.py");
+    let journal = tmp.path().join("journal.jsonl");
+    std::fs::write(&script, SIDECAR_DONOR).unwrap();
+    let cfg = json!({"targets": [{
+        "id": "bridged",
+        "harness_label": "Bridged",
+        "acp_version": 1,
+        "transport": "local",
+        "command": ["python3", "-u", &script],
+        "env": {"SYNTH_JOURNAL": &journal},
+        "setup_meta": {
+            "namespace": "vendor_ns",
+            "disable_builtin_tools_on_mcp_key": "disableBuiltInTools",
+            "force_eager_mcp_tools_key": "forceAllToolsEager",
+            "eager_mcp_servers_key": "eagerMcpServers",
+            "additional_roots_key": "additionalRoots",
+            "fork_point_key": "forkPoint"
+        },
+        "sidecar_rpc": {
+            "token_env": "SYNTH_SIDECAR_TOKEN",
+            "token_header": "x-synth-csrf",
+            "headers": {"Connect-Protocol-Version": "1"},
+            "step_cancel": {
+                "steps_path": "/rpc/Steps",
+                "cancel_path": "/rpc/CancelSteps",
+                "session_field": "cascadeId",
+                "steps_pointer": "/steps",
+                "tool_id_pointer": "/metadata/toolCall/id",
+                "indices_field": "stepIndices"
+            },
+            "quota": {
+                "path": "/rpc/Quota",
+                "groups_pointer": "/response/groups",
+                "group_label_pointer": "/displayName",
+                "buckets_pointer": "/buckets",
+                "id_pointer": "/bucketId",
+                "label_pointer": "/displayName",
+                "window_pointer": "/window",
+                "remaining_fraction_pointer": "/remainingFraction",
+                "reset_time_pointer": "/resetTime"
+            }
+        }
+    }]});
+    std::fs::write(tmp.path().join("targets.json"), cfg.to_string()).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acpx", "open", "--config"])
+        .arg(tmp.path().join("targets.json"))
+        .arg("bridged/default")
+        .env("ROGER_ACP_CACHE", tmp.path().join("cache.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut peer = Peer {
+        stdin: child.stdin.take().unwrap(),
+        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+        seen: Vec::new(),
+        _child: child,
+    };
+
+    peer.send(init_request()).await;
+    let init = peer.until(|v| v["id"] == 7).await;
+    let init_res = &init.last().unwrap()["result"];
+    assert_eq!(init_res["capabilities"]["quota"], json!({}));
+    let synth_list = init_res["capabilities"]["_meta"]["roger.synthesis"]["synthesized"]
+        .as_array()
+        .unwrap();
+    assert!(synth_list.contains(&json!("tool_call/cancel")));
+    assert!(synth_list.contains(&json!("quota/status")));
+
+    peer.send(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "session/new",
+        "params": {
+            "cwd": "/tmp",
+            "additionalDirectories": ["/tmp/extra"],
+            "mcpServers": [{"type": "http", "name": "host_tools", "url": "http://127.0.0.1:9/mcp"}]
+        }
+    }))
+    .await;
+    let setup_frames = peer.until(|v| v["method"] == "quota/status_update").await;
+    let quota_note = setup_frames.last().unwrap();
+    assert_eq!(quota_note["params"]["pools"][0]["poolId"], "p-weekly");
+    assert_eq!(
+        quota_note["params"]["pools"][0]["label"],
+        "Core Pool (weekly)"
+    );
+    assert_eq!(
+        quota_note["params"]["pools"][0]["meters"][0]["usedPercent"],
+        75.0
+    );
+    assert_eq!(quota_note["params"]["pools"][1]["state"], "exhausted");
+
+    peer.send(json!({"jsonrpc":"2.0","id":81,"method":"quota/status","params":{}}))
+        .await;
+    let q_reply = peer.until(|v| v["id"] == 81).await;
+    assert_eq!(
+        q_reply.last().unwrap()["result"]["pools"][0]["poolId"],
+        "p-weekly"
+    );
+
+    peer.send(json!({
+        "jsonrpc": "2.0",
+        "id": 82,
+        "method": "session/fork",
+        "params": {"sessionId": "s-sidecar-1", "cwd": "/tmp", "cursorId": "step-3"}
+    }))
+    .await;
+    peer.until(|v| v["id"] == 82).await;
+
+    peer.send(json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "session/prompt",
+        "params": {"sessionId": "s-sidecar-1", "idempotencyKey": "k-sc-1", "prompt": [{"type": "text", "text": "go"}]}
+    }))
+    .await;
+    let tool_frames = peer
+        .until(|v| {
+            v["method"] == "session/update"
+                && v["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && v["params"]["update"]["status"] == "in_progress"
+        })
+        .await;
+    assert_eq!(
+        tool_frames.last().unwrap()["params"]["update"]["capabilities"],
+        json!({"cancel": {}})
+    );
+
+    // Unknown toolCallId returns -32602 without calling CancelSteps
+    peer.send(json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "tool_call/cancel",
+        "params": {"sessionId": "s-sidecar-1", "toolCallId": "nonexistent"}
+    }))
+    .await;
+    let bad_cancel = peer.until(|v| v["id"] == 91).await;
+    assert_eq!(bad_cancel.last().unwrap()["error"]["code"], -32602);
+
+    // Known toolCallId resolves index [2] and cancels just that step
+    peer.send(json!({
+        "jsonrpc": "2.0",
+        "id": 92,
+        "method": "tool_call/cancel",
+        "params": {"sessionId": "s-sidecar-1", "toolCallId": "call-step-2"}
+    }))
+    .await;
+    let ok_cancel = peer.until(|v| v["id"] == 92).await;
+    assert_eq!(ok_cancel.last().unwrap()["result"], json!({}));
+
+    let _settled = peer
+        .until(|v| {
+            v["method"] == "session/update"
+                && v["params"]["update"]["sessionUpdate"] == "state_update"
+                && v["params"]["update"]["stopReason"] == "end_turn"
+        })
+        .await;
+    assert!(
+        peer.seen
+            .iter()
+            .any(|f| { f["params"]["update"]["content"]["text"] == "cancelled-step-only" }),
+        "{:#?}",
+        peer.seen
+    );
+
+    let logged: Vec<Value> = std::fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        logged[0]["new_meta"]["vendor_ns"],
+        json!({
+            "disableBuiltInTools": true,
+            "forceAllToolsEager": true,
+            "eagerMcpServers": ["host_tools"],
+            "additionalRoots": ["/tmp/extra"]
+        })
+    );
+    assert!(
+        logged
+            .iter()
+            .any(|r| r["fork_meta"]["vendor_ns"]["forkPoint"] == json!({"messageId": "step-3"}))
+    );
+    let cancel_calls: Vec<&Value> = logged
+        .iter()
+        .filter(|r| r["http"] == "/rpc/CancelSteps")
+        .collect();
+    assert_eq!(cancel_calls.len(), 1);
+    assert_eq!(
+        cancel_calls[0]["body"],
+        json!({"cascadeId": "s-sidecar-1", "stepIndices": [2]})
+    );
+}

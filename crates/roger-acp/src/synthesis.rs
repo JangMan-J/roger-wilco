@@ -2573,6 +2573,7 @@ async fn pump(
         tokio::select! {
             _ = async {
                 match deadline {
+                    // no-poll: one-shot steering deadline; I/O events still wake this select immediately.
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending::<()>().await,
                 }

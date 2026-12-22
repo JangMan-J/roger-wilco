@@ -23,6 +23,9 @@ pub(crate) struct OpenPolicy {
     pub live_cache: Option<(crate::catalog::TargetSpec, PathBuf)>,
     pub outcome_check: Option<crate::outcome::OutcomeSpec>,
     pub diagnostic_rules: Vec<crate::outcome::DiagnosticRule>,
+    pub setup_meta: Option<crate::sidecar::SetupMetaSpec>,
+    pub sidecar_rpc: Option<crate::sidecar::SidecarRpcSpec>,
+    pub sidecar_client: Option<Arc<crate::sidecar::SidecarClient>>,
 }
 
 impl From<Option<String>> for OpenPolicy {

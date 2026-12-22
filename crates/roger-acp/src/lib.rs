@@ -14,6 +14,7 @@ mod open_model;
 pub mod outcome;
 mod owner;
 mod probe;
+pub mod sidecar;
 mod synthesis;
 mod target;
 
@@ -290,13 +291,16 @@ pub(crate) async fn serve_connection(
     open_policy: impl Into<open_model::OpenPolicy>,
     managed: Option<ManagedEndpoint>,
 ) -> Result<(), Error> {
-    let open_policy = open_policy.into();
+    let mut open_policy = open_policy.into();
     let mut state = Ingress::native(allow_subagents);
     let exit = managed.map(|ctx| {
         state.managed = Some(ctx.link);
         ctx.exit
     });
     let mut child = config.clone();
+    if let Some(spec) = open_policy.sidecar_rpc.clone() {
+        open_policy.sidecar_client = Some(sidecar::SidecarClient::prepare(&mut child, spec));
+    }
     let _lifetime = if let Some(spec) = spec {
         let (server, endpoint, pending, rx) = HookServer::bind(spec).await?;
         let mount = HookMount::stage(
@@ -346,7 +350,11 @@ async fn serve_adaptive_endpoint(
     let (host, driver) = transport.into_channel_and_future();
     let (mut client, observer) = Channel::duplex();
     let (mut agent, ingress) = Channel::duplex();
-    let connect = target::connect(endpoint, ingress, exit);
+    let pid_slot = open_policy
+        .sidecar_client
+        .as_ref()
+        .map(|client| client.pid_slot());
+    let connect = target::connect(endpoint, ingress, exit, pid_slot);
     let serve = async move {
         let Some(mut first) = client.rx.next().await else {
             return Ok(());
@@ -549,9 +557,13 @@ async fn serve_endpoint(
     let (host, driver) = transport.into_channel_and_future();
     let (client, observer) = Channel::duplex();
     let (agent, ingress) = Channel::duplex();
+    let pid_slot = open_policy
+        .sidecar_client
+        .as_ref()
+        .map(|client| client.pid_slot());
     let serve = async move {
         tokio::try_join!(
-            target::connect(endpoint, ingress, exit),
+            target::connect(endpoint, ingress, exit, pid_slot),
             negotiate(client, agent, versions, &config, state, auth)
         )?;
         Ok::<(), Error>(())
