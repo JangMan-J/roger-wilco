@@ -14,6 +14,7 @@ enum Kind {
     Message,
     Thought,
     Tool,
+    Compaction,
 }
 
 /// Per-item translation state.
@@ -70,6 +71,7 @@ impl Updates {
             Some("toolCall") => Kind::Tool,
             Some("agentMessage") => Kind::Message,
             Some("reasoning") => Kind::Thought,
+            Some("compaction") => Kind::Compaction,
             _ => return vec![],
         };
         // Revision order: a terminal item, a repeated revision or a rewind is
@@ -94,6 +96,22 @@ impl Updates {
                     entry.done = true;
                 }
                 vec![send(session, tool_update(id, item))]
+            }
+            Kind::Compaction => {
+                if method == "item/completed" {
+                    entry.done = true;
+                    let status = match item["status"].as_str() {
+                        Some("failed") | Some("rejected") => "failed",
+                        Some("cancelled") => "cancelled",
+                        _ => "completed",
+                    };
+                    let summary = whole_text(item);
+                    vec![send(session, compaction_update(id, status, &summary))]
+                } else if method == "item/started" {
+                    vec![send(session, compaction_update(id, "in_progress", ""))]
+                } else {
+                    vec![]
+                }
             }
             _ if method != "item/completed" => vec![],
             _ => {
@@ -145,6 +163,9 @@ impl Updates {
             return vec![];
         }
         entry.streamed.push_str(&piece);
+        if kind == Kind::Compaction {
+            return vec![send(session, compaction_chunk(id, &piece))];
+        }
         let name = if kind == Kind::Thought {
             "agent_thought_chunk"
         } else {
@@ -276,6 +297,26 @@ fn text_update(name: &str, id: &str, text: &str, whole: bool) -> Value {
     let block = json!({"type": "text", "text": text});
     let content = if whole { json!([block]) } else { block };
     json!({"sessionUpdate": name, "messageId": id, "content": content})
+}
+
+/// A `compaction_update` patch. An empty summary omits the field so the client
+/// keeps any streamed text; a terminal status always closes the compaction.
+fn compaction_update(id: &str, status: &str, summary: &str) -> Value {
+    let mut update =
+        json!({"sessionUpdate": "compaction_update", "compactionId": id, "status": status});
+    if !summary.is_empty() {
+        update["summary"] = json!([{"type": "text", "text": summary}]);
+    }
+    update
+}
+
+/// A `compaction_summary_chunk` appending streamed summary text.
+fn compaction_chunk(id: &str, text: &str) -> Value {
+    json!({
+        "sessionUpdate": "compaction_summary_chunk",
+        "compactionId": id,
+        "content": {"type": "text", "text": text},
+    })
 }
 
 /// Wrap an update object as a `session/update` notification.

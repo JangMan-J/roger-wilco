@@ -37,3 +37,22 @@ fn native_features() {
 fn native_lifecycle() {
     run("tests/acp_msp_lifecycle.py");
 }
+
+fn run_cases(script: &str, cases: &[&str]) {
+    let status = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-I", script, env!("CARGO_BIN_EXE_roger")])
+        .args(cases)
+        .status()
+        .expect("Python required for stdio integration tests");
+    assert!(status.success(), "{script} exited {status}");
+}
+
+#[test]
+fn native_controls() {
+    // Compaction projection and the subagent roster query. Child control and
+    // rewind have no ACPv2 client consumer, so they are not asserted here.
+    run_cases(
+        "tests/acp_msp_controls.py",
+        &["auto", "compact", "noop", "unavailable", "list"],
+    );
+}

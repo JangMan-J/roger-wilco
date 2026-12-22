@@ -59,6 +59,8 @@ enum Pending {
     List,
     Resume,
     Fork,
+    Compact(String),
+    Roster(String),
     Rename(String, String),
     Close(String),
 }
@@ -273,6 +275,29 @@ impl Bridge {
                 "session/leave",
                 json!({"sessionId":sid,"commandId":command(),"stop":true}),
             ),
+            "session/compact" | "_msp/session/compact" => {
+                if session.active.is_some() {
+                    return vec![error(
+                        id,
+                        -32002,
+                        "Cannot compact while a request is running",
+                    )];
+                }
+                self.send(
+                    id,
+                    Pending::Compact(sid.into()),
+                    // vocab-allow: MSP method name
+                    "session/compact",
+                    json!({"sessionId":sid,"commandId":command()}),
+                )
+            }
+            "subagent/list" | "_msp/subagent/list" => self.send(
+                id,
+                Pending::Roster(sid.into()),
+                // vocab-allow: MSP method name
+                "subagent/list",
+                json!({"sessionId":sid}),
+            ),
             _ => vec![error(id, -32601, "Method not found")],
         }
     }
@@ -469,6 +494,23 @@ impl Bridge {
             }
             Pending::Resume => self.bind(id, v, false),
             Pending::Fork => self.bind(id, v, true),
+            Pending::Compact(sid) => {
+                if v["commandId"] != key {
+                    return vec![error(
+                        id,
+                        -32603,
+                        "Compaction acknowledgement did not match",
+                    )];
+                }
+                let _ = sid;
+                // Admission only: the outcome arrives as a compaction item. The
+                // host result (accepted/noop + reason) passes through verbatim.
+                vec![result(id, v.clone())]
+            }
+            Pending::Roster(sid) => {
+                let _ = sid;
+                vec![result(id, v.clone())]
+            }
             Pending::Close(sid) => {
                 if v["status"] != "accepted" || v["commandId"] != key {
                     return vec![error(id, -32603, "Session leave was not accepted")];
@@ -586,7 +628,12 @@ impl Bridge {
         let owner = p["item"]["turnId"]
             .as_str()
             .or_else(|| p["turnId"].as_str());
-        if s.active.is_none() || (owner.is_some() && owner != s.active.as_deref()) {
+        // Compaction is session-level: a manual compaction item arrives after the
+        // request ended, so it is not gated on the active request.
+        let is_compaction = p["item"]["kind"].as_str() == Some("compaction");
+        if !is_compaction
+            && (s.active.is_none() || (owner.is_some() && owner != s.active.as_deref()))
+        {
             return vec![];
         }
         let mut out: Vec<_> = s
