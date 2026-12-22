@@ -59,6 +59,10 @@ pub struct VendorRule {
     /// For a fork rule, the result JSON pointer naming the new session id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_pointer: Option<String>,
+    /// For a fork rule, load the new session in the donor before acknowledging,
+    /// when the donor forks a stored child that is not yet live.
+    #[serde(default)]
+    pub load_after: bool,
 }
 
 impl VendorRule {
@@ -429,6 +433,7 @@ mod tests {
                     inject_session: false,
                     params: None,
                     session_pointer: None,
+                    load_after: false,
                 },
                 VendorRule {
                     method: "quota/status".into(),
@@ -437,6 +442,7 @@ mod tests {
                     inject_session: false,
                     params: None,
                     session_pointer: None,
+                    load_after: false,
                 },
             ],
         };

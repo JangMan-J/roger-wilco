@@ -342,6 +342,11 @@ enum Pending {
     VendorFork {
         cwd: Option<Value>,
         session_pointer: String,
+        load_after: bool,
+    },
+    VendorForkLoad {
+        client_id: Value,
+        session: String,
     },
     VendorRewind {
         session: String,
@@ -837,6 +842,7 @@ impl Synth {
                         .session_pointer
                         .clone()
                         .unwrap_or_else(|| "/newSessionId".into()),
+                    load_after: rule.load_after,
                 }
             } else if rule.mapper == crate::vendor::Mapper::Rewind {
                 Pending::VendorRewind {
@@ -2242,6 +2248,7 @@ impl Synth {
             Pending::VendorFork {
                 cwd,
                 session_pointer,
+                load_after,
             } => {
                 let Some(new_sid) = res
                     .pointer(&session_pointer)
@@ -2262,11 +2269,34 @@ impl Synth {
                             "Cannot create session receipts",
                         ))]);
                     };
-                    s.activate(cwd)?;
+                    s.activate(cwd.clone())?;
                 }
+                if !load_after {
+                    return Ok(vec![Out::Client(result(
+                        id,
+                        self.session_result(Some(&new_sid), json!({"sessionId": new_sid})),
+                    ))]);
+                }
+                // The donor forks a stored child that must be loaded before it can
+                // be prompted; load it now and answer the fork once it is live.
+                let load_id = json!(self.next("vendor-fork-load"));
+                self.pending.insert(
+                    id_key(&load_id),
+                    Pending::VendorForkLoad {
+                        client_id: id,
+                        session: new_sid.clone(),
+                    },
+                );
+                let mut load_params = json!({"sessionId": new_sid, "mcpServers": []});
+                if let Some(cwd) = cwd {
+                    load_params["cwd"] = cwd;
+                }
+                vec![Out::Agent(request(load_id, "session/load", load_params))]
+            }
+            Pending::VendorForkLoad { client_id, session } => {
                 vec![Out::Client(result(
-                    id,
-                    self.session_result(Some(&new_sid), json!({"sessionId": new_sid})),
+                    client_id,
+                    self.session_result(Some(&session), json!({"sessionId": session})),
                 ))]
             }
             Pending::VendorRewind { session, cursor_id } => {
