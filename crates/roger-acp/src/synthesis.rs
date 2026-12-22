@@ -291,6 +291,10 @@ struct Session {
     /// A silent v1 load suppresses history but can supply the new session's
     /// inventories via notifications. Commit them only if the load succeeds.
     silent_load: Option<Map<String, Value>>,
+    /// A stopped-state update held back until a vendor usage read supplies its counts.
+    pending_idle: Option<Value>,
+    /// The previous completion's cumulative vendor usage, for per-request deltas.
+    vendor_baseline: Option<Value>,
 }
 
 impl Session {
@@ -330,6 +334,11 @@ enum Pending {
     Close {
         session: String,
     },
+    Vendor(crate::vendor::Mapper),
+    VendorQuota,
+    VendorUsage {
+        session: String,
+    },
     Other,
 }
 
@@ -361,6 +370,8 @@ pub(crate) struct Synth {
     negotiated: Value,
     nonce: String,
     counter: u64,
+    vendor_rpc: Option<crate::vendor::VendorRpcSpec>,
+    wire_events: Option<crate::vendor::WireEventsSpec>,
 }
 
 const RECEIPT_FIELDS: &[&str] = &["sessionId", "prompt", "_meta"];
@@ -495,6 +506,8 @@ impl Synth {
             negotiated: Value::Null,
             nonce: nonce.to_owned(),
             counter: 0,
+            vendor_rpc: None,
+            wire_events: None,
         }
     }
 
@@ -804,6 +817,19 @@ impl Synth {
     }
 
     fn client_request(&mut self, id: Value, method: &str, params: Value) -> Vec<Out> {
+        if let Some(vendor) = &self.vendor_rpc
+            && let Some(rule) = vendor.lookup(method)
+        {
+            let mut donor_params = params.clone();
+            if rule.inject_session
+                && let Some(sid) = params.get("sessionId")
+            {
+                donor_params["sessionId"] = sid.clone();
+            }
+            self.pending
+                .insert(id_key(&id), Pending::Vendor(rule.mapper));
+            return vec![Out::Agent(request(id, &rule.donor_method, donor_params))];
+        }
         let forward = |synth: &mut Self, pending: Pending, method: &str, params: Value| {
             synth.pending.insert(id_key(&id), pending);
             vec![Out::Agent(request(id.clone(), method, params))]
@@ -1538,10 +1564,43 @@ impl Synth {
                         .usage
                         .take()
                 });
+                let vendor_usage = usage.is_none()
+                    && self
+                        .vendor_rpc
+                        .as_ref()
+                        .and_then(|v| v.usage_read_method())
+                        .is_some();
+                if vendor_usage {
+                    let method = self
+                        .vendor_rpc
+                        .as_ref()
+                        .and_then(|v| v.usage_read_method())
+                        .expect("usage method")
+                        .to_owned();
+                    let uid = json!(self.next("vendor-usage"));
+                    self.pending.insert(
+                        id_key(&uid),
+                        Pending::VendorUsage {
+                            session: session.to_owned(),
+                        },
+                    );
+                    self.sessions
+                        .get_mut(session)
+                        .expect("session exists")
+                        .pending_idle = Some(completion);
+                    out.push(Out::Agent(request(
+                        uid,
+                        &method,
+                        json!({"sessionId": session}),
+                    )));
+                    self.quota_refresh(&mut out);
+                    return Ok(out);
+                }
                 if let Some(usage) = usage {
                     completion["usage"] = usage;
                 }
                 out.extend(self.set_state(session, State::Stopped, Some(completion)));
+                self.quota_refresh(&mut out);
             }
             Err(err) if inserted => {
                 out.extend(self.set_state(
@@ -1560,6 +1619,11 @@ impl Synth {
                 }
             }
         }
+        Ok(self.close_work(session, out))
+    }
+
+    /// Release completed work and advance any close or held submission.
+    fn close_work(&mut self, session: &str, mut out: Vec<Out>) -> Vec<Out> {
         let s = self.sessions.get_mut(session).expect("session exists");
         s.work = None;
         if let Some(link) = &self.managed {
@@ -1582,7 +1646,25 @@ impl Synth {
         } else if let Some(next) = s.held.pop_front() {
             out.extend(self.dispatch(session, next));
         }
-        Ok(out)
+        out
+    }
+
+    /// Refresh subscription quota after completed work, when configured.
+    fn quota_refresh(&mut self, out: &mut Vec<Out>) {
+        if self
+            .vendor_rpc
+            .as_ref()
+            .is_some_and(|v| v.quota_status_method.is_some())
+        {
+            let qid = json!(self.next("vendor-quota"));
+            if let Some(vendor) = &self.vendor_rpc
+                && let Some(req) = vendor.quota_refresh(qid)
+            {
+                self.pending
+                    .insert(id_key(&req["id"]), Pending::VendorQuota);
+                out.push(Out::Agent(req));
+            }
+        }
     }
 
     // ---- agent -> client -------------------------------------------------
@@ -1618,7 +1700,14 @@ impl Synth {
                 *pending = Reverse::Other;
                 Ok(vec![Out::Client(message)])
             }
-            (Some(_), None) => Ok(vec![Out::Client(message)]),
+            (Some(m), None) => {
+                if let Some(wire) = &self.wire_events
+                    && let Some(update_params) = wire.unwrap(m, &params)
+                {
+                    return self.agent_update(update_params);
+                }
+                Ok(vec![Out::Client(message)])
+            }
             (None, Some(id)) => self.agent_response(id, message),
             (None, None) => Ok(vec![Out::Client(message)]),
         }
@@ -1963,6 +2052,14 @@ impl Synth {
                 self.unlisted_model = crate::open_model::accepts_unlisted(&res);
                 self.native = native;
                 self.negotiated = res;
+                if self.vendor_rpc.as_ref().is_some_and(|v| {
+                    v.quota_status_method.is_some()
+                        || v.rules
+                            .iter()
+                            .any(|r| r.mapper == crate::vendor::Mapper::Quota)
+                }) {
+                    v2["capabilities"]["quota"] = json!({"status":{}});
+                }
                 vec![Out::Client(result(id, v2))]
             }
             Pending::List { filter_cwd } => vec![Out::Client(result(
@@ -2068,6 +2165,27 @@ impl Synth {
                 self.sessions.remove(&session);
                 out.push(Out::Client(result(id, res)));
                 out
+            }
+            Pending::Vendor(mapper) => vec![Out::Client(result(id, mapper.map(&res)))],
+            Pending::VendorQuota => vec![Out::Client(json!({
+                "jsonrpc":"2.0","method":"quota/status_update",
+                "params":crate::vendor::Mapper::Quota.map(&res),
+            }))],
+            Pending::VendorUsage { session } => {
+                let current = res["usage"].clone();
+                let (mut completion, delta) = {
+                    let s = self.sessions.get_mut(&session).expect("session exists");
+                    let completion = s
+                        .pending_idle
+                        .take()
+                        .unwrap_or_else(|| json!({"stopReason":"end_turn"}));
+                    let delta = crate::vendor::usage_delta(s.vendor_baseline.as_ref(), &current);
+                    s.vendor_baseline = Some(current);
+                    (completion, delta)
+                };
+                completion["usage"] = delta;
+                let out = self.set_state(&session, State::Stopped, Some(completion));
+                self.close_work(&session, out)
             }
             Pending::Other => vec![Out::Client(message)],
         })
@@ -2496,6 +2614,7 @@ pub(super) fn to_frame(value: Value) -> Result<TransportFrame, Error> {
 }
 
 /// Run the synthesis between a v2 `client` and a v1 `agent` channel.
+#[allow(clippy::too_many_arguments)] // mirrors the ingress spec set passed into synthesis
 pub(crate) async fn run(
     client: Channel,
     agent: Channel,
@@ -2503,6 +2622,8 @@ pub(crate) async fn run(
     session_stager: Option<SessionStager>,
     subagents: crate::Subagents,
     managed: Option<managed::ManagedLink>,
+    vendor_rpc: Option<crate::vendor::VendorRpcSpec>,
+    wire_events: Option<crate::vendor::WireEventsSpec>,
 ) -> Result<(), Error> {
     // Separate bindings can use the same agent name and native session ID.
     // Keep both receipt locks and session indexes in the binding partition.
@@ -2518,6 +2639,8 @@ pub(crate) async fn run(
         subagents,
         session_stager,
         state_dir: Some(history_root),
+        vendor_rpc,
+        wire_events,
         ..Synth::default()
     };
     pump(synth, client, agent, hooks).await

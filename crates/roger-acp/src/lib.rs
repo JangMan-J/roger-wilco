@@ -19,6 +19,7 @@ mod probe;
 pub mod sidecar;
 mod synthesis;
 mod target;
+mod vendor;
 
 pub use agent_client_protocol::AcpAgentConfig;
 use agent_client_protocol::{
@@ -372,6 +373,8 @@ async fn serve_adaptive_endpoint(
         .as_ref()
         .map(|client| client.pid_slot());
     let connect = target::connect(endpoint, ingress, exit, pid_slot);
+    let vendor_rpc = open_policy.vendor_rpc.clone();
+    let wire_events = open_policy.wire_events.clone();
     let serve = async move {
         let Some(mut first) = client.rx.next().await else {
             return Ok(());
@@ -481,7 +484,9 @@ async fn serve_adaptive_endpoint(
                     state.hooks.take(),
                     state.session_stager.take(),
                     std::mem::take(&mut state.subagents),
-                    state.managed.clone()
+                    state.managed.clone(),
+                    vendor_rpc,
+                    wire_events,
                 ),
                 negotiate(
                     inner,

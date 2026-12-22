@@ -15,6 +15,7 @@ use crate::{
     outcome::{DiagnosticRule, OutcomeSpec},
     probe,
     sidecar::{SetupMetaSpec, SidecarRpcSpec},
+    vendor::{VendorRpcSpec, WireEventsSpec},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -245,6 +246,12 @@ pub struct TargetSpec {
     /// Declarative loopback HTTP JSON RPC control endpoints owned by the donor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_rpc: Option<SidecarRpcSpec>,
+    /// Declarative ACPv2 request -> donor vendor method translation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor_rpc: Option<VendorRpcSpec>,
+    /// Declarative vendor notification unwrapping into session updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_events: Option<WireEventsSpec>,
 }
 
 fn minimum_version() -> u8 {
@@ -395,6 +402,15 @@ impl TargetSpec {
                 .validate()
                 .map_err(|message| format!("target {:?}: {message}", self.id))?;
         }
+        if let Some(vendor) = &self.vendor_rpc {
+            vendor
+                .validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
+        }
+        if let Some(wire) = &self.wire_events {
+            wire.validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
+        }
         if self.harness_label.trim().is_empty() {
             return Err(format!(
                 "target {:?}: harness_label cannot be empty",
@@ -531,6 +547,8 @@ impl TargetSpec {
             diagnostic_rules: self.diagnostic_rules.clone(),
             setup_meta: self.setup_meta.clone(),
             sidecar_rpc: self.sidecar_rpc.clone(),
+            vendor_rpc: self.vendor_rpc.clone(),
+            wire_events: self.wire_events.clone(),
             sidecar_client: None,
         }
     }

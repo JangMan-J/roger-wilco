@@ -26,6 +26,8 @@ pub(crate) struct OpenPolicy {
     pub diagnostic_rules: Vec<crate::outcome::DiagnosticRule>,
     pub setup_meta: Option<crate::sidecar::SetupMetaSpec>,
     pub sidecar_rpc: Option<crate::sidecar::SidecarRpcSpec>,
+    pub vendor_rpc: Option<crate::vendor::VendorRpcSpec>,
+    pub wire_events: Option<crate::vendor::WireEventsSpec>,
     pub sidecar_client: Option<Arc<crate::sidecar::SidecarClient>>,
 }
 
