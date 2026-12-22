@@ -50,6 +50,7 @@ def peer():
         grantedCapabilities=[], experimentalApi=False, sessionDurability="ephemeral",
     )
     assert "id" not in read("initialized")
+    reply(read("usage/read"))
     start = read("session/start")
     assert start["params"]["workspaceRoot"] == os.getcwd(), start
     assert start["params"]["commandId"], start

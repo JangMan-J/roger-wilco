@@ -55,6 +55,9 @@ def peer():
                          contextLimit=None, outputLimit=None, cost=None)
             emit(id=frame["id"], result=dict(models=[model], providerId="meta", profileId=None, source="fakeCatalog"))
             continue
+        if method == "usage/read":
+            emit(id=frame["id"], result={})
+            continue
         assert method == next(expected, None), frame
         if method == "initialized":
             continue

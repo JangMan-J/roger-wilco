@@ -1,9 +1,11 @@
 //! ACPv2 adapter for a single MSP stdio host. Host commands have their own
 //! UUIDs; neither a provider call id nor a client RPC id is a task id.
+mod account;
 mod cancel;
 mod setup;
 mod updates;
 
+use crate::synthesis::managed::{STEERING, STEERING_VERSION};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io, process::Stdio, time::Duration};
 use tokio::{
@@ -49,6 +51,11 @@ enum Pending {
     Models(Value),
     Select(String, String),
     Prompt(String, Value, Option<String>),
+    Steer(String, String, Value, String),
+    Effort(String, String),
+    Quota,
+    List,
+    Rename(String, String),
     Close(String),
 }
 
@@ -56,6 +63,8 @@ enum Pending {
 struct Session {
     options: Value,
     active: Option<String>,
+    message_id: Option<String>,
+    tokens: account::Tokens,
     updates: updates::Updates,
     receipts: HashMap<String, String>,
 }
@@ -64,6 +73,7 @@ struct Session {
 struct Bridge {
     ready: bool,
     mcp: bool,
+    quota: Option<Value>,
     sessions: HashMap<String, Session>,
     calls: HashMap<String, (Value, Pending)>,
     approvals: HashMap<String, Value>,
@@ -128,11 +138,51 @@ impl Bridge {
                 Err(msg) => vec![error(id, -32602, msg)],
             };
         }
+        if method == "quota/status" {
+            return vec![result(
+                id,
+                self.quota.clone().unwrap_or_else(|| json!({"pools":[]})),
+            )];
+        }
+        if method == "session/list" {
+            let cwd = p["cwd"].as_str().unwrap_or_default();
+            return self.send(
+                id,
+                Pending::List,
+                // vocab-allow: MSP method name
+                "session/list",
+                json!({"workspaceRoot":cwd,"commandId":command(),"limit":50}),
+            );
+        }
         let Some(session) = self.sessions.get_mut(sid) else {
             return vec![error(id, -32002, "Session not found")];
         };
         match method {
             "session/prompt" => {
+                let Some(input) = setup::input(&p["prompt"]) else {
+                    return vec![error(id, -32602, "Expected a nonempty text prompt")];
+                };
+                // A steering insertion targets the running request, not a new one.
+                if let Some(marker) = p["_meta"][STEERING].as_str() {
+                    let Some(active) = session.active.clone() else {
+                        return vec![error(id, -32000, "No active request to steer")];
+                    };
+                    if session.message_id.as_deref() != Some(marker) {
+                        return vec![error(
+                            id,
+                            -32000,
+                            "Steering target does not match the running request",
+                        )];
+                    }
+                    let key = command();
+                    return self.send(
+                        id,
+                        Pending::Steer(sid.into(), key.clone(), p["prompt"].clone(), active.clone()),
+                        // vocab-allow: MSP method name
+                        "turn/steer",
+                        json!({"sessionId":sid,"commandId":key,"expectedTurnId":active,"input":input}),
+                    );
+                }
                 let retry = match p.get("idempotencyKey") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(k)) if (1..=255).contains(&k.chars().count()) => {
@@ -146,9 +196,6 @@ impl Bridge {
                 if session.active.is_some() {
                     return vec![error(id, -32000, "Session already running")];
                 }
-                let Some(input) = setup::input(&p["prompt"]) else {
-                    return vec![error(id, -32602, "Expected a nonempty text prompt")];
-                };
                 let active = command();
                 session.active = Some(active.clone());
                 self.send(
@@ -175,6 +222,33 @@ impl Bridge {
                     json!({"sessionId":sid,"commandId":command(),"model":{"modelId":model}}),
                 )
             }
+            "session/set_config_option" if p["configId"] == "thought_level" => {
+                let Some(level) = p["value"].as_str().filter(|s| !s.is_empty()) else {
+                    return vec![error(id, -32602, "Missing reasoning level")];
+                };
+                let Some(tier) = account::level_to_tier(level) else {
+                    return vec![error(id, -32602, "Unknown reasoning level")];
+                };
+                self.send(
+                    id,
+                    Pending::Effort(sid.into(), level.into()),
+                    // vocab-allow: MSP method name
+                    "session/setReasoningEffort",
+                    json!({"sessionId":sid,"commandId":command(),"reasoningEffort":tier}),
+                )
+            }
+            "session/set_title" => {
+                let Some(title) = p["title"].as_str() else {
+                    return vec![error(id, -32602, "Missing title")];
+                };
+                self.send(
+                    id,
+                    Pending::Rename(sid.into(), title.into()),
+                    // vocab-allow: MSP method name
+                    "session/rename",
+                    json!({"sessionId":sid,"commandId":command(),"name":title}),
+                )
+            }
             "session/close" => self.send(
                 id,
                 Pending::Close(sid.into()),
@@ -197,7 +271,7 @@ impl Bridge {
         };
         let v = &f["result"];
         if let Some(e) = f.get("error")
-            && !matches!(step, Pending::Models(_))
+            && !matches!(step, Pending::Models(_) | Pending::Quota)
         {
             if let Pending::Prompt(sid, ..) = &step
                 && let Some(session) = self.sessions.get_mut(sid)
@@ -216,17 +290,26 @@ impl Bridge {
                 self.mcp = v["grantedCapabilities"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|k| k == "sessionMcp"));
-                let mut caps = json!({"prompt":{}});
+                let mut caps = json!({"prompt":{},"title":{},"list":{}});
+                caps["_meta"] = json!({STEERING: STEERING_VERSION});
                 if self.mcp {
                     caps["mcp"] = json!({"http":{}});
                 }
-                vec![
+                let mut out = vec![
                     Out::Host(json!({"jsonrpc":"2.0","method":"initialized"})),
                     result(
                         id,
                         json!({"protocolVersion":2,"info":info,"capabilities":{"session":caps}}),
                     ),
-                ]
+                ];
+                // Seed subscription quota from the host's last observation.
+                let quota_id = command();
+                self.calls
+                    .insert(quota_id.clone(), (Value::Null, Pending::Quota));
+                out.push(Out::Host(
+                    json!({"jsonrpc":"2.0","id":quota_id,"method":"usage/read","params":{}}),
+                ));
+                out
             }
             Pending::New => {
                 let s = &v["session"];
@@ -277,6 +360,8 @@ impl Bridge {
                 }
                 // The admission reply, not the command id, identifies the work.
                 s.active = v["turnId"].as_str().map(str::to_owned);
+                s.message_id = Some(key.to_owned());
+                s.tokens.start();
                 if let Some(k) = retry {
                     s.receipts.insert(k, key.to_owned());
                 }
@@ -291,6 +376,78 @@ impl Bridge {
                         json!({"sessionUpdate":"state_update","state":"running"}),
                     ),
                 ]
+            }
+            Pending::Steer(sid, key, content, expected) => {
+                if v["status"] != "accepted"
+                    || v["commandId"] != key
+                    || v["turnId"].as_str() != Some(expected.as_str())
+                {
+                    return vec![error(id, -32603, "Steering was not accepted")];
+                }
+                vec![
+                    result(id, json!({"messageId":key})),
+                    update(
+                        &sid,
+                        json!({"sessionUpdate":"user_message","messageId":key,"content":content}),
+                    ),
+                ]
+            }
+            Pending::Effort(sid, level) => {
+                let Some(s) = self.sessions.get_mut(&sid) else {
+                    return vec![error(id, -32002, "Session closed")];
+                };
+                if v["status"] != "accepted" || v["commandId"] != key {
+                    return vec![error(id, -32603, "Reasoning change was not accepted")];
+                }
+                if let Some(selector) = s
+                    .options
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten()
+                    .find(|o| o["configId"] == "thought_level")
+                {
+                    selector["currentValue"] = level.into();
+                }
+                vec![result(id, json!({"configOptions":s.options}))]
+            }
+            Pending::Quota => {
+                let Some(usage) = v.get("usage").filter(|u| u.is_object()) else {
+                    return vec![];
+                };
+                let quota = account::quota(usage);
+                self.quota = Some(quota.clone());
+                vec![Out::Client(
+                    json!({"jsonrpc":"2.0","method":"quota/status_update","params":quota}),
+                )]
+            }
+            Pending::List => {
+                let sessions: Vec<_> = v["sessions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| {
+                        let sid = s["sessionId"].as_str()?;
+                        Some(json!({
+                            "sessionId": sid,
+                            "title": s["title"].as_str().or_else(|| s["name"].as_str()),
+                            "cwd": s["workspaceRoot"],
+                            "updatedAt": s["updatedAt"],
+                        }))
+                    })
+                    .collect();
+                let mut body = json!({"sessions":sessions});
+                if let Some(cursor) = v["nextCursor"].as_str() {
+                    body["nextCursor"] = json!(cursor);
+                }
+                vec![result(id, body)]
+            }
+            Pending::Rename(sid, title) => {
+                if v["status"] != "accepted" || v["commandId"] != key {
+                    return vec![error(id, -32603, "Rename was not accepted")];
+                }
+                let name = v["name"].as_str().unwrap_or(&title);
+                let _ = sid;
+                vec![result(id, json!({"title":name}))]
             }
             Pending::Close(sid) => {
                 if v["status"] != "accepted" || v["commandId"] != key {
@@ -317,9 +474,22 @@ impl Bridge {
         };
         let p = &f["params"];
         let sid = p["sessionId"].as_str().unwrap_or_default();
+        // Subscription usage is host-level, not tied to a session.
+        // vocab-allow: MSP method name
+        if method == "usage/changed" {
+            let quota = account::quota(p);
+            self.quota = Some(quota.clone());
+            return vec![Out::Client(
+                json!({"jsonrpc":"2.0","method":"quota/status_update","params":quota}),
+            )];
+        }
         if let Some(id) = f.get("id") {
             if method == "approval/request" && self.sessions.contains_key(sid) {
                 return self.permission(id, p);
+            }
+            // vocab-allow: MSP method name
+            if method == "userInput/request" && self.sessions.contains_key(sid) {
+                return self.question(id, p);
             }
             return vec![Out::Host(
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not supported"}}),
@@ -329,15 +499,27 @@ impl Bridge {
             return vec![];
         };
         // vocab-allow: MSP method name
+        if method == "session/tokenUsage" {
+            if s.active.is_some() && p["turnId"].as_str() == s.active.as_deref() {
+                s.tokens.add(p);
+            }
+            return vec![];
+        }
+        // vocab-allow: MSP method name
         if method == "turn/completed" {
             if s.active.is_none() || p["turnId"].as_str() != s.active.as_deref() {
                 return vec![];
             }
             s.active = None;
+            s.message_id = None;
             s.updates = updates::Updates::default();
+            let work = s.tokens.work();
             let mut out = self.clear(sid);
             // vocab-allow: ACP state_update wire value
             let mut state = json!({"sessionUpdate":"state_update","state":"idle"});
+            if let Some(work) = work {
+                state["usage"] = work;
+            }
             match p["terminal"].as_str() {
                 Some("completed") => state["stopReason"] = "end_turn".into(),
                 Some("cancelled") => state["stopReason"] = "cancelled".into(),

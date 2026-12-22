@@ -41,6 +41,8 @@ def peer(root, name):
         platformFamily='unix', platformOs='linux', grantedCapabilities=[], experimentalApi=False,
         schema=dict(version=1, fingerprint='sha256:' + '0' * 64)))
     receive('initialized')
+    qid, _ = receive('usage/read')
+    send(id=qid, result={})
     rid, setup = receive('session/start')
     assert setup['approvalMode'] == 'onRequest' and setup['workspaceRoot'] == str(root), setup
     session = dict(sessionId=SID, modelId='test-model', providerId='test', workspaceRoot=str(root),

@@ -27,3 +27,8 @@ fn interrupt_and_reuse() {
 fn catalog_permissions() {
     run("tests/acp_msp_permission.py");
 }
+
+#[test]
+fn native_features() {
+    run("tests/acp_msp_features.py");
+}

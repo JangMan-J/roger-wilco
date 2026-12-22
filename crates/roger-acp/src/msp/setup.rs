@@ -1,6 +1,6 @@
 //! Translate the negotiated session surface; keep approvals on Roger's
 //! existing permission path rather than silently elevating the host's mode.
-use super::{Bridge, Out, command, host};
+use super::{Bridge, Out, account, command, host, update};
 use serde_json::{Value, json};
 
 pub(super) fn start(p: &Value, mcp: bool) -> Result<Value, &'static str> {
@@ -75,7 +75,62 @@ pub(super) fn models(session: &Value, list: &Value) -> Value {
     if !options.iter().any(|v| v["value"] == model) {
         options.push(json!({"name":model,"value":model}));
     }
-    json!([{"type":"select","configId":"model","category":"model","name":"Model","currentValue":model,"options":options}])
+    let mut selectors = vec![
+        json!({"type":"select","configId":"model","category":"model","name":"Model","currentValue":model,"options":options}),
+    ];
+    if let Some(effort) = effort_selector(list, model) {
+        selectors.push(effort);
+    }
+    Value::Array(selectors)
+}
+
+/// The selected model's ordered reasoning tiers, projected to client thinking levels.
+fn effort_selector(list: &Value, model: &str) -> Option<Value> {
+    let entry = list["models"]
+        .as_array()?
+        .iter()
+        .find(|m| m["modelId"].as_str() == Some(model))?;
+    let variants = entry["variants"].as_array()?;
+    let mut options = Vec::new();
+    for tier in variants.iter().filter_map(Value::as_str) {
+        let Some(level) = account::tier_to_level(tier) else {
+            continue;
+        };
+        if !options.iter().any(|o: &Value| o["value"] == level) {
+            options.push(json!({"name": level, "value": level}));
+        }
+    }
+    if options.is_empty() {
+        return None;
+    }
+    let current = entry["defaultReasoningEffort"]
+        .as_str()
+        .and_then(account::tier_to_level)
+        .filter(|c| options.iter().any(|o| o["value"] == *c))
+        .unwrap_or(options[0]["value"].as_str().unwrap_or("medium"));
+    Some(
+        json!({"type":"select","configId":"thought_level","category":"thought_level","name":"Reasoning","currentValue":current,"options":options}),
+    )
+}
+
+/// Render a native user-input prompt as ordinary conversational text. Roger's
+/// local policy presents questions as text and declines the form immediately.
+pub(super) fn question_text(p: &Value) -> String {
+    let mut text = String::from("The agent asks:\n");
+    for q in p["questions"].as_array().into_iter().flatten() {
+        if let Some(question) = q["question"].as_str() {
+            text.push_str(question);
+            text.push('\n');
+        }
+        for opt in q["options"].as_array().into_iter().flatten() {
+            if let Some(label) = opt["label"].as_str() {
+                text.push_str("  - ");
+                text.push_str(label);
+                text.push('\n');
+            }
+        }
+    }
+    text
 }
 
 impl Bridge {
@@ -108,6 +163,25 @@ impl Bridge {
         vec![
             Out::Host(json!({"jsonrpc":"2.0","id":id,"result":{}})),
             Out::Client(request),
+        ]
+    }
+
+    /// Present a native user-input prompt as conversational text, acknowledge
+    /// presentation, then decline the form so the request continues without a modal.
+    pub(super) fn question(&mut self, id: &Value, p: &Value) -> Vec<Out> {
+        let sid = p["sessionId"].as_str().unwrap_or_default();
+        let text = question_text(p);
+        vec![
+            Out::Host(json!({"jsonrpc":"2.0","id":id,"result":{}})),
+            update(
+                sid,
+                json!({"sessionUpdate":"agent_message_chunk","messageId":command(),"content":{"type":"text","text":text}}),
+            ),
+            host(
+                // vocab-allow: MSP method name
+                "userInput/cancel",
+                json!({"sessionId":sid,"commandId":command(),"userInputId":p["userInputId"],"reason":"Presented as text"}),
+            ),
         ]
     }
 

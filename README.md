@@ -108,9 +108,11 @@ To run an agent directly, use `roger acp agent -- PROGRAM [ARG]...`. With `wilco
 }
 ```
 
-Use this route for text prompts, live model selection, streamed replies and native tool control. Roger offers cancellation while a tool can be manually backgrounded or is already in the background. It waits for the host to accept the stop and report that exact item cancelled. Backgrounding and stopping are separate operations: if the stop fails, the tool may still run. Roger does not interrupt the whole session as a fallback.
+Use this route for text prompts, live model and reasoning-effort selection, streamed replies and native tool control. Roger offers cancellation while a tool can be manually backgrounded or is already in the background. It waits for the host to accept the stop and report that exact item cancelled. Backgrounding and stopping are separate operations: if the stop fails, the tool may still run. Roger does not interrupt the whole session as a fallback.
 
-This route starts new sessions. It does not attach to an existing ACP session or provide history, resume or fork. Local catalog opens apply the same one-time permission policy as other targets. HTTP MCP is offered only when the host grants session MCP support.
+The adapter projects native usage facts into ACPv2: per-request token counts on the final idle (the cumulative delta from admission, with reasoning tokens summed separately), context occupancy as `usage_update`, and subscription windows as `quota/status` and `quota/status_update`. A `thought_level` selector maps the model's reasoning tiers to the client's thinking levels. Same-request steering uses the `pi.sameTurnSteering` marker against the running receipt; a stale marker is rejected. Native user-input questions are presented as ordinary text and declined immediately, so the request continues without a modal. `session/list` and `session/set_title` map to native listing and rename.
+
+This route starts new sessions and lists stored ones. It does not attach to an existing ACP session or provide history replay, resume or fork. Local catalog opens apply the same one-time permission policy as other targets. HTTP MCP is offered only when the host grants session MCP support.
 
 ### Steer a running ACP turn
 

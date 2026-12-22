@@ -41,6 +41,10 @@ impl Updates {
         match method {
             "item/delta" => self.delta(session, p),
             "item/started" | "item/updated" | "item/completed" => self.item(session, method, p),
+            // vocab-allow: MSP method name
+            "session/contextUsage" => super::account::context(p)
+                .map(|body| vec![send(session, body)])
+                .unwrap_or_default(),
             _ => vec![],
         }
     }
