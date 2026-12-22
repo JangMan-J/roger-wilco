@@ -54,6 +54,11 @@ impl Updates {
         let Some(id) = item["itemId"].as_str() else {
             return vec![];
         };
+        if item["kind"].as_str() == Some("subagent") {
+            return super::setup::subagent(item)
+                .map(|body| vec![send(session, body)])
+                .unwrap_or_default();
+        }
         let kind = match item["kind"].as_str() {
             Some("toolCall") => Kind::Tool,
             Some("agentMessage") => Kind::Message,

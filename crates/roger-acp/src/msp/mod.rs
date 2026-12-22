@@ -55,6 +55,8 @@ enum Pending {
     Effort(String, String),
     Quota,
     List,
+    Resume,
+    Fork,
     Rename(String, String),
     Close(String),
 }
@@ -153,6 +155,20 @@ impl Bridge {
                 "session/list",
                 json!({"workspaceRoot":cwd,"commandId":command(),"limit":50}),
             );
+        }
+        if method == "session/resume" {
+            return match setup::resume_params(p) {
+                // vocab-allow: MSP method name
+                Ok(params) => self.send(id, Pending::Resume, "session/resume", params),
+                Err(msg) => vec![error(id, -32602, msg)],
+            };
+        }
+        if method == "session/fork" {
+            return match setup::fork_params(p) {
+                // vocab-allow: MSP method name
+                Ok(params) => self.send(id, Pending::Fork, "session/fork", params),
+                Err(msg) => vec![error(id, -32602, msg)],
+            };
         }
         let Some(session) = self.sessions.get_mut(sid) else {
             return vec![error(id, -32002, "Session not found")];
@@ -290,10 +306,10 @@ impl Bridge {
                 self.mcp = v["grantedCapabilities"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|k| k == "sessionMcp"));
-                let mut caps = json!({"prompt":{},"title":{},"list":{}});
+                let mut caps = json!({"prompt":{"image":{}},"title":{},"list":{},"fork":{},"additionalDirectories":{},"systemPrompt":{}});
                 caps["_meta"] = json!({STEERING: STEERING_VERSION});
                 if self.mcp {
-                    caps["mcp"] = json!({"http":{}});
+                    caps["mcp"] = json!({"http":{},"stdio":{}});
                 }
                 let mut out = vec![
                     Out::Host(json!({"jsonrpc":"2.0","method":"initialized"})),
@@ -449,6 +465,8 @@ impl Bridge {
                 let _ = sid;
                 vec![result(id, json!({"title":name}))]
             }
+            Pending::Resume => self.bind(id, v, false),
+            Pending::Fork => self.bind(id, v, true),
             Pending::Close(sid) => {
                 if v["status"] != "accepted" || v["commandId"] != key {
                     return vec![error(id, -32603, "Session leave was not accepted")];
@@ -459,6 +477,32 @@ impl Bridge {
                 out
             }
         }
+    }
+
+    fn bind(&mut self, id: Value, v: &Value, fork: bool) -> Vec<Out> {
+        let s = &v["session"];
+        let Some(sid) = s["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+            return vec![error(id, -32603, "No MSP session id")];
+        };
+        let history = &v["history"];
+        let mut out = setup::history(sid, history);
+        // A resume marks the replay boundary; a fork binds a new session without one.
+        if !fork && history["mode"].as_str() != Some("none") {
+            // vocab-allow: ACP replay_complete wire value
+            out.push(update(sid, json!({"sessionUpdate":"replay_complete"})));
+        }
+        // A bound session reports its foreground state before the reply.
+        out.push(update(
+            sid,
+            json!({"sessionUpdate":"state_update","state":"idle"}), // vocab-allow: ACP state_update wire value
+        ));
+        out.extend(self.send(
+            id,
+            Pending::Models(s.clone()),
+            "model/list",
+            json!({"sessionId":sid}),
+        ));
+        out
     }
 
     fn clear(&mut self, sid: &str) -> Vec<Out> {
@@ -504,6 +548,12 @@ impl Bridge {
                 s.tokens.add(p);
             }
             return vec![];
+        }
+        // vocab-allow: MSP method name
+        if method == "session/todoListChanged" {
+            return setup::plan(p)
+                .map(|body| vec![update(sid, body)])
+                .unwrap_or_default();
         }
         // vocab-allow: MSP method name
         if method == "turn/completed" {

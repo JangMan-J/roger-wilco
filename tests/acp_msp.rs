@@ -32,3 +32,8 @@ fn catalog_permissions() {
 fn native_features() {
     run("tests/acp_msp_features.py");
 }
+
+#[test]
+fn native_lifecycle() {
+    run("tests/acp_msp_lifecycle.py");
+}
