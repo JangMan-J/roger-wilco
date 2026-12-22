@@ -210,6 +210,9 @@ pub struct SidecarRpcSpec {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepCancelSpec {
+    /// Named reports that are not independently cancellable operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tools: Vec<String>,
     pub steps_path: String,
     pub cancel_path: String,
     pub session_field: String,
@@ -353,7 +356,14 @@ impl SidecarClient {
     }
 
     pub fn annotate_tool_update(&self, update: &mut Value) {
-        if !self.has_step_cancel() {
+        let Some(spec) = &self.spec.step_cancel else {
+            return;
+        };
+        if update
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| spec.exclude_tools.iter().any(|t| t == name))
+        {
             return;
         }
         let Some(obj) = update.as_object_mut() else {

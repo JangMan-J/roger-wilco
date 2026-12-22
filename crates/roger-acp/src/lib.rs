@@ -9,6 +9,7 @@ pub mod catalog;
 mod cli;
 mod hooks;
 mod http_mcp;
+mod interaction;
 mod observation;
 mod open_model;
 pub mod outcome;
@@ -293,6 +294,9 @@ pub(crate) async fn serve_connection(
 ) -> Result<(), Error> {
     let mut open_policy = open_policy.into();
     let mut state = Ingress::native(allow_subagents);
+    state.policy = open_policy
+        .local_interactions
+        .then(interaction::Policy::default);
     let exit = managed.map(|ctx| {
         state.managed = Some(ctx.link);
         ctx.exit
@@ -363,6 +367,15 @@ async fn serve_adaptive_endpoint(
             TransportFrame::Single(RawJsonRpcMessage::Request(request))
                 if request.method.as_ref() == "initialize" =>
             {
+                if let Err(error) = state.prepare_offer(request) {
+                    let reply =
+                        RawJsonRpcResponse::new(request.id.clone(), Err(Box::new(error.into())));
+                    client
+                        .tx
+                        .unbounded_send(TransportFrame::Single(reply.into()))
+                        .map_err(acp_error)?;
+                    return Ok(());
+                }
                 complete_v2(request);
                 if let Some(RawJsonRpcParams::Object(params)) = &mut request.params {
                     synthesis::offer_compatibility(params);
@@ -380,7 +393,7 @@ async fn serve_adaptive_endpoint(
         let mut plain_retry = None;
         let reply = loop {
             tokio::select! {
-                frame = agent.rx.next() => {
+                frame = state.next_agent(&mut agent) => {
                     let Some(frame) = frame else { return Ok(()) };
                     if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &frame
                         && response.id() == &init_request.id
@@ -680,6 +693,8 @@ impl Subagents {
 
 #[derive(Default)]
 struct Ingress {
+    policy: Option<interaction::Policy>,
+    question_serial: u64,
     managed: Option<synthesis::managed::ManagedLink>,
     subagents: Subagents,
     version: Option<u64>,
@@ -845,6 +860,9 @@ impl Ingress {
         request: &mut RawJsonRpcRequest,
         versions: Option<&[ProtocolVersion]>,
     ) -> Result<(), Error> {
+        if request.method.as_ref() == "initialize" {
+            self.prepare_offer(request)?;
+        }
         let initializing = !self.started && request.method.as_ref() == "initialize";
         if initializing {
             if let Some(versions) = versions {
@@ -1220,11 +1238,12 @@ fn headless_method(version: u8, init: &Value, params: &Value) -> Result<&'static
 }
 
 async fn matching_response(
+    ingress: &mut Ingress,
     agent: &mut Channel,
     id: &RawJsonRpcId,
     buffered: &mut Vec<TransportFrame>,
 ) -> Option<RawJsonRpcResponse> {
-    while let Some(frame) = agent.rx.next().await {
+    while let Some(frame) = ingress.next_agent(agent).await {
         match frame {
             TransportFrame::Single(RawJsonRpcMessage::Response(response))
                 if response.id() == id =>
@@ -1238,6 +1257,7 @@ async fn matching_response(
 }
 
 async fn perform_headless_auth(
+    ingress: &mut Ingress,
     agent: &mut Channel,
     version: u8,
     init: &Value,
@@ -1259,7 +1279,7 @@ async fn perform_headless_auth(
         .map_err(|_| closed())?;
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(15),
-        matching_response(agent, &id, buffered),
+        matching_response(ingress, agent, &id, buffered),
     )
     .await
     .map_err(|_| internal(format!("{method}: authentication timed out")))?
@@ -1280,6 +1300,7 @@ async fn negotiate(
 ) -> Result<(), Error> {
     let mut service = tokio::task::JoinSet::new();
     let mut bridge_tag: Option<String> = None;
+    let mut hooks = ingress.hooks.take();
     loop {
         // Leave pipelined requests in the client FIFO until login completes.
         let waiting = auth.is_some()
@@ -1288,8 +1309,8 @@ async fn negotiate(
                 .values()
                 .any(|p| matches!(p, Pending::Initialize(_)));
         tokio::select! {
-            hook = async { ingress.hooks.as_mut()?.recv().await }, if ingress.hooks.is_some() => {
-                let Some(hook) = hook else { ingress.hooks=None; continue };
+            hook = async { hooks.as_mut()?.recv().await }, if hooks.is_some() => {
+                let Some(hook) = hook else { hooks=None; continue };
                 if let Some(reply)=hook.reply { let _=reply.send(HookOutcome::None); }
                 if ingress.version==Some(2) {
                     for mut msg in ingress.tools.hook(hook.event) {
@@ -1338,7 +1359,7 @@ async fn negotiate(
                 }
                 agent.tx.unbounded_send(frame).map_err(acp_error)?;
             }
-            frame = agent.rx.next() => {
+            frame = ingress.next_agent(&mut agent) => {
                 let Some(mut frame) = frame else {
                     drop(agent.tx);
                     break;
@@ -1353,7 +1374,7 @@ async fn negotiate(
                         RawJsonRpcResponse::Result { id, result }
                     )) = &frame
                 {
-                    if let Err(error) = perform_headless_auth(&mut agent, version as u8, result, params, &mut buffered).await {
+                    if let Err(error) = perform_headless_auth(&mut ingress, &mut agent, version as u8, result, params, &mut buffered).await {
                         let reply = RawJsonRpcResponse::Error { id: id.clone(), error };
                         ingress.deliver(&client, TransportFrame::Single(reply.into()))?;
                         for frame in buffered {
@@ -1372,7 +1393,7 @@ async fn negotiate(
                     let Some(id) = login_id else { continue };
                     // The bridge replays initialize internally. Do not let login
                     // notifications overtake its rewritten response.
-                    let Some(reply) = matching_response(&mut agent, &id, &mut buffered).await else { break };
+                    let Some(reply) = matching_response(&mut ingress, &mut agent, &id, &mut buffered).await else { break };
                     frame = TransportFrame::Single(reply.into());
                 }
                 ingress.deliver(&client, frame)?;

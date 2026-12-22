@@ -180,6 +180,7 @@ struct OwnerState {
     lost: bool,
     teardown_requests: Vec<&'static str>,
 
+    policy: Option<crate::interaction::Policy>,
     initialize: Option<Value>,
     session: Option<(String, Value)>,
     latest_quota: Option<Value>,
@@ -207,6 +208,7 @@ impl OwnerState {
             setup_deadline: None,
             lost: false,
             teardown_requests: Vec::new(),
+            policy: None,
             initialize: None,
             session: None,
             latest_quota: None,
@@ -1185,6 +1187,22 @@ async fn on_client(
                     {
                         deliver(state, reject("Expected one ACP v2 initialize")).await;
                     } else {
+                        // A later writer cannot change permissions for already running work.
+                        let params = frame["params"]
+                            .as_object_mut()
+                            .expect("validated initialize");
+                        let policy = match crate::interaction::Policy::take(params) {
+                            Ok(value) => value.unwrap_or_default(),
+                            Err(why) => {
+                                deliver(state, reject(why)).await;
+                                return Ok(());
+                            }
+                        };
+                        if state.policy.as_ref().is_some_and(|old| old != &policy) {
+                            deliver(state, reject("Tool policy differs from managed binding"))
+                                .await;
+                            return Ok(());
+                        }
                         let requested = frame["params"]["capabilities"]["_meta"]
                             [crate::synthesis::managed::STEERING]
                             == crate::synthesis::managed::STEERING_VERSION;
@@ -1195,7 +1213,8 @@ async fn on_client(
                             deliver(state, json!({"id":id,"result":init})).await;
                         } else {
                             // The opt-in belongs to this writer, not the donor or future writers.
-                            frame["params"] = crate::local_offer();
+                            frame["params"] = policy.owner_offer();
+                            state.policy = Some(policy);
                             forward(state, frame, port)?;
                         }
                     }

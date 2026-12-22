@@ -521,6 +521,7 @@ impl TargetSpec {
             .flatten()
             .map(|path| (self.clone(), path));
         crate::open_model::OpenPolicy {
+            local_interactions: matches!(self.route, TargetRoute::Local { .. }),
             default_model,
             model_prefix: self.model_prefix.clone(),
             model_aliases: self.model_aliases.clone(),

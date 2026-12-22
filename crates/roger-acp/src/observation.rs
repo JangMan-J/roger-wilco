@@ -353,7 +353,7 @@ impl Server {
     }
 }
 
-fn update(session: &str, body: Value) -> TransportFrame {
+pub(super) fn update(session: &str, body: Value) -> TransportFrame {
     Single(
         Notification {
             method: "session/update".into(),
@@ -643,6 +643,18 @@ impl Tools {
         self.setup
             .values()
             .any(|s| s.requested.as_deref() == Some(sid))
+    }
+
+    pub(super) fn observed_name(&self, session: &str, id: &str) -> Option<&str> {
+        if self.restoring(session) {
+            return None;
+        }
+        self.sessions
+            .get(session)?
+            .calls
+            .get(id)?
+            .get("name")
+            .and_then(text)
     }
 
     fn permission(&self, p: &mut Fields) {

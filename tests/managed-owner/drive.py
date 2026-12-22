@@ -112,7 +112,8 @@ async def main():
 
     # A: bootstrap + first prompt, then detach mid-prompt (stdin EOF, no close).
     a, aq, atask = await adapter()
-    await send(a, req(1, "initialize", protocolVersion=2, capabilities={"auth": {"terminal": {}}}))
+    policy = {"_meta": {"roger.toolPolicy": {"deny": ["blocked"]}}}
+    await send(a, req(1, "initialize", protocolVersion=2, capabilities={**policy, "auth": {"terminal": {}}}))
     init = await wait_resp(aq, 1)
     assert init.get("protocolVersion") == 2
     # No live session: tell a restoring client exactly which ID is absent.
@@ -137,7 +138,11 @@ async def main():
 
     # No replay cursor means no old transcript, even after detached activity.
     restored, rq, rtask = await adapter()
-    await send(restored, req(1, "initialize", protocolVersion=2, capabilities={}))
+    # A fresh writer cannot drop the binding's existing deny list.
+    await send(restored, req(10, "initialize", protocolVersion=2, capabilities={}))
+    mismatch = await asyncio.wait_for(rq.get(), 5)
+    assert mismatch["id"] == 10 and mismatch["error"]["code"] == -32602, mismatch
+    await send(restored, req(1, "initialize", protocolVersion=2, capabilities=policy))
     assert await wait_resp(rq, 1) == init
     params = dict(sessionId=sid, cwd=str(WORK), mcpServers=[])
     refusals = []
@@ -156,7 +161,7 @@ async def main():
 
     # B: reattach, replayed bootstrap (no native setup), new prompt, close.
     b, bq, btask = await adapter()
-    await send(b, req(1, "initialize", protocolVersion=2, clientCapabilities={}))
+    await send(b, req(1, "initialize", protocolVersion=2, clientCapabilities=policy))
     assert await wait_resp(bq, 1) == init, "changed negotiated result on reattach"
     await send(b, req(2, "session/new", cwd=str(WORK), mcpServers=[]))
     rebound = await wait_resp(bq, 2)

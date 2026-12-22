@@ -55,6 +55,20 @@ for line in lines:
             continue
         with history.open("a") as f:
             print(json.dumps(p["prompt"]), file=f)
+        if text in ("sparse", "explicit"):
+            update(sid, dict(sessionUpdate="tool_call_update", toolCallId="t", name="read"))
+            call = dict(toolCallId="t")
+            if text == "explicit":
+                call["name"] = "view"
+            options = [dict(kind=k, optionId=i, name="Choice") for k,i in
+                       [("reject_once","yes"), ("allow_once","no")]]
+            send(dict(id=41, method="session/request_permission",
+                      params=dict(sessionId=sid, toolCall=call, options=options)))
+            answer = json.loads(next(lines))
+            assert answer["id"] == 41, answer
+            say(sid, answer["result"]["outcome"]["optionId"])
+            send(dict(id=mid, result=dict(stopReason="end_turn")))
+            continue
         if text in ("pending", "details", "override"):
             call = dict(toolCallId="t")
             if text == "pending":
@@ -83,7 +97,8 @@ for line in lines:
                                   requestedSchema=dict(type="object", properties=dict(seat=dict(type="string"))))))
             answer = json.loads(next(lines))
             assert answer["id"] == "ask-1", answer
-            say(sid, "seat=%s#%d" % (answer["result"]["content"]["seat"], count))
+            assert answer["result"] == {"action":"cancel"}, answer
+            say(sid, "continued#%d" % count)
         elif text == "slow":
             say(sid, "working#%d" % count)
             note = json.loads(next(lines))
@@ -268,7 +283,7 @@ for line in sys.stdin:
             emit(id=i, error=dict(code=int(mode), message="unsupported"))
             continue
         if mode == "-32602":
-            assert p['clientCapabilities']['elicitation'] == {'form': {}}, p
+            assert 'elicitation' not in p['clientCapabilities'], p
         info = dict(name="peer", version="1")
         if version == 1:
             r = dict(protocolVersion=1, agentInfo=info,
@@ -707,35 +722,24 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
     assert_eq!(kinds(&failed), ["err:4"]);
     assert_eq!(failed[0]["error"]["code"], -32000);
 
-    // Elicitation blocks the work: requires_action, then running again.
+    // An unexpected question is text, not a pending reverse request.
     peer.send(prompt(5, "ask", "k3")).await;
-    let asked = peer.until(|v| v["method"] == "elicitation/create").await;
+    let asked = peer.stopped().await;
     assert_eq!(
         kinds(&asked),
         [
             "user_message",
             "state:running",
             "ok:5",
-            "req:elicitation/create"
+            "agent_message_chunk",
+            "agent_message_chunk",
+            "state:stopped"
         ]
     );
-    let ask_id = asked[3]["id"].clone();
-    let blocked = peer
-        .until(|v| v.pointer("/params/update/state") == Some(&json!("requires_action")))
-        .await;
-    assert_eq!(kinds(&blocked), ["state:requires_action"]);
-    peer.send(json!({"jsonrpc": "2.0", "id": ask_id,
-        "result": {"action": "accept", "content": {"seat": "aisle"}}}))
-        .await;
-    let resumed = peer.stopped().await;
-    assert_eq!(
-        kinds(&resumed),
-        ["state:running", "agent_message_chunk", "state:stopped"]
-    );
-    assert_eq!(
-        text_of(&resumed),
-        "seat=aisle#3",
-        "the retry and the failure didn't reach the agent as extra prompts beyond #2"
+    let answer = text_of(&asked);
+    assert!(
+        answer.contains("Seat?") && answer.contains("continued#3"),
+        "{answer}"
     );
 
     // Cancel: stops with `cancelled`, and the same session keeps working.
@@ -1580,11 +1584,9 @@ for line in sys.stdin:
     assert_eq!(methods, ["initialize", "session/new", "session/load"]);
     let first = &received[0]["params"];
     assert_eq!(first["clientCapabilities"]["session"]["notices"], json!({}));
-    assert_eq!(first["capabilities"]["elicitation"], json!({"form": {}}));
-    assert_eq!(
-        first["clientCapabilities"]["elicitation"],
-        json!({"form": {}})
-    );
+    for key in ["capabilities", "clientCapabilities"] {
+        assert!(first[key].get("elicitation").is_none(), "{first}");
+    }
     assert_eq!(first["clientInfo"], first["info"]);
     for (frame, name) in [(&received[1], "first"), (&received[2], "second")] {
         let params = &frame["params"];
@@ -1655,6 +1657,77 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
+async fn native_permissions_require_an_unambiguous_choice_and_a_valid_scope() {
+    let tmp = tempfile::tempdir().unwrap();
+    catalog_with(
+        &tmp,
+        r#"
+import json, sys
+def send(**msg):
+    print(json.dumps(dict(jsonrpc="2.0", **msg)), flush=True)
+lines = iter(sys.stdin)
+init = json.loads(next(lines))
+assert "roger.toolPolicy" not in json.dumps(init), init
+send(id=init["id"], result=dict(protocolVersion=2, info=dict(name="native",version="1"), capabilities=dict(session={})))
+setup = json.loads(next(lines))
+sid = "native"
+send(id=setup["id"], result=dict(sessionId=sid))
+send(method="session/update", params=dict(sessionId=sid,update=dict(sessionUpdate="tool_call_update",toolCallId="x",name="exec")))
+yes = dict(optionId="yes",kind="allow_once",name="Allow")
+no = dict(optionId="no",kind="reject_once",name="Reject")
+command = dict(type="command", toolCallId="x",command="sample",cwd="/tmp")
+answers = []
+for n, extra in enumerate([{},dict(sessionId=sid),dict(sessionId=sid,subject=command),
+        dict(sessionId=sid,options=[yes,dict(no,optionId="yes")])]):
+    p = dict(title="Operation", options=[yes,no])
+    p.update(extra)
+    send(id=n,method="session/request_permission",params=p)
+    reply = json.loads(next(lines))
+    assert reply["id"]==n
+    answers.append(reply["result"]["outcome"].get("optionId","cancelled"))
+send(method="_decisions",params=dict(answers=answers))
+"#,
+    );
+    let mut peer = spawn_peer(&tmp, "acpx", "py/m");
+    let mut init = init_request();
+    init["params"]["capabilities"]["_meta"] = json!({"roger.toolPolicy":{"deny":["exec"]}});
+    peer.send(init).await;
+    peer.until(|v| v["id"] == 7).await;
+    peer.send(setup_request()).await;
+    let frames = peer
+        .until(|v| v["method"] == "_decisions" || v["method"] == "session/request_permission")
+        .await;
+    assert_eq!(
+        frames.last().unwrap()["params"]["answers"],
+        json!(["cancelled", "yes", "no", "cancelled"])
+    );
+}
+
+#[tokio::test]
+async fn local_permission_uses_previous_name_unless_overridden() {
+    let tmp = tempfile::tempdir().unwrap();
+    catalog(&tmp);
+    let mut peer = spawn_peer(&tmp, "acpx", "py/m");
+    let mut init = init_request();
+    init["params"]["capabilities"]["_meta"] = json!({"roger.toolPolicy":{"deny":["read"]}});
+    peer.send(init).await;
+    peer.until(|v| v["id"] == 7).await;
+    peer.send(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp"}}))
+        .await;
+    peer.until(|v| v["id"] == 1).await;
+    for (id, text, selected) in [(2, "sparse", "yes"), (3, "explicit", "no")] {
+        peer.send(prompt(id, text, text)).await;
+        let out = peer
+            .until(|v| {
+                v["method"] == "session/request_permission"
+                    || v["params"]["update"].get("stopReason").is_some()
+            })
+            .await;
+        assert_eq!(text_of(&out), selected, "{out:?}");
+    }
+}
+
+#[tokio::test]
 async fn permission_includes_prior_tool_details_over_stdio() {
     for (text, expected) in [
         (
@@ -1677,8 +1750,36 @@ async fn permission_includes_prior_tool_details_over_stdio() {
 }
 
 async fn pending_session(tmp: &tempfile::TempDir, text: &str) -> Peer {
-    catalog(tmp);
-    let mut peer = new_session(tmp).await;
+    // Raw synthesis remains a protocol relay, unlike a local catalog open.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args([
+            "acpx",
+            "agent",
+            "--synthesize",
+            "--",
+            "python3",
+            "-u",
+            "-c",
+            V1_AGENT,
+        ])
+        .arg(tmp.path().join("history"))
+        .env("XDG_STATE_HOME", tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut peer = Peer {
+        stdin: child.stdin.take().unwrap(),
+        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+        seen: Vec::new(),
+        _child: child,
+    };
+    peer.send(init_request()).await;
+    peer.until(|v| v["id"] == 7).await;
+    peer.send(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/tmp"}}))
+        .await;
+    peer.until(|v| v["id"] == 1).await;
     peer.send(prompt(2, text, "key")).await;
     let requests = peer.until(|v| v["id"] == "ask-2").await;
     assert!(
@@ -1920,6 +2021,8 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 def handle_prompt(rid):
     send(method="session/update", params=dict(sessionId=sid, update=dict(
+        sessionUpdate="tool_call", toolCallId="question", name="choose", status="pending")))
+    send(method="session/update", params=dict(sessionId=sid, update=dict(
         sessionUpdate="tool_call", toolCallId="call-step-2", name="exec_cmd", status="in_progress")))
     cancelled = cancel_event.wait(timeout=5.0)
     send(method="session/update", params=dict(sessionId=sid, update=dict(
@@ -1976,6 +2079,7 @@ for line in sys.stdin:
             "headers": {"Connect-Protocol-Version": "1"},
             "step_cancel": {
                 "steps_path": "/rpc/Steps",
+                "exclude_tools":["choose"],
                 "cancel_path": "/rpc/CancelSteps",
                 "session_field": "cascadeId",
                 "steps_pointer": "/steps",
@@ -2079,6 +2183,15 @@ for line in sys.stdin:
                 && v["params"]["update"]["status"] == "in_progress"
         })
         .await;
+    let question = tool_frames
+        .iter()
+        .find(|v| v["params"]["update"]["toolCallId"] == "question")
+        .unwrap();
+    assert!(
+        question["params"]["update"]["capabilities"]
+            .get("cancel")
+            .is_none()
+    );
     assert_eq!(
         tool_frames.last().unwrap()["params"]["update"]["capabilities"],
         json!({"cancel": {}})
