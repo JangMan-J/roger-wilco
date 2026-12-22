@@ -3,9 +3,7 @@
 //! context occupancy and subscription windows stay separate projections.
 use serde_json::{Value, json};
 
-/// Per-request work counters. Native `cumulative` is a session running total, so
-/// the charge for one request is the delta from the baseline captured at admission;
-/// reasoning tokens are absent from `cumulative` and summed across completions.
+/// One reading of the native session running total.
 #[derive(Default, Clone)]
 struct Cum {
     input: i64,
@@ -16,6 +14,7 @@ struct Cum {
 }
 
 impl Cum {
+    /// Read a native `cumulative` object; missing fields count as zero.
     fn from(v: &Value) -> Self {
         let n = |k: &str| v[k].as_i64().unwrap_or(0);
         Self {
@@ -28,11 +27,20 @@ impl Cum {
     }
 }
 
+/// Per-request work counters.
+///
+/// Native `cumulative` is a session running total, so the charge for one
+/// request is the delta from the baseline captured at admission. Reasoning
+/// tokens are absent from `cumulative` and are summed across completions.
 #[derive(Default)]
 pub(super) struct Tokens {
+    /// Running total when the request was admitted.
     baseline: Cum,
+    /// Most recent running total reported by the host.
     latest: Cum,
+    /// Reasoning tokens summed over the request's completions.
     thought: i64,
+    /// Whether the request has produced any usage notification.
     seen: bool,
 }
 
@@ -44,6 +52,7 @@ impl Tokens {
         self.seen = false;
     }
 
+    /// Fold one native usage notification into the request's counters.
     pub(super) fn add(&mut self, p: &Value) {
         if p["cumulative"].is_object() {
             self.latest = Cum::from(&p["cumulative"]);
@@ -89,23 +98,27 @@ pub(super) fn quota(usage: &Value) -> Value {
         }
         m
     };
-    let mut pools = Vec::new();
-    if usage["window"].is_object() {
-        pools.push(json!({
-            "poolId": "window", "label": "Current window",
-            "meters": [meter("window", "Window", &usage["window"])],
-        }));
-    }
-    if usage["weekly"].is_object() {
-        pools.push(json!({
-            "poolId": "weekly", "label": "Weekly",
-            "meters": [meter("weekly", "Weekly", &usage["weekly"])],
-        }));
-    }
+    // (native window field, ACP pool id, pool label, meter label)
+    const WINDOWS: [(&str, &str, &str, &str); 2] = [
+        ("window", "window", "Current window", "Window"),
+        ("weekly", "weekly", "Weekly", "Weekly"),
+    ];
+    let pools: Vec<_> = WINDOWS
+        .iter()
+        .filter(|&(key, ..)| usage[key].is_object())
+        .map(|&(key, pool, label, meter_label)| {
+            json!({
+                "poolId": pool,
+                "label": label,
+                "meters": [meter(pool, meter_label, &usage[key])],
+            })
+        })
+        .collect();
     json!({"pools": pools})
 }
 
-/// Map a native reasoning tier to the client's thinking-level vocabulary.
+/// Map a native reasoning tier to the client's thinking level; `None` for an
+/// unknown tier.
 pub(super) fn tier_to_level(tier: &str) -> Option<&'static str> {
     Some(match tier {
         "none" => "off",
@@ -119,7 +132,8 @@ pub(super) fn tier_to_level(tier: &str) -> Option<&'static str> {
     })
 }
 
-/// Map a client thinking level back to the native tier sent to the host.
+/// Map a client thinking level back to the native tier sent to the host;
+/// `None` for an unknown level.
 pub(super) fn level_to_tier(level: &str) -> Option<&'static str> {
     Some(match level {
         "off" => "none",

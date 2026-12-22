@@ -2,6 +2,8 @@
 //! UUIDs; neither a provider call id nor a client RPC id is a task id.
 mod account;
 mod cancel;
+mod lifecycle;
+mod project;
 mod setup;
 mod updates;
 
@@ -157,14 +159,14 @@ impl Bridge {
             );
         }
         if method == "session/resume" {
-            return match setup::resume_params(p) {
+            return match lifecycle::resume_params(p) {
                 // vocab-allow: MSP method name
                 Ok(params) => self.send(id, Pending::Resume, "session/resume", params),
                 Err(msg) => vec![error(id, -32602, msg)],
             };
         }
         if method == "session/fork" {
-            return match setup::fork_params(p) {
+            return match lifecycle::fork_params(p) {
                 // vocab-allow: MSP method name
                 Ok(params) => self.send(id, Pending::Fork, "session/fork", params),
                 Err(msg) => vec![error(id, -32602, msg)],
@@ -485,7 +487,7 @@ impl Bridge {
             return vec![error(id, -32603, "No MSP session id")];
         };
         let history = &v["history"];
-        let mut out = setup::history(sid, history);
+        let mut out = lifecycle::history(sid, history);
         // A resume marks the replay boundary; a fork binds a new session without one.
         if !fork && history["mode"].as_str() != Some("none") {
             // vocab-allow: ACP replay_complete wire value
@@ -551,7 +553,7 @@ impl Bridge {
         }
         // vocab-allow: MSP method name
         if method == "session/todoListChanged" {
-            return setup::plan(p)
+            return project::plan(p)
                 .map(|body| vec![update(sid, body)])
                 .unwrap_or_default();
         }

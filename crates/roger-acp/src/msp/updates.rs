@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+/// One of the three translated item kinds, kept so a later delta with no
+/// `item/started` can still be classified.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Message,
@@ -14,13 +16,18 @@ enum Kind {
     Tool,
 }
 
+/// Per-item translation state.
 #[derive(Default)]
 struct Item {
+    /// Set by the first classified revision and by text deltas.
     kind: Option<Kind>,
     /// Exactly the text already streamed, so completion cannot repeat it.
     streamed: String,
+    /// The summary line the last delta belonged to, for line breaks.
     line: Option<usize>,
+    /// Highest revision accepted for this item.
     revision: Option<u64>,
+    /// Whether a terminal revision was accepted.
     done: bool,
 }
 
@@ -65,6 +72,8 @@ impl Updates {
             Some("reasoning") => Kind::Thought,
             _ => return vec![],
         };
+        // Revision order: a terminal item, a repeated revision or a rewind is
+        // dropped, so the bridge never shows an item going backwards.
         let entry = self.items.entry(id.to_owned()).or_default();
         let revision = item["revision"].as_u64();
         if entry.done || revision.is_some_and(|r| entry.revision.is_some_and(|seen| r <= seen)) {
@@ -76,6 +85,8 @@ impl Updates {
         entry.kind = Some(kind);
         match kind {
             Kind::Tool => {
+                // Every accepted revision is emitted; the cancel book reads
+                // the status and eligibility off these updates.
                 if item["status"]
                     .as_str()
                     .is_some_and(|status| status != "inProgress")
@@ -86,6 +97,8 @@ impl Updates {
             }
             _ if method != "item/completed" => vec![],
             _ => {
+                // Text is delivered once, whole, at completion: either nothing
+                // was streamed or the completion carries more than was.
                 entry.done = true;
                 let whole = whole_text(item);
                 let thought = kind == Kind::Thought;
@@ -106,6 +119,7 @@ impl Updates {
         let (Some(id), Some(text)) = (p["itemId"].as_str(), p["delta"].as_str()) else {
             return vec![];
         };
+        // A delta before `item/started` is classified by its field name.
         let field = p["field"].as_str().unwrap_or("text");
         let entry = self.items.entry(id.to_owned()).or_default();
         let kind = match entry.kind {
@@ -153,13 +167,17 @@ pub(super) fn eligible(item: &Value) -> bool {
 }
 
 fn field<'a>(item: &'a Value, key: &str) -> Option<&'a str> {
+    // Empty strings are treated as absent.
     item[key].as_str().filter(|value| !value.is_empty())
 }
 
+/// A string field that may carry JSON; a non-JSON string stays a string.
 fn decode(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
+/// The whole text of a message or thought item: `text`, else the summary
+/// lines joined, else `fallbackText`.
 fn whole_text(item: &Value) -> String {
     if let Some(text) = field(item, "text") {
         return text.to_owned();
@@ -178,6 +196,7 @@ fn whole_text(item: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// The ACP tool kind inferred from the native tool name.
 fn tool_kind(item: &Value) -> &'static str {
     let name = field(item, "tool").unwrap_or_default().to_ascii_lowercase();
     for (kind, keys) in [
@@ -194,6 +213,7 @@ fn tool_kind(item: &Value) -> &'static str {
     "other"
 }
 
+/// Native tool status to ACP status; unknown statuses pass through.
 fn tool_status(status: &str) -> &str {
     match status {
         "inProgress" => "in_progress",
@@ -203,6 +223,7 @@ fn tool_status(status: &str) -> &str {
     }
 }
 
+/// The first present output field, as an object or a decoded string.
 fn raw_output(item: &Value) -> Option<Value> {
     ["result", "visibleOutput", "failureReason"]
         .iter()
@@ -213,6 +234,7 @@ fn raw_output(item: &Value) -> Option<Value> {
         })
 }
 
+/// One `tool_call_update` for a tool item revision.
 fn tool_update(id: &str, item: &Value) -> Value {
     let mut update = Map::new();
     update.insert("sessionUpdate".into(), json!("tool_call_update"));
@@ -248,15 +270,21 @@ fn tool_update(id: &str, item: &Value) -> Value {
     Value::Object(update)
 }
 
+/// A `agent_message_chunk` or `agent_thought_chunk` update. `whole` wraps
+/// the text as a content array; a chunk sends the block itself.
 fn text_update(name: &str, id: &str, text: &str, whole: bool) -> Value {
     let block = json!({"type": "text", "text": text});
     let content = if whole { json!([block]) } else { block };
     json!({"sessionUpdate": name, "messageId": id, "content": content})
 }
 
+/// Wrap an update object as a `session/update` notification.
 fn send(session: &str, update: Value) -> Value {
-    json!({"jsonrpc": "2.0", "method": "session/update",
-           "params": {"sessionId": session, "update": update}})
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session, "update": update},
+    })
 }
 
 #[cfg(test)]

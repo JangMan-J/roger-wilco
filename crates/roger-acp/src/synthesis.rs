@@ -334,20 +334,30 @@ enum Pending {
     Close {
         session: String,
     },
+    /// In-flight donor calls started by a configured vendor RPC rule. They share
+    /// this group because they bypass v1 method synthesis and are answered by the
+    /// reply arm named after the variant, never by a forwarded response.
     Vendor(crate::vendor::Mapper),
+    /// Donor quota read; the reply becomes a full `quota/status_update` snapshot.
     VendorQuota,
+    /// Donor usage read for one session, folded into the pending idle completion.
     VendorUsage {
         session: String,
     },
+    /// Donor fork; the reply supplies the child session id and `load_after`
+    /// decides whether the child must be loaded before the client is answered.
     VendorFork {
         cwd: Option<Value>,
         session_pointer: String,
         load_after: bool,
     },
+    /// Donor load of a forked child; it answers the original client fork id.
     VendorForkLoad {
         client_id: Value,
         session: String,
     },
+    /// Donor rewind at a cursor; the reply decides between `session_rewound`
+    /// and a refusal.
     VendorRewind {
         session: String,
         cursor_id: Value,
@@ -830,6 +840,9 @@ impl Synth {
     }
 
     fn client_request(&mut self, id: Value, method: &str, params: Value) -> Vec<Out> {
+        // A configured vendor rule claims the request before any v1 synthesis: it
+        // supplies the donor method and params, and the pending variant records how
+        // to answer the client once the donor replies.
         if let Some(vendor) = &self.vendor_rpc
             && let Some(rule) = vendor.lookup(method)
         {
@@ -2224,11 +2237,15 @@ impl Synth {
                 out.push(Out::Client(result(id, res)));
                 out
             }
+            // Vendor rule without session bookkeeping: map the donor reply as-is.
             Pending::Vendor(mapper) => vec![Out::Client(result(id, mapper.map(&res)))],
+            // Quota read: publish a full pool snapshot to the client, with no reply.
             Pending::VendorQuota => vec![Out::Client(json!({
                 "jsonrpc":"2.0","method":"quota/status_update",
                 "params":crate::vendor::Mapper::Quota.map(&res),
             }))],
+            // Usage read: turn the donor totals into a per-turn delta and settle the
+            // idle state the turn was holding.
             Pending::VendorUsage { session } => {
                 let current = res["usage"].clone();
                 let (mut completion, delta) = {
@@ -2245,6 +2262,8 @@ impl Synth {
                 let out = self.set_state(&session, State::Stopped, Some(completion));
                 self.close_work(&session, out)
             }
+            // Fork: attach the child session, then answer the client now or after
+            // loading the child.
             Pending::VendorFork {
                 cwd,
                 session_pointer,
@@ -2293,12 +2312,15 @@ impl Synth {
                 }
                 vec![Out::Agent(request(load_id, "session/load", load_params))]
             }
+            // Fork load: the child is live now, so answer the original fork request.
             Pending::VendorForkLoad { client_id, session } => {
                 vec![Out::Client(result(
                     client_id,
                     self.session_result(Some(&session), json!({"sessionId": session})),
                 ))]
             }
+            // Rewind: refuse when the donor reports failure, otherwise announce the
+            // rewind and answer the client with an empty result.
             Pending::VendorRewind { session, cursor_id } => {
                 if res.get("success").and_then(Value::as_bool) == Some(false) {
                     return Ok(vec![Out::Client(error(id, -32603, "Rewind was refused"))]);

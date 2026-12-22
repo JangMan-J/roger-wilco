@@ -1,7 +1,10 @@
 //! Translate the negotiated session surface; keep approvals on Roger's
 //! existing permission path rather than silently elevating the host's mode.
-use super::{Bridge, Out, account, command, host, update};
+use super::{Bridge, Out, account, command, host, project, update};
 use serde_json::{Value, json};
+
+// Keep the existing path used by updates.rs.
+pub(super) use super::project::subagent;
 
 pub(super) fn start(p: &Value, mcp: bool) -> Result<Value, &'static str> {
     let cwd = p["cwd"]
@@ -164,26 +167,6 @@ fn effort_selector(list: &Value, model: &str) -> Option<Value> {
     )
 }
 
-/// Render a native user-input prompt as ordinary conversational text. Roger's
-/// local policy presents questions as text and declines the form immediately.
-pub(super) fn question_text(p: &Value) -> String {
-    let mut text = String::from("The agent asks:\n");
-    for q in p["questions"].as_array().into_iter().flatten() {
-        if let Some(question) = q["question"].as_str() {
-            text.push_str(question);
-            text.push('\n');
-        }
-        for opt in q["options"].as_array().into_iter().flatten() {
-            if let Some(label) = opt["label"].as_str() {
-                text.push_str("  - ");
-                text.push_str(label);
-                text.push('\n');
-            }
-        }
-    }
-    text
-}
-
 impl Bridge {
     pub(super) fn permission(&mut self, id: &Value, p: &Value) -> Vec<Out> {
         let key = command();
@@ -221,7 +204,7 @@ impl Bridge {
     /// presentation, then decline the form so the request continues without a modal.
     pub(super) fn question(&mut self, id: &Value, p: &Value) -> Vec<Out> {
         let sid = p["sessionId"].as_str().unwrap_or_default();
-        let text = question_text(p);
+        let text = project::question_text(p);
         vec![
             Out::Host(json!({"jsonrpc":"2.0","id":id,"result":{}})),
             update(
@@ -269,130 +252,4 @@ impl Bridge {
             "requirementId":p["currentRequirementId"],"choiceId":choice["choiceId"]}),
         )]
     }
-}
-
-/// `session/todoListChanged` -> ACP `plan_update` (a whole-plan items object).
-pub(super) fn plan(p: &Value) -> Option<Value> {
-    let items = p["items"].as_array()?;
-    let plan_id = p["sessionId"].as_str()?;
-    let entries: Vec<_> = items
-        .iter()
-        .filter_map(|t| {
-            let text = t["text"].as_str()?;
-            let status = match t["status"].as_str()? {
-                "pending" => "pending",
-                "inProgress" => "in_progress",
-                "completed" => "completed",
-                "cancelled" => "cancelled",
-                _ => return None,
-            };
-            Some(json!({"content":text,"status":status,"priority":"medium"}))
-        })
-        .collect();
-    Some(json!({
-        "sessionUpdate":"plan_update",
-        "plan":{"type":"items","planId":plan_id,"entries":entries},
-    }))
-}
-
-/// A native `subagent` item -> ACP `subagent_update` on its child session.
-pub(super) fn subagent(item: &Value) -> Option<Value> {
-    let child = item["childSessionId"].as_str()?;
-    let state = match item["status"].as_str() {
-        Some("completed") => json!({"state":"idle","stopReason":"end_turn"}), // vocab-allow: ACP state_update wire value
-        Some("cancelled") | Some("failed") => json!({"state":"idle","stopReason":"cancelled"}), // vocab-allow: ACP state_update wire value
-        _ => json!({"state":"running"}),
-    };
-    let mut body = json!({"sessionUpdate":"subagent_update","sessionId":child,"state":state});
-    if let Some(name) = item["name"]
-        .as_str()
-        .or_else(|| item["displayLabel"].as_str())
-    {
-        body["title"] = json!(name);
-    }
-    if let Some(objective) = item["objective"].as_str() {
-        body["description"] = json!(objective);
-    }
-    Some(body)
-}
-
-fn item_text(item: &Value) -> Option<&str> {
-    item["text"]
-        .as_str()
-        .or_else(|| item["message"].as_str())
-        .filter(|t| !t.is_empty())
-}
-
-/// Replay a served inline history envelope as ACP session updates, in order.
-pub(super) fn history(sid: &str, history: &Value) -> Vec<Out> {
-    let Some(items) = history["items"].as_array() else {
-        return vec![];
-    };
-    let mut out = vec![];
-    for item in items {
-        let Some(id) = item["itemId"].as_str() else {
-            continue;
-        };
-        let body = match item["kind"].as_str() {
-            Some("userMessage") => item_text(item).map(|t| {
-                json!({"sessionUpdate":"user_message","messageId":id,"content":[{"type":"text","text":t}]})
-            }),
-            Some("agentMessage") => item_text(item).map(|t| {
-                json!({"sessionUpdate":"agent_message","messageId":id,"content":[{"type":"text","text":t}]})
-            }),
-            Some("toolCall") => {
-                let status = match item["status"].as_str() {
-                    Some("completed") => "completed",
-                    Some("cancelled") | Some("failed") | Some("rejected") => "failed",
-                    _ => "in_progress",
-                };
-                let mut body = json!({
-                    "sessionUpdate":"tool_call_update","toolCallId":id,
-                    "name":item["tool"].as_str().or_else(|| item["displayLabel"].as_str()).unwrap_or("tool"),
-                    "status":status,
-                });
-                if let Some(args) = item["args"].as_str().and_then(|a| serde_json::from_str::<Value>(a).ok()) {
-                    body["rawInput"] = args;
-                }
-                if let Some(output) = item["visibleOutput"].as_str().or_else(|| item["result"].as_str()) {
-                    body["rawOutput"] = json!(output);
-                }
-                Some(body)
-            }
-            _ => None,
-        };
-        if let Some(body) = body {
-            out.push(update(sid, body));
-        }
-    }
-    out
-}
-
-/// `session/resume` client request -> native resume params. Replay only when the
-/// client asks for it (`replayFrom`); otherwise exclude history entirely.
-pub(super) fn resume_params(p: &Value) -> Result<Value, &'static str> {
-    let sid = p["sessionId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("Missing sessionId")?;
-    let mut params = json!({"sessionId":sid,"commandId":command()});
-    if p.get("replayFrom").is_some_and(|v| !v.is_null()) {
-        params["history"] = json!("inline");
-    } else {
-        params["excludeItems"] = json!(true);
-    }
-    Ok(params)
-}
-
-/// `session/fork` client request -> native fork params, optional cut point.
-pub(super) fn fork_params(p: &Value) -> Result<Value, &'static str> {
-    let sid = p["sessionId"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("Missing sessionId")?;
-    let mut params = json!({"sessionId":sid,"commandId":command()});
-    if let Some(cut) = p["cursorId"].as_str() {
-        params["cutPoint"] = json!(cut);
-    }
-    Ok(params)
 }
