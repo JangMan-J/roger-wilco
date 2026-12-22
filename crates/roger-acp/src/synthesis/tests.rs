@@ -148,7 +148,7 @@ fn initialize_maps_both_directions() {
                "capabilities": {"elicitation": {"form": {}}}}),
     ));
     let sent = &agent(&out)[0];
-    assert_eq!(sent["params"]["protocolVersion"], 1);
+    assert_eq!(sent["params"]["protocolVersion"], 2);
     assert_eq!(sent["params"]["clientInfo"]["name"], "client");
     assert_eq!(
         sent["params"]["clientCapabilities"],

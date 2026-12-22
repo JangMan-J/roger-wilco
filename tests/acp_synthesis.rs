@@ -24,10 +24,7 @@ for line in lines:
     msg = json.loads(line)
     method, mid, p = msg.get("method"), msg.get("id"), msg.get("params", {})
     if method == "initialize":
-        if p["protocolVersion"] == 2:
-            send(dict(id=mid, error=dict(code=-32022, message="Unsupported protocol version")))
-            continue
-        assert p["protocolVersion"] == 1 and "clientCapabilities" in p, p
+        assert p["protocolVersion"] == 2 and "clientCapabilities" in p, p
         caps = dict(loadSession=True, promptCapabilities=dict(image=True),
                     sessionCapabilities=dict(resume={}, close={}, list={}))
         send(dict(id=mid, result=dict(protocolVersion=1, agentCapabilities=caps,
@@ -282,8 +279,6 @@ for line in sys.stdin:
         if mode.startswith("-") and p["protocolVersion"] == 2:
             emit(id=i, error=dict(code=int(mode), message="unsupported"))
             continue
-        if mode == "-32602":
-            assert 'elicitation' not in p['clientCapabilities'], p
         info = dict(name="peer", version="1")
         if version == 1:
             r = dict(protocolVersion=1, agentInfo=info,
@@ -475,8 +470,8 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-async fn initialize_failures_other_than_version_rejection_do_not_downgrade() {
-    for code in [-32000, -32603] {
+async fn initialize_rejections_do_not_trigger_a_v1_offer() {
+    for code in [-32022, -32602, -32000, -32603] {
         let tmp = tempfile::tempdir().unwrap();
         let mut peer = auth_peer(&tmp, 1, 1, &code.to_string());
         peer.send(init_request()).await;
@@ -487,7 +482,7 @@ async fn initialize_failures_other_than_version_rejection_do_not_downgrade() {
 
 #[tokio::test]
 async fn headless_v1_authenticates_after_success_before_http_setup() {
-    for mode in ["direct", "-32022", "-32602", "no-auth"] {
+    for mode in ["direct", "no-auth"] {
         let tmp = tempfile::tempdir().unwrap();
         let mut peer = auth_peer(&tmp, 1, 1, mode);
         let mut offer = init_request();
@@ -502,12 +497,6 @@ async fn headless_v1_authenticates_after_success_before_http_setup() {
         peer.send(setup_request()).await;
         let new = peer.until(|v| v["id"] == 8).await.pop().unwrap();
         let mut expected = vec!["initialize"];
-        if mode == "-32602" {
-            expected.push("initialize"); // retry without v1 aliases
-        }
-        if mode.starts_with('-') {
-            expected.push("initialize"); // final v1 offer
-        }
         if mode != "no-auth" {
             expected.push("authenticate");
             let notices: Vec<_> = peer

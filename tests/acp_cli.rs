@@ -14,7 +14,8 @@ import json, sys
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("method") == "initialize":
-        version = msg["params"]["protocolVersion"]
+        assert msg["params"]["protocolVersion"] == 2, msg
+        version = 1 if "clientCapabilities" in msg["params"] else 2
         info = {"name": "python-acp-agent", "version": "0.1.0"}
         if version == 2:
             result = {"protocolVersion": version, "info": info, "capabilities": {"session": {"mcp": {"acp": {}}}}}

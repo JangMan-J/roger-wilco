@@ -79,10 +79,22 @@ fn local_offer() -> Value {
     json!({"protocolVersion":2,"info":client_info(),"capabilities":{}})
 }
 
+// A legacy client or a v1 response pin does not change the outbound offer.
 fn complete_v2(request: &mut RawJsonRpcRequest) {
-    if let Some(RawJsonRpcParams::Object(params)) = &mut request.params
-        && params.get("protocolVersion").and_then(Value::as_u64) == Some(2)
-    {
+    if let Some(RawJsonRpcParams::Object(params)) = &mut request.params {
+        match params.get("protocolVersion").and_then(Value::as_u64) {
+            Some(1) => {
+                params.insert("protocolVersion".into(), json!(2));
+                if let Some(info) = params.get("clientInfo").cloned() {
+                    params.entry("info").or_insert(info);
+                }
+                params
+                    .entry("clientCapabilities")
+                    .or_insert_with(|| json!({}));
+            }
+            Some(2) => {}
+            _ => return,
+        }
         params.entry("info").or_insert_with(client_info);
         params.entry("capabilities").or_insert_with(|| json!({}));
         // This client opt-in terminates at a managed owner. It is never a donor capability.
@@ -399,8 +411,7 @@ async fn serve_adaptive_endpoint(
                     if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &frame
                         && response.id() == &init_request.id
                     {
-                        // A strict v2 decoder may reject v1 aliases. Try once without
-                        // them, keeping the original offer for a possible v1 retry.
+                        // A strict decoder may reject legacy aliases. Retry v2 without them.
                         if plain_retry.is_none()
                             && matches!(response, RawJsonRpcResponse::Error { error, .. } if error.code == -32602)
                             && let Some(RawJsonRpcParams::Object(params)) = &init_request.params
@@ -428,13 +439,11 @@ async fn serve_adaptive_endpoint(
         };
         // The selected version decides the wire, not an optional session marker.
         // Keep malformed replies and unrelated errors on the original request.
-        let legacy = match &reply {
-            TransportFrame::Single(RawJsonRpcMessage::Response(response)) => match response {
-                RawJsonRpcResponse::Result { result, .. } => result["protocolVersion"] == 1,
-                RawJsonRpcResponse::Error { error, .. } => matches!(error.code, -32022 | -32602),
-            },
-            _ => unreachable!("matched initialize response"),
-        };
+        let legacy = matches!(&reply,
+            TransportFrame::Single(RawJsonRpcMessage::Response(
+                RawJsonRpcResponse::Result { result, .. }
+            )) if result["protocolVersion"] == 1
+        );
         if !legacy {
             detected_for_serve.store(2, std::sync::atomic::Ordering::Relaxed);
             state.pending.insert(
@@ -455,29 +464,15 @@ async fn serve_adaptive_endpoint(
             .await
         } else {
             detected_for_serve.store(1, std::sync::atomic::Ordering::Relaxed);
-            // v1 reply or version error: synthesis splices in-band. A v1 Result
-            // means the target already handshaked, so its lowered initialize
-            // must never reach the wire again; an Error reply keeps the single
-            // downgrade retry on this connection.
+            // Reuse the negotiated connection. Synthesis consumes the saved reply.
             let mut injected = vec![TransportFrame::Single(RawJsonRpcMessage::Request(
                 init_request,
             ))];
             injected.extend(client_buffer);
             let client_wrap = replay(client, injected);
             let (outer, inner) = Channel::duplex();
-            let already_initialized = matches!(
-                &reply,
-                TransportFrame::Single(RawJsonRpcMessage::Response(
-                    RawJsonRpcResponse::Result { .. }
-                ))
-            );
-            let agent = if already_initialized {
-                let (wrap, peer) = Channel::duplex();
-                tokio::spawn(swallow_initialize_pump(agent, peer, reply, agent_buffer));
-                wrap
-            } else {
-                replay(agent, agent_buffer)
-            };
+            let (wrap, peer) = Channel::duplex();
+            tokio::spawn(swallow_initialize_pump(agent, peer, reply, agent_buffer));
             state.setup_init = None;
             tokio::try_join!(
                 synthesis::run(
@@ -490,7 +485,7 @@ async fn serve_adaptive_endpoint(
                 ),
                 negotiate(
                     inner,
-                    agent,
+                    wrap,
                     Some(&[ProtocolVersion::V1]),
                     &config,
                     state,
@@ -865,10 +860,10 @@ impl Ingress {
             self.prepare_offer(request)?;
         }
         let initializing = !self.started && request.method.as_ref() == "initialize";
-        if initializing {
-            if let Some(versions) = versions {
-                select_version(request, versions)?;
-            }
+        if initializing && let Some(versions) = versions {
+            select_version(request, versions)?;
+        }
+        if request.method.as_ref() == "initialize" {
             complete_v2(request);
         }
         // A reused in-flight id cannot unambiguously identify a repair.
@@ -1427,7 +1422,12 @@ fn select_version(
         .find(|&&v| v <= requested)
         .copied()
         .ok_or_else(|| v2::schema::Error::unsupported_protocol_version(requested, versions))?;
-    if selected < requested {
+    // Pins constrain the reply; they do not authorize sending an older offer.
+    if selected == ProtocolVersion::V1 {
+        if let Some(RawJsonRpcParams::Object(params)) = &mut request.params {
+            synthesis::offer_compatibility(params);
+        }
+    } else if selected < requested {
         let original = serde_json::Value::Object(std::mem::take(params));
         *params = agent_client_protocol::util::initialize_params_for_version(&original, selected)?;
     }
@@ -1592,7 +1592,7 @@ pub async fn bridge_stdio(stream: roger::AcpStream) -> std::io::Result<()> {
 }
 
 // A remote picker route tunnels lines rather than running local negotiation.
-// Only rewrite frames affected by picker policy. Plain connect stays opaque.
+// Leave unrelated lines opaque, including MCP messages nested in ACP.
 struct RemotePolicy {
     subagents: Subagents,
     model: open_model::OpenModel,
@@ -1602,7 +1602,7 @@ struct RemotePolicy {
 
 impl RemotePolicy {
     fn request(&mut self, line: String) -> std::io::Result<String> {
-        if self.subagents.allowed() && !self.model.enabled() {
+        if self.subagents.allowed() && !self.model.enabled() && !line.contains("initialize") {
             return Ok(line);
         }
         let Ok(RawJsonRpcMessage::Request(mut request)) = serde_json::from_str(&line) else {
@@ -1610,8 +1610,11 @@ impl RemotePolicy {
         };
         let before = request.params.clone();
         self.model.request(&mut request);
-        let rewritten_by_model = request.params != before;
         if request.method.as_ref() == "initialize" {
+            if matches!(&request.params, Some(RawJsonRpcParams::Object(p)) if p.get("protocolVersion") == Some(&json!(1)))
+            {
+                complete_v2(&mut request);
+            }
             self.initialize = Some(request.id.clone());
             self.caps = Value::Null;
         } else if !self.subagents.allowed()
@@ -1624,7 +1627,7 @@ impl RemotePolicy {
         {
             return Ok(serde_json::to_string(&RawJsonRpcMessage::Request(request))?);
         }
-        if rewritten_by_model {
+        if request.params != before {
             return Ok(serde_json::to_string(&RawJsonRpcMessage::Request(request))?);
         }
         Ok(line)

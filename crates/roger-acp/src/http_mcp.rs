@@ -20,12 +20,21 @@ pub(super) struct Handshake {
 }
 
 impl Handshake {
-    pub(super) fn capture(request: RawJsonRpcRequest, result: &Value) -> Option<Self> {
-        let Some(RawJsonRpcParams::Object(params)) = &request.params else {
+    pub(super) fn capture(mut request: RawJsonRpcRequest, result: &Value) -> Option<Self> {
+        let Some(RawJsonRpcParams::Object(params)) = &mut request.params else {
             return None;
         };
-        let version = params.get("protocolVersion")?.as_u64()?;
-        if result["protocolVersion"] != version {
+        let version = result["protocolVersion"].as_u64()?;
+        let offered = params.get("protocolVersion")?.as_u64()?;
+        if offered == 2 && version == 1 {
+            // The in-process polyfill replays the selected dialect locally.
+            // Its initialize is consumed in serve(), not sent to the donor.
+            *params = agent_client_protocol::util::initialize_params_for_version(
+                &Value::Object(std::mem::take(params)),
+                crate::ProtocolVersion::V1,
+            )
+            .ok()?;
+        } else if offered != version {
             return None;
         }
         let mcp = match version {

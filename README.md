@@ -114,7 +114,7 @@ This route starts new sessions. It does not attach to an existing ACP session or
 
 ### Steer a running ACP turn
 
-For a local ACP agent that accepts overlapping v1 prompts, set `"managed_v1_steering": true` on its target. This is an opt-in, not a capability probe. Roger offers v2 first. Only a managed connection that selects v1 can negotiate one extra text instruction during a running turn. Hooks, enabled subagents and `managed_read` are incompatible with this setting.
+For a local ACP agent that accepts overlapping v1 prompts, set `"managed_v1_steering": true` on its target. This is an opt-in, not a capability probe. Roger offers only v2, including during discovery and when a client requests v1. A peer may select v1 in its reply unless the route is pinned to v2. A rejected version ends negotiation; a peer rejecting compatibility fields can receive one plain v2 retry. Only a managed connection that selects v1 can negotiate one extra text instruction during a running turn. Hooks, enabled subagents and `managed_read` are incompatible with this setting.
 
 Pi-ACP opens opted-in named models with a separate Roger binding per Pi conversation. Explicit Pi tool, MCP or permission-review settings keep the ordinary route instead. **Agent default** remains unpinned and ordinary. Check `/acpx-options` for the live steering line. Without it, steering stays queued. Follow-ups remain separate turns. Summaries use an independent donor.
 

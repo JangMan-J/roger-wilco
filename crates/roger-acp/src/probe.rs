@@ -164,12 +164,12 @@ pub(super) async fn catalog(
     } else {
         Scope::Models
     };
-    let offers: &[u8] = if configured_version == 2 {
+    let accepted: &[u8] = if configured_version == 2 {
         &[2]
     } else {
         &[2, 1]
     };
-    inspect(config, offers, scope, auth).await
+    inspect(config, accepted, scope, auth).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,28 +230,22 @@ fn launch(config: &AcpAgentConfig) -> Result<(Target, Probe), String> {
 
 async fn inspect(
     config: &AcpAgentConfig,
-    mut offers: &[u8],
+    accepted: &[u8],
     scope: Scope<'_>,
     auth: Option<Json>,
 ) -> Result<Inspection, String> {
     let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
-    let mut mixed = offers == [2, 1];
+    let mut mixed = accepted.contains(&1);
     loop {
         let (mut target, mut probe) = launch(config)?;
-        let result = match probe.initialize(offers[0], mixed).await {
-            // A rejecting peer may exit. Retry in a fresh process only for
-            // negotiation errors, not an accepted downgrade or an unrelated error.
+        let result = match probe.initialize(mixed).await {
+            // A strict decoder may exit on unfamiliar fields. Retry v2 without aliases.
             Err(Outcome::Rejected(-32602)) if mixed => {
-                mixed = false; // strict v2 decoder: retry without the v1 aliases
-                continue;
-            }
-            Err(Outcome::Rejected(-32022 | -32602)) if offers.len() > 1 => {
-                offers = &offers[1..];
                 mixed = false;
                 continue;
             }
-            Err(why) => Err(format!("wire v{} initialize: {why}", offers[0])),
-            Ok(init) => probe.inspect(init, offers, cwd.path(), scope, auth).await,
+            Err(why) => Err(format!("wire v2 initialize: {why}")),
+            Ok(init) => probe.inspect(init, accepted, cwd.path(), scope, auth).await,
         };
         drop(probe);
         let _ = timeout(Duration::from_secs(2), target.child.wait()).await;
@@ -260,11 +254,9 @@ async fn inspect(
 }
 
 impl Probe {
-    async fn initialize(&mut self, version: u8, mixed: bool) -> Result<Json, Outcome> {
+    async fn initialize(&mut self, mixed: bool) -> Result<Json, Outcome> {
         let mut params = crate::local_offer();
-        if version == 1 {
-            params = crate::synthesis::initialize_params(&params);
-        } else if mixed {
+        if mixed {
             crate::synthesis::offer_compatibility(params.as_object_mut().unwrap());
         }
         self.request("initialize", params).await
@@ -273,21 +265,18 @@ impl Probe {
     async fn inspect(
         &mut self,
         init: Json,
-        offers: &[u8],
+        accepted: &[u8],
         cwd: &Path,
         scope: Scope<'_>,
         auth: Option<Json>,
     ) -> Result<Inspection, String> {
         let negotiated = negotiated(&init).ok_or("missing or invalid ACP protocolVersion")?;
-        let version = offers
+        let version = accepted
             .iter()
             .copied()
             .find(|&v| u16::from(v) == negotiated.as_u16())
             .ok_or_else(|| {
-                format!(
-                    "unexpected protocolVersion {negotiated} reply to wire v{} initialize",
-                    offers[0]
-                )
+                format!("unexpected protocolVersion {negotiated} reply to wire v2 initialize")
             })?;
         let mut result = Inspection {
             version,
@@ -807,6 +796,7 @@ print(json.dumps({"jsonrpc": "2.0", "method": "vendor/settings", "params": {"rea
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("method") == "initialize":
+        assert msg["params"]["protocolVersion"] == 2
         result = {"protocolVersion": 1, "agentCapabilities": {}}
     elif msg.get("method") == "session/new":
         result = {"sessionId": "s", "configOptions": [{"id": "model", "type": "select",

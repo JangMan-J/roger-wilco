@@ -2111,8 +2111,7 @@ pub(super) fn offer_compatibility(params: &mut Map<String, Value>) {
 pub(super) fn initialize_params(v2: &Value) -> Value {
     let mut params = v2.as_object().cloned().unwrap_or_default();
     offer_compatibility(&mut params);
-    params.retain(|key, _| matches!(key.as_str(), "clientInfo" | "clientCapabilities" | "_meta"));
-    params.insert("protocolVersion".into(), json!(1));
+    params.insert("protocolVersion".into(), json!(2));
     Value::Object(params)
 }
 

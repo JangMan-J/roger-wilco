@@ -379,10 +379,10 @@ async fn omitted_version_negotiates_both_generations() {
 }
 
 #[tokio::test]
-async fn only_negotiation_rejections_retry_and_native_pins_stay_strict() {
-    for (mode, offers) in [("-32022", "2\n1\n"), ("-32602", "2\n2\n1\n")] {
+async fn only_alias_rejection_retries_v2_and_native_pins_stay_strict() {
+    for (mode, offers) in [("-32022", "2\n"), ("-32602", "2\n2\n")] {
         let peer = Peer::new(mode);
-        assert_eq!(peer.models().await, ["local/m-1", "local/m-2"]);
+        assert!(peer.models().await.is_empty());
         assert_eq!(peer.offers(), offers);
     }
     for (pin, offers) in [(1, "2\n2\n"), (2, "2\n")] {
