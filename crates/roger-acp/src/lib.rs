@@ -10,6 +10,7 @@ mod cli;
 mod hooks;
 mod http_mcp;
 mod interaction;
+mod msp;
 mod observation;
 mod open_model;
 pub mod outcome;

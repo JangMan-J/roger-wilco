@@ -91,6 +91,27 @@ If the target defines `hooks`, Roger appends `hook_args` only for live sessions,
 
 To run an agent directly, use `roger acp agent -- PROGRAM [ARG]...`. With `wilco` running, `roger acp serve -- PROGRAM [ARG]...` makes it available to `roger acp connect --local` or `roger acp connect --peer ID32`.
 
+### Connect an MSP host
+
+`roger acp msp -- PROGRAM [ARG]...` starts a fresh MSP stdio host and serves ACPv2 on stdin/stdout. To keep an existing ACP route, give the new local target a different ID. For example:
+
+```json
+{
+  "id": "muse-native",
+  "harness": "muse",
+  "harness_label": "Muse Code",
+  "transport": "local",
+  "acp_version": 2,
+  "command": "roger",
+  "args": ["acp", "msp", "--", "muse", "serve"],
+  "subagents": true
+}
+```
+
+Use this route for text prompts, live model selection, streamed replies and native tool control. Roger offers cancellation while a tool can be manually backgrounded or is already in the background. It waits for the host to accept the stop and report that exact item cancelled. Backgrounding and stopping are separate operations: if the stop fails, the tool may still run. Roger does not interrupt the whole session as a fallback.
+
+This route starts new sessions. It does not attach to an existing ACP session or provide history, resume or fork. Local catalog opens apply the same one-time permission policy as other targets. HTTP MCP is offered only when the host grants session MCP support.
+
 ### Steer a running ACP turn
 
 For a local ACP agent that accepts overlapping v1 prompts, set `"managed_v1_steering": true` on its target. This is an opt-in, not a capability probe. Roger offers v2 first. Only a managed connection that selects v1 can negotiate one extra text instruction during a running turn. Hooks, enabled subagents and `managed_read` are incompatible with this setting.

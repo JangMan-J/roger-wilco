@@ -16,6 +16,7 @@ usage:
   roger acpx list [--json] [--target ID [--candidate MODEL]] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
   roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--agent-default | --managed [--binding NAME]] <KEY>
   roger acpx owner --key KEY [--config PATH] [--state DIR] [--binding NAME] [--terminate]
+  roger acpx msp -- PROGRAM [ARG]...    Translate an MSP stdio host to ACPv2
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
@@ -888,6 +889,7 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "list" => until_shutdown(run_list(rest)).await,
         "open" => until_shutdown(run_open(rest)).await,
         "agent" => until_shutdown(run_agent(rest)).await,
+        "msp" => until_shutdown(crate::msp::run(rest)).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
         "owner" => run_owner_cli(rest).await,
@@ -900,7 +902,8 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
 pub fn run(args: &[String]) -> i32 {
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if args.first().is_some_and(|command| {
-        command == "owner" || (command == "open" && args.iter().any(|arg| arg == "--managed"))
+        matches!(command.as_str(), "owner" | "msp")
+            || (command == "open" && args.iter().any(|arg| arg == "--managed"))
     }) {
         // One process per connection: do not multiply host CPU count by N.
         runtime.worker_threads(2);
@@ -914,7 +917,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     let connecting = args
         .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "connect" | "open" | "agent"));
+        .is_some_and(|arg| matches!(arg.as_str(), "connect" | "open" | "agent" | "msp"));
     let result = rt.block_on(dispatch(args));
     // A server disconnect ends the bridge even if the caller still holds stdin
     // open. Tokio's blocking stdin read cannot be cancelled by dropping it.
