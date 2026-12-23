@@ -255,6 +255,37 @@ pub(super) struct Merge {
     pub(super) skipped: Vec<(String, String)>,
 }
 
+/// The server environment as a registry map. ACP v2 sends `{name, value}`
+/// pairs; v1 sends a map. A malformed or duplicated pair refuses the entry:
+/// launching a server with a partial environment fails later, quietly.
+fn env_map(env: &Value) -> Result<Option<Value>, String> {
+    match env {
+        Value::Object(map) if !map.is_empty() => Ok(Some(Value::Object(map.clone()))),
+        Value::Object(_) => Ok(None),
+        Value::Array(pairs) if pairs.is_empty() => Ok(None),
+        Value::Array(pairs) => {
+            let mut map = serde_json::Map::new();
+            for pair in pairs {
+                let (Some(key), Some(value)) = (
+                    pair["name"].as_str().filter(|n| !n.is_empty()),
+                    pair["value"].as_str(),
+                ) else {
+                    return Err(format!(
+                        "env pair {:?} is missing a name or a string value",
+                        pair
+                    ));
+                };
+                if map.contains_key(key) {
+                    return Err(format!("duplicate env name {key:?}"));
+                }
+                map.insert(key.to_owned(), json!(value));
+            }
+            Ok(Some(Value::Object(map)))
+        }
+        other => Err(format!("env must be a map or a list of pairs, got {other:?}")),
+    }
+}
+
 /// Translate one ACP `mcpServers` entry into a donor registry entry keyed by
 /// name. Stdio servers map to `command`/`args`/`env`; HTTP servers map to
 /// `url`. Headers, ACP-native servers and anything carrying an OAuth hint are
@@ -288,8 +319,8 @@ pub(super) fn translate(server: &Value) -> Result<(String, Value), String> {
             if let Some(args) = server["args"].as_array() {
                 entry["args"] = json!(args);
             }
-            if let Some(env) = server["env"].as_object().filter(|e| !e.is_empty()) {
-                entry["env"] = json!(env);
+            if let Some(env) = env_map(&server["env"]).map_err(|e| format!("{name}: {e}"))? {
+                entry["env"] = env;
             }
             Ok((name.to_owned(), entry))
         }
@@ -562,6 +593,32 @@ mod tests {
             (json!({"type": "sse", "name": "s"}), "unsupported"),
             (json!({"type": "stdio", "command": "c"}), "missing server name"),
         ] {
+            assert!(translate(&server).unwrap_err().contains(reason), "{server}");
+        }
+    }
+
+    #[test]
+    fn translate_accepts_env_as_a_map_or_as_name_value_pairs() {
+        // ACP v2 carries env as a list of {name, value}; v1 carries a map.
+        let pairs = json!({"type": "stdio", "name": "notes", "command": "notes",
+                           "env": [{"name": "TOKEN", "value": "x"}, {"name": "N", "value": "1"}]});
+        assert_eq!(
+            translate(&pairs).unwrap(),
+            ("notes".into(), json!({"command": "notes", "env": {"TOKEN": "x", "N": "1"}}))
+        );
+        assert_eq!(
+            translate(&json!({"type": "stdio", "name": "m", "command": "c", "env": {"A": "1"}})).unwrap(),
+            ("m".into(), json!({"command": "c", "env": {"A": "1"}}))
+        );
+        // A malformed or duplicated pair refuses the entry rather than
+        // launching the server with a partial environment.
+        for (env, reason) in [
+            (json!([{"name": "A"}]), "missing a name or a string value"),
+            (json!([{"value": "1"}]), "missing a name or a string value"),
+            (json!([{"name": "A", "value": 1}]), "missing a name or a string value"),
+            (json!([{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]), "duplicate"),
+        ] {
+            let server = json!({"type": "stdio", "name": "notes", "command": "c", "env": env});
             assert!(translate(&server).unwrap_err().contains(reason), "{server}");
         }
     }
