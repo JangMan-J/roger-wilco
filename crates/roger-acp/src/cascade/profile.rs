@@ -289,8 +289,8 @@ fn env_map(env: &Value) -> Result<Option<Value>, String> {
 
 /// Translate one ACP `mcpServers` entry into a donor registry entry keyed by
 /// name. Stdio servers map to `command`/`args`/`env`; HTTP servers map to
-/// `url`. Headers, ACP-native servers and anything carrying an OAuth hint are
-/// refused: the registry format for them is not established, and an OAuth
+/// `url`. Any non-empty headers (list or map), ACP-native servers and anything
+/// carrying an OAuth hint are refused: the registry format for them is not established, and an OAuth
 /// flow belongs behind the loan, not in a file the donor reads.
 pub(super) fn translate(server: &Value) -> Result<(String, Value), String> {
     let Some(name) = server["name"].as_str().filter(|n| !n.is_empty()) else {
@@ -310,7 +310,16 @@ pub(super) fn translate(server: &Value) -> Result<(String, Value), String> {
             let Some(url) = server["url"].as_str().filter(|u| !u.is_empty()) else {
                 return Err(format!("{name}: HTTP server without a url"));
             };
-            if server.get("headers").and_then(Value::as_array).is_some_and(|h| !h.is_empty()) {
+            // Any non-empty headers shape is refused: the registry has no
+            // place for them, and a merged entry would silently lose them.
+            let headers = &server["headers"];
+            let carries_headers = match headers {
+                Value::Null => false,
+                Value::Array(h) => !h.is_empty(),
+                Value::Object(h) => !h.is_empty(),
+                _ => true,
+            };
+            if carries_headers {
                 return Err(format!("{name}: HTTP headers cannot be expressed in the donor registry"));
             }
             Ok((name.to_owned(), json!({"url": url})))
@@ -596,6 +605,29 @@ mod tests {
             (json!({"type": "stdio", "command": "c"}), "missing server name"),
         ] {
             assert!(translate(&server).unwrap_err().contains(reason), "{server}");
+        }
+    }
+
+    #[test]
+    fn translate_refuses_every_non_empty_headers_shape() {
+        let server = |headers: Value| json!({"type": "http", "name": "web",
+            "url": "http://127.0.0.1:9/mcp", "headers": headers});
+        // Absent, null and empty headers pass through.
+        for headers in [Value::Null, json!([]), json!({})] {
+            assert_eq!(
+                translate(&server(headers)).unwrap(),
+                ("web".into(), json!({"url": "http://127.0.0.1:9/mcp"}))
+            );
+        }
+        // Any non-empty shape is refused rather than merged without its headers.
+        for headers in [
+            json!([{"name": "Authorization", "value": "Bearer x"}]),
+            json!({"Authorization": "Bearer x"}),
+            json!([{"name": "A"}]),
+            json!({"A": null}),
+        ] {
+            let err = translate(&server(headers.clone())).unwrap_err();
+            assert!(err.contains("headers"), "{headers}: {err}");
         }
     }
 
