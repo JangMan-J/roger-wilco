@@ -24,9 +24,9 @@ Everything the host hears about a donor comes from something the donor did. Noth
 
 Whatever either side sends is kept, errors and refusals included. An error that proves to be no obstacle does not stop the work and does not trouble the person. It can still be found afterwards, with what was done about it.
 
-## The person decides what a donor may do
+## What a donor may do is a configuration
 
-They decide it beforehand, by configuring it, and it holds for every donor alike. With nothing configured, everything is allowed. What is ruled out stays out, whether or not the donor asks before acting. If that cannot be ensured, there is no session, and the person knows why. Nobody is interrupted to decide again what they have already decided.
+The person writes it, for each donor as they like. With nothing written, everything is allowed. Roger carries it out, whether or not the donor asks before acting. If it cannot be carried out, there is no session, and the person knows why.
 
 ## It ends when the person is done
 
