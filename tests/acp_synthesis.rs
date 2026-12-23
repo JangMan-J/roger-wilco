@@ -52,6 +52,20 @@ for line in lines:
             continue
         with history.open("a") as f:
             print(json.dumps(p["prompt"]), file=f)
+        if text in ("blocked", "recovered"):
+            warning = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h18m24s.\n"
+            update(sid, dict(sessionUpdate="agent_message_chunk", messageId="step-1",
+                             content=dict(type="text", text=warning)))
+            if text == "recovered":
+                say(sid, "done")
+            send(dict(id=mid, result=dict(stopReason="end_turn")))
+            continue
+        if text == "air":
+            failure = dict(id="one:error", revision=1, severity="error", category="limit",
+                           title="You've hit your usage limit", actions=[], resetsAt="2026-12-23T21:00:00Z")
+            send(dict(id=mid, result=dict(stopReason="end_turn",
+                      _meta=dict(jetbrains=dict(air=dict(version=1, sessionFailure=failure))))))
+            continue
         if text == "primary":
             say(sid, "working")
             second = json.loads(next(lines))
@@ -675,12 +689,34 @@ async fn headless_failure_replaces_initialize_not_its_id() {
 #[tokio::test]
 async fn acpx_opens_the_normalized_route() {
     let tmp = tempfile::tempdir().unwrap();
-    catalog(&tmp);
+    catalog_with(&tmp, &V1_AGENT.replace("v1-peer", "Antigravity ACP Server"));
     let mut peer = spawn_peer(&tmp, "acpx", "acpx/py/m");
     peer.send(init_request()).await;
     let reply = peer.until(|v| v["id"] == 7).await.pop().unwrap();
     assert_eq!(reply["result"]["protocolVersion"], 2, "{reply}");
-    assert_eq!(reply["result"]["info"]["name"], "v1-peer");
+    assert_eq!(reply["result"]["info"]["name"], "Antigravity ACP Server");
+    peer.send(setup_request()).await;
+    peer.until(|f| f["id"] == 8).await;
+    peer.send(prompt(9, "blocked", "limit")).await;
+    let blocked = peer.stopped().await;
+    let terminal = &blocked.last().unwrap()["params"]["update"];
+    assert_eq!(terminal["stopReason"], "error");
+    assert_eq!(terminal["error"]["code"], -32003);
+    assert!(
+        terminal["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("Resets in 4h18m24s.")
+    );
+    assert_eq!(text_of(&blocked), "");
+
+    peer.send(prompt(10, "recovered", "next")).await;
+    let recovered = peer.stopped().await;
+    assert_eq!(text_of(&recovered), "done");
+    assert_eq!(
+        recovered.last().unwrap()["params"]["update"]["stopReason"],
+        "end_turn"
+    );
 }
 
 async fn connect(tmp: &tempfile::TempDir) -> Peer {
@@ -775,6 +811,7 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
     let failed = peer.until(|v| v["id"] == 4).await;
     assert_eq!(kinds(&failed), ["err:4"]);
     assert_eq!(failed[0]["error"]["code"], -32000);
+    assert_eq!(failed[0]["error"]["message"], "Py: Sign in to continue.");
 
     // An unexpected question is text, not a pending reverse request.
     peer.send(prompt(5, "ask", "k3")).await;
@@ -836,6 +873,20 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
         ]
     );
     assert_eq!(text_of(&finished), "change course");
+
+    peer.send(prompt(10, "air", "k8")).await;
+    let air = peer.stopped().await;
+    let state = &air.last().unwrap()["params"]["update"];
+    assert_eq!(state["stopReason"], "error");
+    assert_eq!(state["error"]["code"], -32003);
+    assert_eq!(
+        state["error"]["message"],
+        "Py: You've hit your usage limit. Resets at 2026-12-23T21:00:00Z."
+    );
+    assert_eq!(
+        state["_meta"]["jetbrains"]["air"]["sessionFailure"]["revision"],
+        1
+    );
 
     // Keys are never echoed back to the client.
     assert!(
@@ -1988,11 +2039,13 @@ for line in sys.stdin:
         send(id=rid, result=dict(sessionId=sid))
     elif m == "session/prompt":
         txt = p["prompt"][0]["text"]
-        if txt == "LIMIT":
+        if txt in ("LIMIT", "BUSY"):
             # vocab-allow: ACP stopReason wire value
             send(id=rid, result=dict(stopReason="end_turn"))
             write_later(dict(event="ended", scope="main", status="failed",
-                             err=dict(code="provider.rate_limit", msg="Quota exhausted", retry=False)))
+                             err=dict(code="provider.rate_limit",
+                                      msg="Quota exhausted" if txt=="LIMIT" else "Too many requests. Try again later.",
+                                      retry=txt=="BUSY")))
         else:
             send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text="ok"))))
             # vocab-allow: ACP stopReason wire value
@@ -2081,8 +2134,23 @@ for line in sys.stdin:
     );
     let terminal = &frames.last().unwrap()["params"]["update"];
     assert_eq!(terminal["stopReason"], "error");
-    assert_eq!(terminal["error"]["message"], "Quota exhausted");
+    assert_eq!(terminal["error"]["code"], -32003);
+    assert_eq!(terminal["error"]["message"], "Logged: Quota exhausted");
     assert_eq!(terminal["error"]["data"]["class"], "usage_limit");
+
+    peer.send(json!({
+        "jsonrpc":"2.0","id":10,"method":"session/prompt",
+        "params":{"sessionId":"s-log-1","idempotencyKey":"k-busy","prompt":[{"type":"text","text":"BUSY"}]}
+    }))
+    .await;
+    let busy = peer.stopped().await;
+    assert!(!busy.iter().any(|f| f["method"] == "quota/status_update"));
+    let error = &busy.last().unwrap()["params"]["update"]["error"];
+    assert_eq!(error["code"], -32603);
+    assert_eq!(
+        error["message"],
+        "Logged: Too many requests. Try again later."
+    );
 }
 
 #[tokio::test]

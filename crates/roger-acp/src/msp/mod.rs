@@ -320,6 +320,11 @@ impl Bridge {
                 && let Some(session) = self.sessions.get_mut(sid)
             {
                 session.active = None;
+                let mut refusal = e.clone();
+                crate::model_error::project("", &mut refusal, &Value::Null);
+                return vec![Out::Client(
+                    json!({"jsonrpc":"2.0","id":id,"error":refusal}),
+                )];
             }
             return vec![Out::Client(json!({"jsonrpc":"2.0","id":id,"error":e}))];
         }
@@ -619,7 +624,13 @@ impl Bridge {
                 Some("cancelled") => state["stopReason"] = "cancelled".into(),
                 _ => {
                     state["stopReason"] = "error".into();
-                    state["error"] = json!({"code":-32000,"message":p["error"]["message"].as_str().or(p["reason"].as_str()).unwrap_or("MSP prompt failed")});
+                    let message = p["error"]["message"]
+                        .as_str()
+                        .or(p["reason"].as_str())
+                        .unwrap_or("MSP prompt failed");
+                    state["error"] =
+                        json!({"code":-32603,"message":message,"data":{"error":p["error"]}});
+                    crate::model_error::terminal("", &mut state);
                 }
             }
             out.push(update(sid, state));

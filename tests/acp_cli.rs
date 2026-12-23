@@ -1305,7 +1305,7 @@ for line in sys.stdin:
     elif m == "session/new":
         r = {"sessionId": "s1"}
     elif m == "session/prompt" and msg["id"] == 4:
-        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32603,"message":"Model unavailable"}}),flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32603,"message":"Subscription quota exhausted."}}),flush=True)
         continue
     elif m == "session/prompt":
         for update in [
@@ -1435,7 +1435,11 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
     let (stopped, error) =
         exchange(&mut stdin, &mut stdout, 4, "session/prompt", prompt.clone()).await;
     assert_eq!(stopped[0]["params"]["update"]["stopReason"], "cancelled");
-    assert_eq!(error["error"]["message"], "Model unavailable");
+    assert_eq!(error["error"]["code"], -32003);
+    assert_eq!(
+        error["error"]["message"],
+        "Home: Subscription quota exhausted."
+    );
     child.kill().await.unwrap();
     let events = recorded(&dir.join("v2"));
     for direction in ["from_host", "to_donor"] {
@@ -1458,17 +1462,16 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
     assert!(events.iter().any(|(d, v)| d == "from_donor" && v["result"]["sessionId"] == "s1"));
     assert_eq!(events[start + 1].0, "to_donor");
     assert_eq!(events[start + 1].1["params"]["prompt"], prompt["prompt"]);
-    for direction in ["from_donor", "to_host"] {
+    let original = json!({"jsonrpc":"2.0","id":4,"error":{
+        "code":-32603,"message":"Subscription quota exhausted."
+    }});
+    for (direction, last) in [("from_donor", &original), ("to_host", &error)] {
         let stream = events[start + 2..]
             .iter()
             .filter(|(d, _)| d == direction)
             .map(|(_, v)| v);
         assert!(
-            stream.eq(chunks
-                .iter()
-                .chain([&answer])
-                .chain(&stopped)
-                .chain([&error])),
+            stream.eq(chunks.iter().chain([&answer]).chain(&stopped).chain([last])),
             "{direction}"
         );
     }
