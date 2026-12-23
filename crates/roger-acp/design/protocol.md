@@ -42,6 +42,14 @@ A demonstration names the donor's version and what was seen. On another version 
 
 Going on never repeats work on a guess. Before a prompt is delivered a second time, Roger finds out from its records and from what the donor left behind that the first had no effect. If that cannot be found out, the host gets the error and the person decides.
 
+## A donor's question
+
+A donor may stop to ask the person something. Roger cancels the question and the work that waits for it, and delivers the question to the host as part of the donor's answer. The person answers with their next prompt. That prompt goes to the donor and sets it to work again, with the answer in hand.
+
+This needs only what every donor can do, stop and take a prompt, so it holds for all of them. Nothing waits while the person thinks. Roger does not declare the capability for forms.
+
+Questions from MCP servers are cancelled and go no further.
+
 ## When the donor's process ends
 
 Roger records how it ended. It reads what the donor left behind, its transcript and its exit status, together with its own records, to learn what became of the work.
