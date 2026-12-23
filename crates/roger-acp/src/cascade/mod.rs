@@ -166,7 +166,8 @@ struct Bridge {
     sessions: HashMap<String, Session>,
     quota: Option<Value>,
     updates: mpsc::UnboundedSender<Value>,
-    /// Legacy option: render elicitations as text and cancel them.
+    /// Default: render elicitation parks as text and cancel them; forwarding
+    /// is a per-target opt-in.
     elicit_text: bool,
     client_form: bool,
     client_url: bool,
@@ -186,7 +187,10 @@ impl Bridge {
         let elicitation = &p["capabilities"]["elicitation"];
         self.client_form = elicitation.get("form").is_some();
         self.client_url = elicitation.get("url").is_some();
-        self.elicit_text = p["capabilities"]["_meta"]["roger.elicitation"].as_str() == Some("text");
+        // Server tools do not get to interview the user: parks are cancelled
+        // and rendered as text unless a target explicitly opts into forwarding.
+        self.elicit_text =
+            p["capabilities"]["_meta"]["roger.elicitation"].as_str() != Some("forward");
         let caps = json!({
             "session": {
                 "prompt": {"image": {}},
@@ -650,8 +654,9 @@ impl Bridge {
         out
     }
 
-    /// Forward an elicitation to the client, or render it as text and cancel
-    /// when the option or the client's capabilities call for that.
+    /// Cancel an elicitation park and render it as text (the default), or
+    /// forward it to the client when the target opted in and the client can
+    /// display that mode.
     async fn forward_elicitation(
         &mut self,
         sid: &str,

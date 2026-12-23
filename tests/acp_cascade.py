@@ -59,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
             assert interaction["trajectoryId"] == "traj-a6", body
             if "elicitation" in interaction:
                 assert interaction["stepIndex"] == 0, body
-                if os.environ.get("ACP_ELICIT_MODE") == "text":
+                if os.environ.get("ACP_ELICIT_MODE") != "forward":
                     assert interaction["elicitation"]["action"] == "cancel", body
                 else:
                     assert interaction["elicitation"]["action"] == "accept", body
@@ -248,8 +248,8 @@ def drive(binary):
 
 
 def drive_interactions(binary):
-    """A forwarded elicitation round-trips; a question cancels the invocation."""
-    text_mode = os.environ.get("ACP_ELICIT_MODE") == "text"
+    """Elicitation parks cancel by default; forwarding is opt-in; questions cancel the invocation."""
+    text_mode = os.environ.get("ACP_ELICIT_MODE") != "forward"
     child = subprocess.Popen(
         [binary, "acp", "cascade", "--", sys.executable, "-I", __file__, "--donor"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -269,8 +269,8 @@ def drive_interactions(binary):
                 return frame
 
     caps = {"elicitation": {"form": {}, "url": {}}}
-    if text_mode:
-        caps["_meta"] = {"roger.elicitation": "text"}
+    if not text_mode:
+        caps["_meta"] = {"roger.elicitation": "forward"}
     call(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"}, capabilities=caps)
     read_until(lambda f: f.get("id") == 1 and "method" not in f)
     call(2, "session/new", cwd="/work", mcpServers=[])
