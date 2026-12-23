@@ -1,0 +1,412 @@
+//! Explicit, harness-free donor profile materialization for native cascade hosts.
+//!
+//! All flag names, subdirectory names, seed filenames, and registry contents come
+//! from caller configuration. Nothing is copied from any ambient global profile,
+//! and an absent registry materializes as an empty `mcpServers` map.
+
+use serde_json::{Value, json};
+use std::{
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+pub(super) const MCP_CONFIG_ENV: &str = "ROGER_CASCADE_MCP_CONFIG";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ProfileSpec {
+    pub(super) profile_dir: Option<PathBuf>,
+    pub(super) profile_name: Option<String>,
+    pub(super) profile_flag: Option<String>,
+    pub(super) config_subdir: String,
+    pub(super) state_subdir: String,
+    pub(super) registry_file: String,
+    pub(super) seed_from: Option<PathBuf>,
+    pub(super) seed_files: Vec<String>,
+    pub(super) mcp_config: Option<PathBuf>,
+}
+
+impl ProfileSpec {
+    fn new() -> Self {
+        Self {
+            config_subdir: "config".into(),
+            state_subdir: "state".into(),
+            registry_file: "mcp_config.json".into(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.profile_dir.is_some() || self.profile_name.is_some()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ParsedArgs {
+    pub(super) profile: ProfileSpec,
+    pub(super) program: String,
+    pub(super) donor_args: Vec<String>,
+}
+
+/// Split `cascade` flags before `--` from the donor command and arguments after `--`.
+pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
+    let mut profile = ProfileSpec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            let rest = &args[i + 1..];
+            let Some((program, donor_args)) = rest.split_first() else {
+                return Err("Expected cascade [OPTIONS] -- PROGRAM [ARG]...".into());
+            };
+            if program.is_empty() {
+                return Err("Expected non-empty donor PROGRAM after --".into());
+            }
+            if profile.enabled() {
+                if profile.profile_dir.is_some() && profile.profile_name.is_some() {
+                    return Err("Use either --profile-dir or --profile-name, not both".into());
+                }
+                if profile
+                    .profile_flag
+                    .as_deref()
+                    .is_none_or(|flag| flag.is_empty() || !flag.starts_with('-'))
+                {
+                    return Err(
+                        "Profile management requires --profile-flag starting with '-'".into(),
+                    );
+                }
+                validate_leaf("config-subdir", &profile.config_subdir)?;
+                validate_leaf("state-subdir", &profile.state_subdir)?;
+                validate_leaf("registry-file", &profile.registry_file)?;
+                for name in &profile.seed_files {
+                    validate_leaf("seed-file", name)?;
+                }
+                if let Some(name) = &profile.profile_name {
+                    validate_leaf("profile-name", name)?;
+                }
+                if !profile.seed_files.is_empty() && profile.seed_from.is_none() {
+                    return Err("--seed-file requires --seed-from".into());
+                }
+            }
+            return Ok(ParsedArgs {
+                profile,
+                program: program.clone(),
+                donor_args: donor_args.to_vec(),
+            });
+        }
+        let next = |idx: usize, flag: &str| -> Result<String, String> {
+            args.get(idx + 1)
+                .cloned()
+                .ok_or_else(|| format!("Missing value for {flag}"))
+        };
+        match arg {
+            "--profile-dir" => profile.profile_dir = Some(PathBuf::from(next(i, arg)?)),
+            "--profile-name" => profile.profile_name = Some(next(i, arg)?),
+            "--profile-flag" => profile.profile_flag = Some(next(i, arg)?),
+            "--config-subdir" => profile.config_subdir = next(i, arg)?,
+            "--state-subdir" => profile.state_subdir = next(i, arg)?,
+            "--registry-file" => profile.registry_file = next(i, arg)?,
+            "--seed-from" => profile.seed_from = Some(expand_home(&next(i, arg)?)?),
+            "--seed-file" => profile.seed_files.push(next(i, arg)?),
+            "--mcp-config" => profile.mcp_config = Some(expand_home(&next(i, arg)?)?),
+            other => return Err(format!("Unknown cascade option before '--': {other}")),
+        }
+        i += 2;
+    }
+    Err("Expected cascade [OPTIONS] -- PROGRAM [ARG]...".into())
+}
+
+fn expand_home(raw: &str) -> Result<PathBuf, String> {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| format!("Cannot expand '{raw}': HOME is unset"))?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn validate_leaf(label: &str, value: &str) -> Result<(), String> {
+    let mut comps = Path::new(value).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(s)), None) if !s.is_empty() && !value.contains('\\') => Ok(()),
+        _ => Err(format!("--{label} must be a single path segment: {value}")),
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, path)
+}
+
+fn check_no_plugins(config_dir: &Path) -> io::Result<()> {
+    let plugins_dir = config_dir.join("plugins");
+    if !plugins_dir.exists() {
+        return Ok(());
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&plugins_dir)? {
+        let entry = entry?;
+        found.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    if !found.is_empty() {
+        found.sort();
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "managed profile contains unapproved plugins in {}: {}",
+                plugins_dir.display(),
+                found.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn load_registry_bytes(source: Option<&Path>) -> io::Result<Vec<u8>> {
+    let Some(path) = source else {
+        return serde_json::to_vec_pretty(&json!({"mcpServers": {}}))
+            .map_err(|e| io::Error::other(e.to_string()));
+    };
+    let raw = fs::read_to_string(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("reading MCP registry {}: {e}", path.display()),
+        )
+    })?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid JSON in MCP registry {}: {e}", path.display()),
+        )
+    })?;
+    if !parsed.get("mcpServers").is_some_and(Value::is_object) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "MCP registry {} must contain an object 'mcpServers' field",
+                path.display()
+            ),
+        ));
+    }
+    let mut out = serde_json::to_vec_pretty(&parsed).map_err(|e| io::Error::other(e.to_string()))?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Resolve and materialize the managed profile directory, returning the `(flag, dir)` pair
+/// to append to the donor command line.
+pub(super) fn prepare(spec: &ProfileSpec) -> io::Result<Option<(String, PathBuf)>> {
+    if !spec.enabled() {
+        return Ok(None);
+    }
+    let dir = match (&spec.profile_dir, &spec.profile_name) {
+        (Some(p), None) => p.clone(),
+        (None, Some(name)) => crate::owner::state_dir()
+            .map_err(io::Error::other)?
+            .join("cascade")
+            .join(name),
+        _ => return Err(io::Error::other("ambiguous profile configuration")),
+    };
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("profile directory must be absolute: {}", dir.display()),
+        ));
+    }
+    let flag = spec
+        .profile_flag
+        .clone()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing --profile-flag"))?;
+
+    let config_dir = dir.join(&spec.config_subdir);
+    let state_dir = dir.join(&spec.state_subdir);
+    ensure_private_dir(&dir)?;
+    ensure_private_dir(&config_dir)?;
+    ensure_private_dir(&state_dir)?;
+    check_no_plugins(&config_dir)?;
+
+    let env_mcp = std::env::var_os(MCP_CONFIG_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let source = spec.mcp_config.as_deref().or(env_mcp.as_deref());
+    let registry_bytes = load_registry_bytes(source)?;
+    write_private_atomic(&config_dir.join(&spec.registry_file), &registry_bytes)?;
+
+    if let Some(seed_from) = &spec.seed_from {
+        for name in &spec.seed_files {
+            let dst = state_dir.join(name);
+            if dst.exists() {
+                continue;
+            }
+            let src = seed_from.join(name);
+            if !src.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&src)?;
+            write_private_atomic(&dst, &bytes)?;
+        }
+    }
+
+    Ok(Some((flag, dir)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn strings(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_allows_plain_launch_without_profile() {
+        let parsed = parse_args(&strings(&["--", "donor", "serve", "--flag"])).unwrap();
+        assert!(!parsed.profile.enabled());
+        assert_eq!(parsed.program, "donor");
+        assert_eq!(parsed.donor_args, strings(&["serve", "--flag"]));
+    }
+
+    #[test]
+    fn parse_rejects_missing_flag_and_traversal() {
+        let err = parse_args(&strings(&["--profile-dir", "/tmp/p", "--", "donor"])).unwrap_err();
+        assert!(err.contains("--profile-flag"));
+
+        let err = parse_args(&strings(&[
+            "--profile-dir",
+            "/tmp/p",
+            "--profile-flag",
+            "--data-dir",
+            "--seed-from",
+            "/tmp/s",
+            "--seed-file",
+            "../secret",
+            "--",
+            "donor",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("seed-file"));
+
+        let err = parse_args(&strings(&[
+            "--profile-name",
+            "a/b",
+            "--profile-flag",
+            "--data-dir",
+            "--",
+            "donor",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("profile-name"));
+    }
+
+    #[test]
+    fn prepare_writes_empty_registry_and_seeds_missing_files_only() {
+        let tmp = TempDir::new().unwrap();
+        let profile = tmp.path().join("managed");
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(&seed).unwrap();
+        fs::write(seed.join("tok"), "initial").unwrap();
+        fs::write(seed.join("other"), "do-not-copy").unwrap();
+
+        let spec = ProfileSpec {
+            profile_dir: Some(profile.clone()),
+            profile_flag: Some("--data-dir".into()),
+            config_subdir: "config".into(),
+            state_subdir: "state".into(),
+            registry_file: "mcp_config.json".into(),
+            seed_from: Some(seed.clone()),
+            seed_files: vec!["tok".into()],
+            ..ProfileSpec::default()
+        };
+
+        let (flag, dir) = prepare(&spec).unwrap().unwrap();
+        assert_eq!(flag, "--data-dir");
+        assert_eq!(dir, profile);
+
+        let reg: Value =
+            serde_json::from_str(&fs::read_to_string(profile.join("config/mcp_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(reg, json!({"mcpServers": {}}));
+        assert_eq!(
+            fs::read_to_string(profile.join("state/tok")).unwrap(),
+            "initial"
+        );
+        assert!(!profile.join("state/other").exists());
+
+        // Simulate donor refreshing the token in place; re-prepare must keep it.
+        fs::write(profile.join("state/tok"), "refreshed").unwrap();
+        prepare(&spec).unwrap();
+        assert_eq!(
+            fs::read_to_string(profile.join("state/tok")).unwrap(),
+            "refreshed"
+        );
+    }
+
+    #[test]
+    fn prepare_copies_explicit_registry_and_rejects_plugins() {
+        let tmp = TempDir::new().unwrap();
+        let profile = tmp.path().join("managed");
+        let cfg = tmp.path().join("explicit.json");
+        fs::write(
+            &cfg,
+            r#"{"mcpServers":{"docs":{"url":"http://127.0.0.1:9/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let spec = ProfileSpec {
+            profile_dir: Some(profile.clone()),
+            profile_flag: Some("--data-dir".into()),
+            config_subdir: "config".into(),
+            state_subdir: "state".into(),
+            registry_file: "mcp_config.json".into(),
+            mcp_config: Some(cfg),
+            ..ProfileSpec::default()
+        };
+        prepare(&spec).unwrap();
+        let reg: Value =
+            serde_json::from_str(&fs::read_to_string(profile.join("config/mcp_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(reg["mcpServers"]["docs"]["url"], "http://127.0.0.1:9/mcp");
+
+        // Any plugin placed inside the managed profile must fail closed.
+        fs::create_dir_all(profile.join("config/plugins/rogue")).unwrap();
+        let err = prepare(&spec).unwrap_err();
+        assert!(err.to_string().contains("rogue"));
+    }
+
+    #[test]
+    fn prepare_rejects_malformed_registry() {
+        let tmp = TempDir::new().unwrap();
+        let profile = tmp.path().join("managed");
+        let bad = tmp.path().join("bad.json");
+        fs::write(&bad, r#"{"notServers":{}}"#).unwrap();
+
+        let spec = ProfileSpec {
+            profile_dir: Some(profile),
+            profile_flag: Some("--data-dir".into()),
+            config_subdir: "config".into(),
+            state_subdir: "state".into(),
+            registry_file: "mcp_config.json".into(),
+            mcp_config: Some(bad),
+            ..ProfileSpec::default()
+        };
+        let err = prepare(&spec).unwrap_err();
+        assert!(err.to_string().contains("mcpServers"));
+    }
+}

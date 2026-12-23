@@ -2,6 +2,7 @@
 //! Host commands are unary Connect calls; a per-session stream projects updates.
 //! The adapter owns the donor process and presents ACPv2 on stdin/stdout.
 mod lifecycle;
+mod profile;
 mod project;
 
 use crate::sidecar::{SidecarClient, SidecarRpcSpec};
@@ -774,7 +775,18 @@ async fn write(w: &mut (impl AsyncWrite + Unpin), value: Value) -> io::Result<()
     w.flush().await
 }
 
-async fn serve(program: &str, args: &[String]) -> io::Result<()> {
+async fn serve(program: &str, args: &[String], profile: &profile::ProfileSpec) -> io::Result<()> {
+    let mut launch_args = args.to_vec();
+    if let Some((flag, dir)) = profile::prepare(profile)? {
+        if launch_args.iter().any(|a| a == &flag || a.starts_with(&format!("{flag}="))) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("donor args already contain {flag}; remove it when using managed profile"),
+            ));
+        }
+        launch_args.push(flag);
+        launch_args.push(dir.to_string_lossy().into_owned());
+    }
     let spec: SidecarRpcSpec = serde_json::from_value(json!({
         "token_env": "ANTIGRAVITY_SERVER_CSRF_TOKEN",
         "token_header": "x-antigravity-csrf-token",
@@ -785,7 +797,7 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
     let host = SidecarClient::prepare(&mut config, spec);
     let mut command = Command::new(program);
     command
-        .args(args)
+        .args(&launch_args)
         .envs(config.environment())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -875,11 +887,8 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
 }
 
 pub(super) async fn run(args: &[String]) -> Result<(), String> {
-    let (program, rest) = match args {
-        [sep, program, rest @ ..] if sep == "--" && !program.is_empty() => (program, rest),
-        _ => return Err("Expected cascade -- PROGRAM [ARG]...".into()),
-    };
-    serve(program, rest)
+    let parsed = profile::parse_args(args)?;
+    serve(&parsed.program, &parsed.donor_args, &parsed.profile)
         .await
         .map_err(|e| format!("cascade transport: {e}"))
 }
