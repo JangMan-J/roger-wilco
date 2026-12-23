@@ -10,6 +10,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,6 +43,14 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "SendUserCascadeMessage":
             body = json.loads(raw)
             assert body["cascadeId"] == CASCADE, body
+            # Every send removes the marketplace section, so the planner prefix
+            # stays byte-stable across turns.
+            config = body["cascadeConfig"]["plannerConfig"]
+            assert config["promptSectionCustomizationConfig"]["removePromptSections"] == [
+                "featured_plugins"], body
+            if os.environ.get("ACP_SENDS_FILE"):
+                with open(os.environ["ACP_SENDS_FILE"], "a") as out:
+                    out.write(json.dumps(body["cascadeConfig"]) + "\n")
             # A blocking send is not answered until the reply exists, so a
             # client waiting on it cannot receive a receipt first.
             if body.get("blocking") is True:
@@ -195,6 +204,9 @@ def serve():
 
 
 def drive(binary):
+    # The donor is a separate process; it records each planner config here.
+    sends_path = os.environ["ACP_SENDS_FILE"] = os.path.join(
+        tempfile.gettempdir(), "acp-cascade-sends-%d" % os.getpid())
     child = subprocess.Popen(
         [binary, "acp", "cascade", "--", sys.executable, "-I", __file__, "--donor"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
@@ -243,7 +255,25 @@ def drive(binary):
     quota = read_until(lambda f: f.get("id") == 4 and "method" not in f)
     assert quota["result"]["pools"][0]["meters"][0]["usedPercent"] == 50, quota
 
+    # A session created with a model sends the same removal with planModel beside
+    # it; the session model overrides any per-prompt model.
+    call(5, "session/new", cwd="/work", mcpServers=[], model="session-model")
+    created = read_until(lambda f: f.get("id") == 5 and "method" not in f)
+    assert created["result"]["sessionId"] == CASCADE, created
+    call(6, "session/prompt", sessionId=CASCADE, idempotencyKey="c2",
+         prompt=[{"type": "text", "text": "Reply exactly MARKER"}])
+    read_until(lambda f: f.get("id") == 6 and "method" not in f)
+    call(7, "session/close", sessionId=CASCADE)
+    read_until(lambda f: f.get("id") == 7 and "method" not in f)
+
     child.kill()
+    with open(sends_path) as recorded:
+        sends = [json.loads(line) for line in recorded]
+    os.unlink(sends_path)
+    removal = {"promptSectionCustomizationConfig": {"removePromptSections": ["featured_plugins"]}}
+    assert sends[0] == {"plannerConfig": removal}, sends
+    assert sends[1] == {"plannerConfig": {**removal, "planModel": "session-model"}}, sends
+    print("ok")
     print("ok")
 
 

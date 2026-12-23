@@ -49,9 +49,13 @@ pub(super) fn start(p: &Value) -> Result<Value, &'static str> {
 /// matched verbatim against the donor's section registry.
 const REMOVED_PROMPT_SECTIONS: [&str; 1] = ["featured_plugins"];
 
-/// The `cascadeConfig` sent with every `SendUserCascadeMessage`. The removal
-/// is supplied on each prompt because the donor merges per-message config into
-/// the cascade's config; `planModel` rides as a sibling when a model is set.
+/// The `cascadeConfig` sent with every `SendUserCascadeMessage`. The donor
+/// resolves the planner config per request (it clones the supplied override for
+/// that execution and merges it over the cascade's base config); it is not a
+/// sticky session setting, so a message without it would build the prompt with
+/// the section again. `planModel` rides as a sibling when a model is set.
+/// Key order is insertion order (`preserve_order` is on workspace-wide) and is
+/// part of the wire bytes; keep the removal slot ahead of `planModel`.
 pub(super) fn planner_config(model: Option<&str>) -> Value {
     let mut planner = json!({
         "promptSectionCustomizationConfig": {
@@ -270,5 +274,22 @@ mod tests {
         .unwrap();
         assert_eq!(first, second);
         assert!(first.contains("featured_plugins"));
+    }
+
+    #[test]
+    fn cascade_config_serializes_to_pinned_bytes() {
+        // `Value` equality ignores key order; the provider prefix cache does not.
+        assert_eq!(
+            serde_json::to_string(&planner_config(None)).unwrap(),
+            r#"{"plannerConfig":{"promptSectionCustomizationConfig":{"removePromptSections":["featured_plugins"]}}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&planner_config(Some("m"))).unwrap(),
+            r#"{"plannerConfig":{"promptSectionCustomizationConfig":{"removePromptSections":["featured_plugins"]},"planModel":"m"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&prompt(Some("m"))).unwrap(),
+            serde_json::to_string(&planner_config(Some("m"))).unwrap()
+        );
     }
 }

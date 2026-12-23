@@ -1686,10 +1686,16 @@ mod tests {
                 }))),
             )
         };
+        let port = Some(port);
         let mut shutdown = false;
+        // Positive control: an ordinary MCP notification falls through without
+        // touching the owner, so the assertions below test the list_changed arm.
+        on_client(&mut s, event("notifications/progress"), &port, &mut shutdown)
+            .await
+            .unwrap();
+        assert!(!s.lost && !shutdown);
         // The owner path has no MCP forwarding: the list-change notification is
         // swallowed (and marks the generation lost) rather than reaching the donor.
-        let port = Some(port);
         on_client(&mut s, event("notifications/tools/list_changed"), &port, &mut shutdown)
             .await
             .unwrap();
