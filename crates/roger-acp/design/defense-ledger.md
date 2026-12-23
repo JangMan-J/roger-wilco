@@ -13,6 +13,7 @@ These were argued out, some of them for days. They are decided. Do not open one 
 | A donor's question is cancelled with its work, delivered to the host as it came, and answered by a prompt. | a donor that waits, a question that is lost |
 | Questions from MCP servers go no further. | forwarding them |
 | Models are what the donor lists. | a list from anywhere else |
+| A donor is reached by its vendor's own interface: Claude by the Claude Agent SDK, Codex by the Codex app-server, the others by the ACP or server they bring themselves. | somebody else's adapter in between |
 | We have full control of agy. | asking whether we have |
 | Capability is implemented in Roger. The host does what Roger cannot. | a repair in the host because it is quicker there |
 | Resume and sign-in events come last. | starting with them because the protocol lists them |
