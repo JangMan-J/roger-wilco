@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 MARK = 'pi.sameTurnSteering'
-CASES = ('work', 'context', 'quota', 'effort', 'steer', 'question')
+CASES = ('work', 'context', 'quota', 'effort', 'steer', 'question', 'exhausted')
 
 
 def require(ok, *detail):
@@ -98,7 +98,11 @@ async def exercise(proc, case, log, frames, terminals):
                 require(sid is None or f['params']['sessionId'] == sid, f)
                 u = f['params']['update']
                 if u['sessionUpdate'] == 'state_update' and u.get('stopReason'):
-                    require(u['state'] == 'idle' and u['stopReason'] == 'end_turn', u)
+                    expected = 'error' if case == 'exhausted' else 'end_turn'
+                    require(u['state'] == 'idle' and u['stopReason'] == expected, u)
+                    if case == 'exhausted':
+                        require(u['error']['code'] == -32003, u)
+                        require(u['error']['data']['resetsAt'] == '2026-12-21T20:22:07Z', u)
                     terminals.append(u)
                     if rid is None:
                         return u

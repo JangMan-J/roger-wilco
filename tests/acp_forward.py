@@ -497,6 +497,14 @@ def peer(name):
                 else:
                     assert server["type"] == "acp"
         elif method == "session/prompt":
+            if p.get("idempotencyKey") == "limit":
+                # A subscription refusal before insertion is not a transient internal error.
+                emit(id=msg["id"], error={
+                    "code": -32603,
+                    "message": "API error 429 [request_id=trace]: Subscription quota exhausted. (rate_limit_error)",
+                    "data": {"error": {"kind": "modelError", "retryable": False,
+                                       "quota": {"limitKind": "tierLimit", "resetsAtMs": 1797884527000}}}})
+                continue
             assert p["idempotencyKey"] == "key"
             for u in ({"sessionUpdate": "user_message", "messageId": "u", "content": p["prompt"]},
                       {"sessionUpdate": "state_update", "state": "running"},
@@ -1151,6 +1159,99 @@ class Forward(unittest.TestCase):
         self.assertEqual(updates[1]["state"], "running")
         self.assertEqual(updates[2]["content"]["text"], "answer")
         self.assertEqual(updates[3], {"sessionUpdate": "state_update", "state": STOP_STATE, "stopReason": "end_turn"})
+
+        self.send(id=4, method="session/prompt", params={"sessionId": "s", "idempotencyKey": "limit",
+                  "prompt": [{"type": "text", "text": "more"}]})
+        refusal = self.recv()
+        self.assertEqual(refusal["id"], 4)
+        limit = refusal["error"]
+        self.assertEqual(limit["code"], -32003)
+        self.assertEqual(limit["message"], "native: Subscription quota exhausted. Resets at 2026-12-21T20:22:07Z.")
+        self.assertEqual(limit["data"]["resetsAt"], "2026-12-21T20:22:07Z")
+        self.assertFalse(limit["data"]["error"]["retryable"])
+
+        def failed(text, code=-32603, **data):
+            return report("state_update", state=STOP_STATE, stopReason="error",
+                          error=dict(code=code, message=text, data=data))
+
+        body = json.dumps({"error": {"type": "invalid_request_error", "message": "Model is overloaded."}})
+        quota = "5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h20m37s."
+        raw = f"transport error (ResourceExhausted, HTTP 429): {quota}: RESOURCE_EXHAUSTED (code 429): {quota}"
+        reports = self.reports(
+            failed(body),
+            failed(raw),
+            failed("Authentication required: Failed to authenticate: OAuth session expired and could not be refreshed", -32000),
+            failed("unexpected status 401 Unauthorized: Your authentication token has expired. Please try refreshing it., url: https://invalid.test"),
+            failed("Quota exceeded", -32003, poolId="plan", meterId="five_hour", resetsAt="2026-12-23T20:00:00Z"),
+            failed("WebSocket closed 1000"),
+            failed("Internal error", codexErrorInfo="organizationSpendLimitExceeded"),
+            failed("Internal error", errorKind="rate_limit", rateLimit={
+                "status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1797884527}),
+            failed("429 " + json.dumps({"error": {"type": "rate_limit_error",
+                   "message": "This request would exceed your account's rate limit. Please try again later."}})),
+            failed("Internal error", codexErrorInfo={"responseStreamDisconnected": {"httpStatusCode": 503}}),
+            failed("Internal error", details="Connection lost mid-response"),
+            failed("You've hit your session limit · resets 3:45pm"),
+            failed("Internal error", sdkErrorCode="USAGE_LIMIT_EXCEEDED"),
+            failed("API Error: Server is temporarily limiting requests (not your usage limit)"),
+            failed("internal: conn closed"),
+            failed("Internal error", errorKind="rate_limit", rateLimit={"status":"allowed_warning"}),
+            failed("429: " + json.dumps({"message": "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.", "type":"exceeded_current_quota_error"})),
+            report("state_update", state=STOP_STATE, stopReason="cancelled", error={"message": raw}),
+        )
+        self.assertEqual([(u["error"]["code"], u["error"]["message"]) for u in reports[:-1]], [
+            (-32603, "native: Model is overloaded."),
+            (-32003, "native: " + quota),
+            (-32000, "native: Your sign-in expired. Sign in again."),
+            (-32000, "native: Your sign-in expired. Sign in again."),
+            (-32003, "native: 5-hour usage limit reached. Resets at 2026-12-23T20:00:00Z."),
+            (-32603, "native: The connection closed before the response finished."),
+            (-32003, "native: Your organization reached its spending limit."),
+            (-32003, "native: Weekly usage limit reached. Resets at 2026-12-21T20:22:07Z."),
+            (-32603, "native: This request would exceed your account's rate limit. Please try again later."),
+            (-32603, "native: The connection closed before the response finished."),
+            (-32603, "native: Connection lost mid-response"),
+            (-32003, "native: You've hit your session limit · resets 3:45pm"),
+            (-32003, "native: Usage limit reached."),
+            (-32603, "native: The service is temporarily limiting requests. Try again later."),
+            (-32603, "native: The connection closed before the response finished."),
+            (-32603, "native: Too many requests. Try again later."),
+            (-32003, "native: You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends."),
+        ])
+        self.assertEqual(reports[4]["error"]["data"]["poolId"], "plan")
+        self.assertEqual(reports[-1]["error"]["message"], raw)
+
+        # Codex emits the same failure as a whole paragraph and an idle error.
+        notice = ("You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
+                  "visit https://chatgpt.com/settings/usage to purchase more credits or try again at 7:19 PM.")
+        echo = report("agent_message_chunk", messageId="a", content={"type": "text", "text": notice + "\n\n"})
+        stop = failed(notice, -32003, poolId="credits", meterId="balance")
+        normal = report("state_update", state=STOP_STATE, stopReason="end_turn")
+        other = report("state_update", sid="child", state=STOP_STATE, stopReason="error", error=stop["params"]["update"]["error"])
+        seen = self.reports(echo, stop, echo, normal, echo, other, echo, failed("WebSocket closed 1000"))
+        self.assertEqual(len(seen), 7)
+        self.assertEqual(seen[0]["error"], {
+            "code": -32003, "data": {"poolId":"credits", "meterId":"balance"},
+            "message": "native: You’ve hit your usage limit. Try again at 7:19 PM."})
+        self.assertEqual([seen[i] for i in (1, 3, 5)], [echo["params"]["update"]] * 3)
+        self.assertEqual(seen[2], normal["params"]["update"])
+        self.assertEqual(seen[4], seen[0])
+        self.assertEqual(seen[6]["error"]["code"], -32603)
+        self.assertEqual(self.reports(failed(notice))[0]["error"]["code"], -32003)
+
+        blocked = {"failure": "openai", "message": "Request blocked: The provider declined this request."}
+        refused, invalid, reset, timeout, incomplete = self.reports(
+            failed("Invalid params", -32602, **blocked),
+            failed("Invalid params", -32602, messageDetail="ordinary validation"),
+            failed("Connection error.: ECONNRESET: The socket connection was closed unexpectedly."),
+            failed("Request timed out.: This operation was aborted (20)"),
+            failed("Antigravity stream ended without a finish reason"))
+        self.assertEqual(refused["error"], {"code": -32602, "data": blocked,
+                         "message": "native: " + blocked["message"]})
+        self.assertEqual(invalid["error"]["message"], "Invalid params")
+        self.assertEqual(reset["error"]["message"], "native: The connection closed before the response finished.")
+        self.assertEqual(timeout["error"]["message"], "native: The model service did not respond in time.")
+        self.assertEqual(incomplete["error"]["message"], "native: The response ended before the model finished.")
 
     def test_pinned_version(self):
         reply = self.start("legacy", 2)

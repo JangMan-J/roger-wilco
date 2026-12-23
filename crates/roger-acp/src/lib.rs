@@ -13,6 +13,7 @@ mod group;
 mod hooks;
 mod http_mcp;
 mod interaction;
+mod model_error;
 mod msp;
 mod observation;
 mod open_model;

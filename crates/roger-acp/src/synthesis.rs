@@ -80,6 +80,7 @@ struct Submission {
 struct Work {
     sub: Submission,
     message_id: Option<String>,
+    quota_warning: Option<String>,
     stopping: bool,
     steering: Option<Steering>,
 }
@@ -1336,6 +1337,7 @@ impl Synth {
         s.work = Some(Work {
             sub,
             message_id: None,
+            quota_warning: None,
             stopping: false,
             steering: None,
         });
@@ -1555,6 +1557,17 @@ impl Synth {
                 }
                 if !meta.is_empty() {
                     completion["_meta"] = Value::Object(meta);
+                    crate::model_error::air_completion(&mut completion);
+                }
+                if completion["stopReason"] == "end_turn"
+                    && let Some(message) = self
+                        .sessions
+                        .get_mut(session)
+                        .and_then(|s| s.work.as_mut())
+                        .and_then(|w| w.quota_warning.take())
+                {
+                    completion["stopReason"] = "error".into();
+                    completion["error"] = json!({"code":-32003,"message":message});
                 }
                 // One work receipt, one charge. Some donors report counts only
                 // on the steering result; the two reports may overlap.
@@ -1847,18 +1860,27 @@ impl Synth {
                     .is_some_and(|text| !text.is_empty()),
                 _ => true,
             };
+            // A v1 warning can precede a recovery. Only a warning still
+            // outstanding at completion explains a failed end_turn.
             if progress
                 && let Some(work) = self
                     .sessions
                     .get_mut(&session)
                     .and_then(|s| s.work.as_mut())
-                && !work.stopping
-                && let Some(steer) = &mut work.steering
-                && !steer.cancel_sent
-                && let Some((Ok(reply), deadline)) = &mut steer.primary_reply
-                && reply["stopReason"] == "end_turn"
             {
-                *deadline = Instant::now() + STEERING_REPLY_GRACE;
+                work.quota_warning =
+                    crate::model_error::quota_warning(&self.agent_name, &params["update"]);
+                if work.quota_warning.is_some() {
+                    return Ok(out);
+                }
+                if !work.stopping
+                    && let Some(steer) = &mut work.steering
+                    && !steer.cancel_sent
+                    && let Some((Ok(reply), deadline)) = &mut steer.primary_reply
+                    && reply["stopReason"] == "end_turn"
+                {
+                    *deadline = Instant::now() + STEERING_REPLY_GRACE;
+                }
             }
         }
         let Some(mut u) = params.get("update").cloned() else {
