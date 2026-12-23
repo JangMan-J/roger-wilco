@@ -72,7 +72,7 @@ Roger uses the protocol's own codes. It invents none in the ranges the protocol 
 
 ## Limits
 
-What a donor may do is configuration. The person writes it, the host sends it with `initialize`, and it does not change while the session lasts. Roger carries it out and adds no rule of its own. With nothing configured, everything is allowed.
+What a donor may do is a configuration, as it is in every harness. The person writes it, the host sends it with `initialize`, and Roger puts it into the donor's own configuration for that session, in the donor's own words. It does not change while the session lasts. Roger adds no rule of its own.
 
 A donor that asks permission is answered at once from the configuration: no for a tool that is ruled out, yes this once for any other. Since a donor may never ask, the limit is also set where the donor itself will keep it, before the donor starts, and in a way that holds if Roger is slow or gone. Each start sets it again.
 

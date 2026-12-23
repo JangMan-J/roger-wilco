@@ -26,7 +26,7 @@ Whatever either side sends is kept, errors and refusals included. An error that 
 
 ## What a donor may do is a configuration
 
-The person writes it, for each donor as they like. With nothing written, everything is allowed. Roger carries it out, whether or not the donor asks before acting. If it cannot be carried out, there is no session, and the person knows why.
+Every harness has one, and Roger does not make that different. What the person has configured holds, whether or not the donor asks before acting. If it cannot be carried out, there is no session, and the person knows why.
 
 ## It ends when the person is done
 
