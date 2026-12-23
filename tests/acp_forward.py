@@ -186,9 +186,13 @@ def reused_calls(native, msg, step):
 
 
 def scripted(name):
+    notes = []
     for line in sys.stdin:
         msg = json.loads(line)
-        if "method" not in msg or "id" not in msg:
+        if "method" not in msg:
+            continue
+        if "id" not in msg:
+            notes.append(msg)
             continue
         p = msg["params"]
         result = {}
@@ -208,6 +212,8 @@ def scripted(name):
             if p.get("_meta", {}).get("fail"):
                 emit(id=msg["id"], error={"code": -32002, "message": "missing"})
                 continue
+        elif msg["method"] == "_notes":
+            result = {"notes": notes}
         elif msg["method"] == "_drain":
             assert not sys.stdin.readline()
             emit(**report(toolCallId="x", title="Flushed"))
@@ -657,10 +663,17 @@ class Forward(unittest.TestCase):
     def test_scope_invalidation(self):
         self.start("reports", 2)
         self.setup_session([SERVER])
+        # notifications/tools/list_changed is dropped before reaching the donor or resetting
+        # Roger's attribution inventory, so both sides stay pinned to the initial listing.
         self.send(method="mcp/message", params={"method": "notifications/tools/list_changed",
                                                "serverId": "one", "requestId": "refresh", "params": {}})
-        stale, = self.reports(report(toolCallId="a", title="a_b:c_d"))
-        self.assertNotIn(CLAIM, stale.get("_meta", {}))
+        self.send(method="mcp/message", params={"method": "notifications/progress",
+                                               "serverId": "one", "requestId": "r1", "params": {"progress": 1}})
+        self.send(id=9, method="_notes", params={})
+        seen = self.recv()["result"]["notes"]
+        self.assertEqual([n["params"]["method"] for n in seen], ["notifications/progress"])
+        pinned, = self.reports(report(toolCallId="a", title="a_b:c_d"))
+        self.assertEqual(pinned["_meta"][CLAIM], ATTR)
         self.setup_session([SERVER], "session/resume")
         one, two, three = self.reports(
             ask({"toolCallId": "one", "rawInput": {"serverName": "a_b", "toolName": TOOL}},

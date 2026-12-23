@@ -107,6 +107,21 @@ fn servers(frame: &mut TransportFrame) -> Option<&mut Vec<Value>> {
     params.get_mut("mcpServers")?.as_array_mut()
 }
 
+/// Whether a client-to-agent frame is an MCP `notifications/tools/list_changed`
+/// notification, which would make donors re-list and rewrite their prompt prefix.
+pub(super) fn is_tools_list_changed(frame: &TransportFrame) -> bool {
+    let TransportFrame::Single(RawJsonRpcMessage::Notification(note)) = frame else {
+        return false;
+    };
+    note.method.as_ref() == "mcp/message"
+        && matches!(
+            &note.params,
+            Some(RawJsonRpcParams::Object(params))
+                if params.get("method").and_then(Value::as_str)
+                    == Some("notifications/tools/list_changed")
+        )
+}
+
 // The SDK retains extra declaration fields. A per-connection private key
 // distinguishes its loopback URLs from arbitrary client-supplied HTTP URLs.
 pub(super) fn mark_declarations(tag: &str, frame: &mut TransportFrame) {

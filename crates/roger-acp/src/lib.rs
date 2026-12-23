@@ -1354,6 +1354,11 @@ async fn negotiate(
                     client.tx.unbounded_send(TransportFrame::Single(reply.into())).map_err(acp_error)?;
                     continue;
                 }
+                if http_mcp::is_tools_list_changed(&frame) {
+                    // Keep donor-declared tool listings and Roger's attribution inventory
+                    // pinned for the session; dropping here covers native v2 and the HTTP proxy.
+                    continue;
+                }
                 ingress.tools.client(&frame, ingress.version);
                 ingress.lower_setup(&mut frame);
                 if let Some(tag) = &bridge_tag {
