@@ -1,0 +1,37 @@
+# The search
+
+[What it is for](../design/kernel.md) · [How it works](../design/protocol.md) · [Words](../design/glossary.md) · [Settled](../design/defense-ledger.md)
+
+There is no build plan, because what can be built depends on what the donors can be brought to do, and that is found out here. Each donor has a page. Each entry on it is one thing a host can want, how far we are with it, and the next way in.
+
+You have not been here before, and whoever comes next has not either. Take one entry, carry it one step further, and leave it so that a stranger can go on from it alone.
+
+**Search it.** What you know about these donors and about the protocol is older than they are. They change every few days. Read today's documents and ask the installed program before you act on memory.
+
+## One step
+
+1. Read the entry. What it says was tried, do not try again on the same version.
+2. Try the next way in. The donor's own documents first, then what it sends and receives, then its binary.
+3. If the donor refuses, write down what it said and try anyway. Send what would have come next, as if it had not refused. See whether the thing happened in spite of the error. Then try the donor's other ways of speaking. An error is a record of what the donor said. What it does is the answer.
+4. Look at what happened: the file, the process, the answer that streamed back. Not at what was reported.
+5. Change the entry to what is now true, with the version, the exact message sent and the exact reply, or, if nothing was sent yet, the name found and where. Put in the next way in.
+
+The way that works often looks wrong. A donor's question reaches the person because Roger cancels it. A donor that is told it cannot ask never does, so it is told that it can. Do not drop an idea because it is backwards; try it and look at what happens.
+
+An entry never says that something is not possible. If you have run out of ideas, say what you tried and leave the next line to the next person.
+
+A capability becomes *implemented*, and so a pass, when the host gets the ACP event and it has the result ACP describes, in the middle of a long session and not only in a fresh one. Then the code and its test go in with the entry.
+
+## An entry
+
+> ### A prompt while the donor is working
+>
+> **Fail, accessible.** ACP: `session/prompt` during foreground work, *Prompt lifecycle*.
+>
+> **Native:** `_x.ai/interject` with `sessionId` and `text`.
+>
+> **Shown:** Grok 2.0.21, 23 December 2026. Sent while a shell command ran. It answered with status `queued`. The work already under way then ended with what the added text had asked for.
+>
+> **Next:** find the message the donor sends when it takes the text in. ACP's reply to a prompt says that the message was inserted, and must be derived from that, not from `queued`.
+
+What was seen stands in the entry itself. A path to a log on somebody's machine is no use to a stranger.
