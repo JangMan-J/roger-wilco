@@ -127,13 +127,15 @@ on the wire to the model or in memory, and the AIR route's `task` field held onl
 
 **Shown,** one long session in the host, five children: Roger received for each the call, the task word for word, the child's tool
 calls and text, and the end (finished, or `error` with the service's message for a child given a model it cannot use). The
-children's `read`, `edit` and `bash` ran as host rows. Escape while a child ran a command ended it in 0.11 s.
+children's `read`, `edit` and `bash` ran as host rows. Escape while a child ran a command ended the command in 0.11 s, but **not the
+child**: it ran 25 s more, tried another tool (refused, the loan being over) and finished. codex did not pass the stop down. `n1-children` sends
+`session/cancel` to each running child too; that codex obeys it is not yet measured.
 
 The host needs `lends its tools to a sub-agent the donor announced` (pi-acp 86067765b). Without it every child call is refused with
 `No active Pi tool loan for this session`. It takes children announced on the root session, which is all v1 makes at its default
 depth of 1.
 
-**Short of:** a child stopped by the person reports the stop reason of finished work, not `cancelled`. Once the parent closes a child its state becomes
+**Short of:** the stop above. Once the parent closes a child its state becomes
 `unknown`, and that is what the host lists. The host does not show the task, and its token count leaves the children out. Roger's
 record keeps the children's tool calls but not `subagent_update`, `session_message` or the state of a child that finished.
 
