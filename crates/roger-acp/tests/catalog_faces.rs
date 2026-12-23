@@ -979,6 +979,14 @@ async fn optional_auth_method_runs_headless_step_before_session_new() {
     let observed: std::collections::BTreeSet<_> =
         listing.models.iter().map(|r| r.target.as_str()).collect();
     assert_eq!(observed, ["with-v1", "with-v2"].into_iter().collect());
+    // A signed-out target lists no models; say so and pass on how to sign in.
+    let signed_out: Vec<_> = listing
+        .auth_required
+        .iter()
+        .map(|t| (t.target.as_str(), t.auth_methods.clone()))
+        .collect();
+    let methods = json!([{"methodId": "method-a", "type": "agent", "name": "Headless"}]);
+    assert_eq!(signed_out, [("without", methods)]);
 }
 
 #[tokio::test]

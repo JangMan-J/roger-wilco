@@ -28,6 +28,7 @@ pub(crate) struct OpenPolicy {
     pub sidecar_rpc: Option<crate::sidecar::SidecarRpcSpec>,
     pub vendor_rpc: Option<crate::vendor::VendorRpcSpec>,
     pub wire_events: Option<crate::vendor::WireEventsSpec>,
+    pub context_usage: Option<crate::vendor::ContextUsageSpec>,
     pub sidecar_client: Option<Arc<crate::sidecar::SidecarClient>>,
 }
 

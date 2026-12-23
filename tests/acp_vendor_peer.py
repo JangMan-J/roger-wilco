@@ -5,7 +5,12 @@ import sys
 
 SID = '0e523026-a291-4bc5-abcb-96960b0b21ea'
 MODEL = dict(id='model', category='model', type='select', name='Model', currentValue='fixture',
-             options=[dict(value='fixture', name='Offline fixture')])
+             options=[dict(value='fixture', name='Offline fixture'), dict(value='small', name='Small window')])
+# Window sizes live only in the model list; the prompt result says how full the context is. Compaction reports 0.
+WINDOWS = dict(currentModelId='fixture', availableModels=[
+    dict(modelId='fixture', name='Offline fixture', _meta=dict(totalContextTokens=256000)),
+    dict(modelId='small', name='Small window', _meta=dict(totalContextTokens=128000))])
+CONTEXT = [None, 21774, 0, 22082]
 COMMANDS = [dict(name='compact', description='Compress history', input=None),
             dict(name='scope', description='Choose scope', input=dict(hint='file|tree'))]
 PLAN = dict(sessionUpdate='plan_update', plan=dict(type='items', planId='g1-check', entries=[
@@ -15,7 +20,7 @@ PLAN = dict(sessionUpdate='plan_update', plan=dict(type='items', planId='g1-chec
 
 def usage(turn):
     # Session totals. A second completion adds 17 input and 5 output, not 117 and 16.
-    inp, out, read, write, thought = [(0, 0, 0, 0, 0), (100, 11, 20, 7, 4), (117, 16, 23, 8, 6)][turn]
+    inp, out, read, write, thought = [(0, 0, 0, 0, 0), (100, 11, 20, 7, 4), (117, 16, 23, 8, 6), (130, 18, 24, 8, 6)][turn]
     return dict(usage=dict(inputTokens=inp, outputTokens=out, totalTokens=inp + out,
                            cachedReadTokens=read, cacheCreationTokens=write, reasoningTokens=thought,
                            modelCalls=turn, apiDurationMs=turn * 250, numTurns=turn))
@@ -45,9 +50,12 @@ def main(folder):
                           _meta=dict(agentId='b712adc7-7dde-44bc-87b1-98c1e58b8705',
                                      agentVersion='2.0.21', grokShell=False))
         elif method == 'session/new':
-            result = dict(sessionId=SID, configOptions=[MODEL])
+            result = dict(sessionId=SID, configOptions=[MODEL], models=WINDOWS)
+        elif method == 'session/resume':
+            turn = 1  # Work from before this connection is in the session totals.
+            result = dict(configOptions=[MODEL], models=WINDOWS)
         elif method == 'session/set_config_option':
-            result = dict(configOptions=[MODEL])
+            result = dict(configOptions=[dict(MODEL, currentValue=params['value'])])
         elif method == '_x.ai/account/usage':
             result = dict(kind='planUsage', plan='Fixture Plan', period='weekly', usedPercent=42.5,
                           resetsAtMs=1894060800000, onDemand=dict(mode='off', usedCents=777), partialFailure=None)
@@ -59,12 +67,15 @@ def main(folder):
                 continue
             result = usage(turn)
         elif method == 'session/prompt':
-            assert params['sessionId'] == SID and params['prompt'] == [dict(type='text', text=f'probe {turn+1}')], f
+            assert params['sessionId'] == SID and params['prompt'][0]['text'].startswith('probe '), f
             turn += 1
             send(method='_x.ai/session_notification', params=dict(sessionId=SID, update=PLAN))
             send(method='session/update', params=dict(sessionId=SID, update=dict(
                 sessionUpdate='agent_message_chunk', content=dict(type='text', text=f'reply {turn}'))))
-            result = dict(stopReason='end_turn')  # No prompt usage: only the vendor read can supply it.
+            # No prompt usage: only the vendor read can supply it. totalTokens is the context, not the work.
+            result = dict(stopReason='end_turn', _meta=dict(totalTokens=CONTEXT[turn]))
+            if folder.name == 'mixed' and turn == 1:  # Counted here once; the session totals include it too.
+                result['_meta'].update(usage(turn))
         elif method == 'session/close':
             result = {}
         else:

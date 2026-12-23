@@ -293,8 +293,11 @@ struct Session {
     silent_load: Option<Map<String, Value>>,
     /// A stopped-state update held back until a vendor usage read supplies its counts.
     pending_idle: Option<Value>,
-    /// The previous completion's cumulative vendor usage, for per-request deltas.
+    /// Cumulative vendor usage before the active request. Absent until the first
+    /// read of a restored or forked session: its totals can include earlier work.
     vendor_baseline: Option<Value>,
+    /// Context window by model id, from the target's setup reply.
+    windows: HashMap<String, u64>,
 }
 
 impl Session {
@@ -395,6 +398,7 @@ pub(crate) struct Synth {
     counter: u64,
     vendor_rpc: Option<crate::vendor::VendorRpcSpec>,
     wire_events: Option<crate::vendor::WireEventsSpec>,
+    context_usage: Option<crate::vendor::ContextUsageSpec>,
 }
 
 const RECEIPT_FIELDS: &[&str] = &["sessionId", "prompt", "_meta"];
@@ -531,6 +535,7 @@ impl Synth {
             counter: 0,
             vendor_rpc: None,
             wire_events: None,
+            context_usage: None,
         }
     }
 
@@ -1577,6 +1582,16 @@ impl Synth {
         match reply {
             Ok(result) => {
                 out.extend(self.insert(session)?);
+                if let Some(used) = self.context_usage.as_ref().and_then(|c| c.used(&result)) {
+                    let size = self
+                        .sessions
+                        .get(session)
+                        .and_then(|s| s.windows.get(s.config.selected("model")?).copied());
+                    out.extend(
+                        usage_update(Some(used), size, None)
+                            .map(|body| Out::Client(update(session, body))),
+                    );
+                }
                 let stop = result
                     .get("stopReason")
                     .cloned()
@@ -1639,6 +1654,12 @@ impl Synth {
                     return Ok(out);
                 }
                 if let Some(usage) = usage {
+                    // The session totals include these counts; do not charge them again.
+                    if let Some(s) = self.sessions.get_mut(session)
+                        && let Some(baseline) = &mut s.vendor_baseline
+                    {
+                        *baseline = crate::vendor::usage_sum(baseline, &usage);
+                    }
                     completion["usage"] = usage;
                 }
                 out.extend(self.set_state(session, State::Stopped, Some(completion)));
@@ -2039,6 +2060,10 @@ impl Synth {
             res = json!({});
         }
         if let Some(s) = session.and_then(|id| self.sessions.get_mut(id)) {
+            // Binding drops the models object.
+            if let Some(spec) = &self.context_usage {
+                s.windows = spec.sizes(&res);
+            }
             s.config.bind(&mut res, self.unlisted_model);
             if let Some(commands) = res.get_mut("availableCommands").filter(|v| v.is_array()) {
                 available_commands(commands);
@@ -2156,6 +2181,7 @@ impl Synth {
                         ))]);
                     };
                     s.pending_system_append = append;
+                    s.vendor_baseline = Some(json!({}));
                     s.activate(cwd)?;
                 }
                 vec![Out::Client(result(
@@ -2254,11 +2280,16 @@ impl Synth {
                         .pending_idle
                         .take()
                         .unwrap_or_else(|| json!({"stopReason":"end_turn"}));
-                    let delta = crate::vendor::usage_delta(s.vendor_baseline.as_ref(), &current);
+                    let delta = s
+                        .vendor_baseline
+                        .as_ref()
+                        .map(|baseline| crate::vendor::usage_delta(baseline, &current));
                     s.vendor_baseline = Some(current);
                     (completion, delta)
                 };
-                completion["usage"] = delta;
+                if let Some(delta) = delta {
+                    completion["usage"] = delta;
+                }
                 let out = self.set_state(&session, State::Stopped, Some(completion));
                 self.close_work(&session, out)
             }
@@ -2460,18 +2491,7 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
         json!({"from": 1, "idempotency": "connection", "synthesized": synthesized}),
     );
     v2caps.insert("_meta".into(), Value::Object(meta));
-    let methods: Vec<Value> = v1
-        .get("authMethods")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|m| {
-            let mut m = m.as_object()?.clone();
-            rename(&mut m, "id", "methodId");
-            m.entry("type").or_insert(json!("agent"));
-            Some(Value::Object(m))
-        })
-        .collect();
+    let methods = auth_methods(v1);
     let info = v1
         .get("agentInfo")
         .filter(|v| v.is_object())
@@ -2491,6 +2511,21 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
         v2["_meta"] = meta.clone();
     }
     (v2, native)
+}
+
+/// The sign-in methods of either protocol's initialize result, in v2 form.
+pub(crate) fn auth_methods(init: &Value) -> Value {
+    init["authMethods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let mut m = m.as_object()?.clone();
+            rename(&mut m, "id", "methodId");
+            m.entry("type").or_insert(json!("agent"));
+            Some(Value::Object(m))
+        })
+        .collect()
 }
 
 /// v2 `session/new|resume` params -> v1: stdio servers lose `type`, required
@@ -2651,6 +2686,15 @@ impl Config {
         }
     }
 
+    fn selected(&self, key: &str) -> Option<&str> {
+        self.native
+            .iter()
+            .chain(&self.legacy)
+            .find(|o| o["type"] == "select" && (o["configId"] == key || o["category"] == key))?
+            ["currentValue"]
+            .as_str()
+    }
+
     fn set(&mut self, key: &str, value: &str) -> bool {
         // A peer can expose a config selector and still send v1 mode updates.
         let Some(option) = self
@@ -2770,6 +2814,7 @@ pub(crate) async fn run(
     managed: Option<managed::ManagedLink>,
     vendor_rpc: Option<crate::vendor::VendorRpcSpec>,
     wire_events: Option<crate::vendor::WireEventsSpec>,
+    context_usage: Option<crate::vendor::ContextUsageSpec>,
 ) -> Result<(), Error> {
     // Separate bindings can use the same agent name and native session ID.
     // Keep both receipt locks and session indexes in the binding partition.
@@ -2787,6 +2832,7 @@ pub(crate) async fn run(
         state_dir: Some(history_root),
         vendor_rpc,
         wire_events,
+        context_usage,
         ..Synth::default()
     };
     pump(synth, client, agent, hooks).await

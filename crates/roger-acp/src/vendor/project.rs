@@ -95,10 +95,10 @@ pub(super) fn usage(result: &Value) -> Value {
 }
 
 /// The per-request charge is the delta of cumulative session totals. `baseline`
-/// is the previous completion's usage object (absent on the first request).
-pub fn usage_delta(baseline: Option<&Value>, usage: &Value) -> Value {
-    let n = |v: Option<&Value>, k: &str| v.and_then(|x| x[k].as_u64()).unwrap_or(0);
-    let d = |k: &str| n(Some(usage), k).saturating_sub(n(baseline, k));
+/// holds the totals before this request.
+pub fn usage_delta(baseline: &Value, usage: &Value) -> Value {
+    let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    let d = |k: &str| n(usage, k).saturating_sub(n(baseline, k));
     json!({
         "inputTokens": d("inputTokens"),
         "outputTokens": d("outputTokens"),
@@ -107,6 +107,23 @@ pub fn usage_delta(baseline: Option<&Value>, usage: &Value) -> Value {
         "cachedWriteTokens": d("cacheCreationTokens"),
         "thoughtTokens": d("reasoningTokens"),
     })
+}
+
+/// Session totals after a request whose own reply carried its counts.
+pub(crate) fn usage_sum(baseline: &Value, counts: &Value) -> Value {
+    let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    let mut sum = json!({});
+    for (total, count) in [
+        ("inputTokens", "inputTokens"),
+        ("outputTokens", "outputTokens"),
+        ("totalTokens", "totalTokens"),
+        ("cachedReadTokens", "cachedReadTokens"),
+        ("cacheCreationTokens", "cachedWriteTokens"),
+        ("reasoningTokens", "thoughtTokens"),
+    ] {
+        sum[total] = json!(n(baseline, total).saturating_add(n(counts, count)));
+    }
+    sum
 }
 
 /// Normalize a donor auto-compaction phase update into an ACP `compaction_update`.

@@ -143,6 +143,8 @@ pub(super) struct Inspection {
     pub version: u8,
     pub init: Json,
     pub session: Json,
+    /// The peer refused setup until the user signs in.
+    pub auth_required: bool,
     observed: Vec<Capability>,
 }
 
@@ -200,6 +202,9 @@ impl std::fmt::Display for Outcome {
         }
     }
 }
+
+/// ACP's authentication-required error, in both protocol versions.
+const AUTH_REQUIRED: i64 = -32000;
 
 struct Probe {
     stdin: ChildStdin,
@@ -282,6 +287,7 @@ impl Probe {
             version,
             init,
             session: Json::Null,
+            auth_required: false,
             observed: Vec::new(),
         };
         if let Some(params) = auth {
@@ -292,10 +298,13 @@ impl Probe {
         }
         // Try the actual operation even when the peer omits its session marker.
         self.setup.clear();
-        result.session = self
+        match self
             .request("session/new", json!({"cwd":cwd,"mcpServers":[]}))
             .await
-            .unwrap_or_default();
+        {
+            Ok(session) => result.session = session,
+            Err(why) => result.auth_required = why == Outcome::Rejected(AUTH_REQUIRED),
+        }
         let Some(id) = result.session["sessionId"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -727,6 +736,7 @@ mod tests {
             version: 1,
             init: native.clone(),
             session: Json::Null,
+            auth_required: false,
             observed: vec![Capability::Http],
         };
         let valid = receipt(1);
@@ -774,6 +784,7 @@ mod tests {
             version: 2,
             init: native.clone(),
             session: Json::Null,
+            auth_required: false,
             observed: vec![Capability::Acp],
         };
         let mut result = native.clone();

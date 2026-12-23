@@ -6,16 +6,20 @@
 //! unwrap a vendor notification that carries an ordinary session update. No
 //! donor or model names live here; they are values in the user's catalog.
 //!
+//! - [`context`] reads context occupancy from extension metadata.
 //! - [`rpc`] claims client requests and projects donor replies.
 //! - [`wire`] unwraps vendor notifications into session updates.
 //! - [`project`] holds the pure donor-shape -> ACPv2 projections.
 
+mod context;
 mod project;
 mod rpc;
 mod wire;
 
 // Stable public surface of the vendor seam; some items are referenced only by
 // catalog specs or tests, so keep the full re-export even when the lib unused.
+pub use context::ContextUsageSpec;
+pub(crate) use project::usage_sum;
 #[allow(unused_imports)]
 pub use project::{compaction, usage_delta};
 #[allow(unused_imports)]

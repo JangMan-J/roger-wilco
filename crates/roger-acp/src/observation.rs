@@ -1161,15 +1161,18 @@ fn records(value: &Value) -> impl Iterator<Item = &Value> {
 fn counts(value: &Value, prior: Option<&Value>) -> Option<Value> {
     let mut result = Fields::new();
     for source in prior.into_iter().chain(records(value)) {
-        for key in [
-            "inputTokens",
-            "outputTokens",
-            "totalTokens",
-            "cachedReadTokens",
-            "cachedWriteTokens",
-            "thoughtTokens",
+        // The standard name follows its alias, so it wins within one record.
+        for (name, key) in [
+            ("inputTokens", "inputTokens"),
+            ("outputTokens", "outputTokens"),
+            ("totalTokens", "totalTokens"),
+            ("cachedReadTokens", "cachedReadTokens"),
+            ("cacheCreationTokens", "cachedWriteTokens"),
+            ("cachedWriteTokens", "cachedWriteTokens"),
+            ("reasoningTokens", "thoughtTokens"),
+            ("thoughtTokens", "thoughtTokens"),
         ] {
-            if let Some(n) = source.get(key) {
+            if let Some(n) = source.get(name) {
                 n.as_u64()?;
                 result.insert(key.into(), n.clone());
             }
@@ -1181,6 +1184,27 @@ fn counts(value: &Value, prior: Option<&Value>) -> Option<Value> {
         .then_some(Value::Object(result))
 }
 
+/// Give clients one meaning: `inputTokens` excludes cached tokens and the total is
+/// the sum of the parts. ACP does not say whether input includes them, so the
+/// agent's own total decides: only when it leaves no room for the cached tokens
+/// are they part of the input. Thoughts may be inside the output or beside it.
+fn separate_cached(usage: &mut Value) {
+    let n = |key: &str| usage[key].as_u64();
+    let (Some(input), Some(output), Some(total)) =
+        (n("inputTokens"), n("outputTokens"), n("totalTokens"))
+    else {
+        return;
+    };
+    let count = |key| n(key).unwrap_or(0);
+    let cached = count("cachedReadTokens").saturating_add(count("cachedWriteTokens"));
+    let Some(rest) = total.checked_sub(input.saturating_add(output)) else {
+        return;
+    };
+    if rest != cached && (rest == 0 || rest == count("thoughtTokens")) && input >= cached {
+        usage["inputTokens"] = json!(input - cached);
+    }
+}
+
 pub(super) fn token_counts(
     input: Option<u64>,
     output: Option<u64>,
@@ -1190,7 +1214,13 @@ pub(super) fn token_counts(
     thought: Option<u64>,
 ) -> Option<Value> {
     let (input, output) = (input?, output?);
-    let total = total.or_else(|| input.checked_add(output))?;
+    // Without a total nothing shows whether input includes cached tokens: keep it as sent.
+    let total = match total {
+        Some(total) => total,
+        None => [output, read.unwrap_or(0), write.unwrap_or(0)]
+            .into_iter()
+            .try_fold(input, u64::checked_add)?,
+    };
     let mut counts = json!({"inputTokens":input,"outputTokens":output,"totalTokens":total});
     for (name, value) in [
         ("cachedReadTokens", read),
@@ -1351,8 +1381,16 @@ impl Accounting {
         let send = |frame| host.tx.unbounded_send(frame).map_err(acp_error);
         match &mut frame {
             Single(Message::Response(r)) => {
+                let prompt = matches!(self.pending.get(r.id()), Some(Pending::Prompt(..)));
                 if let Some(extra) = self.reply(r) {
                     send(extra)?;
+                }
+                // A v1 client reads its counts here; a v2 client gets them on the stopped state.
+                if prompt
+                    && let Reply::Result { result, .. } = r
+                    && let Some(usage) = result.get_mut("usage")
+                {
+                    separate_cached(usage);
                 }
             }
             Single(Message::Notification(n)) => {
@@ -1544,7 +1582,8 @@ impl Usage {
                 .is_some_and(|id| !self.completed.insert(id.clone()));
             if duplicate {
                 body.as_object_mut().expect("state").remove("usage");
-            } else if let Some(usage) = counts(body, self.work.as_ref()) {
+            } else if let Some(mut usage) = counts(body, self.work.as_ref()) {
+                separate_cached(&mut usage);
                 if self.counts_only
                     && body.get("usage").is_none()
                     && let Some(id) = &self.receipt
@@ -1790,7 +1829,7 @@ mod tests {
         assert_eq!(
             charges,
             [
-                json!({"messageId":"2","usage":{"inputTokens":7,"outputTokens":2,"totalTokens":9,"cachedReadTokens":3,"cachedWriteTokens":1,"thoughtTokens":2}})
+                json!({"messageId":"2","usage":{"inputTokens":3,"outputTokens":2,"totalTokens":9,"cachedReadTokens":3,"cachedWriteTokens":1,"thoughtTokens":2}})
             ]
         );
     }
@@ -1809,7 +1848,7 @@ mod tests {
             assert_eq!(
                 extension_counts(p.as_object().unwrap()),
                 Some(
-                    json!({"inputTokens":3,"outputTokens":4,"totalTokens":7,"cachedReadTokens":2,"cachedWriteTokens":1,"thoughtTokens":4})
+                    json!({"inputTokens":3,"outputTokens":4,"totalTokens":10,"cachedReadTokens":2,"cachedWriteTokens":1,"thoughtTokens":4})
                 )
             );
         }
