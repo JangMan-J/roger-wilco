@@ -2,7 +2,7 @@
 
 [What it is for](kernel.md) · [Words](glossary.md) · [Where it is built](implementation.md)
 
-Between host and Roger the protocol is ACP, in its most current form with finalized RFDs. Its documents are the reference for every message, and this page does not repeat them. It says what ACP leaves to Roger. The rules of the whole project hold here too: [store before act, sign before delivery, record before reply](../../../design/kernel.md).
+Between host and Roger the protocol is ACP, in its most current form with finalized RFDs. Finalized means *Completed* in the protocol's own list of RFDs; a draft may be used where both sides know it, and is never relied on. Its documents are the reference for every message, and this page does not repeat them. It says what ACP leaves to Roger. The rules of the whole project hold here too: [store before act, sign before delivery, record before reply](../../../design/kernel.md).
 
 ## Establishing a session
 
