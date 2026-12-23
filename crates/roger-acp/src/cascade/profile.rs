@@ -414,6 +414,7 @@ mod tests {
         assert_eq!(parsed.program, "donor");
         assert_eq!(parsed.donor_args, strings(&["serve", "--flag"]));
         assert_eq!(parsed.mcp_ready_wait_ms, DEFAULT_MCP_READY_WAIT_MS);
+        assert_eq!(parsed.bootstrap_timeout_ms, DEFAULT_BOOTSTRAP_TIMEOUT_MS);
         assert!(registry_names(&parsed.profile).unwrap().is_empty());
 
         let parsed = parse_args(&strings(&[
@@ -424,6 +425,9 @@ mod tests {
         let err = parse_args(&strings(&["--mcp-ready-wait-ms", "soon", "--", "donor"]))
             .unwrap_err();
         assert!(err.contains("--mcp-ready-wait-ms"), "{err}");
+        let err = parse_args(&strings(&["--bootstrap-timeout-ms", "soon", "--", "donor"]))
+            .unwrap_err();
+        assert!(err.contains("--bootstrap-timeout-ms"), "{err}");
     }
 
     #[test]
