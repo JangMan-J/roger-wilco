@@ -45,6 +45,10 @@ pub struct SetupMetaSpec {
     pub system_prompt_append_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_point_key: Option<String>,
+    /// Values for the namespace when the host lends its tools (an `acp` MCP server is declared), such
+    /// as the list of its own tools the donor keeps. What the host sent itself is left as it is.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub when_lent: Map<String, Value>,
 }
 
 impl SetupMetaSpec {
@@ -137,7 +141,13 @@ impl SetupMetaSpec {
         let want_prompt = self.system_prompt_append_key.is_some() && append_prompt.is_some();
         let want_fork = self.fork_point_key.is_some() && fork_cursor.is_some();
 
-        if !want_mcp_keys && !want_roots && !want_prompt && !want_fork {
+        let lent = !self.when_lent.is_empty()
+            && params
+                .get("mcpServers")
+                .and_then(Value::as_array)
+                .is_some_and(|servers| servers.iter().any(|s| s["type"] == "acp"));
+
+        if !want_mcp_keys && !want_roots && !want_prompt && !want_fork && !lent {
             return;
         }
 
@@ -159,6 +169,9 @@ impl SetupMetaSpec {
             return;
         };
 
+        if lent {
+            fill(ns, &self.when_lent);
+        }
         if has_mcp {
             if let Some(key) = &self.disable_builtin_tools_on_mcp_key {
                 ns.entry(key.clone()).or_insert_with(|| json!(true));
@@ -191,6 +204,19 @@ impl SetupMetaSpec {
             };
         if lowered_prompt {
             params.remove("systemPrompt");
+        }
+    }
+}
+
+/// Add what is missing, at every depth, and change nothing that is there.
+fn fill(into: &mut Map<String, Value>, add: &Map<String, Value>) {
+    for (key, value) in add {
+        match (into.get_mut(key), value) {
+            (Some(Value::Object(into)), Value::Object(add)) => fill(into, add),
+            (Some(_), _) => {}
+            (None, _) => {
+                into.insert(key.clone(), value.clone());
+            }
         }
     }
 }
@@ -941,6 +967,7 @@ mod tests {
             additional_roots_key: Some("additionalRoots".into()),
             system_prompt_append_key: Some("systemPrompt".into()),
             fork_point_key: Some("forkPoint".into()),
+            when_lent: Map::new(),
         };
         spec.validate().unwrap();
 
@@ -988,6 +1015,50 @@ mod tests {
         assert_eq!(
             fork["_meta"]["vendor_ns"]["forkPoint"],
             json!({ "messageId": "step-4" })
+        );
+    }
+
+    #[test]
+    fn a_donor_keeps_only_the_named_tools_when_the_host_lends_its_own() {
+        let spec: SetupMetaSpec = serde_json::from_value(json!({
+            "namespace": "claudeCode",
+            "when_lent": {"options": {"tools": ["Agent", "Skill"]}}
+        }))
+        .unwrap();
+        spec.validate().unwrap();
+        let setup = |method: &str, params: Value| {
+            let mut params = params.as_object().cloned().unwrap();
+            spec.apply_request(method, &mut params);
+            params.remove("_meta")
+        };
+        let lent = json!([{"type": "acp", "name": "pi", "serverId": "pi:1"}]);
+        let kept = Some(json!({"claudeCode": {"options": {"tools": ["Agent", "Skill"]}}}));
+        for method in ["session/new", "session/resume", "session/fork"] {
+            assert_eq!(setup(method, json!({"mcpServers": lent})), kept, "{method}");
+        }
+        // Nothing lent, nothing taken away: a donor without any tools could do no work.
+        for servers in [
+            json!([]),
+            json!([{"type": "http", "name": "docs", "url": "http://x"}]),
+        ] {
+            assert_eq!(setup("session/new", json!({"mcpServers": servers})), None);
+        }
+        // The host's own values stand; the rest is filled in beside them.
+        assert_eq!(
+            setup(
+                "session/new",
+                json!({"mcpServers": lent, "_meta": {"claudeCode": {"options": {"maxTurns": 3}}, "x": 1}})
+            ),
+            Some(
+                json!({"claudeCode": {"options": {"maxTurns": 3, "tools": ["Agent", "Skill"]}}, "x": 1})
+            )
+        );
+        assert_eq!(
+            setup(
+                "session/new",
+                json!({"mcpServers": lent, "_meta": {"claudeCode": {"options": {"tools": []}}}})
+            ),
+            Some(json!({"claudeCode": {"options": {"tools": []}}}))
         );
     }
 
