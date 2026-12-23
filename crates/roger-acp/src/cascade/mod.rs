@@ -33,6 +33,105 @@ fn update(sid: &str, body: Value) -> Out {
     )
 }
 
+/// The summary field paths a workspace root can live at, in preference order.
+const WORKSPACE_ARRAYS: [(&str, &str); 3] = [
+    ("/workspaces", "/workspaceFolderAbsoluteUri"),
+    ("/trajectoryMetadata/workspaceUris", ""),
+    ("/trajectoryMetadata/workspaces", "/workspaceFolderAbsoluteUri"),
+];
+
+/// Decode a local file URI (or accept a native absolute path). `+` stays
+/// literal; remote authorities and relative paths are not local workspaces.
+pub(super) fn local_path(uri: &str) -> Option<String> {
+    let raw = if let Some(rest) = uri.strip_prefix("file://") {
+        if !rest.starts_with('/') {
+            return None;
+        }
+        rest
+    } else if uri.starts_with('/') {
+        uri
+    } else {
+        return None;
+    };
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().filter(|p| p.starts_with('/'))
+}
+
+/// The primary workspace and additional roots, from the first array that
+/// yields a usable primary path.
+fn workspace_roots(summary: &Value) -> Option<(String, Vec<String>)> {
+    for (array, field) in WORKSPACE_ARRAYS {
+        let Some(rows) = summary.pointer(array).and_then(Value::as_array) else {
+            continue;
+        };
+        let uris: Vec<&str> = rows
+            .iter()
+            .map(|row| {
+                if field.is_empty() { row.as_str().unwrap_or_default() } else { row.pointer(field).and_then(Value::as_str).unwrap_or_default() }
+            })
+            .collect();
+        let Some(primary) = uris.first().and_then(|u| local_path(u)) else {
+            continue;
+        };
+        let extra = uris[1..].iter().filter_map(|u| local_path(u)).collect();
+        return Some((primary, extra));
+    }
+    None
+}
+
+/// RFC 3339 UTC with a comparable fractional part, for activity ordering.
+fn activity_key(time: &str) -> Option<String> {
+    let (stem, fraction) = match time.split_once('.') {
+        Some((stem, rest)) => (stem, rest.trim_end_matches('Z')),
+        None => (time.trim_end_matches('Z'), ""),
+    };
+    if stem.len() < 19 || !time.ends_with('Z') {
+        return None;
+    }
+    Some(format!("{stem}.{fraction:0<9}"))
+}
+
+/// One donor summary as an ACP SessionInfo. `cwd` is required by the schema;
+/// a row without a representable primary workspace is skipped, not nulled.
+fn session_info(key: &str, summary: &Value) -> Option<Value> {
+    let (cwd, extra) = workspace_roots(summary)?;
+    let title = summary
+        .pointer("/annotations/title")
+        .and_then(Value::as_str)
+        .or_else(|| summary["summary"].as_str())
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let updated = ["/lastModifiedTime", "/lastUserInputTime", "/createdTime", "/trajectoryMetadata/createdAt"]
+        .iter()
+        .filter_map(|p| summary.pointer(p).and_then(Value::as_str))
+        .find(|t| !t.is_empty());
+    let mut row = json!({"sessionId": key, "cwd": cwd});
+    if let Some(title) = title {
+        row["title"] = json!(title);
+    }
+    if let Some(updated) = updated {
+        row["updatedAt"] = json!(updated);
+    }
+    if !extra.is_empty() {
+        row["additionalDirectories"] = json!(extra);
+    }
+    Some(row)
+}
+
 #[derive(Default)]
 struct Session {
     model: Option<String>,
@@ -151,17 +250,23 @@ impl Bridge {
             }
             "session/list" => match self.call("GetAllCascadeTrajectories", lifecycle::list()).await {
                 Ok(v) => {
-                    let mut sessions = Vec::new();
+                    let mut rows: Vec<(Option<String>, Value)> = Vec::new();
                     if let Some(map) = v["trajectorySummaries"].as_object() {
                         for (key, summary) in map {
-                            sessions.push(json!({
-                                "sessionId": summary["cascadeId"].as_str().unwrap_or(key),
-                                "title": summary["title"].as_str().or_else(|| summary["name"].as_str()),
-                                "cwd": summary["workspaceUris"][0],
-                                "updatedAt": summary["updatedAt"],
-                            }));
+                            let Some(row) = session_info(key, summary) else {
+                                continue;
+                            };
+                            if let Some(filter) = p["cwd"].as_str().filter(|c| !c.is_empty())
+                                && row["cwd"].as_str() != Some(filter)
+                            {
+                                continue;
+                            }
+                            let activity = row["updatedAt"].as_str().and_then(activity_key);
+                            rows.push((activity, row));
                         }
                     }
+                    rows.sort_by(|a, b| b.0.cmp(&a.0));
+                    let sessions: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
                     vec![result(id, json!({"sessions": sessions}))]
                 }
                 Err(e) => vec![error(id, -32603, &e)],
@@ -565,4 +670,60 @@ pub(super) async fn run(args: &[String]) -> Result<(), String> {
     serve(program, rest)
         .await
         .map_err(|e| format!("cascade transport: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_paths_decode_escapes_and_keep_plus_literal() {
+        assert_eq!(local_path("file:///work%20two").as_deref(), Some("/work two"));
+        assert_eq!(local_path("file:///a+b").as_deref(), Some("/a+b"));
+        assert_eq!(local_path("/native/path").as_deref(), Some("/native/path"));
+        assert_eq!(local_path("file://host/remote"), None);
+        assert_eq!(local_path("relative/path"), None);
+        assert_eq!(local_path("file:///bad%zz").as_deref(), Some("/bad%zz"));
+    }
+
+    #[test]
+    fn summaries_map_title_roots_and_times_in_preference_order() {
+        let summary = json!({
+            "trajectoryId": "not-the-session-id",
+            "summary": "first prompt preview",
+            "annotations": {"title": "curated"},
+            "workspaces": [
+                {"workspaceFolderAbsoluteUri": "file:///work%20two"},
+                {"workspaceFolderAbsoluteUri": "file:///work"},
+            ],
+            "createdTime": "2026-12-23T03:46:04.210382191Z",
+        });
+        let row = session_info("key-1", &summary).unwrap();
+        assert_eq!(row["sessionId"], "key-1");
+        assert_eq!(row["title"], "curated");
+        assert_eq!(row["cwd"], "/work two");
+        assert_eq!(row["additionalDirectories"], json!(["/work"]));
+        assert_eq!(row["updatedAt"], "2026-12-23T03:46:04.210382191Z");
+
+        let fallback = json!({
+            "summary": "  ",
+            "trajectoryMetadata": {"workspaceUris": ["file:///w"], "createdAt": "2026-01-01T00:00:00Z"},
+        });
+        let row = session_info("key-2", &fallback).unwrap();
+        assert!(row.get("title").is_none());
+        assert_eq!(row["cwd"], "/w");
+        assert_eq!(row["updatedAt"], "2026-01-01T00:00:00Z");
+        assert!(row.get("additionalDirectories").is_none());
+
+        assert!(session_info("key-3", &json!({"summary": "no roots"})).is_none());
+    }
+
+    #[test]
+    fn activity_ordering_pads_fractional_seconds() {
+        let a = activity_key("2026-12-23T01:25:05.9Z").unwrap();
+        let b = activity_key("2026-12-23T01:25:05.10Z").unwrap();
+        assert!(a > b);
+        assert!(activity_key("2026-12-23T01:25:05Z").unwrap() < b);
+        assert_eq!(activity_key("not a time"), None);
+    }
 }
