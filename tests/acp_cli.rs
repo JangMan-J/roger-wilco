@@ -130,8 +130,21 @@ fn cold_local_candidate_is_filtered_without_a_probe_or_cache_entry() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let warning = String::from_utf8_lossy(&output.stderr);
+        if target.get("allow_modles").is_some() {
+            assert!(
+                warning.contains("agy") && warning.contains("allow_modles"),
+                "{warning}"
+            );
+            assert!(!warning.contains("private value"), "{warning}");
+        } else {
+            assert!(!warning.contains("unknown field"), "{warning}");
+        }
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
+    let mut typo = local.clone();
+    typo["allow_modles"] = json!(["private value"]);
+    assert_eq!(list(&typo, "carbon")["candidate"]["key"], "agy/carbon");
     let result = list(&local, "carbon");
     assert_eq!(result["models"], json!([]));
     assert_eq!(result["candidate"]["key"], "agy/carbon");

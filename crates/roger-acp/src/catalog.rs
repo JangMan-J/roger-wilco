@@ -121,6 +121,8 @@ pub enum TargetRoute {
         command: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        #[serde(flatten, skip_serializing)]
+        unknown: BTreeMap<String, Json>,
     },
     Remote {
         peer: String,
@@ -130,6 +132,8 @@ pub enum TargetRoute {
         data_dir: Option<PathBuf>,
         #[serde(default)]
         socket: Option<PathBuf>,
+        #[serde(flatten, skip_serializing)]
+        unknown: BTreeMap<String, Json>,
     },
 }
 
@@ -503,6 +507,7 @@ impl TargetSpec {
                 adapter,
                 command,
                 env,
+                ..
             } => {
                 let program = command.first()?;
                 let args: Vec<String> = command.iter().skip(1).cloned().collect();
@@ -617,6 +622,13 @@ fn read_targets<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<TargetSpe
     } in Vec::<Entry>::deserialize(de)?
     {
         let id = &target.id;
+        // The flattened route is the last decoder of the target's keys.
+        // Discard unrecognized values without logging or caching them.
+        let (TargetRoute::Local { unknown, .. } | TargetRoute::Remote { unknown, .. }) =
+            &mut target.route;
+        for name in std::mem::take(unknown).into_keys() {
+            eprintln!("warning: target {id:?}: ignoring unknown field {name:?}");
+        }
         if !args.is_empty() || !hook_args.is_empty() {
             let TargetRoute::Local { command, .. } = &mut target.route else {
                 return Err(D::Error::custom(format!(

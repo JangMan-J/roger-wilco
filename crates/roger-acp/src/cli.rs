@@ -774,6 +774,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
             target,
             data_dir,
             socket,
+            ..
         } => {
             if home.data_dir.is_none() {
                 home.data_dir = data_dir.clone();
