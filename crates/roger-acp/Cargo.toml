@@ -22,6 +22,7 @@ roger.workspace = true
 roger-crypto.workspace = true
 serde = { version = "1", features = ["derive"] }
 sha2.workspace = true
+similar = "3.3"
 # ACP usage_update.cost.amount must survive an f64 -> JSON -> f64 round trip.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile.workspace = true

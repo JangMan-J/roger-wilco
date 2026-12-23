@@ -2009,6 +2009,7 @@ impl Synth {
         match kind.as_str() {
             "tool_call" | "tool_call_update" => {
                 o.insert("sessionUpdate".into(), json!("tool_call_update"));
+                tool_diffs(u);
                 let s = self.sessions.entry(session.to_owned()).or_default();
                 s.chunk = None;
             }
@@ -2756,12 +2757,79 @@ fn available_commands(commands: &mut Value) {
     }
 }
 
+/// ACP uses unprefixed absolute paths in Git headers. Quote controls so
+/// a filename cannot inject a new hunk or patch header.
+fn patch_path(path: &str) -> String {
+    if !path.contains(|c: char| c.is_ascii_control() || matches!(c, '"' | '\\')) {
+        return path.to_owned();
+    }
+    let mut quoted = String::from("\"");
+    for c in path.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            '\r' => quoted.push_str("\\r"),
+            c if c.is_ascii_control() => quoted.push_str(&format!("\\{:03o}", c as u8)),
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// Only the supplied snapshots describe the edit. A local file may already
+/// have changed, and the agent's absolute path need not exist on this host.
+fn tool_diffs(tool: &mut Value) {
+    let Some(content) = tool.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in content {
+        if item["type"] != "diff" || item.get("changes").is_some() {
+            continue;
+        }
+        let (Some(path), Some(new)) = (item["path"].as_str(), item["newText"].as_str()) else {
+            continue;
+        };
+        let (operation, old) = match &item["oldText"] {
+            Value::Null => ("add", ""),
+            Value::String(text) => ("modify", text.as_str()),
+            _ => continue,
+        };
+        let changes = json!([{"operation": operation, "path": path, "fileType": "text"}]);
+        let name = patch_path(path);
+        let diff = similar::TextDiff::configure()
+            .timeout(Duration::from_millis(50))
+            .diff_lines(old, new);
+        let before = if operation == "add" {
+            "/dev/null"
+        } else {
+            &name
+        };
+        let body = diff.unified_diff().header(before, &name).to_string();
+        let fields = item.as_object_mut().expect("diff object");
+        for key in ["path", "oldText", "newText"] {
+            fields.remove(key);
+        }
+        fields.insert("changes".into(), changes);
+        if !body.is_empty() {
+            fields.insert(
+                "patch".into(),
+                json!({"format":"git_patch",
+                "text":format!("diff --git {name} {name}\n{body}")}),
+            );
+        }
+    }
+}
+
 /// v1 permission {toolCall, options} -> v2 {title, subject, options}.
 fn permission(params: &mut Value) {
     let Some(p) = params.as_object_mut() else {
         return;
     };
-    if let Some(tool) = p.remove("toolCall") {
+    if let Some(mut tool) = p.remove("toolCall") {
+        tool_diffs(&mut tool);
         p.entry("subject")
             .or_insert_with(|| json!({"type":"tool_call", "toolCall":tool}));
     }

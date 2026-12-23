@@ -66,9 +66,21 @@ for line in lines:
             say(sid, answer["result"]["outcome"]["optionId"])
             send(dict(id=mid, result=dict(stopReason="end_turn")))
             continue
-        if text in ("pending", "details", "override"):
+        if text in ("pending", "details", "override", "edits"):
             call = dict(toolCallId="t")
-            if text == "pending":
+            if text == "edits":
+                edit = dict(type="diff", path="/x", oldText="stock=2", newText="stock=5",
+                            _meta=dict(line=8))
+                update(sid, dict(sessionUpdate="tool_call", toolCallId="t", kind="edit",
+                                 content=[edit,dict(type="terminal",terminalId="term")]))
+                update(sid, dict(sessionUpdate="tool_call_update", toolCallId="t", content=[
+                    dict(type="diff",path="/new file",oldText=None,newText="first\nsecond\n"),
+                    dict(type="diff",path="/empty",oldText="",newText="more\n"),
+                    dict(type="diff",path="/v2",changes=[dict(operation="modify",path="/v2")]),
+                    dict(type="diff",path="/bad",newText=42),
+                    dict(type="diff",path="/a\nb",newText="added\n")]))
+                call["content"] = [edit]
+            elif text == "pending":
                 call["title"] = "Run?"
             else:
                 update(sid, dict(sessionUpdate="tool_call_update", toolCallId="t", title="Read?", name="read",
@@ -1765,6 +1777,59 @@ async fn permission_includes_prior_tool_details_over_stdio() {
         assert_eq!(req["params"]["subject"]["toolCall"], expected);
         assert_withdrawn(&close(&mut peer).await);
     }
+}
+
+#[tokio::test]
+async fn synthesized_edits_use_structured_changes_and_git_patches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut peer = pending_session(&tmp, "edits").await;
+    let updates: Vec<_> = peer
+        .seen
+        .iter()
+        .map(|v| &v["params"]["update"])
+        .filter(|u| u["sessionUpdate"] == "tool_call_update")
+        .collect();
+    let first = &updates[0]["content"];
+    let edit = &first[0];
+    assert_eq!(
+        edit["changes"],
+        json!([{"operation":"modify","path":"/x","fileType":"text"}])
+    );
+    assert_eq!(edit["_meta"], json!({"line":8}));
+    assert!(
+        ["path", "oldText", "newText"]
+            .iter()
+            .all(|key| edit.get(key).is_none())
+    );
+    assert_eq!(edit["patch"]["format"], "git_patch");
+    let patch = edit["patch"]["text"].as_str().unwrap();
+    assert!(patch.starts_with("diff --git /x /x\n--- /x\n+++ /x\n@@ -1 +1 @@\n-stock=2\n"));
+    assert!(patch.contains("\n+stock=5\n"));
+    assert_eq!(first[1], json!({"type":"terminal","terminalId":"term"}));
+    let more = &updates[1]["content"];
+    assert_eq!(more[0]["changes"][0]["operation"], "add");
+    assert!(
+        more[0]["patch"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--- /dev/null\n+++ /new file\n@@ -0,0 +1,2 @@\n+first\n+second\n")
+    );
+    assert_eq!(more[1]["changes"][0]["operation"], "modify");
+    assert_eq!(
+        more[2],
+        json!({"type":"diff","path":"/v2","changes":[{"operation":"modify","path":"/v2"}]})
+    );
+    assert_eq!(more[3], json!({"type":"diff","path":"/bad","newText":42}));
+    assert_eq!(more[4]["changes"][0]["path"], "/a\nb");
+    assert!(
+        more[4]["patch"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("diff --git \"/a\\nb\" \"/a\\nb\"\n--- /dev/null\n+++ \"/a\\nb\"\n")
+    );
+    let req = peer.seen.iter().find(|v| v["id"] == 41).unwrap();
+    assert_eq!(&req["params"]["subject"]["toolCall"]["content"][0], edit);
+    assert_withdrawn(&close(&mut peer).await);
 }
 
 async fn pending_session(tmp: &tempfile::TempDir, text: &str) -> Peer {
