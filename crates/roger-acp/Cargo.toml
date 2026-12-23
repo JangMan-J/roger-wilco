@@ -16,6 +16,7 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 getrandom.workspace = true
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 redb = "5.0"
 roger.workspace = true
 roger-crypto.workspace = true

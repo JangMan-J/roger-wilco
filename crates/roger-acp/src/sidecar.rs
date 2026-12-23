@@ -491,6 +491,106 @@ impl SidecarClient {
         }))
     }
 
+    /// Issue one unary Connect call to the donor's loopback language server.
+    pub(crate) async fn call(&self, path: &str, payload: &Value) -> Result<Value, String> {
+        self.post_json(path, payload).await
+    }
+
+    /// Open a server-streaming Connect call and yield each frame's JSON message.
+    /// Frames are the Connect envelope: 1 flag byte, 4-byte big-endian length,
+    /// then a JSON message body.
+    pub(crate) async fn stream(
+        self: Arc<Self>,
+        path: &str,
+        payload: &Value,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Value>, String> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let root_pid = self.pid.load(Ordering::Acquire);
+        if root_pid == 0 {
+            return Err("sidecar donor process is not running".into());
+        }
+        let candidates = discover_loopback_ports(root_pid);
+        if candidates.is_empty() {
+            return Err(format!(
+                "no loopback sidecar listener found for donor pid {root_pid}"
+            ));
+        }
+        let port = candidates[0];
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let stream = match timeout(SIDECAR_RPC_TIMEOUT, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => return Err(format!("sidecar connect {addr}: {err}")),
+            Err(_) => return Err(format!("sidecar connect {addr} timed out")),
+        };
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|err| format!("sidecar handshake {addr}: {err}"))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut builder = hyper::Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/connect+json")
+            .header(header::HOST, format!("127.0.0.1:{port}"))
+            .header(self.spec.token_header.as_str(), self.token.as_str());
+        for (name, value) in &self.spec.headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        // Connect server-streaming carries exactly one request message,
+        // wrapped in a 5-byte envelope. A bare JSON body is rejected.
+        let message = payload.to_string().into_bytes();
+        let mut framed = Vec::with_capacity(5 + message.len());
+        framed.push(0);
+        framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&message);
+        let request = builder
+            .body(Body::from(framed))
+            .map_err(|err| err.to_string())?;
+        let response = match timeout(SIDECAR_RPC_TIMEOUT, sender.send_request(request)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => return Err(format!("sidecar stream {addr}: {err}")),
+            Err(_) => return Err(format!("sidecar stream {addr} timed out")),
+        };
+        if !(200..300).contains(&response.status().as_u16()) {
+            return Err(format!("sidecar stream HTTP {}", response.status()));
+        }
+        tokio::spawn(async move {
+            use http_body_util::BodyExt as _;
+            let mut body = response.into_body();
+            let mut buf: Vec<u8> = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let Ok(frame) = frame else { break };
+                let Some(chunk) = frame.data_ref() else { continue };
+                buf.extend_from_slice(chunk);
+                loop {
+                    if buf.len() < 5 {
+                        break;
+                    }
+                    let flags = buf[0];
+                    let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                    if buf.len() < 5 + len {
+                        break;
+                    }
+                    let message = &buf[5..5 + len];
+                    // 0x02 closes the stream. Its payload is an end envelope,
+                    // not a state update, so it is not forwarded.
+                    if flags & 0x02 == 0
+                        && let Ok(value) = serde_json::from_slice::<Value>(message)
+                    {
+                        let _ = tx.send(value);
+                    }
+                    let end = flags & 0x02 != 0;
+                    buf.drain(..5 + len);
+                    if end {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+
     async fn fetch_quota_pools(&self) -> Result<Vec<Value>, String> {
         let quota = self
             .spec

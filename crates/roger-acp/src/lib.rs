@@ -7,6 +7,7 @@
 
 pub mod catalog;
 mod cli;
+mod cascade;
 mod hooks;
 mod http_mcp;
 mod interaction;

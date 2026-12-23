@@ -1,0 +1,371 @@
+//! ACPv2 adapter for a native cascade language-server loopback host.
+//! Host commands are unary Connect calls; a per-session stream projects updates.
+//! The adapter owns the donor process and presents ACPv2 on stdin/stdout.
+mod lifecycle;
+mod project;
+
+use crate::sidecar::{SidecarClient, SidecarRpcSpec};
+use serde_json::{Value, json};
+use std::{collections::HashMap, io, process::Stdio, sync::Arc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    process::Command,
+    sync::mpsc,
+};
+
+enum Out {
+    Client(Value),
+}
+
+fn result(id: Value, body: Value) -> Out {
+    Out::Client(json!({"jsonrpc":"2.0","id":id,"result":body}))
+}
+
+fn error(id: Value, code: i64, msg: &str) -> Out {
+    Out::Client(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}}))
+}
+
+fn update(sid: &str, body: Value) -> Out {
+    Out::Client(
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":body}}),
+    )
+}
+
+#[derive(Default)]
+struct Session {
+    model: Option<String>,
+    seen: project::Seen,
+    streaming: bool,
+}
+
+struct Bridge {
+    ready: bool,
+    host: Option<Arc<SidecarClient>>,
+    sessions: HashMap<String, Session>,
+    quota: Option<Value>,
+    updates: mpsc::UnboundedSender<Value>,
+}
+
+impl Bridge {
+    async fn call(&self, name: &str, payload: Value) -> Result<Value, String> {
+        let host = self.host.clone().ok_or("No cascade host")?;
+        host.call(&lifecycle::rpc(name), &payload).await
+    }
+
+    async fn initialize(&mut self, id: Value) -> Vec<Out> {
+        self.ready = true;
+        let caps = json!({
+            "session": {
+                "prompt": {"image": {}},
+                "title": {}, "list": {}, "fork": {}, "additionalDirectories": {},
+                "systemPrompt": {},
+            },
+            "quota": {},
+        });
+        self.seed_quota().await;
+        vec![result(id, json!({"protocolVersion":2,"info":{"name":"cascade","version":env!("CARGO_PKG_VERSION")},"capabilities":caps}))]
+    }
+
+    async fn seed_quota(&mut self) {
+        if let Ok(v) = self.call("RetrieveUserQuotaSummary", lifecycle::quota()).await {
+            self.quota = Some(project::quota(&v));
+        }
+    }
+
+    async fn client(&mut self, f: Value) -> Vec<Out> {
+        let id = f["id"].clone();
+        let p = &f["params"];
+        let sid = p["sessionId"].as_str().unwrap_or_default().to_owned();
+        let Some(method) = f["method"].as_str() else {
+            return vec![];
+        };
+        if method == "initialize" {
+            return self.initialize(id).await;
+        }
+        if !self.ready {
+            return vec![error(id, -32600, "Not initialized")];
+        }
+        match method {
+            "session/new" => {
+                let Ok(params) = lifecycle::start(p) else {
+                    return vec![error(id, -32602, "Invalid session start")];
+                };
+                match self.call("StartCascade", params).await {
+                    Ok(v) => {
+                        let Some(new_sid) = v["cascadeId"].as_str().map(str::to_owned) else {
+                            return vec![error(id, -32603, "No cascade id returned")];
+                        };
+                        self.sessions.insert(
+                            new_sid.clone(),
+                            Session {
+                                model: p["model"].as_str().map(str::to_owned),
+                                ..Default::default()
+                            },
+                        );
+                        self.open_stream(&new_sid);
+                        vec![result(id, json!({"sessionId": new_sid}))]
+                    }
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/prompt" => {
+                let Ok(mut params) = lifecycle::prompt(&sid, p) else {
+                    return vec![error(id, -32602, "Expected a nonempty text prompt")];
+                };
+                let Some(session) = self.sessions.get_mut(&sid) else {
+                    return vec![error(id, -32002, "Session not found")];
+                };
+                if let Some(model) = session.model.clone() {
+                    params["cascadeConfig"] = json!({"plannerConfig": {"planModel": model}});
+                }
+                session.seen.reset();
+                if !session.streaming {
+                    self.open_stream(&sid);
+                }
+                let key = p["idempotencyKey"].as_str().unwrap_or_default().to_owned();
+                match self.call("SendUserCascadeMessage", params).await {
+                    Ok(_) => vec![
+                        result(id, json!({"messageId": key})),
+                        update(&sid, json!({"sessionUpdate":"state_update","state":"running"})),
+                    ],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/list" => match self.call("GetAllCascadeTrajectories", lifecycle::list()).await {
+                Ok(v) => {
+                    let mut sessions = Vec::new();
+                    if let Some(map) = v["trajectorySummaries"].as_object() {
+                        for (key, summary) in map {
+                            sessions.push(json!({
+                                "sessionId": summary["cascadeId"].as_str().unwrap_or(key),
+                                "title": summary["title"].as_str().or_else(|| summary["name"].as_str()),
+                                "cwd": summary["workspaceUris"][0],
+                                "updatedAt": summary["updatedAt"],
+                            }));
+                        }
+                    }
+                    vec![result(id, json!({"sessions": sessions}))]
+                }
+                Err(e) => vec![error(id, -32603, &e)],
+            },
+            "session/resume" => {
+                let Ok(params) = lifecycle::resume(p) else {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                };
+                match self.call("LoadTrajectory", params).await {
+                    Ok(_) => {
+                        self.sessions.entry(sid.clone()).or_default();
+                        self.open_stream(&sid);
+                        vec![result(id, json!({"sessionId": sid}))]
+                    }
+                    Err(e) => vec![error(id, -32002, &e)],
+                }
+            }
+            "session/fork" => {
+                let Ok(params) = lifecycle::fork(p) else {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                };
+                match self.call("ForkConversation", params).await {
+                    Ok(v) => {
+                        let Some(child) = v["newCascadeId"].as_str().map(str::to_owned) else {
+                            return vec![error(id, -32603, "Fork returned no child")];
+                        };
+                        self.sessions.insert(child.clone(), Session::default());
+                        self.open_stream(&child);
+                        vec![result(id, json!({"sessionId": child}))]
+                    }
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/rewind" => {
+                let Ok(params) = lifecycle::rewind(p) else {
+                    return vec![error(id, -32602, "Expected a numeric step cursor")];
+                };
+                match self.call("RevertToCascadeStep", params).await {
+                    Ok(_) => vec![
+                        update(&sid, json!({"sessionUpdate":"session_rewound","cursorId":p["cursorId"]})),
+                        result(id, json!({})),
+                    ],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/cancel" => {
+                let _ = self.call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid)).await;
+                vec![result(id, json!({}))]
+            }
+            "tool_call/cancel" => {
+                let indices: Vec<i64> = p["stepIndices"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_i64)
+                    .collect();
+                match self.call("CancelCascadeSteps", lifecycle::cancel_steps(&sid, &indices)).await {
+                    Ok(_) => vec![result(id, json!({}))],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/close" => {
+                let _ = self.call("DeleteCascadeTrajectory", lifecycle::close(&sid)).await;
+                self.sessions.remove(&sid);
+                vec![result(id, json!({}))]
+            }
+            "quota/status" => {
+                self.seed_quota().await;
+                vec![result(id, self.quota.clone().unwrap_or_else(|| json!({"pools": []})))]
+            }
+            _ => vec![error(id, -32601, "Method not found")],
+        }
+    }
+
+    /// Open the agent-state stream once per session. Frames arrive on `updates`.
+    fn open_stream(&mut self, sid: &str) {
+        let Some(session) = self.sessions.get_mut(sid) else {
+            return;
+        };
+        if session.streaming {
+            return;
+        }
+        session.streaming = true;
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let path = lifecycle::rpc("StreamAgentStateUpdates");
+        let payload = lifecycle::stream(sid);
+        let tx = self.updates.clone();
+        let sid = sid.to_owned();
+        tokio::spawn(async move {
+            let Ok(mut stream) = host.stream(&path, &payload).await else {
+                return;
+            };
+            while let Some(frame) = stream.recv().await {
+                if tx.send(json!({"sid": sid, "frame": frame})).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn project(&mut self, envelope: Value) -> Vec<Out> {
+        let Some(sid) = envelope["sid"].as_str() else {
+            return vec![];
+        };
+        let Some(session) = self.sessions.get_mut(sid) else {
+            return vec![];
+        };
+        project::reactive(sid, &envelope["frame"], &mut session.seen)
+            .into_iter()
+            .map(Out::Client)
+            .collect()
+    }
+}
+
+async fn write(w: &mut (impl AsyncWrite + Unpin), value: Value) -> io::Result<()> {
+    let mut line = serde_json::to_vec(&value)?;
+    line.push(b'\n');
+    w.write_all(&line).await?;
+    w.flush().await
+}
+
+/// The language-server listener is a descendant of the ACP peer, not of the
+/// parent process. Return that peer's pid once it exists.
+fn acp_peer_pid(root: u32) -> Option<u32> {
+    let tasks = std::fs::read_dir(format!("/proc/{root}/task")).ok()?;
+    for task in tasks.flatten() {
+        let Ok(contents) = std::fs::read_to_string(task.path().join("children")) else {
+            continue;
+        };
+        if let Some(child) = contents.split_whitespace().find_map(|t| t.parse::<u32>().ok()) {
+            return Some(child);
+        }
+    }
+    None
+}
+
+async fn serve(program: &str, args: &[String]) -> io::Result<()> {
+    let spec: SidecarRpcSpec = serde_json::from_value(json!({
+        "token_env": "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+        "token_header": "x-antigravity-csrf-token",
+        "headers": {"Connect-Protocol-Version": "1"},
+    }))
+    .map_err(|e| io::Error::other(e.to_string()))?;
+    let mut config = crate::AcpAgentConfig::new(program);
+    let host = SidecarClient::prepare(&mut config, spec);
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .envs(config.environment())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let root_pid = child.id().unwrap_or(0);
+    let mut donor_out = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut donor_in = child.stdin.take().unwrap();
+    // vocab-allow: ACP method name
+    write(&mut donor_in, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"roger","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{}}})).await?;
+    let init = donor_out.next_line().await?.ok_or_else(|| io::Error::other("donor closed before initialize"))?;
+    let init: Value = serde_json::from_str(&init)?;
+    if init.get("error").is_some() {
+        return Err(io::Error::other(format!("donor initialize rejected: {init}")));
+    }
+    // The listener binds only after a session exists. This session is never
+    // prompted; native sessions are separate cascade ids.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+    // vocab-allow: ACP method name
+    write(&mut donor_in, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[],"_meta":{"antigravity":{"disableBuiltInTools":true}}}})).await?;
+    let created = donor_out.next_line().await?.ok_or_else(|| io::Error::other("donor closed before session"))?;
+    let created: Value = serde_json::from_str(&created)?;
+    if created.get("error").is_some() || created["result"]["sessionId"].as_str().is_none() {
+        return Err(io::Error::other(format!("donor session rejected: {created}")));
+    }
+    // Port discovery walks the process tree of this pid. The listener is owned
+    // by the ACP peer, a child of the process we spawned.
+    let peer = acp_peer_pid(root_pid).unwrap_or(root_pid);
+    host.pid_slot().store(peer, std::sync::atomic::Ordering::Release);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut bridge = Bridge {
+        ready: false,
+        host: Some(host),
+        sessions: HashMap::new(),
+        quota: None,
+        updates: tx,
+    };
+    // Drain unsolicited donor frames so the pipe cannot fill.
+    tokio::spawn(async move {
+        while donor_out.next_line().await.ok().flatten().is_some() {}
+    });
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdout = tokio::io::stdout();
+    loop {
+        let frames = tokio::select! {
+            line = stdin.next_line() => {
+                let Some(line) = line? else { break };
+                bridge.client(serde_json::from_str(&line)?).await
+            }
+            envelope = rx.recv() => {
+                let Some(envelope) = envelope else { break };
+                bridge.project(envelope)
+            }
+        };
+        for out in frames {
+            let Out::Client(v) = out;
+            write(&mut stdout, v).await?;
+        }
+    }
+    drop(donor_in);
+    let _ = child.kill().await;
+    Ok(())
+}
+
+pub(super) async fn run(args: &[String]) -> Result<(), String> {
+    let (program, rest) = match args {
+        [sep, program, rest @ ..] if sep == "--" && !program.is_empty() => (program, rest),
+        _ => return Err("Expected cascade -- PROGRAM [ARG]...".into()),
+    };
+    serve(program, rest)
+        .await
+        .map_err(|e| format!("cascade transport: {e}"))
+}
