@@ -118,14 +118,22 @@ impl Bridge {
                 if let Some(model) = session.model.clone() {
                     params["cascadeConfig"] = json!({"plannerConfig": {"planModel": model}});
                 }
-                session.seen.reset();
+                let mid = uuid::Uuid::now_v7().to_string();
+                params["clientMessageId"] = json!(mid);
+                let admitted = params["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                session.seen.admit(mid.clone(), admitted);
                 if !session.streaming {
                     self.open_stream(&sid);
                 }
-                let key = p["idempotencyKey"].as_str().unwrap_or_default().to_owned();
                 match self.call("SendUserCascadeMessage", params).await {
                     Ok(_) => vec![
-                        result(id, json!({"messageId": key})),
+                        result(id, json!({"messageId": mid})),
                         update(&sid, json!({"sessionUpdate":"state_update","state":"running"})),
                     ],
                     Err(e) => vec![error(id, -32603, &e)],
@@ -190,7 +198,10 @@ impl Bridge {
                 }
             }
             "session/cancel" => {
-                let _ = self.call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid)).await;
+                let armed = self.sessions.get_mut(&sid).is_some_and(|s| s.seen.request_cancel());
+                if armed {
+                    let _ = self.call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid)).await;
+                }
                 vec![result(id, json!({}))]
             }
             "tool_call/cancel" => {

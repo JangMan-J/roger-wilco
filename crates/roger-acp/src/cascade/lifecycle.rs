@@ -72,7 +72,9 @@ pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
     if let Some(model) = p["model"].as_str() {
         request["cascadeConfig"] = json!({"plannerConfig": {"planModel": model}});
     }
-    request["blocking"] = json!(true);
+    // Admission only. The prompt receipt returns before the reply; the open
+    // agent-state stream carries the text and the later completion.
+    request["blocking"] = json!(false);
     request["propagateError"] = json!(true);
     Ok(request)
 }

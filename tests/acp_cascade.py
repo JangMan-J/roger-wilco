@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CASCADE = "11111111-2222-3333-4444-555555555555"
@@ -41,11 +42,19 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "SendUserCascadeMessage":
             body = json.loads(raw)
             assert body["cascadeId"] == CASCADE, body
-            self._json(200, {})
-            self.server.sent.set()
+            # A blocking send is not answered until the reply exists, so a
+            # client waiting on it cannot receive a receipt first.
+            if body.get("blocking") is True:
+                self.server.sent.set()
+                self.server.finished.wait(5)
+                self._json(200, {})
+            else:
+                self._json(200, {})
+                self.server.sent.set()
         elif method == "StreamAgentStateUpdates":
             assert raw[:1] == b"\x00", raw[:8]
             self.server.sent.wait(5)
+            time.sleep(0.4)
             self.send_response(200)
             self.send_header("Content-Type", "application/connect+json")
             self.send_header("Transfer-Encoding", "chunked")
@@ -55,6 +64,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
+            self.server.finished.set()
         elif method == "RetrieveUserQuotaSummary":
             self._json(200, {"response": {"groups": [{
                 "displayName": "Plan",
@@ -97,6 +107,7 @@ def serve():
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler, bind_and_activate=False)
     server.socket = sock
     server.sent = threading.Event()
+    server.finished = threading.Event()
     server.frames = FRAMES
     server.server_bind = lambda: None
     server.server_activate()
@@ -146,8 +157,12 @@ def drive(binary):
     created = read_until(lambda f: f.get("id") == 2 and "method" not in f)
     assert created["result"]["sessionId"] == CASCADE, created
 
+    started = time.monotonic()
     call(3, "session/prompt", sessionId=CASCADE, idempotencyKey="c1",
          prompt=[{"type": "text", "text": "Reply exactly MARKER"}])
+    receipt = read_until(lambda f: f.get("id") == 3 and "method" not in f)
+    assert time.monotonic() - started < 0.25, "prompt receipt waited for the reply"
+    assert receipt["result"]["messageId"], receipt
     text, settled = "", None
     while settled is None:
         frame = read_until(lambda _f: True)
