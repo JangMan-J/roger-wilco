@@ -44,9 +44,15 @@ Going on never repeats work on a guess. Before a prompt is delivered a second ti
 
 ## A donor's question
 
-A donor may stop to ask the person something. Roger cancels the question and the work that waits for it, and delivers the question to the host as part of the donor's answer. The person answers with their next prompt. That prompt goes to the donor and sets it to work again, with the answer in hand.
+A donor may stop to ask the person something. Roger separates the question from the donor that is waiting for it:
 
-This needs only what every donor can do, stop and take a prompt, so it holds for all of them. Nothing waits while the person thinks. Roger does not declare the capability for forms.
+1. The question arrives. Roger cancels it towards the donor and ends the work that waits for it.
+2. Roger delivers the same event to the host, `elicitation/create` as it was received, for this session. The donor's work has ended, and the question stands open for as long as the person needs. ACP allows that.
+3. The person answers. Roger delivers the question with its answer to the donor as a prompt, and the donor goes on from there. If the person declines or dismisses it, nothing is sent; the next prompt is theirs.
+
+A host that has not declared the form gets the question as text at the end of the answer, and the person's next prompt is the reply.
+
+This needs only what every donor can do, stop and take a prompt, so it holds for all of them.
 
 Questions from MCP servers are cancelled and go no further.
 
