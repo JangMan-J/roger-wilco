@@ -50,6 +50,20 @@ impl Policy {
         Ok(policy)
     }
 
+    /// Read the policy before launching a donor without changing its saved initialize frame.
+    pub(crate) fn from_offer(request: &RawJsonRpcRequest) -> Result<Option<Self>, Error> {
+        match request.params.clone() {
+            Some(Object(mut params)) => {
+                Self::take(&mut params).map_err(|why| Error::invalid_params().data(why))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn denied(&self) -> &BTreeSet<String> {
+        &self.deny
+    }
+
     pub(crate) fn owner_offer(&self) -> Value {
         let mut offer = crate::local_offer();
         if !self.deny.is_empty() {
@@ -101,17 +115,20 @@ impl Policy {
 
 impl Ingress {
     pub(super) fn prepare_offer(&mut self, request: &mut RawJsonRpcRequest) -> Result<(), Error> {
-        if let Some(policy) = &mut self.policy
-            && let Some(Object(params)) = &mut request.params
+        if self.policy.is_none() {
+            // This is not a local policy boundary (e.g. a relay).
+            return Ok(());
+        }
+        if let Some(Object(params)) = &mut request.params
             && let Some(next) =
                 Policy::take(params).map_err(|why| Error::invalid_params().data(why))?
+            && self.policy.as_ref() != Some(&next)
         {
-            if self.version.is_some() && *policy != next {
-                return Err(
-                    Error::invalid_params().data("Tool policy changed on a live connection")
-                );
-            }
-            *policy = next;
+            return Err(Error::invalid_params().data(if self.version.is_none() {
+                "Roger cannot enforce requested tool bans on this target"
+            } else {
+                "Tool policy changed on a live connection"
+            }));
         }
         Ok(())
     }

@@ -317,47 +317,78 @@ pub(crate) async fn serve_connection(
         state.managed = Some(ctx.link);
         ctx.exit
     });
-    let mut child = config.clone();
-    if let Some(spec) = open_policy.sidecar_rpc.clone() {
-        open_policy.sidecar_client = Some(sidecar::SidecarClient::prepare(&mut child, spec));
-    }
-    let _lifetime = if let Some(spec) = spec {
-        let (server, endpoint, pending, rx) = HookServer::bind(spec).await?;
-        let mount = HookMount::stage(
-            spec,
-            &endpoint,
-            &std::env::current_exe().map_err(acp_error)?,
-        )?;
-        let (name, value) = mount.env();
-        child = child
-            .env(name, value)
-            .args(mount.extra_args().iter().cloned());
-        state.tools.pending_hooks = Some(pending);
-        state.hooks = Some(rx);
-        state.session_stager = mount.session_stager();
-        Some((server, mount))
-    } else {
-        None
+    let (mut host, driver) = transport.into_channel_and_future();
+    let serve = async move {
+        // Command hooks may be loaded at donor startup. Read the connection's
+        // immutable policy before launching any target that declares this gate.
+        let mut initialize_id = None;
+        if state.policy.is_some() && spec.is_some_and(|s| s.deny_policy.is_some()) {
+            let Some(first) = host.rx.next().await else {
+                return Ok(());
+            };
+            if let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = &first
+                && request.method.as_ref() == "initialize"
+            {
+                initialize_id = Some(request.id.clone());
+                match interaction::Policy::from_offer(request) {
+                    Ok(Some(policy)) => state.policy = Some(policy),
+                    Ok(None) => {}
+                    Err(error) => return reject_offer(&host, request.id.clone(), error),
+                }
+            }
+            host = replay(host, vec![first]);
+        }
+        let mut child = config.clone();
+        if let Some(spec) = open_policy.sidecar_rpc.clone() {
+            open_policy.sidecar_client = Some(sidecar::SidecarClient::prepare(&mut child, spec));
+        }
+        let _lifetime = if let Some(spec) = spec {
+            let (server, endpoint, pending, rx) = HookServer::bind(spec).await?;
+            let exe = std::env::current_exe().map_err(acp_error)?;
+            let result = match state.policy.as_ref() {
+                Some(policy) => {
+                    HookMount::stage_with_policy(spec, &endpoint, &exe, policy.denied())
+                }
+                None => HookMount::stage(spec, &endpoint, &exe),
+            };
+            let mount = match result {
+                Ok(mount) => mount,
+                Err(error) => {
+                    return match initialize_id {
+                        Some(id) => reject_offer(&host, id, error),
+                        None => Err(error),
+                    };
+                }
+            };
+            let (name, value) = mount.env();
+            child = child
+                .env(name, value)
+                .args(mount.extra_args().iter().cloned());
+            state.tools.pending_hooks = Some(pending);
+            state.hooks = Some(rx);
+            state.session_stager = mount.session_stager();
+            Some((server, mount))
+        } else {
+            None
+        };
+        if matches!(mode, ServeMode::AdaptiveV2 | ServeMode::SynthesizeV2) {
+            return serve_adaptive_endpoint(host, config, auth, child, state, open_policy, exit)
+                .await;
+        }
+        serve_endpoint(host, config, mode, auth, child, state, open_policy, exit).await
     };
-    if matches!(mode, ServeMode::AdaptiveV2 | ServeMode::SynthesizeV2) {
-        return serve_adaptive_endpoint(transport, config, auth, child, state, open_policy, exit)
-            .await;
-    }
-    serve_endpoint(
-        transport,
-        config,
-        mode,
-        auth,
-        child,
-        state,
-        open_policy,
-        exit,
-    )
-    .await
+    drive_endpoint(driver, serve).await
+}
+
+fn reject_offer(host: &Channel, id: RawJsonRpcId, error: Error) -> Result<(), Error> {
+    let reply = RawJsonRpcResponse::new(id, Err(Box::new(error.into())));
+    host.tx
+        .unbounded_send(TransportFrame::Single(reply.into()))
+        .map_err(acp_error)
 }
 
 async fn serve_adaptive_endpoint(
-    transport: impl ConnectTo<Agent>,
+    host: Channel,
     config: AcpAgentConfig,
     auth: Option<Value>,
     endpoint: AcpAgentConfig,
@@ -367,7 +398,6 @@ async fn serve_adaptive_endpoint(
 ) -> Result<(), Error> {
     let detected = Arc::new(std::sync::atomic::AtomicU8::new(2));
     let detected_for_serve = detected.clone();
-    let (host, driver) = transport.into_channel_and_future();
     let (mut client, observer) = Channel::duplex();
     let (mut agent, ingress) = Channel::duplex();
     let pid_slot = open_policy
@@ -504,11 +534,11 @@ async fn serve_adaptive_endpoint(
             Ok(())
         }
     };
-    let serve = observation::run(host, observer, open_policy, Some(detected), async {
+    observation::run(host, observer, open_policy, Some(detected), async {
         tokio::try_join!(connect, serve)?;
         Ok(())
-    });
-    drive_endpoint(driver, serve).await
+    })
+    .await
 }
 
 /// The target already answered the v2 offer with a v1 Result: swallow the
@@ -553,7 +583,7 @@ async fn swallow_initialize_pump(
 
 #[allow(clippy::too_many_arguments)] // mirrors `serve_connection`
 async fn serve_endpoint(
-    transport: impl ConnectTo<Agent>,
+    host: Channel,
     config: AcpAgentConfig,
     mode: ServeMode,
     auth: Option<Value>,
@@ -572,7 +602,6 @@ async fn serve_endpoint(
         ServeMode::Pinned(2) => Some(&[ProtocolVersion::V2]),
         _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
     };
-    let (host, driver) = transport.into_channel_and_future();
     let (client, observer) = Channel::duplex();
     let (agent, ingress) = Channel::duplex();
     let pid_slot = open_policy
@@ -586,8 +615,7 @@ async fn serve_endpoint(
         )?;
         Ok::<(), Error>(())
     };
-    let serve = observation::run(host, observer, open_policy, Some(detected), serve);
-    drive_endpoint(driver, serve).await
+    observation::run(host, observer, open_policy, Some(detected), serve).await
 }
 
 // A clean transport EOF can precede both the child's exit and its final

@@ -1198,6 +1198,17 @@ async fn on_client(
                                 return Ok(());
                             }
                         };
+                        // The managed owner runs without a command-hook overlay.
+                        if !policy.denied().is_empty() {
+                            deliver(
+                                state,
+                                reject(
+                                    "Roger cannot enforce requested tool bans on a managed binding",
+                                ),
+                            )
+                            .await;
+                            return Ok(());
+                        }
                         if state.policy.as_ref().is_some_and(|old| old != &policy) {
                             deliver(state, reject("Tool policy differs from managed binding"))
                                 .await;

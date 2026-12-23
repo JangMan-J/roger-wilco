@@ -88,7 +88,11 @@ def peer(root, name):
 
 async def drive(roger, root, name, ban):
     command = [roger, 'acp', 'msp', '--', sys.executable, str(Path(__file__).resolve()), '--peer', str(root), name]
-    target = dict(id='local', harness_label='test', transport='local', acp_version=2, command=command)
+    hooks = dict(transport='command', format='nested_hooks_map', reply_style='empty',
+        overlay=dict(env_key='FIXTURE_HOOK_HOME', base_dir=str(root / 'base'), preserve_subdirs=[], config_rel_path='hooks.json'),
+        events=[dict(kind='tool_before', wire_event='PreToolUse')],
+        deny_policy=dict(reply=dict(decision='deny'), on_failure=dict(failClosed=True)))
+    target = dict(id='local', harness_label='test', transport='local', acp_version=2, command=command, hooks=hooks)
     config = root / 'targets.json'
     config.write_text(json.dumps(dict(include_defaults=False, targets=[target])))
     env = dict(os.environ, HOME=str(root), XDG_STATE_HOME=str(root), XDG_CONFIG_HOME=str(root),

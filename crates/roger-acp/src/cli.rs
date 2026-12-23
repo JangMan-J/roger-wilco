@@ -814,6 +814,19 @@ async fn run_open(args: &[String]) -> Result<(), String> {
 /// Fail-open: any problem prints `{}` and still exits successfully, so the target
 /// never sees a hook failure. The bearer stays in the `0600` file, never in argv.
 async fn run_hook(args: &[String]) -> Result<(), String> {
+    if let [flag, reply] = args
+        && flag == "--deny-reply"
+    {
+        // The donor only runs this command for the exact deny matcher. Do not
+        // turn a missing endpoint or an unresponsive broker into permission.
+        let reply = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(reply)
+            .map_err(|err| format!("invalid deny reply: {err}"))?;
+        if reply.is_empty() {
+            return Err("missing deny reply".into());
+        }
+        println!("{}", serde_json::Value::Object(reply));
+        return Ok(());
+    }
     let Some(endpoint) = args
         .iter()
         .position(|arg| arg == "--endpoint")
