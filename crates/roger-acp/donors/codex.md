@@ -75,7 +75,7 @@ none. No session with codex's own tools was run beside it, so nothing here says 
 
 ### Effort changed
 
-**Pass.** `session/set_config_option`. Codex's own turn record went from `max` to `medium`.
+**Pass.** `session/set_config_option`. Codex's own record of the request went from `max` to `medium`.
 
 ### Stopped by the person
 
@@ -96,7 +96,7 @@ before, 43,851 after, and an earlier codeword was still known. A large pasted me
 
 ### Error from the model
 
-**Fail, accessible.** ACP: `state_update` `idle` with `stopReason: "error"`. Codex's `error.message` is the provider's whole JSON
+**Fail, accessible.** ACP: `state_update` with `stopReason: "error"`. Codex's `error.message` is the provider's whole JSON
 body, and the host shows it as it comes. Seen with a provider set up to refuse.
 
 **Next:** give the person the body's `error.message`.
@@ -131,13 +131,13 @@ model, which is sent the same, nor in memory: codex is given ciphertext and pass
 `"subagents": true` on the target, the client received `session_message` with the task word for word, then the child's tool calls and
 its reply.
 
-**Next:** the operator's choice to turn v1 on. v1 has no `followup_task` or `list_agents`; it has `send_input`, `resume_agent` and
+**Next:** the operator's choice to switch v1 on. v1 has no `followup_task` or `list_agents`; it has `send_input`, `resume_agent` and
 `close_agent`, none of which were tried. Ask also whether codex keeps offering v1.
 
 ## Limits
 
 Codex cancels a call to a lent tool after **300 s** (`codex-mcp/src/rmcp_client.rs`; measured). The call fails with
-`timed out awaiting tools/call after 300s`, codex is told, the turn ends normally and the session goes on. The adapter sets no
+`timed out awaiting tools/call after 300s`, codex is told, the work ends normally and the session goes on. The adapter sets no
 `tool_timeout_sec`. The host's `bash` moves a command to the background after 60 s, so a long command does not reach the limit.
 
 **Next:** a lent tool that does not move to the background and takes longer than 300 s still fails.
