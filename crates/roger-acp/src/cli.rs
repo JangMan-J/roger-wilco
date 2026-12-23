@@ -28,6 +28,7 @@ usage:
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx connect [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] (--local | --peer ID32)
   roger acpx hook --endpoint PATH
+  roger acpx lend --socket PATH      Bridge a donor's MCP stdio to its Roger session
 
 roger acp remains accepted as an alias for roger acpx.
 list/open work directly against local agents without wilco; remote entries
@@ -874,6 +875,8 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
         "hook" => run_hook(rest).await,
+        #[cfg(unix)]
+        "lend" => crate::lend::run(rest).await,
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
 }
@@ -892,7 +895,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     if args
         .first()
-        .is_some_and(|command| matches!(command.as_str(), "open" | "msp" | "cascade"))
+        .is_some_and(|command| matches!(command.as_str(), "open" | "msp" | "cascade" | "lend"))
     {
         // One process per connection: do not multiply host CPU count by N.
         runtime.worker_threads(2);
@@ -907,7 +910,7 @@ pub fn run(args: &[String]) -> i32 {
     let connecting = args.first().is_some_and(|arg| {
         matches!(
             arg.as_str(),
-            "connect" | "open" | "agent" | "msp" | "cascade"
+            "connect" | "open" | "agent" | "msp" | "cascade" | "lend"
         )
     });
     let result = rt.block_on(dispatch(args));
