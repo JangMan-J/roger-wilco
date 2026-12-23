@@ -6,6 +6,7 @@ the adapter's socket-table discovery finds a listener the donor owns.
 """
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -40,9 +41,41 @@ class Handler(BaseHTTPRequestHandler):
             assert body["source"] == "CORTEX_TRAJECTORY_SOURCE_CLI", body
             assert body["workspaceUris"][0].startswith("file://"), body
             self._json(200, {"cascadeId": CASCADE})
+        elif method == "SubscribeToMcpServerStates":
+            # Connect server stream: one PENDING frame, then READY after the
+            # fixture delay (or never, in the timeout scenario).
+            self.server.subscribed = True
+            scenario = os.environ.get("ACP_SCENARIO")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/connect+json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+            def emit(payload):
+                chunk = envelope(0, payload)
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                self.wfile.flush()
+
+            server_name = os.environ["ACP_READY_SERVER"]
+            emit({"states": [{"spec": {"serverName": server_name},
+                              "status": "MCP_SERVER_STATUS_PENDING"}], "isLoading": True})
+            if scenario == "readiness":
+                time.sleep(0.4)
+                self.server.ready_at = time.monotonic()
+                emit({"states": [{"spec": {"serverName": server_name},
+                                  "status": "MCP_SERVER_STATUS_READY",
+                                  "tools": [{"name": "early"}]}]})
+            # Hold the stream open until the first send has been admitted.
+            self.server.sent.wait(10)
         elif method == "SendUserCascadeMessage":
             body = json.loads(raw)
             assert body["cascadeId"] == CASCADE, body
+            self.server.send_at = time.monotonic()
+            if os.environ.get("ACP_READY_RECORD"):
+                with open(os.environ["ACP_READY_RECORD"], "w") as out:
+                    json.dump({"subscribed": self.server.subscribed,
+                               "ready_at": self.server.ready_at,
+                               "send_at": self.server.send_at}, out)
             # Every send removes the marketplace section, so the planner prefix
             # stays byte-stable across turns.
             config = body["cascadeConfig"]["plannerConfig"]
@@ -182,6 +215,9 @@ def serve():
     server.answered_elicit = threading.Event()
     server.answered_question = threading.Event()
     server.cancelled = threading.Event()
+    server.subscribed = False
+    server.ready_at = None
+    server.send_at = None
     server.frames = FRAMES
     server.server_bind = lambda: None
     server.server_activate()
@@ -342,9 +378,69 @@ def drive_interactions(binary):
     print("ok")
 
 
+def drive_readiness(binary, scenario):
+    """The first send waits for registry servers to be READY, within a bound."""
+    root = tempfile.mkdtemp(prefix="acp-cascade-ready-")
+    profile_dir = os.path.join(root, "profile")
+    registry = os.path.join(root, "registry.json")
+    server_name = "slow_marker"
+    with open(registry, "w") as out:
+        json.dump({"mcpServers": {} if scenario == "readiness-empty" else
+                   {server_name: {"command": "/bin/false"}}}, out)
+    wait_ms = {"readiness": "5000", "readiness-timeout": "400", "readiness-empty": "5000"}[scenario]
+    os.environ["ACP_READY_SERVER"] = server_name
+    os.environ["ACP_READY_RECORD"] = os.path.join(root, "donor.json")
+    command = [binary, "acp", "cascade", "--profile-dir", profile_dir, "--profile-flag", "--data-dir",
+               "--mcp-config", registry, "--mcp-ready-wait-ms", wait_ms, "--",
+               sys.executable, "-I", __file__, "--donor"]
+    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+    def call(i, method, **params):
+        child.stdin.write(json.dumps(
+            {"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+        child.stdin.flush()
+
+    def read_until(match):
+        while True:
+            line = child.stdout.readline()
+            assert line, "adapter closed early"
+            frame = json.loads(line)
+            if match(frame):
+                return frame
+
+    call(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"}, capabilities={})
+    read_until(lambda f: f.get("id") == 1 and "method" not in f)
+    call(2, "session/new", cwd="/work", mcpServers=[])
+    read_until(lambda f: f.get("id") == 2 and "method" not in f)
+    started = time.monotonic()
+    call(3, "session/prompt", sessionId=CASCADE, idempotencyKey="r1",
+         prompt=[{"type": "text", "text": "Reply exactly MARKER"}])
+    read_until(lambda f: f.get("id") == 3 and "method" not in f)
+    elapsed = time.monotonic() - started
+    child.kill()
+    # The donor is a separate process; it records what it saw to a side file.
+    with open(os.path.join(root, "donor.json")) as recorded:
+        seen = json.load(recorded)
+    if scenario == "readiness":
+        assert seen["subscribed"], seen
+        assert seen["ready_at"] is not None and seen["ready_at"] <= seen["send_at"], (seen, elapsed)
+        assert elapsed >= 0.4, elapsed
+    elif scenario == "readiness-timeout":
+        assert seen["subscribed"], seen
+        assert seen["ready_at"] is None, seen
+        assert elapsed >= 0.4, elapsed
+    else:
+        assert not seen["subscribed"], seen
+        assert seen["send_at"] is not None, seen
+    shutil.rmtree(root, ignore_errors=True)
+    print("ok")
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--donor"]:
+    if "--donor" in sys.argv[1:]:
         serve()
+    elif os.environ.get("ACP_SCENARIO", "").startswith("readiness"):
+        drive_readiness(sys.argv[1], os.environ["ACP_SCENARIO"])
     elif os.environ.get("ACP_SCENARIO") == "interactions":
         drive_interactions(sys.argv[1])
     else:

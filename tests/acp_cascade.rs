@@ -32,3 +32,28 @@ fn native_cascade_elicitation_cancels_by_default() {
         .expect("Python required for stdio integration tests");
     assert!(status.success(), "tests/acp_cascade.py exited {status}");
 }
+
+fn readiness_scenario(scenario: &str) {
+    let status = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-I", "tests/acp_cascade.py", env!("CARGO_BIN_EXE_roger")])
+        .env("ACP_STOP_STATE", "idle")
+        .env("ACP_SCENARIO", scenario)
+        .status()
+        .expect("Python required for stdio integration tests");
+    assert!(status.success(), "tests/acp_cascade.py {scenario} exited {status}");
+}
+
+#[test]
+fn native_cascade_first_send_waits_for_mcp_readiness() {
+    readiness_scenario("readiness");
+}
+
+#[test]
+fn native_cascade_first_send_falls_through_after_the_readiness_bound() {
+    readiness_scenario("readiness-timeout");
+}
+
+#[test]
+fn native_cascade_empty_registry_skips_the_readiness_gate() {
+    readiness_scenario("readiness-empty");
+}

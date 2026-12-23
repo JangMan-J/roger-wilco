@@ -43,13 +43,18 @@ impl ProfileSpec {
 #[derive(Debug)]
 pub(super) struct ParsedArgs {
     pub(super) profile: ProfileSpec,
+    /// Bound on the first-send MCP readiness gate; 0 disables it.
+    pub(super) mcp_ready_wait_ms: u64,
     pub(super) program: String,
     pub(super) donor_args: Vec<String>,
 }
 
+pub(super) const DEFAULT_MCP_READY_WAIT_MS: u64 = 15_000;
+
 /// Split `cascade` flags before `--` from the donor command and arguments after `--`.
 pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut profile = ProfileSpec::new();
+    let mut mcp_ready_wait_ms = DEFAULT_MCP_READY_WAIT_MS;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -89,6 +94,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
             return Ok(ParsedArgs {
                 profile,
+                mcp_ready_wait_ms,
                 program: program.clone(),
                 donor_args: donor_args.to_vec(),
             });
@@ -108,6 +114,11 @@ pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--seed-from" => profile.seed_from = Some(expand_home(&next(i, arg)?)?),
             "--seed-file" => profile.seed_files.push(next(i, arg)?),
             "--mcp-config" => profile.mcp_config = Some(expand_home(&next(i, arg)?)?),
+            "--mcp-ready-wait-ms" => {
+                mcp_ready_wait_ms = next(i, arg)?.parse().map_err(|_| {
+                    format!("--mcp-ready-wait-ms expects a non-negative integer, got {:?}", args.get(i + 1))
+                })?;
+            }
             other => return Err(format!("Unknown cascade option before '--': {other}")),
         }
         i += 2;
@@ -209,6 +220,22 @@ fn load_registry_bytes(source: Option<&Path>) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Server names the managed registry will declare, read from the same source
+/// `prepare` materializes. Empty when no profile is managed or the registry is
+/// empty, which leaves the first-send gate off.
+pub(super) fn registry_names(spec: &ProfileSpec) -> io::Result<Vec<String>> {
+    if !spec.enabled() {
+        return Ok(Vec::new());
+    }
+    let env_mcp = std::env::var_os(MCP_CONFIG_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let source = spec.mcp_config.as_deref().or(env_mcp.as_deref());
+    let parsed: Value = serde_json::from_slice(&load_registry_bytes(source)?)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    Ok(crate::cascade::readiness::expected_names(&parsed))
+}
+
 /// Resolve and materialize the managed profile directory, returning the `(flag, dir)` pair
 /// to append to the donor command line.
 pub(super) fn prepare(spec: &ProfileSpec) -> io::Result<Option<(String, PathBuf)>> {
@@ -281,6 +308,17 @@ mod tests {
         assert!(!parsed.profile.enabled());
         assert_eq!(parsed.program, "donor");
         assert_eq!(parsed.donor_args, strings(&["serve", "--flag"]));
+        assert_eq!(parsed.mcp_ready_wait_ms, DEFAULT_MCP_READY_WAIT_MS);
+        assert!(registry_names(&parsed.profile).unwrap().is_empty());
+
+        let parsed = parse_args(&strings(&[
+            "--mcp-ready-wait-ms", "0", "--", "donor",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.mcp_ready_wait_ms, 0, "0 disables the first-send gate");
+        let err = parse_args(&strings(&["--mcp-ready-wait-ms", "soon", "--", "donor"]))
+            .unwrap_err();
+        assert!(err.contains("--mcp-ready-wait-ms"), "{err}");
     }
 
     #[test]
@@ -383,6 +421,8 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(profile.join("config/mcp_config.json")).unwrap())
                 .unwrap();
         assert_eq!(reg["mcpServers"]["docs"]["url"], "http://127.0.0.1:9/mcp");
+        // The first-send gate waits on the registry keys the donor will report.
+        assert_eq!(registry_names(&spec).unwrap(), ["docs"]);
 
         // Any plugin placed inside the managed profile must fail closed.
         fs::create_dir_all(profile.join("config/plugins/rogue")).unwrap();

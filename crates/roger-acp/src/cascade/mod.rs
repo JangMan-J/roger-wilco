@@ -4,10 +4,11 @@
 mod lifecycle;
 mod profile;
 mod project;
+mod readiness;
 
 use crate::sidecar::{SidecarClient, SidecarRpcSpec};
 use serde_json::{Value, json};
-use std::{collections::HashMap, io, process::Stdio, sync::Arc};
+use std::{collections::HashMap, io, process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
@@ -175,9 +176,38 @@ struct Bridge {
     /// Outstanding elicitation/create requests, by request id, with their session.
     pending_elicits: HashMap<String, (String, project::PendingInteraction)>,
     elicit_seq: u64,
+    /// Servers the managed registry declares; the first send waits for them.
+    mcp_expected: Vec<String>,
+    mcp_wait: Duration,
+    /// Set once the first-send gate ran (or was skipped) for this donor.
+    gated: bool,
 }
 
 impl Bridge {
+    /// Hold the first `SendUserCascadeMessage` until the donor reports every
+    /// expected MCP server READY, or the bound passes. The subscription is
+    /// closed when `wait` drops its receiver.
+    async fn first_send_gate(&mut self) {
+        if self.gated {
+            return;
+        }
+        self.gated = true;
+        if !readiness::is_enabled(self.mcp_wait) || self.mcp_expected.is_empty() {
+            return;
+        }
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let outcome = match host
+            .stream(&lifecycle::rpc(readiness::SUBSCRIBE), &json!({}))
+            .await
+        {
+            Ok(frames) => readiness::wait(frames, &self.mcp_expected, self.mcp_wait).await,
+            Err(why) => readiness::Outcome::Unreachable(why),
+        };
+        outcome.log(&self.mcp_expected);
+    }
+
     async fn call(&self, name: &str, payload: Value) -> Result<Value, String> {
         let host = self.host.clone().ok_or("No cascade host")?;
         host.call(&lifecycle::rpc(name), &payload).await
@@ -274,6 +304,10 @@ impl Bridge {
                 let Ok(mut params) = lifecycle::prompt(&sid, p) else {
                     return vec![error(id, -32602, "Expected a nonempty text prompt")];
                 };
+                if !self.sessions.contains_key(&sid) {
+                    return vec![error(id, -32002, "Session not found")];
+                }
+                self.first_send_gate().await;
                 let Some(session) = self.sessions.get_mut(&sid) else {
                     return vec![error(id, -32002, "Session not found")];
                 };
@@ -775,7 +809,13 @@ async fn write(w: &mut (impl AsyncWrite + Unpin), value: Value) -> io::Result<()
     w.flush().await
 }
 
-async fn serve(program: &str, args: &[String], profile: &profile::ProfileSpec) -> io::Result<()> {
+async fn serve(
+    program: &str,
+    args: &[String],
+    profile: &profile::ProfileSpec,
+    mcp_expected: Vec<String>,
+    mcp_wait: Duration,
+) -> io::Result<()> {
     let mut launch_args = args.to_vec();
     if let Some((flag, dir)) = profile::prepare(profile)? {
         if launch_args.iter().any(|a| a == &flag || a.starts_with(&format!("{flag}="))) {
@@ -852,6 +892,9 @@ async fn serve(program: &str, args: &[String], profile: &profile::ProfileSpec) -
         client_url: false,
         pending_elicits: HashMap::new(),
         elicit_seq: 0,
+        mcp_expected,
+        mcp_wait,
+        gated: false,
     };
     // Drain unsolicited donor frames so the pipe cannot fill.
     tokio::spawn(async move { while donor_out.next_line().await.ok().flatten().is_some() {} });
@@ -888,8 +931,16 @@ async fn serve(program: &str, args: &[String], profile: &profile::ProfileSpec) -
 
 pub(super) async fn run(args: &[String]) -> Result<(), String> {
     let parsed = profile::parse_args(args)?;
-    serve(&parsed.program, &parsed.donor_args, &parsed.profile)
-        .await
+    let mcp_expected = profile::registry_names(&parsed.profile)
+        .map_err(|e| format!("cascade MCP registry: {e}"))?;
+    serve(
+        &parsed.program,
+        &parsed.donor_args,
+        &parsed.profile,
+        mcp_expected,
+        Duration::from_millis(parsed.mcp_ready_wait_ms),
+    )
+    .await
         .map_err(|e| format!("cascade transport: {e}"))
 }
 
