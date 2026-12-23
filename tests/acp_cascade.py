@@ -220,19 +220,41 @@ def serve():
     server.send_at = None
     server.frames = FRAMES
     server.server_bind = lambda: None
-    server.server_activate()
+    scenario = os.environ.get("ACP_SCENARIO", "")
+    # A late listener simulates a session worker that binds its Connect port
+    # a moment after it answers the bootstrap session.
+    listener_delay = int(os.environ.get("ACP_LISTENER_DELAY_MS", "0"))
+    if not listener_delay:
+        server.server_activate()
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def emit(frame):
         sys.stdout.write(json.dumps(frame) + "\n")
         sys.stdout.flush()
 
+    def record(name, value):
+        if os.environ.get("ACP_BOOTSTRAP_RECORD"):
+            with open(os.environ["ACP_BOOTSTRAP_RECORD"], "a") as out:
+                out.write(json.dumps({"kind": name, "at": time.monotonic(), "value": value}) + "\n")
+
     for line in sys.stdin:
         frame = json.loads(line)
+        if scenario == "silent":
+            # Never answers the bootstrap: the adapter must give up on its own.
+            continue
         if frame.get("method") == "initialize":
+            record("donor_initialize", None)
             emit({"jsonrpc": "2.0", "id": frame["id"], "result": {"protocolVersion": 1}})
         elif frame.get("method") == "session/new":
+            # The worker reads the registry once, here.
+            registry = None
+            if "--data-dir" in sys.argv:
+                registry = os.path.join(sys.argv[sys.argv.index("--data-dir") + 1], "config", "mcp_config.json")
+            record("donor_session_new", json.load(open(registry))["mcpServers"] if registry else None)
             emit({"jsonrpc": "2.0", "id": frame["id"], "result": {"sessionId": "bootstrap"}})
+            if listener_delay:
+                time.sleep(listener_delay / 1000)
+                server.server_activate()
             break
     for line in sys.stdin:
         pass
@@ -265,6 +287,8 @@ def drive(binary):
     call(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"}, capabilities={})
     init = read_until(lambda f: f.get("id") == 1 and "method" not in f)
     assert init["result"]["protocolVersion"] == 2, init
+    # Without a managed profile there is nowhere to merge declarations.
+    assert "_meta" not in init["result"]["capabilities"], init
 
     call(2, "session/new", cwd="/work", mcpServers=[])
     created = read_until(lambda f: f.get("id") == 2 and "method" not in f)
@@ -436,11 +460,102 @@ def drive_readiness(binary, scenario):
     print("ok")
 
 
+def drive_declared(binary, scenario):
+    """Client-declared servers are merged before the donor's one registry read."""
+    root = tempfile.mkdtemp(prefix="acp-cascade-declared-")
+    profile_dir = os.path.join(root, "profile")
+    registry = os.path.join(root, "registry.json")
+    with open(registry, "w") as out:
+        json.dump({"mcpServers": {"docs": {"url": "http://127.0.0.1:9/profile"}}}, out)
+    record = os.path.join(root, "bootstrap.jsonl")
+    command = [binary, "acp", "cascade", "--profile-dir", profile_dir, "--profile-flag", "--data-dir",
+               "--mcp-config", registry]
+    if scenario == "silent":
+        command += ["--bootstrap-timeout-ms", "300"]
+    command += ["--", sys.executable, "-I", __file__, "--donor"]
+    env = {"ACP_BOOTSTRAP_RECORD": record}
+    if scenario == "listener-delay":
+        env["ACP_LISTENER_DELAY_MS"] = "400"
+    if scenario == "silent":
+        env["ACP_SCENARIO"] = "silent"
+    sent = time.monotonic()
+    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                             env={**os.environ, **env})
+
+    def call(i, method, params):
+        child.stdin.write(json.dumps(
+            {"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+        child.stdin.flush()
+
+    def reply(i):
+        while True:
+            line = child.stdout.readline()
+            assert line, "adapter closed early"
+            frame = json.loads(line)
+            if "method" not in frame and frame.get("id") == i:
+                return frame
+
+    servers = [
+        {"type": "stdio", "name": "notes", "command": "notes", "args": ["serve"], "env": {"N": "1"}},
+        {"type": "http", "name": "web", "url": "http://127.0.0.1:10/mcp"},
+        {"type": "http", "name": "docs", "url": "http://127.0.0.1:11/client"},
+        {"type": "http", "name": "headed", "url": "http://127.0.0.1:12/mcp",
+         "headers": [{"name": "Authorization", "value": "Bearer x"}]},
+        {"type": "acp", "name": "acpish"},
+    ]
+    try:
+        call(1, "initialize", {"protocolVersion": 2, "info": {"name": "probe", "version": "1"},
+                               "capabilities": {}})
+        init = reply(1)
+        assert init["result"]["capabilities"]["_meta"] == {"roger": {"nativeMcpProfile": True}}, init
+        started = time.monotonic()
+        call(2, "session/new", {"cwd": "/work", "mcpServers": servers})
+        created = reply(2)
+        elapsed = time.monotonic() - started
+        if scenario == "silent":
+            assert "error" in created and "no initialize reply" in created["error"]["message"], created
+            assert elapsed < 5, elapsed
+        else:
+            assert "result" in created, created
+        if scenario == "declared":
+            call(3, "session/new", {"cwd": "/work", "mcpServers": [
+                {"type": "http", "name": "late", "url": "http://127.0.0.1:13/mcp"}]})
+            later = reply(3)
+            assert later["error"]["code"] == -32602, later
+        if scenario == "listener-delay":
+            assert elapsed >= 0.4, elapsed
+    finally:
+        try:
+            child.stdin.close()
+        except OSError:
+            pass
+        child.wait(timeout=30)
+    if scenario == "silent":
+        print("ok")
+        return
+    with open(record) as logged:
+        events = [json.loads(line) for line in logged]
+    assert [e["kind"] for e in events] == ["donor_initialize", "donor_session_new"], events
+    # The donor's bootstrap came after the client's first session/new.
+    assert events[0]["at"] >= sent, events
+    read = events[1]["value"]
+    if scenario == "declared":
+        assert read["docs"] == {"url": "http://127.0.0.1:9/profile"}, read  # profile wins
+        assert read["notes"] == {"command": "notes", "args": ["serve"], "env": {"N": "1"}}, read
+        assert read["web"] == {"url": "http://127.0.0.1:10/mcp"}, read
+        assert "headed" not in read and "acpish" not in read and "late" not in read, read
+    print("ok")
+
+
 if __name__ == "__main__":
     if "--donor" in sys.argv[1:]:
         serve()
     elif os.environ.get("ACP_SCENARIO", "").startswith("readiness"):
         drive_readiness(sys.argv[1], os.environ["ACP_SCENARIO"])
+    elif os.environ.get("ACP_SCENARIO", "").startswith("declared"):
+        drive_declared(sys.argv[1], "declared")
+    elif os.environ.get("ACP_SCENARIO", "") in ("listener-delay", "silent"):
+        drive_declared(sys.argv[1], os.environ["ACP_SCENARIO"])
     elif os.environ.get("ACP_SCENARIO") == "interactions":
         drive_interactions(sys.argv[1])
     else:

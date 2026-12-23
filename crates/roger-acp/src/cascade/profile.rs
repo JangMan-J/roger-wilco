@@ -45,16 +45,20 @@ pub(super) struct ParsedArgs {
     pub(super) profile: ProfileSpec,
     /// Bound on the first-send MCP readiness gate; 0 disables it.
     pub(super) mcp_ready_wait_ms: u64,
+    /// Bound on each donor bootstrap reply (initialize, session/new).
+    pub(super) bootstrap_timeout_ms: u64,
     pub(super) program: String,
     pub(super) donor_args: Vec<String>,
 }
 
 pub(super) const DEFAULT_MCP_READY_WAIT_MS: u64 = 15_000;
+pub(super) const DEFAULT_BOOTSTRAP_TIMEOUT_MS: u64 = 30_000;
 
 /// Split `cascade` flags before `--` from the donor command and arguments after `--`.
 pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut profile = ProfileSpec::new();
     let mut mcp_ready_wait_ms = DEFAULT_MCP_READY_WAIT_MS;
+    let mut bootstrap_timeout_ms = DEFAULT_BOOTSTRAP_TIMEOUT_MS;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -95,6 +99,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             return Ok(ParsedArgs {
                 profile,
                 mcp_ready_wait_ms,
+                bootstrap_timeout_ms,
                 program: program.clone(),
                 donor_args: donor_args.to_vec(),
             });
@@ -114,6 +119,11 @@ pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--seed-from" => profile.seed_from = Some(expand_home(&next(i, arg)?)?),
             "--seed-file" => profile.seed_files.push(next(i, arg)?),
             "--mcp-config" => profile.mcp_config = Some(expand_home(&next(i, arg)?)?),
+            "--bootstrap-timeout-ms" => {
+                bootstrap_timeout_ms = next(i, arg)?.parse().map_err(|_| {
+                    format!("--bootstrap-timeout-ms expects a non-negative integer, got {:?}", args.get(i + 1))
+                })?;
+            }
             "--mcp-ready-wait-ms" => {
                 mcp_ready_wait_ms = next(i, arg)?.parse().map_err(|_| {
                     format!("--mcp-ready-wait-ms expects a non-negative integer, got {:?}", args.get(i + 1))
@@ -234,6 +244,101 @@ pub(super) fn registry_names(spec: &ProfileSpec) -> io::Result<Vec<String>> {
     let parsed: Value = serde_json::from_slice(&load_registry_bytes(source)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     Ok(crate::cascade::readiness::expected_names(&parsed))
+}
+
+/// A client-declared server translated into the donor registry format.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Merge {
+    /// Every server name the registry declares after the merge.
+    pub(super) names: Vec<String>,
+    /// Client entries not merged, with the reason.
+    pub(super) skipped: Vec<(String, String)>,
+}
+
+/// Translate one ACP `mcpServers` entry into a donor registry entry keyed by
+/// name. Stdio servers map to `command`/`args`/`env`; HTTP servers map to
+/// `url`. Headers, ACP-native servers and anything carrying an OAuth hint are
+/// refused: the registry format for them is not established, and an OAuth
+/// flow belongs behind the loan, not in a file the donor reads.
+pub(super) fn translate(server: &Value) -> Result<(String, Value), String> {
+    let Some(name) = server["name"].as_str().filter(|n| !n.is_empty()) else {
+        return Err("missing server name".into());
+    };
+    let oauth = |map: &Value| {
+        map.as_object().is_some_and(|o| {
+            o.keys().any(|k| k.to_ascii_lowercase().contains("oauth"))
+        })
+    };
+    if oauth(server) {
+        return Err(format!("{name}: OAuth servers are not written to the donor registry"));
+    }
+    match server["type"].as_str() {
+        Some("acp") => Err(format!("{name}: ACP-native servers are not donor-native")),
+        Some("http") => {
+            let Some(url) = server["url"].as_str().filter(|u| !u.is_empty()) else {
+                return Err(format!("{name}: HTTP server without a url"));
+            };
+            if server.get("headers").and_then(Value::as_array).is_some_and(|h| !h.is_empty()) {
+                return Err(format!("{name}: HTTP headers cannot be expressed in the donor registry"));
+            }
+            Ok((name.to_owned(), json!({"url": url})))
+        }
+        Some("stdio") | None if server["command"].as_str().is_some_and(|c| !c.is_empty()) => {
+            let mut entry = json!({"command": server["command"]});
+            if let Some(args) = server["args"].as_array() {
+                entry["args"] = json!(args);
+            }
+            if let Some(env) = server["env"].as_object().filter(|e| !e.is_empty()) {
+                entry["env"] = json!(env);
+            }
+            Ok((name.to_owned(), entry))
+        }
+        Some(other) => Err(format!("{name}: unsupported server type {other:?}")),
+        None => Err(format!("{name}: server without a command")),
+    }
+}
+
+/// The managed registry file `prepare` materialized, for merging client
+/// declarations into it before the donor reads it.
+#[derive(Clone, Debug)]
+pub(super) struct Registry {
+    path: PathBuf,
+}
+
+impl Registry {
+    pub(super) fn new(dir: &Path, spec: &ProfileSpec) -> Self {
+        Self {
+            path: dir.join(&spec.config_subdir).join(&spec.registry_file),
+        }
+    }
+
+    fn load(&self) -> io::Result<Value> {
+        serde_json::from_slice(&fs::read(&self.path)?)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    /// Merge client entries. A name the profile already declares is left as
+    /// the profile wrote it and the client entry is skipped.
+    pub(super) fn merge(&self, entries: Vec<(String, Value)>) -> io::Result<Merge> {
+        let mut registry = self.load()?;
+        let Some(servers) = registry["mcpServers"].as_object_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "registry has no mcpServers object",
+            ));
+        };
+        let mut skipped = Vec::new();
+        for (name, entry) in entries {
+            if servers.contains_key(&name) {
+                skipped.push((name, "declared by the managed profile".to_owned()));
+            } else {
+                servers.insert(name, entry);
+            }
+        }
+        let names = crate::cascade::readiness::expected_names(&registry);
+        write_private_atomic(&self.path, &serde_json::to_vec_pretty(&registry)?)?;
+        Ok(Merge { names, skipped })
+    }
 }
 
 /// Resolve and materialize the managed profile directory, returning the `(flag, dir)` pair
@@ -428,6 +533,72 @@ mod tests {
         fs::create_dir_all(profile.join("config/plugins/rogue")).unwrap();
         let err = prepare(&spec).unwrap_err();
         assert!(err.to_string().contains("rogue"));
+    }
+
+    #[test]
+    fn translate_maps_stdio_and_http_and_refuses_the_rest() {
+        assert_eq!(
+            translate(&json!({"type": "stdio", "name": "docs", "command": "npx",
+                              "args": ["-y", "docs"], "env": {"TOKEN": "x"}})).unwrap(),
+            ("docs".into(), json!({"command": "npx", "args": ["-y", "docs"], "env": {"TOKEN": "x"}}))
+        );
+        // A v1 declaration has no type; an empty env is left out.
+        assert_eq!(
+            translate(&json!({"name": "bare", "command": "run", "env": {}})).unwrap(),
+            ("bare".into(), json!({"command": "run"}))
+        );
+        assert_eq!(
+            translate(&json!({"type": "http", "name": "web", "url": "http://127.0.0.1:9/mcp"})).unwrap(),
+            ("web".into(), json!({"url": "http://127.0.0.1:9/mcp"}))
+        );
+        for (server, reason) in [
+            (json!({"type": "http", "name": "h", "url": "http://x", "headers": [{"name": "Authorization"}]}), "headers"),
+            (json!({"type": "acp", "name": "a"}), "ACP-native"),
+            (json!({"type": "stdio", "name": "o", "command": "c", "oauth": {"provider": "p"}}), "OAuth"),
+            (json!({"type": "sse", "name": "s"}), "unsupported"),
+            (json!({"type": "stdio", "command": "c"}), "missing server name"),
+        ] {
+            assert!(translate(&server).unwrap_err().contains(reason), "{server}");
+        }
+    }
+
+    #[test]
+    fn merge_keeps_profile_entries_and_reports_skips() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("managed");
+        let spec = ProfileSpec {
+            profile_dir: Some(dir.clone()),
+            profile_flag: Some("--data-dir".into()),
+            ..ProfileSpec::new()
+        };
+        let declared = tmp.path().join("profile.json");
+        fs::write(&declared, r#"{"mcpServers":{"docs":{"url":"http://127.0.0.1:9/mcp"}}}"#).unwrap();
+        let spec = ProfileSpec { mcp_config: Some(declared), ..spec };
+        prepare(&spec).unwrap();
+        let registry = Registry::new(&dir, &spec);
+        let merge = registry
+            .merge(vec![
+                ("docs".into(), json!({"command": "client-wins?"})),
+                ("notes".into(), json!({"command": "notes", "args": ["serve"]})),
+            ])
+            .unwrap();
+        assert_eq!(merge.names, ["docs", "notes"]);
+        assert_eq!(merge.skipped, [("docs".to_owned(), "declared by the managed profile".to_owned())]);
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("config/mcp_config.json")).unwrap()).unwrap();
+        assert_eq!(after["mcpServers"]["docs"], json!({"url": "http://127.0.0.1:9/mcp"}));
+        assert_eq!(after["mcpServers"]["notes"]["command"], "notes");
+        assert_eq!(merge_names(&registry), ["docs", "notes"]);
+        let perms = fs::metadata(dir.join("config/mcp_config.json")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(perms.permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    fn merge_names(registry: &Registry) -> Vec<String> {
+        crate::cascade::readiness::expected_names(&registry.load().unwrap())
     }
 
     #[test]

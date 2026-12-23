@@ -10,6 +10,7 @@ mod readiness;
 use crate::sidecar::{SidecarClient, SidecarRpcSpec};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io, process::Stdio, sync::Arc, time::Duration};
+use tokio::time::{sleep, timeout};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
@@ -182,7 +183,37 @@ struct Bridge {
     mcp_wait: Duration,
     /// Set once the first-send gate ran (or was skipped) for this donor.
     gated: bool,
+    /// Donor stdin and the channel its bootstrap replies arrive on. The
+    /// bootstrap is deferred so client-declared servers are in the registry
+    /// before the session worker reads it.
+    donor_in: Option<Arc<tokio::sync::Mutex<tokio::process::ChildStdin>>>,
+    donor_replies: mpsc::UnboundedReceiver<Value>,
+    bootstrapped: bool,
+    bootstrap_timeout: Duration,
+    /// Opens when the bootstrap completes: the session worker's listener can
+    /// bind a moment after its reply, so a missing listener is retried until here.
+    listener_until: Option<Instant>,
+    /// The managed registry, when a profile is materialized; the only place
+    /// client-declared servers can be merged.
+    registry: Option<profile::Registry>,
 }
+
+/// The two bootstrap lines sent to the donor. The listener binds only after a
+/// session exists; this session is never prompted, native sessions are
+/// separate cascade ids.
+// vocab-allow: ACP method name
+fn bootstrap_initialize() -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"roger","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"elicitation":{"form":{},"url":{}}}}})
+}
+
+// vocab-allow: ACP method name
+fn bootstrap_session(cwd: &std::path::Path) -> Value {
+    json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[],"_meta":{"antigravity":{"disableBuiltInTools":true}}}})
+}
+
+/// How long after the bootstrap a missing loopback listener is retried.
+const LISTENER_RETRY_WINDOW: Duration = Duration::from_secs(10);
+const LISTENER_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 impl Bridge {
     /// Hold the first `SendUserCascadeMessage` until the donor reports every
@@ -209,9 +240,116 @@ impl Bridge {
         outcome.log(&self.mcp_expected);
     }
 
+    /// A unary donor call. Before the bootstrap there is no listener and the
+    /// call fails at once; after it, a missing listener is retried for a
+    /// bounded window, since such a request never reached the donor.
     async fn call(&self, name: &str, payload: Value) -> Result<Value, String> {
         let host = self.host.clone().ok_or("No cascade host")?;
-        host.call(&lifecycle::rpc(name), &payload).await
+        let path = lifecycle::rpc(name);
+        loop {
+            match host.call(&path, &payload).await {
+                Err(why)
+                    if self.listener_pending()
+                        && why.contains("no loopback sidecar listener found") =>
+                {
+                    sleep(LISTENER_RETRY_INTERVAL).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn listener_pending(&self) -> bool {
+        self.listener_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Close the donor's stdin; its exit on EOF is the clean teardown.
+    fn close_donor(&mut self) {
+        self.donor_in = None;
+    }
+
+    async fn write_donor(&self, line: &Value) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = self
+            .donor_in
+            .as_ref()
+            .ok_or("donor stdin is closed")?
+            .lock()
+            .await;
+        let mut bytes = serde_json::to_vec(line).map_err(|e| e.to_string())?;
+        bytes.push(b'\n');
+        stdin
+            .write_all(&bytes)
+            .await
+            .map_err(|e| format!("donor stdin: {e}"))?;
+        stdin.flush().await.map_err(|e| format!("donor stdin: {e}"))
+    }
+
+    /// Bring the donor up: `initialize`, then the bootstrap `session/new`
+    /// that starts the session worker (which reads the registry and binds the
+    /// Connect listener). Each reply is bounded; a silent donor fails the
+    /// request instead of hanging it.
+    async fn bootstrap(&mut self) -> Result<(), String> {
+        if self.bootstrapped {
+            return Ok(());
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let steps = [
+            ("initialize", bootstrap_initialize()),
+            ("session/new", bootstrap_session(&cwd)),
+        ];
+        for (what, line) in steps {
+            self.write_donor(&line).await?;
+            let reply = match timeout(self.bootstrap_timeout, self.donor_replies.recv()).await {
+                Ok(Some(reply)) => reply,
+                Ok(None) => return Err(format!("donor closed before {what}")),
+                Err(_) => {
+                    return Err(format!(
+                        "no {what} reply within {} ms",
+                        self.bootstrap_timeout.as_millis()
+                    ));
+                }
+            };
+            let rejected = reply.get("error").is_some()
+                || (what == "session/new" && reply["result"]["sessionId"].as_str().is_none());
+            if rejected {
+                return Err(format!("donor {what} rejected: {reply}"));
+            }
+        }
+        self.bootstrapped = true;
+        self.listener_until = Some(Instant::now() + LISTENER_RETRY_WINDOW);
+        Ok(())
+    }
+
+    /// Merge client-declared servers into the managed registry. Entries that
+    /// cannot be translated, carry an OAuth hint, or collide with a
+    /// profile-declared name are skipped with a stderr line.
+    fn merge_declarations(&mut self, declared: &[Value], registry: &profile::Registry) -> Result<(), String> {
+        let mut entries = Vec::new();
+        for server in declared {
+            match profile::translate(server) {
+                Ok(entry) => entries.push(entry),
+                Err(why) => eprintln!("cascade: skipping client MCP server: {why}"),
+            }
+        }
+        let merge = registry
+            .merge(entries)
+            .map_err(|e| format!("merging into the managed registry: {e}"))?;
+        for (name, why) in &merge.skipped {
+            eprintln!("cascade: skipping client MCP server {name}: {why}");
+        }
+        // The readiness gate waits on what the donor will actually read.
+        self.mcp_expected = merge.names;
+        Ok(())
+    }
+
+    /// Ensure the donor is up before a request that needs it but is not the
+    /// first `session/new`.
+    async fn ensure_bootstrapped(&mut self, id: Value) -> Option<Vec<Out>> {
+        match self.bootstrap().await {
+            Ok(()) => None,
+            Err(e) => Some(vec![error(id, -32603, &format!("donor bootstrap: {e}"))]),
+        }
     }
 
     async fn initialize(&mut self, id: Value, p: &Value) -> Vec<Out> {
@@ -231,6 +369,12 @@ impl Bridge {
             },
             "quota": {},
         });
+        let mut caps = caps;
+        if self.registry.is_some() {
+            // Client `session/new.mcpServers` are written into the managed
+            // registry before the donor reads it.
+            caps["_meta"] = json!({"roger": {"nativeMcpProfile": true}});
+        }
         self.seed_quota().await;
         vec![result(
             id,
@@ -280,6 +424,31 @@ impl Bridge {
         }
         match method {
             "session/new" => {
+                let declared: Vec<Value> = p["mcpServers"]
+                    .as_array()
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                if !self.bootstrapped {
+                    if !declared.is_empty() {
+                        let Some(registry) = self.registry.clone() else {
+                            return vec![error(id, -32602, "mcpServers need a managed profile")];
+                        };
+                        if let Err(e) = self.merge_declarations(&declared, &registry) {
+                            return vec![error(id, -32603, &e)];
+                        }
+                    }
+                    if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                        return reply;
+                    }
+                } else if !declared.is_empty() {
+                    // The worker has read the registry; a later declaration
+                    // would be silently ignored by the donor.
+                    return vec![error(
+                        id,
+                        -32602,
+                        "mcpServers are accepted only on the first session/new",
+                    )];
+                }
                 let Ok(params) = lifecycle::start(p) else {
                     return vec![error(id, -32602, "Invalid session start")];
                 };
@@ -340,10 +509,14 @@ impl Bridge {
                     Err(e) => vec![error(id, -32603, &e)],
                 }
             }
-            "session/list" => match self
-                .call("GetAllCascadeTrajectories", lifecycle::list())
-                .await
-            {
+            "session/list" => {
+                if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                    return reply;
+                }
+                match self
+                    .call("GetAllCascadeTrajectories", lifecycle::list())
+                    .await
+                {
                 Ok(v) => {
                     let mut rows: Vec<(Option<String>, Value)> = Vec::new();
                     if let Some(map) = v["trajectorySummaries"].as_object() {
@@ -365,8 +538,12 @@ impl Bridge {
                     vec![result(id, json!({"sessions": sessions}))]
                 }
                 Err(e) => vec![error(id, -32603, &e)],
-            },
+                }
+            }
             "session/resume" => {
+                if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                    return reply;
+                }
                 let Ok(params) = lifecycle::resume(p) else {
                     return vec![error(id, -32602, "Missing sessionId")];
                 };
@@ -391,6 +568,9 @@ impl Bridge {
                 }
             }
             "session/fork" => {
+                if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                    return reply;
+                }
                 let Ok(params) = lifecycle::fork(p) else {
                     return vec![error(id, -32602, "Missing sessionId")];
                 };
@@ -816,9 +996,12 @@ async fn serve(
     profile: &profile::ProfileSpec,
     mcp_expected: Vec<String>,
     mcp_wait: Duration,
+    bootstrap_timeout: Duration,
 ) -> io::Result<()> {
     let mut launch_args = args.to_vec();
-    if let Some((flag, dir)) = profile::prepare(profile)? {
+    let prepared = profile::prepare(profile)?;
+    let registry = prepared.clone();
+    if let Some((flag, dir)) = prepared {
         if launch_args.iter().any(|a| a == &flag || a.starts_with(&format!("{flag}="))) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -854,34 +1037,13 @@ async fn serve(
     // clean path and every early error return.
     let donor_group = group::Group::new(&child);
     let mut donor_out = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut donor_in = child.stdin.take().unwrap();
-    // vocab-allow: ACP method name
-    write(&mut donor_in, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"roger","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"elicitation":{"form":{},"url":{}}}}})).await?;
-    let init = donor_out
-        .next_line()
-        .await?
-        .ok_or_else(|| io::Error::other("donor closed before initialize"))?;
-    let init: Value = serde_json::from_str(&init)?;
-    if init.get("error").is_some() {
-        return Err(io::Error::other(format!(
-            "donor initialize rejected: {init}"
-        )));
-    }
-    // The listener binds only after a session exists. This session is never
-    // prompted; native sessions are separate cascade ids.
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-    // vocab-allow: ACP method name
-    write(&mut donor_in, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[],"_meta":{"antigravity":{"disableBuiltInTools":true}}}})).await?;
-    let created = donor_out
-        .next_line()
-        .await?
-        .ok_or_else(|| io::Error::other("donor closed before session"))?;
-    let created: Value = serde_json::from_str(&created)?;
-    if created.get("error").is_some() || created["result"]["sessionId"].as_str().is_none() {
-        return Err(io::Error::other(format!(
-            "donor session rejected: {created}"
-        )));
-    }
+    let donor_in = child.stdin.take().unwrap();
+    let (donor_tx, donor_replies) = mpsc::unbounded_channel();
+    // The donor is not bootstrapped here: the session worker reads the
+    // managed registry once, when the bootstrap session/new starts it, so the
+    // bootstrap waits for the first client request that needs the donor
+    // (see `Bridge::bootstrap`).
+
     // Port discovery walks the whole tree from the spawned process: the
     // listener may bind in that process itself or in a session worker, and
     // registered MCP servers add unrelated children, so no child is a safe guess.
@@ -903,9 +1065,25 @@ async fn serve(
         mcp_expected,
         mcp_wait,
         gated: false,
+        donor_in: Some(Arc::new(tokio::sync::Mutex::new(donor_in))),
+        donor_replies,
+        bootstrapped: false,
+        bootstrap_timeout,
+        listener_until: None,
+        registry: registry.as_ref().map(|(_, dir)| profile::Registry::new(dir, profile)),
     };
-    // Drain unsolicited donor frames so the pipe cannot fill.
-    tokio::spawn(async move { while donor_out.next_line().await.ok().flatten().is_some() {} });
+    // Forward donor replies (the bootstrap's) to the bridge and discard
+    // anything else, so the pipe cannot fill.
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = donor_out.next_line().await {
+            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if frame.get("method").is_none() && frame.get("id").is_some() && donor_tx.send(frame).is_err() {
+                return;
+            }
+        }
+    });
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     loop {
@@ -932,7 +1110,7 @@ async fn serve(
             write(&mut stdout, v).await?;
         }
     }
-    drop(donor_in);
+    bridge.close_donor();
     // Clean exit: the frontend gets a moment to leave on stdin EOF, then the
     // leader is killed and whatever remains in the group is terminated.
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
@@ -955,6 +1133,7 @@ pub(super) async fn run(args: &[String]) -> Result<(), String> {
         &parsed.profile,
         mcp_expected,
         Duration::from_millis(parsed.mcp_ready_wait_ms),
+        Duration::from_millis(parsed.bootstrap_timeout_ms),
     )
     .await
         .map_err(|e| format!("cascade transport: {e}"))
