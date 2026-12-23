@@ -2,7 +2,7 @@
 
 [What it is for](kernel.md) · [Words](glossary.md) · [Where it is built](implementation.md)
 
-Between host and Roger the protocol is ACP, in its most current form with finalized RFDs. Finalized means *Completed* in the protocol's own list of RFDs; a draft may be used where both sides know it, and is never relied on. Its documents are the reference for every message, and this page does not repeat them. It says what ACP leaves to Roger. The rules of the whole project hold here too: [store before act, sign before delivery, record before reply](../../../design/kernel.md).
+Between host and Roger the protocol is ACP, in its most current form with finalized RFDs. Finalized means *Completed* in the protocol's own list of RFDs. Its documents are the reference for every message, and this page does not repeat them. It says what ACP leaves to Roger. The rules of the whole project hold here too: [store before act, sign before delivery, record before reply](../../../design/kernel.md).
 
 ## Establishing a session
 
@@ -45,6 +45,8 @@ Going on never repeats work on a guess. Before a prompt is delivered a second ti
 ## Where a tool runs
 
 Host and donor often have the same tool. The donor is denied its own copy, and the host lends it the host's. The donor still uses the tool, and it runs in the host: the person sees it there like any other tool call, and stopping it stops it.
+
+The channel for lending is MCP over ACP: the tools travel over the session's own connection, by stdio, as the protocol's pages on session setup describe. There is no server beside it, no port and no second connection to fail, and it ends with the session. Host and Roger always use it. Roger offers it to every donor, also to one that does not mention it. Where a donor can by no means be brought to take it, Roger hands it the same tools as an ordinary MCP server; that is a way through, and the donor's page keeps looking for the channel.
 
 Some tools can run nowhere but in the donor's process: the host does not have them, or the donor's copy cannot be taken away. For those the gate is observability. The tool may run there if Roger can observe it: that it was called, with what, what it did and how it ended. The host then gets all of that as the tool call's events. A tool that runs unseen does not pass the gate and is denied.
 
