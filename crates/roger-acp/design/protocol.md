@@ -72,9 +72,9 @@ Roger uses the protocol's own codes. It invents none in the ranges the protocol 
 
 ## Limits
 
-The host sends the tools the donor may not use with `initialize`. They do not change while the session lasts.
+What a donor may do is configuration. The person writes it, the host sends it with `initialize`, and it does not change while the session lasts. Roger carries it out and adds no rule of its own. With nothing configured, everything is allowed.
 
-A donor that asks permission is answered at once: no for those tools, yes this once for all others. Since a donor may never ask, the limit is also set where the donor itself will keep it, before the donor starts, and in a way that holds if Roger is slow or gone. Each start sets it again.
+A donor that asks permission is answered at once from the configuration: no for a tool that is ruled out, yes this once for any other. Since a donor may never ask, the limit is also set where the donor itself will keep it, before the donor starts, and in a way that holds if Roger is slow or gone. Each start sets it again.
 
 If a tool's name is unknown to the donor, or the limit cannot be confirmed, `initialize` fails and says which tool and why.
 
