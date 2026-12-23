@@ -12,7 +12,8 @@ copies are taken away before it starts, so the target's command is this script, 
 
 ```json
 { "id": "codex", "harness_label": "Codex", "acp_version": 2, "transport": "local",
-  "command": "/bin/sh", "args": ["host-tools.sh", "/path/to/codex-acp", "/path/to/the/codex/it/runs"] }
+  "command": "/bin/sh", "args": ["host-tools.sh", "/path/to/codex-acp", "/path/to/the/codex/it/runs"],
+  "subagents": true }
 ```
 
 Give `host-tools.sh` as an absolute path.
@@ -36,20 +37,20 @@ catalog=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/host-tools-models-$(id -u).json
     | .apply_patch_tool_type = null
     | .tool_mode = "direct"
     | .supports_search_tool = false
-    | .multi_agent_version = "disabled"
+    | .multi_agent_version = "v1"
     | .experimental_supported_tools = ((.experimental_supported_tools // [])
         - ["clock", "send_message_to_user_async", "send_user_message_async"])]}
   | select(.models | length > 0)' >"$catalog.$$"
 mv "$catalog.$$" "$catalog"
 
-# Sub-agents are off: codex encrypts the task it gives them. The catalog field decides; the
-# feature flags alone leave the tools on.
+# Sub-agents use codex's v1 tools: v2 encrypts the task, so Roger could not see it. The catalog
+# field decides, not the feature flags. The target also needs "subagents": true.
 CODEX_CONFIG=$(jq -nc --arg catalog "$catalog" '{
   model_catalog_json: $catalog,
   web_search: "disabled",
   features: {shell_tool: false, view_image: false, sleep_tool: false, goals: false,
              tool_suggest: false, model_catalog_lookup: false,
-             multi_agent: false, multi_agent_v2: false}}')
+             multi_agent: true, multi_agent_v2: false}}')
 export CODEX_CONFIG
 exec "$acp"
 ```
@@ -120,23 +121,27 @@ A tool that only the donor has passes if Roger sees what it was called with, wha
 
 ### Sub-agents
 
-**Fail, accessible.** ACP: subagents, `session_message`. Off, because what a sub-agent was told to do cannot be read.
+**Pass at Roger, in part in the host.** ACP: subagents, `subagent_update`, `session_message`. On, with codex's v1 tools
+(`multi_agent_version: "v1"`, `"subagents": true`). The v2 tools encrypt the task: it is not readable at the child's first request,
+on the wire to the model or in memory, and the AIR route's `task` field held only a placeholder.
 
-**Shown:** with codex's v2 tools (`spawn_agent`, `send_message`, `followup_task`) the client gets the child, its tool calls and its
-reply, and no task. The codex source marks the task and message arguments encrypted (`with_encrypted`, rust-v0.178.0,
-`multi_agents_spec.rs`). It is not readable at the child's first request, which carries `encrypted_content`, nor on the wire to the
-model, which is sent the same, nor in memory: codex is given ciphertext and passes it on.
+**Shown,** one long session in the host, five children: Roger received for each the call, the task word for word, the child's tool
+calls and text, and the end (finished, or `error` with the service's message for a child given a model it cannot use). The
+children's `read`, `edit` and `bash` ran as host rows. Escape while a child ran a command ended it in 0.11 s.
 
-**Tried, not a way in:** the adapter's private route for JetBrains AIR clients (ACP v1) sends `subagent_spawned` with a `task` field
-documented to hold the prompt. With v2 tools it held `Delegated task for Reply`, a placeholder the adapter writes when codex gives
-none (2.16.1; 2.17.0 not tried).
+The host needs `lends its tools to a sub-agent the donor announced` (pi-acp 86067765b). Without it every child call is refused with
+`No active Pi tool loan for this session`. It takes children announced on the root session, which is all v1 makes at its default
+depth of 1.
 
-**Way in, tried:** the v1 tools encrypt nothing. With `.multi_agent_version = "v1"` in the catalog, `multi_agent: true` and
-`"subagents": true` on the target, the client received `session_message` with the task word for word, then the child's tool calls and
-its reply.
+**Short of:** a child stopped by the person reports the stop reason of finished work, not `cancelled`. Once the parent closes a child its state becomes
+`unknown`, and that is what the host lists. The host does not show the task, and its token count leaves the children out. Roger's
+record keeps the children's tool calls but not `subagent_update`, `session_message` or the state of a child that finished.
 
-**Next:** the operator's choice to switch v1 on. v1 has no `followup_task` or `list_agents`; it has `send_input`, `resume_agent` and
-`close_agent`, none of which were tried. Ask also whether codex keeps offering v1.
+**Against v2:** v1 has no task names, `list_agents`, `followup_task`, `send_message` (which starts no new work and can reach the
+parent) or `interrupt_agent`, and no nesting by default. It has `send_input` with `interrupt`, `resume_agent` and `close_agent`.
+
+**With sub-agents off** (`multi_agent_version: "disabled"`), asked to delegate, codex started another agent itself: `codex exec`
+through the host's `bash`, and once a second harness through a terminal tool, whose command Escape did not end.
 
 ## Limits
 
