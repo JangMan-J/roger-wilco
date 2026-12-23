@@ -43,9 +43,12 @@ impl Target {
         let mut command = Command::new(config.command());
         #[cfg(windows)]
         let job = windows::Job::prepare(command.kill_on_drop(true))?;
+        command.args(config.arguments()).envs(config.environment());
+        #[cfg(unix)]
+        if let Some(profile) = crate::lend::Profile::from_config(config) {
+            profile.launch(&mut command);
+        }
         let child = command
-            .args(config.arguments())
-            .envs(config.environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)

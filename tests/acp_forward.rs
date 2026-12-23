@@ -11,6 +11,16 @@ fn target_group_teardown() {
     assert!(status.success());
 }
 
+#[cfg(unix)]
+#[test]
+fn donor_stdio_lends_host_tools() {
+    let status = Command::new("python3")
+        .args(["-I", "tests/acp_lend.py", env!("CARGO_BIN_EXE_roger")])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[test]
 fn forward_and_bridge() {
     let state = tempfile::tempdir().unwrap();

@@ -455,8 +455,13 @@ impl TargetSpec {
             } => {
                 let program = command.first()?;
                 let args: Vec<String> = command.iter().skip(1).cloned().collect();
-                let envs: Vec<(String, String)> =
-                    env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let envs = env.iter().map(|(k, v)| (k.clone(), v.clone()));
+                #[cfg(unix)]
+                let envs = envs.chain(
+                    matches!(self.id.as_str(), "agy" | "grok" | "kimi")
+                        .then(|| (crate::lend::PROFILE.to_owned(), self.id.clone()))
+                        .filter(|(key, _)| !env.contains_key(key)),
+                );
                 Some((*adapter, AcpAgentConfig::new(program).args(args).envs(envs)))
             }
             TargetRoute::Remote { .. } => None,

@@ -13,6 +13,8 @@ mod group;
 mod hooks;
 mod http_mcp;
 mod interaction;
+#[cfg(unix)]
+mod lend;
 mod msp;
 mod observation;
 mod open_model;
@@ -964,6 +966,11 @@ impl Ingress {
                 } else {
                     self.local_status = false;
                 }
+                #[cfg(unix)]
+                if lend::Profile::from_config(config).is_some() {
+                    lend::advertise(result);
+                    return None;
+                }
                 if self.pending.is_empty()
                     && let Some(request) = offer
                     && let Some(bridge) = http_mcp::Handshake::capture(request, result)
@@ -1232,6 +1239,10 @@ async fn negotiate(
 ) -> Result<(), Error> {
     let mut service = tokio::task::JoinSet::new();
     let mut bridge_tag: Option<String> = None;
+    #[cfg(unix)]
+    let mut lend = lend::Profile::from_config(config)
+        .map(lend::Relay::new)
+        .transpose()?;
     let mut hooks = ingress.hooks.take();
     loop {
         // Leave pipelined requests in the client FIFO until login completes.
@@ -1240,7 +1251,40 @@ async fn negotiate(
                 .pending
                 .values()
                 .any(|p| matches!(p, Pending::Initialize(_)));
+        // Capture the instant before selecting: the event receiver borrows the relay mutably.
+        #[cfg(unix)]
+        let lend_at = lend.as_ref().map(lend::Relay::deadline);
+        #[cfg(not(unix))]
+        let lend_at: Option<tokio::time::Instant> = None;
+        let lend_timer = async {
+            match lend_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(unix)]
+        let lend_event = async {
+            match &mut lend {
+                Some(relay) => relay.events.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(unix))]
+        let lend_event = std::future::pending::<Option<()>>();
         tokio::select! {
+            _ = lend_timer => {
+                #[cfg(unix)]
+                if let Some(relay) = &mut lend { relay.expire(&client)?; }
+            }
+            event = lend_event => {
+                #[cfg(unix)]
+                if let (Some(relay), Some(event)) = (&mut lend, event)
+                    && let Some(frame) = relay.event(event, &client)? {
+                    ingress.deliver(&client, frame)?;
+                }
+                #[cfg(not(unix))]
+                let _ = event;
+            }
             hook = async { hooks.as_mut()?.recv().await }, if hooks.is_some() => {
                 let Some(hook) = hook else { hooks=None; continue };
                 if let Some(reply)=hook.reply { let _=reply.send(HookOutcome::None); }
@@ -1268,6 +1312,12 @@ async fn negotiate(
                     && request.method.as_ref() == "session/cancel"
                 {
                     let reply = RawJsonRpcResponse::Result { id: request.id.clone(), result: json!({}) };
+                    #[cfg(unix)]
+                    if let Some(relay) = &mut lend
+                        && let Some(RawJsonRpcParams::Object(p)) = &request.params
+                        && let Some(sid) = p.get("sessionId").and_then(Value::as_str) {
+                        relay.cancel_session(&client, sid)?;
+                    }
                     let cancel = RawJsonRpcNotification { method: request.method.clone(), params: request.params.take() };
                     agent.tx.unbounded_send(TransportFrame::Single(cancel.into())).map_err(acp_error)?;
                     client.tx.unbounded_send(TransportFrame::Single(reply.into())).map_err(acp_error)?;
@@ -1290,7 +1340,11 @@ async fn negotiate(
                     continue;
                 }
                 ingress.tools.client(&frame, ingress.version);
+                #[cfg(unix)]
+                if let Some(relay) = &mut lend && relay.intercept(&frame) { continue; }
                 ingress.lower_setup(&mut frame);
+                #[cfg(unix)]
+                if let Some(relay) = &mut lend { relay.setup(&mut frame, &client)?; }
                 if let Some(tag) = &bridge_tag {
                     http_mcp::mark_declarations(tag, &mut frame);
                 }
@@ -1302,6 +1356,8 @@ async fn negotiate(
                     break;
                 };
                 let bridge = ingress.response(&mut frame, config, versions).await;
+                #[cfg(unix)]
+                if let Some(relay) = &mut lend { relay.downstream(&frame); }
                 // Both adaptive replay paths and direct negotiation pass the first
                 // successful initialize through here, before the HTTP proxy attaches.
                 let mut buffered = Vec::new();
