@@ -232,7 +232,7 @@ fn spawn_peer(tmp: &tempfile::TempDir, command: &str, key: &str) -> Peer {
 }
 
 #[tokio::test]
-async fn donor_exit_ends_an_idle_open_without_waiting_for_more_client_input() {
+async fn donor_exit_keeps_only_bound_sessions_for_the_next_request() {
     for version in [1, 2] {
         let tmp = tempfile::tempdir().unwrap();
         catalog_with(
@@ -242,26 +242,55 @@ async fn donor_exit_ends_an_idle_open_without_waiting_for_more_client_input() {
 import json, sys
 for line in sys.stdin:
     req = json.loads(line)
-    init = req["method"] == "initialize"
-    result = dict(protocolVersion={version}, capabilities={{}}, agentCapabilities={{}}) if init else dict(sessionId="s")
-    print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)
-    if not init:
+    method, p = req["method"], req["params"]
+    if method == "initialize":
+        result = dict(protocolVersion={version}, capabilities={{}}, agentCapabilities=dict(sessionCapabilities=dict(resume={{}})))
+        bound = False
+    elif method == "session/new":
+        result = dict(sessionId="s1")
+    elif method == "session/resume":
+        assert p["sessionId"] == "s1" and p["cwd"] == "/"
+        bound = True
+        result = {{}}
+    elif method == "_bound":
+        result = dict(bound=bound)
+    elif method == "_exit":
         break
+    else:
+        raise AssertionError(req)
+    print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)
 "#
             ),
         );
         let mut peer = spawn_peer(&tmp, "acpx", "py/default");
         peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"capabilities":{}}})).await;
         peer.until(|v| v["id"] == 1).await;
-        peer.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/","mcpServers":[]}})).await;
-        peer.until(|v| v["id"] == 2 && v["result"]["sessionId"] == "s")
+        // No session has been opened, so there is no binding to restore.
+        peer.send(json!({"jsonrpc":"2.0","id":2,"method":"_exit","params":{}}))
             .await;
-        // Keep the controller's writer alive, as it would be in an idle editor.
         tokio::time::timeout(Duration::from_secs(4), async {
             while peer.lines.next_line().await.unwrap().is_some() {}
         })
         .await
         .unwrap_or_else(|_| panic!("wire v{version}: donor EOF hidden from the editor"));
+
+        let mut peer = spawn_peer(&tmp, "acpx", "py/default");
+        peer.send(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"capabilities":{}}})).await;
+        peer.until(|v| v["id"] == 1).await;
+        peer.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/","mcpServers":[]}})).await;
+        peer.until(|v| v["id"] == 2 && v["result"]["sessionId"] == "s1")
+            .await;
+        peer.send(json!({"jsonrpc":"2.0","id":3,"method":"_exit","params":{}}))
+            .await;
+        peer.until(|v| v["id"] == 3 && v["error"].is_object()).await;
+        peer.send(json!({"jsonrpc":"2.0","id":4,"method":"_bound","params":{"sessionId":"s1"}}))
+            .await;
+        let frames = peer.until(|v| v["id"] == 4).await;
+        assert_eq!(
+            frames.last().unwrap()["result"]["bound"],
+            true,
+            "{frames:?}"
+        );
     }
 }
 

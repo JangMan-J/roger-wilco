@@ -181,6 +181,14 @@ impl ManagedRead {
     }
 }
 
+/// Exact rejection of a prompt whose session worker is no longer running.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerStopped {
+    pub code: i32,
+    pub message: String,
+}
+
 /// One explicit target entry in the catalog configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetSpec {
@@ -205,6 +213,9 @@ pub struct TargetSpec {
     /// after initialize and before session/new. Vendor-neutral id only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
+    /// Also require the error's data.sessionId to match the rejected prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_stopped: Option<WorkerStopped>,
     /// Optional metadata sent only with the configured auth request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_meta: Option<serde_json::Map<String, Json>>,
@@ -382,6 +393,11 @@ impl TargetSpec {
             hooks
                 .validate()
                 .map_err(|message| format!("target {:?}: {message}", self.id))?;
+        }
+        if let Some(rule) = &self.worker_stopped
+            && rule.message.trim().is_empty()
+        {
+            return Err("worker_stopped requires a nonempty message".into());
         }
         if let Some(outcome) = &self.outcome_check {
             outcome

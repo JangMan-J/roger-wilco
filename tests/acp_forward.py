@@ -3,6 +3,7 @@ import itertools
 import json
 import os
 import pathlib
+import select
 import signal
 import shlex
 import subprocess
@@ -368,7 +369,85 @@ def ingress_peer(native_status):
         emit(id=msg["id"], result=result)
 
 
+STOPPED = {"code": -32603, "message": "The session worker stopped."}
+
+
+def recovering_peer():
+    sid = "bound"
+    stopped = False
+    history = pathlib.Path(os.environ["XDG_STATE_HOME"]) / "history"
+    bound = False
+    settings = {}
+    for line in sys.stdin:
+        msg = json.loads(line)
+        method, p = msg["method"], msg["params"]
+        if method == "initialize":
+            result = handshake("native")
+        elif method in ("session/new", "session/resume"):
+            assert p["cwd"] == "/work" and p["mcpServers"] == []
+            if method == "session/new":
+                assert not history.exists()
+                history.touch()
+            else:
+                assert p["sessionId"] == sid and "replayFrom" not in p
+                if "refuse" in history.read_text().splitlines():
+                    emit(id=msg["id"], error={"code": -32002, "message": "No transcript", "data": {"sessionId": sid}})
+                    continue
+                settings.clear()
+                with history.open("a") as f:
+                    print("resume", file=f)
+                emit(method="session/update", params={"sessionId": sid, "update": {
+                    "sessionUpdate": "state_update", "state": STOP_STATE}})
+            bound, stopped = True, False
+            result = {"configOptions": [MODEL]}
+            if method == "session/new":
+                result["sessionId"] = sid
+        elif method in ("session/set_config_option", "session/set_mode"):
+            assert bound and p["sessionId"] == sid
+            key, value = p.get("configId", "mode"), p.get("value", p.get("modeId"))
+            if value == "refused":
+                emit(id=msg["id"], error={"code": -32602, "message": "Bad setting"})
+                continue
+            settings[key] = value
+            result = {}
+        elif method == "session/cancel":
+            with history.open("a") as f:
+                print("cancel", file=f)
+            continue
+        elif method == "session/prompt":
+            assert bound and p["sessionId"] == sid
+            text = p["prompt"][0]["text"]
+            with history.open("a") as f:
+                print(text, file=f)
+            if text == "finished":
+                emit(method="session/update", params={"sessionId": sid, "update": {
+                    "sessionUpdate": "state_update", "state": STOP_STATE, "stopReason": "end_turn"}})
+                emit(id=msg["id"], result={"messageId": "done"})
+                continue
+            if text in ("exit", "refuse", "notify"):
+                sys.exit(12)
+            if text == "accepted":
+                emit(id=msg["id"], result={"messageId": "receipt"})
+                sys.exit(13)
+            if text == "stop":
+                stopped = True
+            if stopped or text == "foreign":
+                emit(id=msg["id"], error={**STOPPED, "data": {"sessionId": sid if stopped else "other"}})
+                continue
+            result = {"messageId": text, "_meta": {"history": history.read_text().splitlines(), "settings": settings}}
+            if text == "between":
+                emit(id=msg["id"], result=result)
+                emit(method="session/update", params={"sessionId": sid, "update": {
+                    "sessionUpdate": "state_update", "state": STOP_STATE, "stopReason": "end_turn"}})
+                return
+        else:
+            raise AssertionError(msg)
+        emit(id=msg["id"], result=result)
+
+
 def peer(name):
+    if name in ("recover", "exiting"):
+        return recovering_peer()
     if name in ("tracked", "declared"):
         return ingress_peer(name == "declared")
     if name in ("hook1", "hook2"):
@@ -429,7 +508,8 @@ class Forward(unittest.TestCase):
         config = pathlib.Path(tmp.name) / "targets.json"
         config.write_text(json.dumps({"targets": [{
             "id": name, "harness_label": name, "transport": "local", "acp_version": 1 if name == "reports1" else version,
-            "command": [sys.executable, "-I", __file__, "--peer", name]}]}))
+            "command": [sys.executable, "-I", __file__, "--peer", name],
+            **({"worker_stopped": STOPPED} if name == "recover" else {})}]}))
         # Exercise permission hydration on the relay. Catalog opens now answer
         # locally, so there is no client-facing permission payload to inspect.
         if name in ("reports", "reports1"):
@@ -884,6 +964,66 @@ class Forward(unittest.TestCase):
                 self.assertEqual(child.returncode, 0)
                 self.assertFalse(pathlib.Path(meta["overlay"]).exists())
                 self.assertFalse(list(base.iterdir()))
+
+    def test_recover_on_the_same_connection(self):
+        for failure in ("stop", "exit", "accepted", "refuse", "between", "notify"):
+            with self.subTest(failure=failure):
+                self.start("recover" if failure == "stop" else "exiting", 2)
+                self.send(id=2, method="session/new", params={"cwd": "/work", "mcpServers": []})
+                self.assertEqual(self.recv()["result"]["sessionId"], "bound")
+
+                def prompt(i, text):
+                    self.send(id=i, method="session/prompt", params={
+                        "sessionId": "bound", "idempotencyKey": text, "prompt": [{"type": "text", "text": text}]})
+                    line = self.pipe.stdout.readline()
+                    self.assertTrue(line, "Roger closed the client's connection")
+                    reply = json.loads(line)
+                    self.assertEqual(reply.get("id"), i, reply)
+                    return reply
+
+                self.assertEqual(prompt(3, "foreign")["error"]["data"]["sessionId"], "other")
+                self.send(id=9, method="session/set_mode", params={"sessionId": "bound", "modeId": "plan"})
+                self.assertIn("result", self.recv())
+                for value in ("low", "high", "refused"):
+                    self.send(id=10, method="session/set_config_option", params={
+                        "sessionId": "bound", "configId": "effort", "type": "id", "value": value})
+                    self.assertEqual("error" in self.recv(), value == "refused")
+                self.send(id=8, method="session/prompt", params={"sessionId": "bound", "idempotencyKey": "finished",
+                          "prompt": [{"type": "text", "text": "finished"}]})
+                self.assertEqual(self.recv()["params"]["update"]["stopReason"], "end_turn")
+                self.assertEqual(self.recv()["result"]["messageId"], "done")
+                reply = prompt(4, failure)
+                if failure == "stop":
+                    self.assertEqual(reply["error"], {**STOPPED, "data": {"sessionId": "bound"}})
+                elif failure == "between":
+                    self.assertEqual(self.recv()["params"]["update"]["stopReason"], "end_turn")
+                    # The peer returns immediately after completion. EOF would be readable too.
+                    self.assertFalse(select.select([self.pipe.stdout], [], [], .25)[0], "Unexpected EOF after completion")
+                elif failure == "accepted":
+                    self.assertEqual(reply["result"]["messageId"], "receipt")
+                    line = self.pipe.stdout.readline()
+                    self.assertTrue(line, "No terminal error after the receipt")
+                    event = json.loads(line)["params"]
+                    self.assertEqual(event["sessionId"], "bound")
+                    self.assertEqual(event["update"]["state"], STOP_STATE)
+                    self.assertEqual(event["update"]["stopReason"], "error")
+                else:
+                    self.assertIn("error", reply)
+                # A transport retry with the old key must not run the failed work.
+                if failure == "notify":
+                    self.send(method="session/cancel", params={"sessionId": "bound"})
+                if failure in ("stop", "exit", "accepted"):
+                    self.assertIn("error", prompt(5, failure))
+                reply = prompt(6, "continue")
+                if failure == "refuse":
+                    self.assertEqual(reply["error"]["message"], "No transcript")
+                    self.assertTrue(select.select([self.pipe.stdout], [], [], 3)[0], "Client stuck after refused resume")
+                    self.assertEqual(self.pipe.stdout.readline(), "")
+                    continue
+                self.assertIn("result", reply)
+                meta = reply["result"]["_meta"]
+                self.assertEqual(meta["history"], ["foreign", "finished", failure, "resume", "continue"])
+                self.assertEqual(meta["settings"], {"mode": "plan", "effort": "high"})
 
     def test_native_list_keeps_open_sessions(self):
         for name in ("tracked", "declared"):

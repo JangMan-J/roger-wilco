@@ -17,6 +17,7 @@ mod open_model;
 pub mod outcome;
 mod owner;
 mod probe;
+mod recovery;
 pub mod sidecar;
 mod synthesis;
 mod target;
