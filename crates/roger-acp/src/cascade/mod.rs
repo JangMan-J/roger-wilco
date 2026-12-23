@@ -1,6 +1,7 @@
 //! ACPv2 adapter for a native cascade language-server loopback host.
 //! Host commands are unary Connect calls; a per-session stream projects updates.
 //! The adapter owns the donor process and presents ACPv2 on stdin/stdout.
+mod group;
 mod lifecycle;
 mod profile;
 mod project;
@@ -836,6 +837,10 @@ async fn serve(
     let mut config = crate::AcpAgentConfig::new(program);
     let host = SidecarClient::prepare(&mut config, spec);
     let mut command = Command::new(program);
+    // The donor's worker, language server and MCP servers join this group, so
+    // teardown can signal all of them, not just the frontend.
+    #[cfg(unix)]
+    command.process_group(0);
     command
         .args(&launch_args)
         .envs(config.environment())
@@ -845,6 +850,9 @@ async fn serve(
         .kill_on_drop(true);
     let mut child = command.spawn()?;
     let root_pid = child.id().unwrap_or(0);
+    // Lives until `serve` returns; its drop covers members left after the
+    // clean path and every early error return.
+    let donor_group = group::Group::new(&child);
     let mut donor_out = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut donor_in = child.stdin.take().unwrap();
     // vocab-allow: ACP method name
@@ -925,7 +933,15 @@ async fn serve(
         }
     }
     drop(donor_in);
+    // Clean exit: the frontend gets a moment to leave on stdin EOF, then the
+    // leader is killed and whatever remains in the group is terminated.
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     let _ = child.kill().await;
+    if let Some(group) = &donor_group
+        && group.is_empty() == Some(false)
+    {
+        group.terminate();
+    }
     Ok(())
 }
 

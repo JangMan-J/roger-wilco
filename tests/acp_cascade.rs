@@ -57,3 +57,25 @@ fn native_cascade_first_send_falls_through_after_the_readiness_bound() {
 fn native_cascade_empty_registry_skips_the_readiness_gate() {
     readiness_scenario("readiness-empty");
 }
+
+fn donor_tree_scenario(mode: &str) {
+    let status = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-I", "tests/acp_cascade_group.py", env!("CARGO_BIN_EXE_roger")])
+        .env("ACP_STOP_STATE", "idle")
+        .env("ACP_TREE_MODE", mode)
+        .status()
+        .expect("Python required for stdio integration tests");
+    assert!(status.success(), "tests/acp_cascade_group.py {mode} exited {status}");
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cascade_clean_exit_terminates_leftover_donor_children() {
+    donor_tree_scenario("clean");
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cascade_error_exit_terminates_leftover_donor_children() {
+    donor_tree_scenario("error");
+}
