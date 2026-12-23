@@ -211,6 +211,19 @@ fn catalog_with(tmp: &tempfile::TempDir, script: &str) -> Value {
     catalog
 }
 
+fn fixture_deny_hook(tmp: &tempfile::TempDir) {
+    let path = tmp.path().join("targets.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["targets"][0]["hooks"] = json!({
+        "transport":"command", "format":"nested_hooks_map", "reply_style":"empty",
+        "overlay":{"env_key":"FIXTURE_HOOK_HOME", "base_dir":tmp.path().join("base"),
+            "preserve_subdirs":[], "config_rel_path":"hooks.json"},
+        "events":[{"kind":"tool_before", "wire_event":"PreToolUse"}],
+        "deny_policy":{"reply":{"decision":"deny"}, "on_failure":{"failClosed":true}}
+    });
+    std::fs::write(path, config.to_string()).unwrap();
+}
+
 fn spawn_peer(tmp: &tempfile::TempDir, command: &str, key: &str) -> Peer {
     let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
         .args([command, "open", "--config"])
@@ -1677,6 +1690,7 @@ for n, extra in enumerate([{},dict(sessionId=sid),dict(sessionId=sid,subject=com
 send(method="_decisions",params=dict(answers=answers))
 "#,
     );
+    fixture_deny_hook(&tmp);
     let mut peer = spawn_peer(&tmp, "acpx", "py/m");
     let mut init = init_request();
     init["params"]["capabilities"]["_meta"] = json!({"roger.toolPolicy":{"deny":["exec"]}});
@@ -1696,6 +1710,7 @@ send(method="_decisions",params=dict(answers=answers))
 async fn local_permission_uses_previous_name_unless_overridden() {
     let tmp = tempfile::tempdir().unwrap();
     catalog(&tmp);
+    fixture_deny_hook(&tmp);
     let mut peer = spawn_peer(&tmp, "acpx", "py/m");
     let mut init = init_request();
     init["params"]["capabilities"]["_meta"] = json!({"roger.toolPolicy":{"deny":["read"]}});

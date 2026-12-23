@@ -33,6 +33,10 @@ use tokio::{
     time::timeout,
 };
 
+mod deny;
+pub use deny::DenyPolicy;
+use deny::DenyStage;
+
 /// How a target reaches the sideband when an event fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +143,8 @@ pub struct HookSpec {
     pub extra_args: Vec<String>,
     pub events: Vec<HookBinding>,
     pub reply_style: HookReplyStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_policy: Option<DenyPolicy>,
 }
 
 fn relative(label: &str, value: &str) -> Result<(), String> {
@@ -315,7 +321,18 @@ pub struct HookMount {
 impl HookMount {
     /// Stage the endpoint file and a zero-mutation overlay of the base directory.
     pub fn stage(spec: &HookSpec, endpoint: &HookEndpoint, hook_exe: &Path) -> Result<Self, Error> {
-        spec.validate().map_err(|_| Error::invalid_params())?;
+        Self::stage_with_policy(spec, endpoint, hook_exe, &std::collections::BTreeSet::new())
+    }
+
+    pub(crate) fn stage_with_policy(
+        spec: &HookSpec,
+        endpoint: &HookEndpoint,
+        hook_exe: &Path,
+        names: &std::collections::BTreeSet<String>,
+    ) -> Result<Self, Error> {
+        spec.validate()
+            .map_err(|why| Error::invalid_params().data(why))?;
+        let deny = DenyStage::prepare(spec, names, hook_exe)?;
         let root = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|value| !value.is_empty())
             .map(|value| PathBuf::from(value).join("roger-acp"))
@@ -353,22 +370,37 @@ impl HookMount {
         for file in &spec.overlay.staged_files {
             stage_file(&base_dir, &overlay, file)?;
         }
+        if let Some(deny) = &deny {
+            deny.stage_native(&base_dir, &overlay)?;
+        }
         let config = overlay.join(&spec.overlay.config_rel_path);
+        let nested = |existing| {
+            let mut view =
+                merged_nested_hooks_map(existing, spec, endpoint, hook_exe, &endpoint_path);
+            if let Some(deny) = &deny {
+                deny.append(view["hooks"].as_object_mut().expect("nested hooks"));
+            }
+            view
+        };
         match spec.format {
             HookConfigFormat::NamedEventGroups => write_merged(
                 &base_dir,
                 &spec.overlay.config_rel_path,
                 &config,
-                |existing| named_event_groups(existing, spec, endpoint, hook_exe, &endpoint_path),
-            ),
-            HookConfigFormat::NestedHooksMap => write_merged(
-                &base_dir,
-                &spec.overlay.config_rel_path,
-                &config,
                 |existing| {
-                    merged_nested_hooks_map(existing, spec, endpoint, hook_exe, &endpoint_path)
+                    let mut view =
+                        named_event_groups(existing, spec, endpoint, hook_exe, &endpoint_path);
+                    if let Some(deny) = &deny {
+                        let mut group = Map::new();
+                        deny.append(&mut group);
+                        view["roger-acpx-tool-policy"] = Value::Object(group);
+                    }
+                    view
                 },
             ),
+            HookConfigFormat::NestedHooksMap => {
+                write_merged(&base_dir, &spec.overlay.config_rel_path, &config, nested)
+            }
             HookConfigFormat::SettingsManagedFile => {
                 let managed = overlay.join(
                     spec.overlay
@@ -376,10 +408,7 @@ impl HookMount {
                         .as_deref()
                         .unwrap_or(&spec.overlay.config_rel_path),
                 );
-                write_file(
-                    &managed,
-                    &merged_nested_hooks_map(None, spec, endpoint, hook_exe, &endpoint_path),
-                )?;
+                write_file(&managed, &nested(None))?;
                 let managed = managed.canonicalize().map_err(acp_error)?;
                 write_merged(
                     &base_dir,
@@ -1654,6 +1683,7 @@ mod tests {
                 },
             ],
             reply_style: HookReplyStyle::NestedAdditionalContext,
+            deny_policy: None,
         }
     }
 
