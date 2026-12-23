@@ -14,6 +14,7 @@ These were argued out, some of them for days. They are decided. Do not open one 
 | Questions from MCP servers go no further. | forwarding them |
 | Models are what the donor lists. | a list from anywhere else |
 | No way of reaching a donor is taken to be better than another. Each one that exists is run in the same long session, and the results are compared. | choosing one by its description |
+| A donor's sub-agents are off by default, by the donor's own switch, wherever it has one. Turning them on is the person's setting. | leaving them on because they can be seen |
 | We have full control of agy. | asking whether we have |
 | Capability is implemented in Roger. The host does what Roger cannot. | a repair in the host because it is quicker there |
 | Resume and sign-in events come last. | starting with them because the protocol lists them |
