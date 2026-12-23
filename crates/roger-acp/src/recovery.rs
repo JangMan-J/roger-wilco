@@ -1,0 +1,377 @@
+//! Keep local `open` stdio bound across process loss. Relaunch through the normal
+//! endpoint so authentication, policy, hooks and protocol negotiation run again.
+use crate::{
+    Channel, ConnectTo, Error, MaybeUndefined, RawJsonRpcError as RpcError, RawJsonRpcId as Id,
+    RawJsonRpcMessage as Message,
+    RawJsonRpcParams::Object,
+    RawJsonRpcRequest as Request, RawJsonRpcResponse as Reply,
+    TransportFrame::{self, Single},
+    acp_error,
+    catalog::WorkerStopped,
+    drive_endpoint, observation, stdio, synthesis,
+};
+use futures::StreamExt;
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+
+type Params = Map<String, Value>;
+
+#[derive(Default)]
+struct Binding {
+    setup: Params,
+    needs_resume: bool,
+    // Last successful setter per option, in application order.
+    settings: Vec<(String, Request)>,
+    active: Option<String>,
+    failed: HashSet<String>,
+}
+
+// Keep only setup and correlation data after dispatch, not prompt bodies.
+enum Pending {
+    Initialize(Request),
+    Setup(Params),
+    Close(String),
+    Prompt {
+        sid: String,
+        key: String,
+        completed: bool,
+    },
+    Setting(String, String, Request),
+    // The held request has not reached the agent. Each private setup step
+    // borrows its ID until the last setter succeeds.
+    Resume(String, Request, usize),
+    Other,
+}
+
+#[derive(Default)]
+struct State {
+    initialize: Option<Request>,
+    sessions: HashMap<String, Binding>,
+    pending: HashMap<Id, Pending>,
+    closing: bool,
+}
+
+fn send(channel: &Channel, frame: impl Into<Message>) -> Result<(), Error> {
+    channel
+        .tx
+        .unbounded_send(Single(frame.into()))
+        .map_err(acp_error)
+}
+
+fn lost() -> RpcError {
+    RpcError::new(
+        -32099,
+        "Agent disconnected; the previous request was not retried",
+    )
+}
+
+fn reject(host: &Channel, id: Id, error: RpcError) -> Result<(), Error> {
+    send(
+        host,
+        Reply::Error {
+            id,
+            error: Box::new(error),
+        },
+    )
+}
+
+impl State {
+    fn resuming(&self, sid: &str) -> bool {
+        self.pending
+            .values()
+            .any(|v| matches!(v, Pending::Resume(s, ..) if s == sid))
+    }
+
+    fn request(&mut self, host: &Channel, peer: &Channel, request: Request) -> Result<(), Error> {
+        let id = request.id.clone();
+        let method = request.method.as_ref();
+        let empty = Params::new();
+        let p = match &request.params {
+            Some(Object(p)) => p,
+            _ => &empty,
+        };
+        let sid = p
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let key = p
+            .get("idempotencyKey")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(binding) = self.sessions.get(sid) {
+            if method == "session/prompt" && binding.failed.contains(key) {
+                return reject(host, id, lost());
+            }
+            if binding.needs_resume
+                && !matches!(
+                    method,
+                    "session/resume" | "session/load" | "session/close" | "session/delete"
+                )
+            {
+                if self.resuming(sid) {
+                    return reject(host, id, RpcError::new(-32099, "Session is resuming"));
+                }
+                let resume = Request {
+                    id: id.clone(),
+                    method: "session/resume".into(),
+                    params: Some(Object(binding.setup.clone())),
+                };
+                self.pending
+                    .insert(id, Pending::Resume(sid.to_owned(), request, 0));
+                return send(peer, resume);
+            }
+        }
+        let pending = match method {
+            "initialize" => Pending::Initialize(request.clone()),
+            "session/new" | "session/resume" | "session/load" | "session/fork" => {
+                Pending::Setup(p.clone())
+            }
+            "session/close" | "session/delete" => Pending::Close(sid.into()),
+            "session/set_config_option" | "session/set_mode" | "session/set_model" => {
+                let option = match method {
+                    "session/set_mode" => "mode",
+                    "session/set_model" => "model",
+                    _ => p
+                        .get("configId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                };
+                Pending::Setting(sid.into(), option.into(), request.clone())
+            }
+            "session/prompt" => Pending::Prompt {
+                sid: sid.into(),
+                key: key.into(),
+                completed: false,
+            },
+            _ => Pending::Other,
+        };
+        self.pending.insert(id, pending);
+        send(peer, request)
+    }
+
+    fn reply(
+        &mut self,
+        host: &Channel,
+        peer: &Channel,
+        rule: Option<&WorkerStopped>,
+        reply: Reply,
+    ) -> Result<(), Error> {
+        if let Some(pending) = self.pending.remove(reply.id()) {
+            match (pending, &reply) {
+                (Pending::Initialize(request), Reply::Result { result, .. })
+                    if result["protocolVersion"] == 2 =>
+                {
+                    self.initialize = Some(request);
+                }
+                (Pending::Setup(mut setup), Reply::Result { result, .. }) => {
+                    if let Some(sid) = result
+                        .get("sessionId")
+                        .or_else(|| setup.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                    {
+                        setup.remove("replayFrom");
+                        setup.insert("sessionId".into(), json!(sid));
+                        let binding = self.sessions.entry(sid).or_default();
+                        binding.setup = setup;
+                        binding.settings.clear();
+                        binding.needs_resume = false;
+                    }
+                }
+                (Pending::Close(sid), Reply::Result { .. }) => {
+                    self.sessions.remove(&sid);
+                }
+                (Pending::Setting(sid, option, request), Reply::Result { .. }) => {
+                    if let Some(binding) = self.sessions.get_mut(&sid) {
+                        binding.settings.retain(|(key, _)| key != &option);
+                        binding.settings.push((option, request));
+                    }
+                }
+                (Pending::Resume(sid, request, next), reply) => {
+                    // Refusal ends this binding. Deliver the error before EOF so
+                    // the client can decide how to restore its own history.
+                    let Reply::Result { result, .. } = reply else {
+                        self.closing = true;
+                        return send(host, reply.clone());
+                    };
+                    let Some(binding) = self.sessions.get_mut(&sid).filter(|_| {
+                        result.is_object() && result.get("sessionId").is_none_or(|id| id == &sid)
+                    }) else {
+                        self.closing = true;
+                        return reject(
+                            host,
+                            request.id,
+                            RpcError::new(-32099, "Session not restored"),
+                        );
+                    };
+                    if let Some((_, setter)) = binding.settings.get(next) {
+                        let mut setter = setter.clone();
+                        setter.id = request.id.clone();
+                        self.pending
+                            .insert(request.id.clone(), Pending::Resume(sid, request, next + 1));
+                        return send(peer, setter);
+                    }
+                    binding.needs_resume = false;
+                    return self.request(host, peer, request);
+                }
+                (
+                    Pending::Prompt {
+                        sid,
+                        key,
+                        completed,
+                    },
+                    reply,
+                ) => {
+                    if let Some(binding) = self.sessions.get_mut(&sid) {
+                        match reply {
+                            Reply::Result { .. } if !completed => binding.active = Some(key),
+                            Reply::Error { error, .. }
+                                if rule.is_some_and(|r| {
+                                    r.code == error.code && r.message == error.message
+                                }) && matches!(&error.data, MaybeUndefined::Value(data) if data["sessionId"] == sid) =>
+                            {
+                                binding.needs_resume = true;
+                                if !key.is_empty() {
+                                    binding.failed.insert(key);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        send(host, reply)
+    }
+
+    fn forward_event(&mut self, host: &Channel, frame: TransportFrame) -> Result<(), Error> {
+        if let Single(Message::Notification(note)) = &frame
+            && let Some(Object(p)) = &note.params
+            && let Some(sid) = p.get("sessionId").and_then(Value::as_str)
+        {
+            match note.method.as_ref() {
+                "session/close" | "session/delete" => {
+                    self.sessions.remove(sid);
+                }
+                "session/update"
+                    if let Some(update) = p.get("update")
+                        && update["sessionUpdate"] == "state_update"
+                        // vocab-allow: ACP state_update wire value
+                        && update["state"] == "idle" =>
+                {
+                    // The snapshot from a private resume is not a completion of the held prompt.
+                    if self.resuming(sid) {
+                        return Ok(());
+                    }
+                    if let Some(binding) = self.sessions.get_mut(sid) {
+                        binding.active = None;
+                    }
+                    // The last update may precede the insertion receipt on the wire.
+                    for pending in self.pending.values_mut() {
+                        if let Pending::Prompt {
+                            sid: other,
+                            completed,
+                            ..
+                        } = pending
+                            && other == sid
+                        {
+                            *completed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        host.tx.unbounded_send(frame).map_err(acp_error)
+    }
+
+    fn disconnected(&mut self, host: &Channel) -> Result<(), Error> {
+        for (id, pending) in self.pending.drain() {
+            if let Pending::Prompt { sid, key, .. } = pending
+                && !key.is_empty()
+                && let Some(binding) = self.sessions.get_mut(&sid)
+            {
+                binding.failed.insert(key);
+            }
+            reject(host, id, lost())?;
+        }
+        for (sid, binding) in &mut self.sessions {
+            binding.needs_resume = true;
+            if let Some(key) = binding.active.take() {
+                if !key.is_empty() {
+                    binding.failed.insert(key);
+                }
+                let mut state = synthesis::initial_state();
+                state["stopReason"] = json!("error");
+                state["error"] = json!(lost());
+                host.tx
+                    .unbounded_send(observation::update(sid, state))
+                    .map_err(acp_error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
+    rule: Option<&WorkerStopped>,
+    start: impl Fn(Channel) -> F,
+) -> Result<(), Error> {
+    let (mut host, driver) = stdio().into_channel_and_future();
+    drive_endpoint(driver, async {
+        let mut state = State::default();
+        let mut first = None;
+        loop {
+            let (peer, endpoint) = Channel::duplex();
+            let run = start(endpoint);
+            let pump = async {
+                let mut peer = peer;
+                // A replacement starts only on new input. No client request has
+                // reached it yet, so the original initialize ID is private here.
+                if let Some(init) = &state.initialize {
+                    send(&peer, init.clone())?;
+                    loop {
+                        let Some(frame) = peer.rx.next().await else { return Err(acp_error("Agent closed during reinitialization")) };
+                        match frame {
+                            Single(Message::Response(Reply::Result { id, result })) if id == init.id && result["protocolVersion"] == 2 => break,
+                            Single(Message::Response(_)) => return Err(acp_error("Agent rejected reinitialization")),
+                            other => host.tx.unbounded_send(other).map_err(acp_error)?,
+                        }
+                    }
+                }
+                let mut reading = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        frame = peer.rx.next() => match frame {
+                            None => return Ok::<_, Error>(reading),
+                            Some(Single(Message::Response(reply))) => {
+                                state.reply(&host, &peer, rule, reply)?;
+                                if state.closing { return Ok(false); }
+                            }
+                            Some(frame) => state.forward_event(&host, frame)?,
+                        },
+                        frame = async { if first.is_some() { first.take() } else { host.rx.next().await } }, if reading => match frame {
+                            None => { reading = false; peer.tx.close_channel(); }
+                            Some(Single(Message::Request(request))) => state.request(&host, &peer, request)?,
+                            Some(frame) => peer.tx.unbounded_send(frame).map_err(acp_error)?,
+                        }
+                    }
+                }
+            };
+            let (result, reading) = tokio::join!(run, pump);
+            if !reading? || state.initialize.is_none() || state.sessions.is_empty() { return result; }
+            state.disconnected(&host)?;
+            // Notifications and replies belong to the dead process. A late
+            // cancellation must not start another process or cancel new work.
+            loop {
+                match host.rx.next().await {
+                    Some(frame @ Single(Message::Request(_))) => { first = Some(frame); break; }
+                    Some(_) => continue,
+                    None => return Ok(()),
+                }
+            }
+        }
+    }).await
+}

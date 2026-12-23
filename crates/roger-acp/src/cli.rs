@@ -754,16 +754,18 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 (!agent_default).then_some(plan.model_id),
                 config_path.as_deref(),
             );
-            serve_connection(
-                stdio(),
-                config,
-                mode,
-                plan.target.auth_request(),
-                plan.target.hooks.as_ref(),
-                allow_subagents,
-                open_policy,
-                None,
-            )
+            crate::recovery::open(plan.target.worker_stopped.as_ref(), |channel| {
+                serve_connection(
+                    channel,
+                    config.clone(),
+                    mode,
+                    plan.target.auth_request(),
+                    plan.target.hooks.as_ref(),
+                    allow_subagents,
+                    open_policy.clone(),
+                    None,
+                )
+            })
             .await
             .map_err(|e| format!("open {key}: {e}"))
         }
