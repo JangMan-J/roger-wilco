@@ -80,8 +80,8 @@ none. No session with codex's own tools was run beside it, so nothing here says 
 
 ### Stopped by the person
 
-**Pass.** `session/cancel`. The host's `bash` was gone 0.11 s after Escape, and codex sends `notifications/cancelled` to the lent tool
-at once. A command the model starts in the background, or through another host tool that holds a terminal, runs on, as with any model
+**Fail with sub-agents,** which are on: a sub-agent goes on after the stop (below). Without them, `session/cancel` passes: the
+host's `bash` was gone 0.11 s after Escape, and codex sends `notifications/cancelled` to the lent tool at once. A command the model starts in the background, or through another host tool that holds a terminal, runs on, as with any model
 in the host.
 
 ### Compaction
@@ -121,7 +121,7 @@ A tool that only the donor has passes if Roger sees what it was called with, wha
 
 ### Sub-agents
 
-**Pass at Roger, in part in the host.** ACP: subagents, `subagent_update`, `session_message`. On, with codex's v1 tools
+**Stop fails; the rest is seen at Roger, in part in the host.** ACP: subagents, `subagent_update`, `session_message`. On, with codex's v1 tools
 (`multi_agent_version: "v1"`, `"subagents": true`). The v2 tools encrypt the task: it is not readable at the child's first request,
 on the wire to the model or in memory, and the AIR route's `task` field held only a placeholder.
 
@@ -129,7 +129,7 @@ on the wire to the model or in memory, and the AIR route's `task` field held onl
 calls and text, and the end (finished, or `error` with the service's message for a child given a model it cannot use). The
 children's `read`, `edit` and `bash` ran as host rows. Escape while a child ran a command ended the command in 0.11 s, but **not the
 child**: it ran 25 s more, tried another tool (refused, the loan being over) and finished. codex did not pass the stop down. `n1-children` sends
-`session/cancel` to each running child too; that codex obeys it is not yet measured.
+`session/cancel` to each running child too; that codex obeys it is not yet measured: no new tool call and no new tokens after it is what would pass.
 
 The host needs `lends its tools to a sub-agent the donor announced` (pi-acp 86067765b). Without it every child call is refused with
 `No active Pi tool loan for this session`. It takes children announced on the root session, which is all v1 makes at its default
