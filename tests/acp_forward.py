@@ -438,6 +438,10 @@ def recovering_peer():
             if text == "accepted":
                 emit(id=msg["id"], result={"messageId": "receipt"})
                 sys.exit(13)
+            if text == "changed":
+                emit(id=msg["id"], error={"code": STOPPED["code"], "message": "private new wording",
+                                         "data": {"sessionId": sid, "detail": "hidden"}})
+                continue
             if text == "stop":
                 stopped = True
             if stopped or text == "foreign":
@@ -511,7 +515,7 @@ def emit(**msg):
 
 
 class Forward(unittest.TestCase):
-    def start(self, name, version, synthesize=True):
+    def start(self, name, version, synthesize=True, stderr=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         config = pathlib.Path(tmp.name) / "targets.json"
@@ -528,7 +532,7 @@ class Forward(unittest.TestCase):
         else:
             route = ["agent", "--target", name] if version == 1 else ["open", f"acpx/{name}/m"]
         child = subprocess.Popen([ROGER, "acpx", *route, "--config", config],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, stderr=stderr,
                                  env={**os.environ, "XDG_STATE_HOME": tmp.name})
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait, 5)
@@ -1007,7 +1011,9 @@ class Forward(unittest.TestCase):
     def test_recover_on_the_same_connection(self):
         for failure in ("stop", "exit", "accepted", "refuse", "between", "notify"):
             with self.subTest(failure=failure):
-                self.start("recover" if failure == "stop" else "exiting", 2)
+                warnings = tempfile.TemporaryFile(mode="w+")
+                self.addCleanup(warnings.close)
+                self.start("recover" if failure == "stop" else "exiting", 2, stderr=warnings)
                 self.send(id=2, method="session/new", params={"cwd": "/work", "mcpServers": []})
                 self.assertEqual(self.recv()["result"]["sessionId"], "bound")
 
@@ -1021,6 +1027,12 @@ class Forward(unittest.TestCase):
                     return reply
 
                 self.assertEqual(prompt(3, "foreign")["error"]["data"]["sessionId"], "other")
+                self.assertEqual(warnings.tell(), 0)
+                for i in (11, 12):
+                    self.assertEqual(prompt(i, "changed")["error"]["message"], "private new wording")
+                warnings.seek(0)
+                self.assertEqual(warnings.read(), 'warning: target "recover": worker_stopped message mismatch for code -32603; not resuming\n'
+                                 if failure == "stop" else "")
                 self.send(id=9, method="session/set_mode", params={"sessionId": "bound", "modeId": "plan"})
                 self.assertIn("result", self.recv())
                 for value in ("low", "high", "refused"):
@@ -1061,7 +1073,7 @@ class Forward(unittest.TestCase):
                     continue
                 self.assertIn("result", reply)
                 meta = reply["result"]["_meta"]
-                self.assertEqual(meta["history"], ["foreign", "finished", failure, "resume", "continue"])
+                self.assertEqual(meta["history"], ["foreign", "changed", "changed", "finished", failure, "resume", "continue"])
                 self.assertEqual(meta["settings"], {"mode": "plan", "effort": "high"})
 
     def test_native_list_keeps_open_sessions(self):

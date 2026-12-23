@@ -7,7 +7,7 @@ use crate::{
     RawJsonRpcRequest as Request, RawJsonRpcResponse as Reply,
     TransportFrame::{self, Single},
     acp_error,
-    catalog::WorkerStopped,
+    catalog::TargetSpec,
     drive_endpoint, observation, stdio, synthesis,
 };
 use futures::StreamExt;
@@ -49,6 +49,7 @@ struct State {
     sessions: HashMap<String, Binding>,
     pending: HashMap<Id, Pending>,
     closing: bool,
+    warned_mismatch: bool,
 }
 
 fn send(channel: &Channel, frame: impl Into<Message>) -> Result<(), Error> {
@@ -153,7 +154,7 @@ impl State {
         &mut self,
         host: &Channel,
         peer: &Channel,
-        rule: Option<&WorkerStopped>,
+        target: &TargetSpec,
         reply: Reply,
     ) -> Result<(), Error> {
         if let Some(pending) = self.pending.remove(reply.id()) {
@@ -226,13 +227,21 @@ impl State {
                         match reply {
                             Reply::Result { .. } if !completed => binding.active = Some(key),
                             Reply::Error { error, .. }
-                                if rule.is_some_and(|r| {
-                                    r.code == error.code && r.message == error.message
-                                }) && matches!(&error.data, MaybeUndefined::Value(data) if data["sessionId"] == sid) =>
+                                if let Some(rule) = target.worker_stopped.as_ref()
+                                    && rule.code == error.code
+                                    && matches!(&error.data, MaybeUndefined::Value(data) if data["sessionId"] == sid) =>
                             {
-                                binding.needs_resume = true;
-                                if !key.is_empty() {
-                                    binding.failed.insert(key);
+                                if rule.message == error.message {
+                                    binding.needs_resume = true;
+                                    if !key.is_empty() {
+                                        binding.failed.insert(key);
+                                    }
+                                } else if !self.warned_mismatch {
+                                    self.warned_mismatch = true;
+                                    eprintln!(
+                                        "warning: target {:?}: worker_stopped message mismatch for code {}; not resuming",
+                                        target.id, error.code
+                                    );
                                 }
                             }
                             _ => {}
@@ -315,7 +324,7 @@ impl State {
 }
 
 pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
-    rule: Option<&WorkerStopped>,
+    target: &TargetSpec,
     start: impl Fn(Channel) -> F,
 ) -> Result<(), Error> {
     let (mut host, driver) = stdio().into_channel_and_future();
@@ -347,7 +356,7 @@ pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
                         frame = peer.rx.next() => match frame {
                             None => return Ok::<_, Error>(reading),
                             Some(Single(Message::Response(reply))) => {
-                                state.reply(&host, &peer, rule, reply)?;
+                                state.reply(&host, &peer, target, reply)?;
                                 if state.closing { return Ok(false); }
                             }
                             Some(frame) => state.forward_event(&host, frame)?,

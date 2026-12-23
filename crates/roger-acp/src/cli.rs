@@ -754,7 +754,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 (!agent_default).then_some(plan.model_id),
                 config_path.as_deref(),
             );
-            crate::recovery::open(plan.target.worker_stopped.as_ref(), |channel| {
+            crate::recovery::open(&plan.target, |channel| {
                 serve_connection(
                     channel,
                     config.clone(),
