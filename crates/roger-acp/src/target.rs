@@ -274,11 +274,10 @@ pub(super) async fn connect(
     ingress: Channel,
     observer: Option<ExitObserver>,
     pid_slot: Option<Arc<std::sync::atomic::AtomicU32>>,
+    records: Option<crate::records::Records>,
 ) -> Result<(), Error> {
-    // Plain Windows sessions retain the SDK's process transport. Only a
-    // managed session needs a suspended launch and job-backed observer.
     #[cfg(windows)]
-    if observer.is_none() && pid_slot.is_none() {
+    if records.is_none() && observer.is_none() && pid_slot.is_none() {
         return ConnectTo::<Client>::connect_to(
             agent_client_protocol::AcpAgent::new(config),
             ingress,
@@ -307,20 +306,29 @@ pub(super) async fn connect(
     // Drain queued replies on a half-close, but bound an unresponsive writer
     // or a worker that inherited stdout and kept the pipe open.
     let protocol = async move {
-        let send = crate::forward(Channel::new(ingress.rx, channel.tx));
-        let receive = crate::forward(Channel::new(channel.rx, ingress.tx));
+        use crate::records::{Direction, forward};
+        let send = forward(
+            Channel::new(ingress.rx, channel.tx),
+            records.as_ref(),
+            Direction::ToDonor,
+        );
+        let receive = forward(
+            Channel::new(channel.rx, ingress.tx),
+            records.as_ref(),
+            Direction::FromDonor,
+        );
         tokio::pin!(receive);
         let drain = async {
             tokio::select! {
-                result = driver => { result?; receive.await; }
-                _ = &mut receive => {}
+                result = driver => { result?; receive.await?; }
+                result = &mut receive => result?,
             }
             Ok::<_, Error>(())
         };
         tokio::pin!(drain);
         tokio::select! {
             result = &mut drain => result,
-            _ = send => timeout(GRACE, drain).await.unwrap_or(Ok(())),
+            result = send => { result?; timeout(GRACE, drain).await.unwrap_or(Ok(())) },
         }
     };
     tokio::pin!(protocol);

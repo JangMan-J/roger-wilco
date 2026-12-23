@@ -16,6 +16,7 @@ use std::sync::{
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OpenPolicy {
+    pub records: Option<crate::records::Records>,
     pub local_interactions: bool,
     pub default_model: Option<String>,
     pub model_prefix: Option<String>,

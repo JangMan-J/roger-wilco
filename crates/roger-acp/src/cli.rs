@@ -769,11 +769,14 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 LocalAdapter::Acp if plan.target.acp_version == 1 => ServeMode::AdaptiveV2,
                 LocalAdapter::Acp => ServeMode::Pinned(plan.target.acp_version),
             };
-            let open_policy = plan.target.open_policy(
+            let records = crate::records::Records::open(&plan.target.id, &plan.model_id)
+                .map_err(|e| format!("open {key}: records: {e}"))?;
+            let mut open_policy = plan.target.open_policy(
                 (!agent_default).then_some(plan.model_id),
                 config_path.as_deref(),
             );
-            crate::recovery::open(&plan.target, |channel| {
+            open_policy.records = Some(records.clone());
+            crate::recovery::open(&plan.target, &records, |channel| {
                 serve_connection(
                     channel,
                     config.clone(),

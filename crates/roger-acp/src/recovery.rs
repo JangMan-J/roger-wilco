@@ -1,14 +1,16 @@
 //! Keep local `open` stdio bound across process loss. Relaunch through the normal
 //! endpoint so authentication, policy, hooks and protocol negotiation run again.
 use crate::{
-    Channel, ConnectTo, Error, MaybeUndefined, RawJsonRpcError as RpcError, RawJsonRpcId as Id,
+    Channel, Error, MaybeUndefined, RawJsonRpcError as RpcError, RawJsonRpcId as Id,
     RawJsonRpcMessage as Message,
     RawJsonRpcParams::Object,
     RawJsonRpcRequest as Request, RawJsonRpcResponse as Reply,
     TransportFrame::{self, Single},
     acp_error,
     catalog::TargetSpec,
-    drive_endpoint, observation, stdio, synthesis,
+    drive_endpoint, observation,
+    records::Records,
+    synthesis,
 };
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
@@ -325,9 +327,10 @@ impl State {
 
 pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
     target: &TargetSpec,
+    records: &Records,
     start: impl Fn(Channel) -> F,
 ) -> Result<(), Error> {
-    let (mut host, driver) = stdio().into_channel_and_future();
+    let (mut host, driver) = records.stdio();
     drive_endpoint(driver, async {
         let mut state = State::default();
         let mut first = None;

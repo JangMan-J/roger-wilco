@@ -17,6 +17,7 @@ mod open_model;
 pub mod outcome;
 mod owner;
 mod probe;
+mod records;
 mod recovery;
 pub mod sidecar;
 mod synthesis;
@@ -404,7 +405,13 @@ async fn serve_adaptive_endpoint(
         .sidecar_client
         .as_ref()
         .map(|client| client.pid_slot());
-    let connect = target::connect(endpoint, ingress, exit, pid_slot);
+    let connect = target::connect(
+        endpoint,
+        ingress,
+        exit,
+        pid_slot,
+        open_policy.records.clone(),
+    );
     let vendor_rpc = open_policy.vendor_rpc.clone();
     let wire_events = open_policy.wire_events.clone();
     let context_usage = open_policy.context_usage.clone();
@@ -608,9 +615,10 @@ async fn serve_endpoint(
         .sidecar_client
         .as_ref()
         .map(|client| client.pid_slot());
+    let records = open_policy.records.clone();
     let serve = async move {
         tokio::try_join!(
-            target::connect(endpoint, ingress, exit, pid_slot),
+            target::connect(endpoint, ingress, exit, pid_slot, records),
             negotiate(client, agent, versions, &config, state, auth)
         )?;
         Ok::<(), Error>(())

@@ -135,6 +135,14 @@ impl LocalClient {
     pub fn proof(&self, nonce: &str) -> io::Result<Value> {
         proof(&self.identity, self.home_peer(), nonce)
     }
+
+    /// Sign an application record, distinct from any protocol message.
+    pub fn sign_record(&self, record: &[u8]) -> String {
+        let mut input = b"roger.local.record.v1\0".to_vec();
+        input.extend_from_slice(record);
+        b64_encode(&self.identity.sign(&input))
+    }
+
     /// Application tables share the enrolled client's lifetime and redb
     /// write serialization. Use an application-specific table prefix.
     pub fn database(&self) -> &Database {

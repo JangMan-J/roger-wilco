@@ -1220,6 +1220,61 @@ async fn native_v2_missing_session_errors_are_repaired_like_v1() {
     let _ = serve.kill().await;
 }
 
+// Reopen after killing Roger, without relying on its shutdown or a final flush.
+fn recorded(root: &std::path::Path) -> Vec<(String, serde_json::Value)> {
+    use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+    const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("ACP_RECORDS_V1");
+    let path = root.join("roger-acp/records");
+    assert!(path.is_dir(), "open left no records");
+    let mut opens = std::fs::read_dir(path).unwrap();
+    let dir = opens.next().unwrap().unwrap().path();
+    assert!(opens.next().is_none());
+    #[cfg(unix)]
+    for path in [dir.clone(), dir.join("client.redb"), dir.join("client.key")] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+            0,
+            "{path:?}"
+        );
+    }
+    let client = roger::local::LocalClient::register(&dir).unwrap();
+    let txn = client.database().begin_read().unwrap();
+    let rows = txn.open_table(EVENTS).unwrap();
+    rows.iter()
+        .unwrap()
+        .enumerate()
+        .map(|(i, entry)| {
+            let (pos, bytes) = entry.unwrap();
+            let row: serde_json::Value = serde_json::from_slice(bytes.value()).unwrap();
+            assert_eq!(pos.value(), i as u64 + 1);
+            assert_eq!(row["position"], pos.value());
+            let body = json!([
+                row["position"],
+                row["donor"],
+                row["model"],
+                row["direction"],
+                row["line"]
+            ]);
+            let sig =
+                roger_crypto::ed25519_strict::b64_decode_fixed(row["signature"].as_str().unwrap())
+                    .unwrap();
+            let signed = format!("roger.local.record.v1\0{body}");
+            client
+                .chain()
+                .verify_sig_at(client.chain().active_key_seq(), signed.as_bytes(), &sig)
+                .unwrap();
+            let text = row["line"].as_str().unwrap();
+            assert_eq!(row["donor"], "local");
+            assert_eq!(row["model"], "family/model");
+            (
+                row["direction"].as_str().unwrap().to_owned(),
+                serde_json::from_str(text).unwrap(),
+            )
+        })
+        .collect()
+}
+
 const ADAPTIVE_V1_PEER: &str = r#"
 import json, sys
 for line in sys.stdin:
@@ -1250,8 +1305,28 @@ for line in sys.stdin:
              "capabilities": {"session": {}}}
     elif m == "session/new":
         r = {"sessionId": "s1"}
+    elif m == "session/prompt" and msg["id"] == 4:
+        print(json.dumps({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32603,"message":"Model unavailable"}}),flush=True)
+        continue
     elif m == "session/prompt":
-        r = {"stopReason": "end_turn"}
+        for update in [
+            {"sessionUpdate":"config_option_update","configOptions":[
+                {"configId":"model","category":"model","currentValue":"family/model"},
+                {"configId":"effort","category":"thought_level","currentValue":"high"}]},
+            {"sessionUpdate":"tool_call_update","toolCallId":"total","name":"sum","status":"completed","rawOutput":"42"},
+            {"sessionUpdate":"compaction_update","compactionId":"c","status":"completed","summary":[{"type":"text","text":"Keep 42"}]},
+            {"sessionUpdate":"session_info_update","title":"Total"}
+        ]:
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":update}}))
+        for i in range(128):
+            kind = "agent_thought_chunk" if i < 32 else "agent_message_chunk"
+            print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+                "sessionId":"s1","update":{"sessionUpdate":kind,"content":{"type":"text","text":str(i)}}}}))
+        r = {"messageId": "answer"}
+    elif m == "session/cancel":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}}}),flush=True)
+        continue
     else:
         continue
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
@@ -1273,13 +1348,14 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
         .to_string(),
     )
     .unwrap();
-    let open = |config: &std::path::Path| {
+    let open = |state: &str| {
         Command::new(env!("CARGO_BIN_EXE_roger"))
             .arg("acp")
             .arg("open")
             .arg("--config")
-            .arg(config)
+            .arg(&config)
             .arg("local/family/model")
+            .env("XDG_STATE_HOME", dir.join(state))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1288,7 +1364,7 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
             .unwrap()
     };
     // v1 peer behind a normalized key: synthesized, marker present.
-    let mut child = open(&config);
+    let mut child = open("v1");
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let (_, init) = exchange(
@@ -1309,7 +1385,7 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
     let _ = child.kill().await;
     // Same targets.json, peer rewritten in place to v2: fully native, no marker.
     std::fs::write(&peer, ADAPTIVE_V2_PEER).unwrap();
-    let mut child = open(&config);
+    let mut child = open("v2");
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let (_, init) = exchange(
@@ -1339,8 +1415,46 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
     )
     .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    drop(stdin);
-    let _ = child.kill().await;
+    let prompt = json!({"sessionId":"s1","prompt":[{"type":"text","text":"Compute the total."}]});
+    let (chunks, answer) =
+        exchange(&mut stdin, &mut stdout, 3, "session/prompt", prompt.clone()).await;
+    assert_eq!(chunks.len(), 132);
+    let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}});
+    stdin
+        .write_all(format!("{cancel}\n").as_bytes())
+        .await
+        .unwrap();
+    let (stopped, error) =
+        exchange(&mut stdin, &mut stdout, 4, "session/prompt", prompt.clone()).await;
+    assert_eq!(stopped[0]["params"]["update"]["stopReason"], "cancelled");
+    assert_eq!(error["error"]["message"], "Model unavailable");
+    child.kill().await.unwrap();
+    let events = recorded(&dir.join("v2"));
+    for direction in ["from_host", "to_donor"] {
+        assert!(events.contains(&(direction.into(), cancel.clone())));
+    }
+    let start = events
+        .iter()
+        .position(|(d, v)| d == "from_host" && v["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(events[start].1["params"], prompt);
+    assert_eq!(events[0].1["result"]["sessionId"], "s1");
+    assert_eq!(events[start + 1].0, "to_donor");
+    assert_eq!(events[start + 1].1["params"]["prompt"], prompt["prompt"]);
+    for direction in ["from_donor", "to_host"] {
+        let stream = events[start + 2..]
+            .iter()
+            .filter(|(d, _)| d == direction)
+            .map(|(_, v)| v);
+        assert!(
+            stream.eq(chunks
+                .iter()
+                .chain([&answer])
+                .chain(&stopped)
+                .chain([&error])),
+            "{direction}"
+        );
+    }
 }
 
 const HYDRATE_V2_PEER: &str = r#"

@@ -1547,7 +1547,11 @@ async fn wait_for_socket(socket: &Path, prior: Option<&[u8]>) -> Result<(), Stri
     Err("owner did not create its socket in time".to_string())
 }
 
-/// Helper used by the CLI to resolve the state directory for managed bindings.
+pub(super) fn private_directory(dir: &Path) -> std::io::Result<File> {
+    local::create_dir(dir)
+}
+
+/// Helper used by the CLI to resolve the ACP state directory.
 pub(crate) fn state_dir() -> Result<PathBuf, String> {
     let env = |name: &str| {
         std::env::var_os(name)
