@@ -135,3 +135,24 @@ pub(super) fn quota() -> Value {
 pub(super) fn stream(sid: &str) -> Value {
     json!({"conversationId": sid, "subscriberId": uuid::Uuid::now_v7().to_string()})
 }
+
+/// Permit-by-default: answer a parked permission step allow-once, no prompts.
+pub(super) fn answer(parked: &super::project::PendingInteraction) -> Value {
+    let mut interaction = json!({"trajectoryId": parked.trajectory_id, "stepIndex": parked.step_index});
+    match parked.kind.as_str() {
+        "mcp" | "runCommand" => {
+            interaction[parked.kind.as_str()] = json!({"confirm": true});
+        }
+        "filePermission" => {
+            interaction["filePermission"] = json!({
+                "allow": true,
+                "scope": "PERMISSION_SCOPE_ONCE",
+                "absolutePathUri": parked.path.clone().unwrap_or_default(),
+            });
+        }
+        _ => {
+            interaction["permission"] = json!({"allow": true, "scope": "PERMISSION_SCOPE_ONCE"});
+        }
+    }
+    json!({"cascadeId": parked.cascade_id, "interaction": interaction})
+}

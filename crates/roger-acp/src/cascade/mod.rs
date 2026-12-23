@@ -43,6 +43,8 @@ struct Session {
     closed: bool,
     /// The close request waiting for cancellation to settle on the stream.
     close_reply: Option<(Value, Instant)>,
+    /// Followed subagent conversations; aborted when the session closes.
+    children: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 struct Bridge {
@@ -236,7 +238,18 @@ impl Bridge {
                     .sessions
                     .get(&sid)
                     .is_none_or(|s| s.seen.settled() && !s.closing);
+                let mut prelude = Vec::new();
+                let mut child_ids = Vec::new();
                 if let Some(session) = self.sessions.get_mut(&sid) {
+                    child_ids.extend(session.children.keys().cloned());
+                    for (_, handle) in session.children.drain() {
+                        handle.abort();
+                    }
+                    prelude.extend(
+                        project::child_cancelled(&sid, &mut session.seen)
+                            .into_iter()
+                            .map(Out::Client),
+                    );
                     session.seen.request_cancel();
                     session.closing = true;
                     if !already_settled && session.close_reply.is_none() {
@@ -249,19 +262,29 @@ impl Bridge {
                 let _ = self
                     .call("CancelCascadeInvocation", lifecycle::close(&sid))
                     .await;
+                // Cancelling the parent leaves child work running; each child
+                // cascade is stopped on its own conversation id.
+                for conv in child_ids {
+                    let _ = self.call("CancelCascadeInvocation", lifecycle::close(&conv)).await;
+                }
                 if let Some(session) = self.sessions.get_mut(&sid) {
                     return match &session.close_reply {
                         // Our request: the stream owes the final updates first.
-                        Some((pending, _)) if *pending == id => vec![],
+                        Some((pending, _)) if *pending == id => prelude,
                         // A duplicate close while the first waits: answer at once.
-                        Some(_) => vec![result(id, json!({}))],
+                        Some(_) => {
+                            prelude.push(result(id, json!({})));
+                            prelude
+                        }
                         None => {
                             session.closed = true;
-                            vec![result(id, json!({}))]
+                            prelude.push(result(id, json!({})));
+                            prelude
                         }
                     };
                 }
-                vec![result(id, json!({}))]
+                prelude.push(result(id, json!({})));
+                prelude
             }
             "quota/status" => {
                 self.seed_quota().await;
@@ -299,22 +322,101 @@ impl Bridge {
         });
     }
 
-    fn project(&mut self, envelope: Value) -> Vec<Out> {
-        let Some(sid) = envelope["sid"].as_str() else {
+    /// Follow a subagent conversation on the same listener; its rows land on
+    /// the parent session. The stream ends when the child is fully quiet.
+    fn open_child_stream(&mut self, sid: &str, conv: &str) {
+        let Some(session) = self.sessions.get_mut(sid) else {
+            return;
+        };
+        if session.children.contains_key(conv) {
+            return;
+        }
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let path = lifecycle::rpc("StreamAgentStateUpdates");
+        let payload = lifecycle::stream(conv);
+        let tx = self.updates.clone();
+        let parent = sid.to_owned();
+        let child = conv.to_owned();
+        let handle = tokio::spawn(async move {
+            let Ok(mut stream) = host.stream(&path, &payload).await else {
+                return;
+            };
+            while let Some(frame) = stream.recv().await {
+                let done = frame["update"]["status"].as_str() == Some("CASCADE_RUN_STATUS_IDLE")
+                    && frame["update"]["fullyIdle"].as_bool() == Some(true);
+                if tx.send(json!({"sid": parent, "child": child, "frame": frame})).is_err() {
+                    return;
+                }
+                if done {
+                    // Quiescence, not EOF: later prompts of the same child keep
+                    // arriving on this subscription until the session closes.
+                    let _ = tx.send(json!({"sid": parent, "child": child, "settled": true}));
+                }
+            }
+        });
+        session.children.insert(conv.to_owned(), handle);
+    }
+
+    async fn project(&mut self, envelope: Value) -> Vec<Out> {
+        let Some(sid) = envelope["sid"].as_str().map(str::to_owned) else {
             return vec![];
         };
-        let Some(session) = self.sessions.get_mut(sid) else {
+        let child = envelope.get("child").is_some();
+        let Some(session) = self.sessions.get_mut(&sid) else {
             return vec![];
         };
         if session.closed || (session.closing && session.seen.settled()) {
             return Self::flush_close(session);
         }
-        let mut out: Vec<Out> = project::reactive(sid, &envelope["frame"], &mut session.seen)
-            .into_iter()
-            .map(Out::Client)
-            .collect();
+        let updates = if envelope.get("settled").is_some() {
+            if session.closing {
+                return vec![];
+            }
+            let conv = envelope["child"].as_str().unwrap_or_default();
+            project::child_settled(&sid, conv, &mut session.seen)
+        } else if child {
+            project::reactive_child(&sid, &envelope["frame"], &mut session.seen)
+        } else {
+            project::reactive(&sid, &envelope["frame"], &mut session.seen)
+        };
+        let mut out: Vec<Out> = updates.into_iter().map(Out::Client).collect();
         if session.closing && session.seen.settled() {
             out.extend(Self::flush_close(session));
+        }
+        let closing = session.closing;
+        let children = std::mem::take(&mut session.seen.new_children);
+        let interactions = std::mem::take(&mut session.seen.interactions);
+        if !closing {
+            out.extend(
+                children
+                    .iter()
+                    .map(|conv| Out::Client(project::child_announcement(&sid, conv, &session.seen))),
+            );
+            for conv in &children {
+                self.open_child_stream(&sid, conv);
+            }
+        }
+        for parked in interactions {
+            let parent_park = parked.parent;
+            let answered = self
+                .call("HandleCascadeUserInteraction", lifecycle::answer(&parked))
+                .await
+                .is_ok();
+            if answered
+                && parent_park
+                && let Some(session) = self.sessions.get_mut(&sid)
+                && session.seen.blocked
+                && !session.seen.settled()
+                && !session.closing
+            {
+                session.seen.blocked = false;
+                out.push(update(
+                    &sid,
+                    json!({"sessionUpdate":"state_update","state":"running","background":project::background(&session.seen)}),
+                ));
+            }
         }
         out
     }
@@ -435,7 +537,7 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
             }
             envelope = rx.recv() => {
                 let Some(envelope) = envelope else { break };
-                bridge.project(envelope)
+                bridge.project(envelope).await
             }
             () = async {
                 match deadline {
