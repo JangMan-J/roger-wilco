@@ -14,6 +14,8 @@ You have not been here before, and whoever comes next has not either. Take one e
 4. Look at what happened: the file, the process, the answer that streamed back. Not at what was reported.
 5. Change the entry to what is now true, with the version, the exact message sent and the exact reply, or, if nothing was sent yet, the name found and where. Put in the next way in.
 
+The way that works often looks wrong. A donor's question reaches the person because Roger cancels it. A donor that is told it cannot ask never does, so it is told that it can. Do not drop an idea because it is backwards; try it and look at what happens.
+
 An entry never says that something is not possible. If you have run out of ideas, say what you tried and leave the next line to the next person.
 
 A capability becomes *implemented*, and so a pass, when the host gets the ACP event and it has the result ACP describes, in the middle of a long session and not only in a fresh one. Then the code and its test go in with the entry.
