@@ -127,6 +127,10 @@ reply, and no task. The codex source marks the task and message arguments encryp
 `multi_agents_spec.rs`). It is not readable at the child's first request, which carries `encrypted_content`, nor on the wire to the
 model, which is sent the same, nor in memory: codex is given ciphertext and passes it on.
 
+**Tried, not a way in:** the adapter's private route for JetBrains AIR clients (ACP v1) sends `subagent_spawned` with a `task` field
+documented to hold the prompt. With v2 tools it held `Delegated task for Reply`, a placeholder the adapter writes when codex gives
+none (2.16.1; 2.17.0 not tried).
+
 **Way in, tried:** the v1 tools encrypt nothing. With `.multi_agent_version = "v1"` in the catalog, `multi_agent: true` and
 `"subagents": true` on the target, the client received `session_message` with the task word for word, then the child's tool calls and
 its reply.
