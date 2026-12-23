@@ -140,3 +140,10 @@ Codex cancels a call to a lent tool after **300 s** (`codex-mcp/src/rmcp_client.
 `tool_timeout_sec`. The host's `bash` moves a command to the background after 60 s, so a long command does not reach the limit.
 
 **Next:** a lent tool that does not move to the background and takes longer than 300 s still fails.
+
+## Open faults in Roger
+
+`roger acp open` sometimes dies before its first reply, on `n1-next` (2e8a5a2), 23 December 2026. In 60 runs of
+`tests/acp_process.py` at load average 24, two failed this way on `n1-next` and four on `n1-children`; one printed
+`open local/m: Internal error: "Broken pipe (os error 32)"`, and the host got an empty line and left with status 1. It is not a
+donor's doing: the test's donor is a small script. Cause unknown.
