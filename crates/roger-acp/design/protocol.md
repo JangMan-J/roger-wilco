@@ -42,6 +42,14 @@ A demonstration names the donor's version and what was seen. On another version 
 
 Going on never repeats work on a guess. Before a prompt is delivered a second time, Roger finds out from its records and from what the donor left behind that the first had no effect. If that cannot be found out, the host gets the error and the person decides.
 
+## Where a tool runs
+
+Host and donor often have the same tool. The donor is denied its own copy, and the host lends it the host's. The donor still uses the tool, and it runs in the host: the person sees it there like any other tool call, and stopping it stops it.
+
+What only the donor has stays with the donor.
+
+A denial therefore does not mean that something must not be done. It decides where it is done.
+
 ## A donor's question
 
 A donor may stop to ask the person something. Roger tells every donor that it can, since some never ask otherwise. It separates the question from the donor that is waiting for it:
