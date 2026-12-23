@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-CASES = ('quota', 'commands', 'usage', 'plan')
+CASES = ('quota', 'commands', 'usage', 'plan', 'context', 'mixed', 'resumed')
 SID = '0e523026-a291-4bc5-abcb-96960b0b21ea'
 
 
@@ -26,7 +26,8 @@ def catalog(folder):
                 session_pointer='/sessionId', update_pointer='/update')
     target = dict(id='local', harness_label='fixture', transport='local', acp_version=1,
                   command=[sys.executable, '-I', str(HERE / 'acp_vendor_peer.py'), str(folder)],
-                  vendor_rpc=dict(rules=rules), wire_events=dict(rules=[wire]))
+                  vendor_rpc=dict(rules=rules), wire_events=dict(rules=[wire]),
+                  context_usage=dict(used_pointer='/_meta/totalTokens', size_pointer='/_meta/totalContextTokens'))
     path = folder / 'targets.json'
     path.write_text(json.dumps(dict(include_defaults=False, targets=[target]), indent=2))
     return str(path)
@@ -71,9 +72,17 @@ def audit(folder, case, init, reply, turns):
         require(len(reads) >= 2 and all(f['params'].get('sessionId') == SID for f in reads),
                 'expected a scoped usage read per turn', requests, reads)
         keys = ('inputTokens', 'outputTokens', 'totalTokens', 'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens')
-        for rows, expected in zip(turns, [(100, 11, 111, 20, 7, 4), (17, 5, 22, 3, 1, 2)], strict=True):
+        for rows, expected in zip(turns, [(73, 11, 111, 20, 7, 4), (13, 5, 22, 3, 1, 2)], strict=True):
             usage = rows[-1].get('usage') or {}
             require(tuple(usage.get(k) for k in keys) == expected, 'idle work expected', expected, 'got', usage)
+    elif case in ('mixed', 'resumed'):
+        charged = [[(rows[-1].get('usage') or {}).get(k) for k in ('totalTokens', 'cachedWriteTokens', 'thoughtTokens')]
+                   for rows in turns]
+        # Resuming: the first read cannot tell this turn from earlier work, so it only sets the baseline.
+        require(charged == ([[111, 7, 4], [22, 1, 2]] if case == 'mixed' else [[None] * 3, [15, 0, 0]]), 'work charged per turn', charged)
+    elif case == 'context':
+        gauges = [[(u.get('used'), u.get('size')) for u in rows if u['sessionUpdate'] == 'usage_update'] for rows in turns]
+        require(gauges == [[(21774, 256000)], [], [(22082, 128000)]], 'context after each turn', gauges)
     else:
         updates = [u for u in turns[0] if u['sessionUpdate'] == 'plan_update']
         require(len(updates) == 1, 'expected one unwrapped plan_update', updates)
@@ -129,9 +138,16 @@ async def drive(proc, folder, case, log):
     elif case == 'commands':
         reply = await exchange(2, 'session/options', cwd=str(folder))
     else:
-        reply = await exchange(2, 'session/new', cwd=str(folder), mcpServers=[])
-        require(reply.get('result', {}).get('sessionId') == SID, 'new session failed', reply)
-        for n in range(1, 3 if case == 'usage' else 2):
+        if case == 'resumed':
+            reply = await exchange(2, 'session/resume', sessionId=SID, cwd=str(folder), mcpServers=[])
+            require('result' in reply, 'resume failed', reply)
+        else:
+            reply = await exchange(2, 'session/new', cwd=str(folder), mcpServers=[])
+            require(reply.get('result', {}).get('sessionId') == SID, 'new session failed', reply)
+        for n in range(1, dict(usage=3, context=4, mixed=3, resumed=3).get(case, 2)):
+            if case == 'context' and n == 2:
+                changed = await exchange(9, 'session/set_config_option', sessionId=SID, configId='model', type='id', value='small')
+                require('result' in changed, changed)
             turns.append(await exchange(n+2, 'session/prompt', sessionId=SID, idempotencyKey=f'key-{n}',
                                         prompt=[dict(type='text', text=f'probe {n}')]))
     audit(folder, case, init, reply, turns)

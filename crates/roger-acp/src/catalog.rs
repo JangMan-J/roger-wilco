@@ -15,7 +15,7 @@ use crate::{
     outcome::{DiagnosticRule, OutcomeSpec},
     probe,
     sidecar::{SetupMetaSpec, SidecarRpcSpec},
-    vendor::{VendorRpcSpec, WireEventsSpec},
+    vendor::{ContextUsageSpec, VendorRpcSpec, WireEventsSpec},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -252,6 +252,9 @@ pub struct TargetSpec {
     /// Declarative vendor notification unwrapping into session updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wire_events: Option<WireEventsSpec>,
+    /// Declarative context occupancy read from the donor's prompt and setup replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<ContextUsageSpec>,
 }
 
 fn minimum_version() -> u8 {
@@ -411,6 +414,11 @@ impl TargetSpec {
             wire.validate()
                 .map_err(|message| format!("target {:?}: {message}", self.id))?;
         }
+        if let Some(context) = &self.context_usage {
+            context
+                .validate()
+                .map_err(|message| format!("target {:?}: {message}", self.id))?;
+        }
         if self.harness_label.trim().is_empty() {
             return Err(format!(
                 "target {:?}: harness_label cannot be empty",
@@ -549,6 +557,7 @@ impl TargetSpec {
             sidecar_rpc: self.sidecar_rpc.clone(),
             vendor_rpc: self.vendor_rpc.clone(),
             wire_events: self.wire_events.clone(),
+            context_usage: self.context_usage.clone(),
             sidecar_client: None,
         }
     }
@@ -658,6 +667,16 @@ pub struct CatalogTarget {
     pub exclude_models: Vec<String>,
 }
 
+/// A local target that refused setup until the user signs in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedOutTarget {
+    pub target: String,
+    pub harness: String,
+    pub harness_label: String,
+    /// The target's own ACPv2 `authMethods`, for the client to offer.
+    pub auth_methods: Json,
+}
+
 /// Top-level JSON output of `roger acpx list --json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogListing {
@@ -672,6 +691,9 @@ pub struct CatalogListing {
     /// Local unpinned targets skipped under `--no-probe`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unprobed_targets: Vec<CatalogTarget>,
+    /// Targets probed by this listing that need a sign-in first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_required: Vec<SignedOutTarget>,
 }
 
 /// Options controlling catalog listing.
@@ -1007,7 +1029,11 @@ pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<C
     extract_session_models(&fallback, version)
 }
 
-async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<ResolvedTarget, String> {
+/// The second value is the target's sign-in methods when it refused a session without one.
+async fn probe_target(
+    target: &TargetSpec,
+    refresh: bool,
+) -> Result<(ResolvedTarget, Option<Json>), String> {
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
         return Err("catalog probe requires a local target".into());
     };
@@ -1027,14 +1053,20 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<ResolvedTarg
         && model_selector(&result.session, result.version).is_none()
         && result.session["models"]["availableModels"].is_null()
         && result.init["_meta"]["modelState"]["availableModels"].is_null();
-    Ok(ResolvedTarget {
+    let sign_in = result
+        .auth_required
+        .then(|| crate::synthesis::auth_methods(&result.init))
+        // The code alone can be a generic server error; ACP requires the methods to go with it.
+        .filter(|methods| methods.as_array().is_some_and(|m| !m.is_empty()));
+    let resolved = ResolvedTarget {
         version: result.version,
         agent_default,
         models,
         agent_caps,
         model_caps,
         current_model,
-    })
+    };
+    Ok((resolved, sign_in))
 }
 
 /// Split agent-wide from session-scoped capability evidence for one probe.
@@ -1082,6 +1114,7 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
     let mut to_probe: Vec<(usize, String, TargetSpec, bool)> = Vec::new();
     let mut resolved: Vec<Option<ResolvedTarget>> = vec![None; targets.len()];
     let mut unprobed = Vec::new();
+    let mut auth_required = Vec::new();
 
     for (idx, target) in targets.iter().enumerate() {
         if target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
@@ -1213,7 +1246,16 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         let mut cache_dirty = false;
         for (idx, fp, target, pinned_only, res) in results {
             match res {
-                Ok(probed) => {
+                Ok((probed, sign_in)) => {
+                    if let Some(auth_methods) = sign_in {
+                        eprintln!("roger acpx: {} needs a sign-in", target.id);
+                        auth_required.push(SignedOutTarget {
+                            target: target.id.clone(),
+                            harness: target.harness_name().to_owned(),
+                            harness_label: target.harness_label.clone(),
+                            auth_methods,
+                        });
+                    }
                     let cache_key = format!("target/{}", target.id);
                     let models = if pinned_only {
                         resolved[idx]
@@ -1348,5 +1390,6 @@ pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, Strin
         candidate,
         restore_agent_defaults,
         unprobed_targets: unprobed,
+        auth_required,
     })
 }

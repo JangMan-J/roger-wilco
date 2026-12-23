@@ -230,6 +230,15 @@ def scripted(name):
             if text.startswith("reuse:"):
                 reused_calls(name == "reports", msg, int(text.split(":")[1]))
                 continue
+            if text.startswith("counts:"):
+                usage = json.loads(text.split(":", 1)[1])
+                if name == "reports1":
+                    emit(id=msg["id"], result={"stopReason": "end_turn", "usage": usage})
+                    continue
+                emit(id=msg["id"], result={"messageId": "u"})
+                emit(**report("user_message", messageId="u", content=p["prompt"]))
+                emit(**report("state_update", state=STOP_STATE, stopReason="end_turn", usage=usage))
+                continue
             if name == "reports":
                 emit(id=msg["id"], result={"messageId": "u"})
                 emit(**report("user_message", messageId="u", content=p["prompt"]))
@@ -423,7 +432,7 @@ def emit(**msg):
 
 
 class Forward(unittest.TestCase):
-    def start(self, name, version):
+    def start(self, name, version, synthesize=True):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         config = pathlib.Path(tmp.name) / "targets.json"
@@ -434,7 +443,7 @@ class Forward(unittest.TestCase):
         # locally, so there is no client-facing permission payload to inspect.
         if name in ("reports", "reports1"):
             route = ["agent", "--target", name]
-            if name == "reports1":
+            if name == "reports1" and synthesize:
                 route.append("--synthesize")
         else:
             route = ["agent", "--target", name] if version == 1 else ["open", f"acpx/{name}/m"]
@@ -753,6 +762,36 @@ class Forward(unittest.TestCase):
                 more = self.reports(report("user_message", messageId=receipt, content=[]),
                                     report("state_update", state=STOP_STATE, usage=COUNTS))
                 self.assertNotIn("usage", more[-1])
+
+    def test_cached_tokens_are_counted_apart_from_input(self):
+        # Some agents put cached tokens inside inputTokens, others beside them. Clients see one meaning:
+        # apart, with a total that is the sum of the parts. Counts as real agents sent them, except the last.
+        def counts(*values):
+            keys = ("inputTokens", "outputTokens", "cachedReadTokens", "cachedWriteTokens", "thoughtTokens", "totalTokens")
+            return {k: v for k, v in zip(keys, values) if v is not None}
+
+        cases = (
+            (counts(43132, 66, 42880, None, 46, 43198), 252),
+            (counts(160, 30, 23, 5, 6, 190), 132),
+            (counts(2, 137, 13852, 13884, None, 27875), 2),
+            (counts(12342, 1959, 86340, 0, 1351, 100641), 12342),
+            (counts(9, 5, 4, None, 3, 17), 5),  # thoughts beside the output
+        )
+        for name, version in (("reports", 2), ("reports1", 2), ("reports1", 1)):
+            for sent, separate in cases:
+                with self.subTest(name=name, version=version, sent=sent):
+                    self.start(name, version, synthesize=version == 2)
+                    self.setup_session([])
+                    self.send(id=9, method="session/prompt", params={
+                        "sessionId": "s", "prompt": [{"type": "text", "text": "counts:" + json.dumps(sent)}]})
+                    while True:
+                        msg = self.recv()
+                        done = msg.get("result", {}) if version == 1 else msg.get("params", {}).get("update", {})
+                        if "stopReason" in done:
+                            break
+                    self.assertEqual(done["usage"], {**sent, "inputTokens": separate})
+                    if name == "reports1" and version == 2:
+                        self.assertEqual(done["_meta"]["roger/v1Usage"], sent)
 
     def test_synthesized_completion_usage_is_charged_once(self):
         self.start("reports1", 2)

@@ -523,7 +523,7 @@ fn hook_reports_child_notice_and_compaction_lifecycle() {
     });
     assert_eq!(
         usage[0],
-        json!({"sessionUpdate":"usage_update","used":6,"size":80,"_meta":{"usage":{"inputTokens":4,"outputTokens":5,"totalTokens":9,"cachedReadTokens":1}}})
+        json!({"sessionUpdate":"usage_update","used":6,"size":80,"_meta":{"usage":{"inputTokens":4,"outputTokens":5,"totalTokens":10,"cachedReadTokens":1}}})
     );
 }
 

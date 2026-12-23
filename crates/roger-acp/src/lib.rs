@@ -376,6 +376,7 @@ async fn serve_adaptive_endpoint(
     let connect = target::connect(endpoint, ingress, exit, pid_slot);
     let vendor_rpc = open_policy.vendor_rpc.clone();
     let wire_events = open_policy.wire_events.clone();
+    let context_usage = open_policy.context_usage.clone();
     let serve = async move {
         let Some(mut first) = client.rx.next().await else {
             return Ok(());
@@ -488,6 +489,7 @@ async fn serve_adaptive_endpoint(
                     state.managed.clone(),
                     vendor_rpc,
                     wire_events,
+                    context_usage,
                 ),
                 negotiate(
                     inner,
