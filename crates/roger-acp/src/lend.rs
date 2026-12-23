@@ -18,6 +18,7 @@ use tokio::{
 const VERSION: &str = "2026-07-28";
 const PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+const BACKGROUND_JOB: &str = "roger/backgroundJob";
 const MAX_FRAME: u64 = 2 << 20;
 pub(super) const PROFILE: &str = "ROGER_ACP_LEND_STDIO";
 const LIMIT_MS: u64 = 240_000;
@@ -85,6 +86,7 @@ struct Call {
     id: Value,
     output: Sender,
     initialize: Option<String>,
+    is_tool_call: bool,
     deadline: Instant,
 }
 
@@ -443,6 +445,7 @@ impl Relay {
                 id,
                 output,
                 initialize,
+                is_tool_call: method == "tools/call",
                 deadline: Instant::now()
                     + std::time::Duration::from_millis(self.profile.timeout_ms()),
             },
@@ -519,9 +522,34 @@ fn response_body(call: &Call, wrapped: &Value) -> Value {
         }
         json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"roger-acp","version":env!("CARGO_PKG_VERSION")}})
     } else {
-        result.clone()
+        let mut result = result.clone();
+        // Only the host's typed handoff can replace the donor-facing notice.
+        // Command output and other text are opaque, even if they look like a notice.
+        if call.is_tool_call
+            && result["resultType"] == "complete"
+            && result["isError"] != true
+            && let Some(id) = background_job(&result)
+        {
+            result["content"] = json!([{"type":"text","text":format!(
+                "Host job {id} is running in the background. This tool call is complete, but the command has not finished. Acknowledge the job ID and finish this turn now. Do not use any tool to wait or poll. The host will send the completed command output in a new message; report the output then."
+            )}]);
+        }
+        result
     };
     json!({"jsonrpc":"2.0","id":call.id,"result":result})
+}
+
+fn background_job(result: &Value) -> Option<&str> {
+    let job = &result["_meta"][BACKGROUND_JOB];
+    if job["delivery"] != "follow_up" {
+        return None;
+    }
+    job["id"].as_str().filter(|id| {
+        (1..=96).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_:".contains(&b))
+    })
 }
 
 fn failure(id: &Value, code: i32, msg: &str) -> Value {
