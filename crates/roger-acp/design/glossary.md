@@ -26,7 +26,7 @@ For a word of the protocol, read the protocol's own documents. For a word of a d
 
 **Record**: the entry Roger writes to its redb immediately upon receipt or delivery of an event, prior to the action that correlates to it. A prompt arrives, Roger records it, and only then passes it to the donor.
 
-**ACPx**: our ACP. It follows the most current ACP specification, including finalized RFDs, and disregards ACPv1 and ACPv2 as bundles. It is always wire-correct between Roger and the host. The capabilities it confers will likely never be the full set of either version. A session without the capability to fork is not disqualified from ACPx. A session whose sole capability of integral communication cannot be derived or constructed into ACP wire format is disqualified: a prompt goes in and what comes out can by no means be brought into ACP.
+**ACPx**: our ACP. It follows the most current ACP specification, including finalized RFDs, and disregards ACPv1 and ACPv2 as bundles. It is always wire-correct between Roger and the host. The capabilities it confers will likely never be the full set of either version. A session that lacks a capability, such as fork, is still ACPx. It is not ACPx when the one thing every session needs, a prompt going in and the donor's response coming back, cannot by any means be put into correct ACP.
 
 **ACPx model**: a donor's model as listed in the host's picker.
 
