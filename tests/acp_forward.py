@@ -688,6 +688,19 @@ class Forward(unittest.TestCase):
         closed, = self.reports(ask({"toolCallId": "two"}))
         self.assertEqual(closed, {"toolCallId": "two"})
 
+    def test_scope_invalidation_synthesized(self):
+        # The same drop guards the v1 synthesized path (HTTP MCP polyfill), where the
+        # client notification would otherwise be adapted and forwarded to the donor.
+        self.start("reports1", 1)
+        self.setup_session([SERVER])
+        self.send(method="mcp/message", params={"method": "notifications/tools/list_changed",
+                                               "serverId": "one", "requestId": "refresh", "params": {}})
+        self.send(method="mcp/message", params={"method": "notifications/progress",
+                                               "serverId": "one", "requestId": "r1", "params": {"progress": 1}})
+        self.send(id=9, method="_notes", params={})
+        seen = self.recv()["result"]["notes"]
+        self.assertEqual([n["params"]["method"] for n in seen], ["notifications/progress"])
+
     def test_counts_only_and_context(self):
         self.start("reports", 2)
         self.setup_session([])

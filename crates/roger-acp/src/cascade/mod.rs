@@ -278,7 +278,7 @@ impl Bridge {
                     return vec![error(id, -32002, "Session not found")];
                 };
                 if let Some(model) = session.model.clone() {
-                    params["cascadeConfig"] = json!({"plannerConfig": {"planModel": model}});
+                    params["cascadeConfig"] = lifecycle::planner_config(Some(&model));
                 }
                 let mid = uuid::Uuid::now_v7().to_string();
                 params["clientMessageId"] = json!(mid);

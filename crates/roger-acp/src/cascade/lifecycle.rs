@@ -43,6 +43,27 @@ pub(super) fn start(p: &Value) -> Result<Value, &'static str> {
     Ok(request)
 }
 
+/// Prompt sections the donor can populate between turns (`featured_plugins`
+/// fills in when its marketplace warmup lands), which moves every later byte of
+/// the system instruction and busts the provider prefix cache. Titles are
+/// matched verbatim against the donor's section registry.
+const REMOVED_PROMPT_SECTIONS: [&str; 1] = ["featured_plugins"];
+
+/// The `cascadeConfig` sent with every `SendUserCascadeMessage`. The removal
+/// is supplied on each prompt because the donor merges per-message config into
+/// the cascade's config; `planModel` rides as a sibling when a model is set.
+pub(super) fn planner_config(model: Option<&str>) -> Value {
+    let mut planner = json!({
+        "promptSectionCustomizationConfig": {
+            "removePromptSections": REMOVED_PROMPT_SECTIONS,
+        }
+    });
+    if let Some(model) = model {
+        planner["planModel"] = json!(model);
+    }
+    json!({"plannerConfig": planner})
+}
+
 /// `session/prompt` -> SendUserCascadeMessage.
 pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
     let mut items = Vec::new();
@@ -77,9 +98,7 @@ pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
     if let Some(key) = p["idempotencyKey"].as_str() {
         request["clientMessageId"] = json!(key);
     }
-    if let Some(model) = p["model"].as_str() {
-        request["cascadeConfig"] = json!({"plannerConfig": {"planModel": model}});
-    }
+    request["cascadeConfig"] = planner_config(p["model"].as_str());
     // Admission only. The prompt receipt returns before the reply; the open
     // agent-state stream carries the text and the later completion.
     request["blocking"] = json!(false);
@@ -202,4 +221,54 @@ pub(super) fn elicitation_answer(
             "elicitation": alternative,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt(model: Option<&str>) -> Value {
+        let mut p = json!({"prompt": [{"type": "text", "text": "hello"}]});
+        if let Some(model) = model {
+            p["model"] = json!(model);
+        }
+        super::prompt("cas-1", &p).unwrap()["cascadeConfig"].clone()
+    }
+
+    #[test]
+    fn every_prompt_removes_featured_plugins() {
+        let config = prompt(None);
+        assert_eq!(
+            config,
+            json!({"plannerConfig": {"promptSectionCustomizationConfig": {
+                "removePromptSections": ["featured_plugins"],
+            }}})
+        );
+    }
+
+    #[test]
+    fn model_rides_as_a_planner_sibling() {
+        let config = prompt(Some(" MODEL "));
+        assert_eq!(config["plannerConfig"]["planModel"], " MODEL ");
+        assert_eq!(
+            config["plannerConfig"]["promptSectionCustomizationConfig"]
+                ["removePromptSections"],
+            json!(["featured_plugins"])
+        );
+        let session_override = planner_config(Some("other"));
+        assert_eq!(session_override["plannerConfig"]["planModel"], "other");
+    }
+
+    #[test]
+    fn cascade_config_is_byte_stable_across_prompts() {
+        let first = serde_json::to_string(&prompt(None)).unwrap();
+        let second = serde_json::to_string(&super::prompt(
+            "cas-1",
+            &json!({"prompt": [{"type": "text", "text": "hello"}], "idempotencyKey": "k2"}),
+        )
+        .unwrap()["cascadeConfig"])
+        .unwrap();
+        assert_eq!(first, second);
+        assert!(first.contains("featured_plugins"));
+    }
 }

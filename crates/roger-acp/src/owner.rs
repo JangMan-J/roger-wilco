@@ -1661,6 +1661,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_list_changed_notification_is_dropped_not_forwarded() {
+        let (_dir, mut s) = test_state();
+        let (sock, _peer) = pair().await;
+        let (_r, writer) = local::admit(sock).unwrap();
+        s.current = Some(Generation {
+            id: 1,
+            to_owner: HashMap::new(),
+            writer,
+            initialized: true,
+            requested_steering: false,
+            bound: true,
+            cursor: None,
+        });
+        s.firewall.attach(1);
+        let (port, mut forwarded) = futures::channel::mpsc::unbounded();
+        let event = |method: &str| {
+            (
+                1u64,
+                Ok(Some(json!({
+                    "jsonrpc": "2.0",
+                    "method": "mcp/message",
+                    "params": {"method": method, "serverId": "one", "params": {}}
+                }))),
+            )
+        };
+        let mut shutdown = false;
+        // The owner path has no MCP forwarding: the list-change notification is
+        // swallowed (and marks the generation lost) rather than reaching the donor.
+        let port = Some(port);
+        on_client(&mut s, event("notifications/tools/list_changed"), &port, &mut shutdown)
+            .await
+            .unwrap();
+        assert!(s.lost, "a client list_changed must not pass through the owner");
+        assert!(!shutdown);
+        drop(port);
+        assert!(forwarded.next().await.is_none(), "nothing may reach the donor port");
+    }
+
+    #[tokio::test]
     async fn queued_old_socket_control_and_eof_cannot_retire_b() {
         let (_dir, mut state) = test_state();
         let mut shutdown = false;
