@@ -26,7 +26,7 @@ For a word of the protocol, read the protocol's own documents. For a word of a d
 
 **Record**: the entry Roger writes to its redb immediately upon receipt or delivery of an event, prior to the action that correlates to it. A prompt arrives, Roger records it, and only then passes it to the donor.
 
-**ACPx**: our ACP. It follows the most current ACP specification, including finalized RFDs, and disregards ACPv1 and ACPv2 as bundles. It is always wire-correct between Roger and the host. The capabilities it confers will likely never be the full set of either version. A session without the capability to fork is not disqualified from ACPx. A session whose sole capability of integral communication cannot be derived or constructed into ACP wire format is disqualified.
+**ACPx**: our ACP. It follows the most current ACP specification, including finalized RFDs, and disregards ACPv1 and ACPv2 as bundles. It is always wire-correct between Roger and the host. The capabilities it confers will likely never be the full set of either version. A session without the capability to fork is not disqualified from ACPx. A session whose sole capability of integral communication cannot be derived or constructed into ACP wire format is disqualified: a prompt goes in and what comes out can by no means be brought into ACP.
 
 **ACPx model**: a donor's model as listed in the host's picker.
 
@@ -50,7 +50,7 @@ For a word of the protocol, read the protocol's own documents. For a word of a d
 
 **Inspectable**: a suspected candidate for a needed capability of a donor. We can detect it, generally through binary disassembly or wire traffic, but have not established or confirmed it. A method name found in a binary is inspectable.
 
-**Accessible**: a capability of a donor that we can reach, meaning interact with. We called the method and it answered.
+**Accessible**: a capability of a donor that we can reach, meaning interact with. We called the method and it did what it is for. A refusal is an answer, but not that.
 
 **Implemented**: a capability of a donor that satisfies the ACP protocol's expectation of the event.
 

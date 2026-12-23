@@ -8,9 +8,9 @@ Between host and Roger the protocol is ACP, in its most current form with finali
 
 The host starts Roger for the ACPx model the person selected, and Roger starts the donor. One Roger carries one session. The host is Roger's parent and Roger is the donor's.
 
-Roger answers `initialize` with the capabilities that are implemented for this donor, and no others. What the donor advertises does not decide the answer. A donor that needs signing in gives the protocol's authentication error at this point, with the way to sign in.
+Roger answers `initialize` with the capabilities that are implemented for this donor, and no others. What the donor advertises does not decide the answer. The version number on the wire is what ACP's version negotiation gives; it says nothing about capabilities. A donor that needs signing in gives the protocol's authentication error at this point, with the way to sign in.
 
-Listing asks each donor which models it has and reports each donor as it answers: its models, that it needs signing in, or why it could not say. A donor that has not answered has no models listed. Listing establishes no session.
+Listing asks each donor which models it has and reports each donor as it answers: its models, that it needs signing in, or why it could not say. A donor that has not answered yet is shown as such, with no models. Listing establishes no session.
 
 ## Records
 
@@ -49,10 +49,10 @@ Roger records how it ended. It reads what the donor left behind, its transcript 
 | What is found | What the host gets |
 | --- | --- |
 | The work was finished | The events that were still missing, and the end the donor gave it |
-| A request is open and the work was not finished | The protocol's internal error `-32603`, with the `sessionId` |
-| The prompt had been accepted and the work was not finished | A final status for each unfinished tool call, then the end of the work with stop reason `error`, as ACP's *Failures* describes |
+| The work was not finished, and a request, the prompt included, has not been answered yet | The protocol's internal error `-32603`, with the `sessionId` |
+| The work was not finished, and the prompt had already been answered as accepted | A final status for each unfinished tool call, then the end of the work with stop reason `error`, as ACP's *Failures* describes |
 
-Then the donor is started again for the next prompt, with the session's settings and limits, if the donor can continue the session. If it cannot, Roger ends, and the host sees the connection close, as ACP expects.
+Then the donor is started again for the next prompt, with the session's settings and limits, if it can continue where it was. To the host it is the same session. If it cannot, Roger ends, and the host sees the connection close, as ACP expects.
 
 Roger uses the protocol's own codes. It invents none in the ranges the protocol reserves.
 

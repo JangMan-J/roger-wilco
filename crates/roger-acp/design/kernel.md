@@ -18,7 +18,7 @@ Vendors compete, and none has reason to match the others or to admit what its ha
 
 ## What the person is told is true
 
-Everything the host hears comes from something the donor did. Nothing is filled in because it seems likely. When a donor stops halfway, the person is not handed a guess about their work; what became of it is found out first.
+Everything the host hears about a donor comes from something the donor did. Nothing is filled in because it seems likely. When a donor stops halfway, the person is not handed a guess about their work; what became of it is found out first.
 
 ## Nothing is ignored
 
@@ -34,4 +34,4 @@ Closing the host ends everything started from it. Nothing keeps working, or spen
 
 ## Where the responsibility ends
 
-The donor does the work, with the person's own rights on their own machine. Ruling something out is not a cage. Accounts, sign-ins and allowances stay between the person and the vendor. How things look belongs to the host. Roger has no model, and no opinion about the work.
+The donor does the work, with the person's own rights on their own machine. Ruling out one tool does not stop a donor from reaching the same end with another. Accounts, sign-ins and allowances stay between the person and the vendor. How things look belongs to the host. Roger has no model, and no opinion about the work.
