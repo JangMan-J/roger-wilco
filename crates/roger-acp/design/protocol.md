@@ -44,7 +44,7 @@ Going on never repeats work on a guess. Before a prompt is delivered a second ti
 
 ## A donor's question
 
-A donor may stop to ask the person something. Roger separates the question from the donor that is waiting for it:
+A donor may stop to ask the person something. Roger tells every donor that it can, since some never ask otherwise. It separates the question from the donor that is waiting for it:
 
 1. The question arrives. Roger cancels it towards the donor and ends the work that waits for it.
 2. Roger delivers the same event to the host, `elicitation/create` as it was received, for this session. The donor's work has ended, and the question stands open for as long as the person needs. ACP allows that.
