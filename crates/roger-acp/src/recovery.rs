@@ -333,7 +333,9 @@ pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
         let mut first = None;
         loop {
             let (peer, endpoint) = Channel::duplex();
-            let run = start(endpoint);
+            // Keep the full launch and protocol future off the reconnect
+            // loop's stack; it includes both adaptive and pinned transports.
+            let run = Box::pin(start(endpoint));
             let pump = async {
                 let mut peer = peer;
                 // A replacement starts only on new input. No client request has
