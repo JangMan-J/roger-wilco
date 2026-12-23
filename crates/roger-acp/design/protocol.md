@@ -46,7 +46,7 @@ Going on never repeats work on a guess. Before a prompt is delivered a second ti
 
 Host and donor often have the same tool. The donor is denied its own copy, and the host lends it the host's. The donor still uses the tool, and it runs in the host: the person sees it there like any other tool call, and stopping it stops it.
 
-What only the donor has stays with the donor.
+Some tools can run nowhere but in the donor's process: the host does not have them, or the donor's copy cannot be taken away. For those the gate is observability. The tool may run there if Roger can observe it: that it was called, with what, what it did and how it ended. The host then gets all of that as the tool call's events. A tool that runs unseen does not pass the gate and is denied.
 
 A denial therefore does not mean that something must not be done. It decides where it is done.
 
