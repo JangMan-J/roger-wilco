@@ -6,6 +6,8 @@ There is no build plan, because what can be built depends on what the donors can
 
 You have not been here before, and whoever comes next has not either. Take one entry, carry it one step further, and leave it so that a stranger can go on from it alone.
 
+**Search it.** What you know about these donors and about the protocol is older than they are. They change every few days. Read today's documents and ask the installed program before you act on memory.
+
 ## One step
 
 1. Read the entry. What it says was tried, do not try again on the same version.
