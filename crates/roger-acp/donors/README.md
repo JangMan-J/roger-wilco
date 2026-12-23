@@ -1,6 +1,6 @@
 # The search
 
-[What it is for](../design/kernel.md) · [How it works](../design/protocol.md) · [Words](../design/glossary.md)
+[What it is for](../design/kernel.md) · [How it works](../design/protocol.md) · [Words](../design/glossary.md) · [Settled](../design/defense-ledger.md)
 
 There is no build plan, because what can be built depends on what the donors can be brought to do, and that is found out here. Each donor has a page. Each entry on it is one thing a host can want, how far we are with it, and the next way in.
 
