@@ -1,11 +1,12 @@
 //! `roger acpx list --stream` at the command line, against scripted local agents.
 #![cfg(unix)]
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 
-/// Logs each start and end. `gated` answers once the `release` file exists.
+/// Logs each start and end. `gated` modes answer once the `release` file exists.
 const AGENT: &str = r#"
 import json, os, sys, time
 folder, mode = sys.argv[1:]
@@ -23,7 +24,7 @@ for line in sys.stdin:
         result = {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": [
             {"id": "login", "name": "Sign in", "type": "terminal", "args": ["login"]}]}
     elif msg["method"] == "session/new":
-        while mode == "gated" and not os.path.exists(folder + "/release"):
+        while mode.startswith("gated") and not os.path.exists(folder + "/release"):
             time.sleep(0.01)
         if mode == "signed-out":
             error = {"code": -32000, "message": "Authentication required"}
@@ -118,53 +119,48 @@ fn keys(listing: &Value) -> Vec<Value> {
 
 #[test]
 fn known_rows_come_first_and_each_target_follows_when_its_own_probe_ends() {
-    let bench = Bench::new(&["gated", "fast", "signed-out", "broken"]);
+    let targets = ["gated", "gated-too", "fast", "signed-out", "broken"];
+    let bench = Bench::new(&targets);
     let (mut child, mut events) = bench.stream();
     let first = events.next().expect("a listing before any agent answers");
     assert_eq!(first["event"], "listing");
     assert_eq!(keys(&first), ["pinned/fixed"]);
     let checking = first["unprobed_targets"].as_array().unwrap();
     let checking: Vec<_> = checking.iter().map(|t| t["target"].clone()).collect();
-    assert_eq!(checking, ["gated", "fast", "signed-out", "broken"]);
+    assert_eq!(checking, targets);
 
-    // The held target delays nobody else.
-    let fast = events.next().unwrap();
-    assert_eq!(
-        (&fast["event"], &fast["target"]),
-        (&json!("target"), &json!("fast"))
-    );
-    assert_eq!(
-        (&fast["status"], keys(&fast)),
-        (&json!("ready"), vec![json!("fast/m")])
-    );
-    let signed_out = events.next().unwrap();
-    assert_eq!(signed_out["target"], "signed-out");
+    // Held targets delay nobody else.
+    let mut next = |count| -> BTreeMap<String, Value> {
+        let reports = events.by_ref().take(count);
+        reports
+            .map(|event| {
+                assert_eq!(event["event"], "target");
+                (event["target"].as_str().unwrap().to_owned(), event)
+            })
+            .collect()
+    };
+    let early = next(3);
+    assert_eq!(early["fast"]["status"], "ready");
+    assert_eq!(keys(&early["fast"]), ["fast/m"]);
+    let signed_out = &early["signed-out"];
     assert_eq!(signed_out["status"], "auth_required");
     assert_eq!(signed_out["auth_methods"][0]["methodId"], "login");
-    let broken = events.next().unwrap();
-    assert_eq!(
-        (&broken["target"], &broken["status"]),
-        (&json!("broken"), &json!("failed"))
-    );
-    assert!(!broken["reason"].as_str().unwrap().is_empty());
+    assert_eq!(early["broken"]["status"], "failed");
+    assert!(!early["broken"]["reason"].as_str().unwrap().is_empty());
 
     bench.release();
-    let gated = events.next().unwrap();
-    assert_eq!(
-        (&gated["target"], keys(&gated)),
-        (&json!("gated"), vec![json!("gated/m")])
-    );
-    assert!(events.next().is_none());
+    let late = next(2);
+    assert_eq!(keys(&late["gated"]), ["gated/m"]);
+    assert_eq!(keys(&late["gated-too"]), ["gated-too/m"]);
+    assert!(next(1).is_empty());
     assert!(child.wait().unwrap().success());
 
-    // Never more than two agents at once, and each asked once.
-    let mut running = 0;
-    for line in bench.log() {
-        running += if line.starts_with("start") { 1 } else { -1 };
-        assert!(running <= 2, "{:?}", bench.log());
-    }
-    assert_eq!(bench.log().len(), 8);
-    assert_eq!(bench.cached(), ["pinned/fixed", "gated/m", "fast/m"]);
+    // Each agent was started once.
+    assert_eq!(bench.log().len(), 2 * targets.len());
+    assert_eq!(
+        bench.cached(),
+        ["pinned/fixed", "gated/m", "gated-too/m", "fast/m"]
+    );
 }
 
 #[test]

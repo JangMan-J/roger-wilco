@@ -24,8 +24,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CACHE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
 /// Outlast another process's probe of the same target.
 const PROBE_LOCK_TIMEOUT: Duration = Duration::from_secs(PROBE_TIMEOUT.as_secs() + 2);
-/// Agents started at once. They are heavy, and each listing may start all of them.
-const PROBE_LIMIT: usize = 2;
 
 /// One selectable model advertised by a target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1488,14 +1486,15 @@ fn rows(target: &TargetSpec, resolved: &ResolvedTarget) -> (Vec<CatalogRow>, boo
     (rows, restore)
 }
 
-/// Probe a few targets at a time, yielding each result as it arrives.
+/// Probe every target at once, yielding each result as it arrives.
 fn run_probes(
     probes: Vec<TargetProbe>,
     refresh: bool,
     cache_path: Option<PathBuf>,
     read_at_ms: u64,
 ) -> impl futures::Stream<Item = (TargetProbe, Result<Probed, String>)> {
-    futures::stream::iter(probes)
+    probes
+        .into_iter()
         .map(move |probe| {
             let cache_path = cache_path.clone();
             async move {
@@ -1503,7 +1502,7 @@ fn run_probes(
                 (probe, result)
             }
         })
-        .buffer_unordered(PROBE_LIMIT)
+        .collect::<futures::stream::FuturesUnordered<_>>()
 }
 
 /// The last probe of a target, left in its lock file for a process that waited for it.
