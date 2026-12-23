@@ -51,6 +51,32 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(200, {})
                 self.server.sent.set()
+        elif method == "HandleCascadeUserInteraction":
+            body = json.loads(raw)
+            self.server.answers.append(body)
+            interaction = body["interaction"]
+            assert body["cascadeId"] == CASCADE, body
+            assert interaction["trajectoryId"] == "traj-a6", body
+            if "elicitation" in interaction:
+                assert interaction["stepIndex"] == 0, body
+                if os.environ.get("ACP_ELICIT_MODE") == "text":
+                    assert interaction["elicitation"]["action"] == "cancel", body
+                else:
+                    assert interaction["elicitation"]["action"] == "accept", body
+                    assert json.loads(interaction["elicitation"]["contentJson"]) == {"color": "green"}, body
+                self.server.answered_elicit.set()
+            elif "askQuestion" in interaction:
+                assert interaction["stepIndex"] == 1, body
+                assert interaction["askQuestion"]["cancelled"] is True, body
+                self.server.answered_question.set()
+            else:
+                raise AssertionError(body)
+            self._json(200, {})
+        elif method == "CancelCascadeInvocation":
+            body = json.loads(raw)
+            assert body["cascadeId"] == CASCADE, body
+            self.server.cancelled.set()
+            self._json(200, {})
         elif method == "StreamAgentStateUpdates":
             assert raw[:1] == b"\x00", raw[:8]
             self.server.sent.wait(5)
@@ -59,6 +85,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/connect+json")
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
+            if os.environ.get("ACP_SCENARIO") == "interactions":
+                self._stream_interactions()
+                return
             for flags, payload in self.server.frames:
                 chunk = envelope(flags, payload)
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
@@ -72,6 +101,38 @@ class Handler(BaseHTTPRequestHandler):
             }]}})
         else:
             self._json(404, {"code": "unimplemented"})
+
+    def _stream_interactions(self):
+        def emit(payload):
+            chunk = envelope(0, payload)
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+            self.wfile.flush()
+
+        def frame(status, quiet, steps):
+            return {"update": {"status": status, "fullyIdle": quiet, "trajectoryId": "traj-a6",
+                               "mainTrajectoryUpdate": {"stepsUpdate": {"steps": steps}}}}
+
+        park_elicit = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_WAITING",
+                       "metadata": {"toolCall": {"id": "call_e", "name": "call_mcp_tool"}},
+                       "generic": {"args": {"ServerName": "a6_fixture"}},
+                       "requestedInteraction": {"elicitation": {
+                           "mode": "form", "message": "A6 which color?",
+                           "requestedSchemaJson": "{\"type\":\"object\",\"properties\":{\"color\":{\"type\":\"string\"}}}"}}}
+        done_elicit = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_DONE",
+                       "metadata": {"toolCall": {"id": "call_e", "name": "call_mcp_tool"}},
+                       "generic": {"output": "green"}}
+        park_question = {"type": "CORTEX_STEP_TYPE_ASK_QUESTION", "status": "CORTEX_STEP_STATUS_WAITING",
+                         "metadata": {"toolCall": {"id": "call_q", "name": "ask_question"}},
+                         "requestedInteraction": {"askQuestion": {"questions": [
+                             {"question": "Color?", "options": [{"id": "r", "text": "Red"}]}]}}}
+        emit(frame("CASCADE_RUN_STATUS_RUNNING", False, [park_elicit]))
+        assert self.server.answered_elicit.wait(5), "elicitation was never answered"
+        emit(frame("CASCADE_RUN_STATUS_RUNNING", False, [done_elicit, park_question]))
+        assert self.server.answered_question.wait(5), "question was never cancelled"
+        assert self.server.cancelled.wait(5), "question cancel did not stop the invocation"
+        emit(frame("CASCADE_RUN_STATUS_IDLE", True, []))
+        self.wfile.write(b"0\r\n\r\n")
+        self.server.finished.set()
 
     def _json(self, status, body):
         data = json.dumps(body).encode()
@@ -108,6 +169,10 @@ def serve():
     server.socket = sock
     server.sent = threading.Event()
     server.finished = threading.Event()
+    server.answers = []
+    server.answered_elicit = threading.Event()
+    server.answered_question = threading.Event()
+    server.cancelled = threading.Event()
     server.frames = FRAMES
     server.server_bind = lambda: None
     server.server_activate()
@@ -182,8 +247,75 @@ def drive(binary):
     print("ok")
 
 
+def drive_interactions(binary):
+    """A forwarded elicitation round-trips; a question cancels the invocation."""
+    text_mode = os.environ.get("ACP_ELICIT_MODE") == "text"
+    child = subprocess.Popen(
+        [binary, "acp", "cascade", "--", sys.executable, "-I", __file__, "--donor"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+
+    def call(i, method, **params):
+        child.stdin.write(json.dumps(
+            {"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+        child.stdin.flush()
+
+    def read_until(match):
+        while True:
+            line = child.stdout.readline()
+            assert line, "adapter closed early"
+            frame = json.loads(line)
+            if match(frame):
+                return frame
+
+    caps = {"elicitation": {"form": {}, "url": {}}}
+    if text_mode:
+        caps["_meta"] = {"roger.elicitation": "text"}
+    call(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"}, capabilities=caps)
+    read_until(lambda f: f.get("id") == 1 and "method" not in f)
+    call(2, "session/new", cwd="/work", mcpServers=[])
+    read_until(lambda f: f.get("id") == 2 and "method" not in f)
+    call(3, "session/prompt", sessionId=CASCADE, idempotencyKey="a6",
+         prompt=[{"type": "text", "text": "ask the fixture"}])
+    read_until(lambda f: f.get("id") == 3 and "method" not in f)
+
+    text, settled, completed, elicited = "", None, [], False
+    while settled is None:
+        line = child.stdout.readline()
+        assert line, "adapter closed before settle"
+        frame = json.loads(line)
+        if frame.get("method") == "elicitation/create":
+            assert not text_mode, "text mode still forwarded a form"
+            elicited = True
+            assert frame["params"]["requestedSchema"]["properties"]["color"], frame
+            assert frame["params"]["message"] == "A6 which color?", frame
+            assert frame["params"]["sessionId"] == CASCADE, frame
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
+                "action": "accept", "content": {"color": "green"}}}) + "\n")
+            child.stdin.flush()
+            continue
+        if frame.get("method") == "elicitation/complete":
+            completed.append(frame["params"]["elicitationId"])
+            continue
+        update = frame.get("params", {}).get("update", {})
+        if update.get("sessionUpdate") == "agent_message_chunk":
+            text += update["content"]["text"]
+        if update.get("stopReason"):
+            settled = update
+    assert settled["stopReason"] == "cancelled", settled
+    if text_mode:
+        assert not elicited and not completed
+        assert "A6 which color?" in text and "color" in text, text
+    else:
+        assert elicited and completed == ["e1"], (elicited, completed)
+    child.kill()
+    print("ok")
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--donor"]:
         serve()
+    elif os.environ.get("ACP_SCENARIO") == "interactions":
+        drive_interactions(sys.argv[1])
     else:
         drive(sys.argv[1])

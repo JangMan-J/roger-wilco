@@ -9,7 +9,10 @@ pub(super) fn rpc(name: &str) -> String {
 
 /// `session/new` -> StartCascade.
 pub(super) fn start(p: &Value) -> Result<Value, &'static str> {
-    let cwd = p["cwd"].as_str().filter(|v| !v.is_empty()).ok_or("Missing cwd")?;
+    let cwd = p["cwd"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or("Missing cwd")?;
     let uri = if cwd.starts_with("file://") {
         cwd.to_owned()
     } else {
@@ -18,6 +21,7 @@ pub(super) fn start(p: &Value) -> Result<Value, &'static str> {
     let mut request = json!({
         "source": "CORTEX_TRAJECTORY_SOURCE_CLI",
         "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+        "interactionMode": "INTERACTION_MODE_INTERACTIVE",
         "workspaceUris": [uri],
     });
     if let Some(model) = p["model"].as_str() {
@@ -26,7 +30,11 @@ pub(super) fn start(p: &Value) -> Result<Value, &'static str> {
     let mut roots = vec![json!(uri)];
     for dir in p["additionalDirectories"].as_array().into_iter().flatten() {
         if let Some(dir) = dir.as_str().filter(|d| !d.is_empty()) {
-            roots.push(json!(if dir.starts_with("file://") { dir.to_owned() } else { format!("file://{dir}") }));
+            roots.push(json!(if dir.starts_with("file://") {
+                dir.to_owned()
+            } else {
+                format!("file://{dir}")
+            }));
         }
     }
     if roots.len() > 1 {
@@ -81,7 +89,10 @@ pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
 
 /// `session/fork` -> ForkConversation.
 pub(super) fn fork(p: &Value) -> Result<Value, &'static str> {
-    let sid = p["sessionId"].as_str().filter(|s| !s.is_empty()).ok_or("Missing sessionId")?;
+    let sid = p["sessionId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing sessionId")?;
     let mut request = json!({"sourceCascadeId": sid});
     if let Some(index) = p["cursorId"].as_str().and_then(|c| c.parse::<i64>().ok()) {
         request["forkAtStepIndex"] = json!(index);
@@ -91,7 +102,10 @@ pub(super) fn fork(p: &Value) -> Result<Value, &'static str> {
 
 /// `session/resume` -> LoadTrajectory.
 pub(super) fn resume(p: &Value) -> Result<Value, &'static str> {
-    let sid = p["sessionId"].as_str().filter(|s| !s.is_empty()).ok_or("Missing sessionId")?;
+    let sid = p["sessionId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing sessionId")?;
     Ok(json!({"cascadeId": sid}))
 }
 
@@ -102,7 +116,10 @@ pub(super) fn list() -> Value {
 
 /// `session/rewind` -> RevertToCascadeStep.
 pub(super) fn rewind(p: &Value) -> Result<Value, &'static str> {
-    let sid = p["sessionId"].as_str().filter(|s| !s.is_empty()).ok_or("Missing sessionId")?;
+    let sid = p["sessionId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("Missing sessionId")?;
     let index = p["cursorId"]
         .as_str()
         .and_then(|c| c.parse::<i64>().ok())
@@ -138,7 +155,8 @@ pub(super) fn stream(sid: &str) -> Value {
 
 /// Permit-by-default: answer a parked permission step allow-once, no prompts.
 pub(super) fn answer(parked: &super::project::PendingInteraction) -> Value {
-    let mut interaction = json!({"trajectoryId": parked.trajectory_id, "stepIndex": parked.step_index});
+    let mut interaction =
+        json!({"trajectoryId": parked.trajectory_id, "stepIndex": parked.step_index});
     match parked.kind.as_str() {
         "mcp" | "runCommand" => {
             interaction[parked.kind.as_str()] = json!({"confirm": true});
@@ -150,9 +168,38 @@ pub(super) fn answer(parked: &super::project::PendingInteraction) -> Value {
                 "absolutePathUri": parked.path.clone().unwrap_or_default(),
             });
         }
+        // Questions are cancelled outright; the caller also stops the prompt,
+        // because the donor tends to start a fresh one after a cancel.
+        "askQuestion" => {
+            interaction["askQuestion"] = json!({"cancelled": true});
+        }
+        "elicitation" => {
+            interaction["elicitation"] = json!({"action": "cancel"});
+        }
         _ => {
             interaction["permission"] = json!({"allow": true, "scope": "PERMISSION_SCOPE_ONCE"});
         }
     }
     json!({"cascadeId": parked.cascade_id, "interaction": interaction})
+}
+
+/// Return the client's elicitation answer to the donor so its work continues
+/// with the requested information.
+pub(super) fn elicitation_answer(
+    parked: &super::project::PendingInteraction,
+    action: &str,
+    content: Option<&Value>,
+) -> Value {
+    let mut alternative = json!({"action": action});
+    if let Some(content) = content {
+        alternative["contentJson"] = json!(content.to_string());
+    }
+    json!({
+        "cascadeId": parked.cascade_id,
+        "interaction": {
+            "trajectoryId": parked.trajectory_id,
+            "stepIndex": parked.step_index,
+            "elicitation": alternative,
+        },
+    })
 }

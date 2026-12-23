@@ -5,9 +5,9 @@
 //! agent process and bridges it over `roger::Client`
 //! ACP streams, or bridges a local stdio ACP client to a local or remote agent.
 
+mod cascade;
 pub mod catalog;
 mod cli;
-mod cascade;
 mod hooks;
 mod http_mcp;
 mod interaction;

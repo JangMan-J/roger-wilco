@@ -37,7 +37,10 @@ fn update(sid: &str, body: Value) -> Out {
 const WORKSPACE_ARRAYS: [(&str, &str); 3] = [
     ("/workspaces", "/workspaceFolderAbsoluteUri"),
     ("/trajectoryMetadata/workspaceUris", ""),
-    ("/trajectoryMetadata/workspaces", "/workspaceFolderAbsoluteUri"),
+    (
+        "/trajectoryMetadata/workspaces",
+        "/workspaceFolderAbsoluteUri",
+    ),
 ];
 
 /// Decode a local file URI (or accept a native absolute path). `+` stays
@@ -81,7 +84,13 @@ fn workspace_roots(summary: &Value) -> Option<(String, Vec<String>)> {
         let uris: Vec<&str> = rows
             .iter()
             .map(|row| {
-                if field.is_empty() { row.as_str().unwrap_or_default() } else { row.pointer(field).and_then(Value::as_str).unwrap_or_default() }
+                if field.is_empty() {
+                    row.as_str().unwrap_or_default()
+                } else {
+                    row.pointer(field)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                }
             })
             .collect();
         let Some(primary) = uris.first().and_then(|u| local_path(u)) else {
@@ -115,10 +124,15 @@ fn session_info(key: &str, summary: &Value) -> Option<Value> {
         .or_else(|| summary["summary"].as_str())
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    let updated = ["/lastModifiedTime", "/lastUserInputTime", "/createdTime", "/trajectoryMetadata/createdAt"]
-        .iter()
-        .filter_map(|p| summary.pointer(p).and_then(Value::as_str))
-        .find(|t| !t.is_empty());
+    let updated = [
+        "/lastModifiedTime",
+        "/lastUserInputTime",
+        "/createdTime",
+        "/trajectoryMetadata/createdAt",
+    ]
+    .iter()
+    .filter_map(|p| summary.pointer(p).and_then(Value::as_str))
+    .find(|t| !t.is_empty());
     let mut row = json!({"sessionId": key, "cwd": cwd});
     if let Some(title) = title {
         row["title"] = json!(title);
@@ -152,6 +166,13 @@ struct Bridge {
     sessions: HashMap<String, Session>,
     quota: Option<Value>,
     updates: mpsc::UnboundedSender<Value>,
+    /// Legacy option: render elicitations as text and cancel them.
+    elicit_text: bool,
+    client_form: bool,
+    client_url: bool,
+    /// Outstanding elicitation/create requests, by request id, with their session.
+    pending_elicits: HashMap<String, (String, project::PendingInteraction)>,
+    elicit_seq: u64,
 }
 
 impl Bridge {
@@ -160,8 +181,12 @@ impl Bridge {
         host.call(&lifecycle::rpc(name), &payload).await
     }
 
-    async fn initialize(&mut self, id: Value) -> Vec<Out> {
+    async fn initialize(&mut self, id: Value, p: &Value) -> Vec<Out> {
         self.ready = true;
+        let elicitation = &p["capabilities"]["elicitation"];
+        self.client_form = elicitation.get("form").is_some();
+        self.client_url = elicitation.get("url").is_some();
+        self.elicit_text = p["capabilities"]["_meta"]["roger.elicitation"].as_str() == Some("text");
         let caps = json!({
             "session": {
                 "prompt": {"image": {}},
@@ -171,11 +196,17 @@ impl Bridge {
             "quota": {},
         });
         self.seed_quota().await;
-        vec![result(id, json!({"protocolVersion":2,"info":{"name":"cascade","version":env!("CARGO_PKG_VERSION")},"capabilities":caps}))]
+        vec![result(
+            id,
+            json!({"protocolVersion":2,"info":{"name":"cascade","version":env!("CARGO_PKG_VERSION")},"capabilities":caps}),
+        )]
     }
 
     async fn seed_quota(&mut self) {
-        if let Ok(v) = self.call("RetrieveUserQuotaSummary", lifecycle::quota()).await {
+        if let Ok(v) = self
+            .call("RetrieveUserQuotaSummary", lifecycle::quota())
+            .await
+        {
             self.quota = Some(project::quota(&v));
         }
     }
@@ -185,10 +216,28 @@ impl Bridge {
         let p = &f["params"];
         let sid = p["sessionId"].as_str().unwrap_or_default().to_owned();
         let Some(method) = f["method"].as_str() else {
+            // A response to a forwarded elicitation goes back to the donor.
+            if let Some(rid) = id.as_str()
+                && let Some((_, parked)) = self.pending_elicits.remove(rid)
+            {
+                let (action, content) = match f.get("result") {
+                    Some(r) => (
+                        r["action"].as_str().unwrap_or("cancel").to_owned(),
+                        r.get("content").cloned(),
+                    ),
+                    None => ("cancel".to_owned(), None),
+                };
+                let _ = self
+                    .call(
+                        "HandleCascadeUserInteraction",
+                        lifecycle::elicitation_answer(&parked, &action, content.as_ref()),
+                    )
+                    .await;
+            }
             return vec![];
         };
         if method == "initialize" {
-            return self.initialize(id).await;
+            return self.initialize(id, p).await;
         }
         if !self.ready {
             return vec![error(id, -32600, "Not initialized")];
@@ -243,12 +292,18 @@ impl Bridge {
                     Ok(_) => vec![
                         result(id, json!({"messageId": mid})),
                         // Just admitted: no open tool calls can be listed yet.
-                        update(&sid, json!({"sessionUpdate":"state_update","state":"running","background":[]})),
+                        update(
+                            &sid,
+                            json!({"sessionUpdate":"state_update","state":"running","background":[]}),
+                        ),
                     ],
                     Err(e) => vec![error(id, -32603, &e)],
                 }
             }
-            "session/list" => match self.call("GetAllCascadeTrajectories", lifecycle::list()).await {
+            "session/list" => match self
+                .call("GetAllCascadeTrajectories", lifecycle::list())
+                .await
+            {
                 Ok(v) => {
                     let mut rows: Vec<(Option<String>, Value)> = Vec::new();
                     if let Some(map) = v["trajectorySummaries"].as_object() {
@@ -284,7 +339,11 @@ impl Bridge {
                         self.open_stream(&sid);
                         vec![
                             // vocab-allow: ACP state_update wire value required before the resume response
-                            update(&sid, json!({"sessionUpdate":"state_update","state":"idle","background":[]})),
+                            update(
+                                &sid,
+                                // vocab-allow: ACP state_update wire value
+                                json!({"sessionUpdate":"state_update","state":"idle","background":[]}),
+                            ),
                             result(id, json!({"sessionId": sid})),
                         ]
                     }
@@ -313,18 +372,29 @@ impl Bridge {
                 };
                 match self.call("RevertToCascadeStep", params).await {
                     Ok(_) => vec![
-                        update(&sid, json!({"sessionUpdate":"session_rewound","cursorId":p["cursorId"]})),
+                        update(
+                            &sid,
+                            json!({"sessionUpdate":"session_rewound","cursorId":p["cursorId"]}),
+                        ),
                         result(id, json!({})),
                     ],
                     Err(e) => vec![error(id, -32603, &e)],
                 }
             }
             "session/cancel" => {
-                let armed = self.sessions.get_mut(&sid).is_some_and(|s| s.seen.request_cancel());
+                let armed = self
+                    .sessions
+                    .get_mut(&sid)
+                    .is_some_and(|s| s.seen.request_cancel());
+                let mut out = Vec::new();
+                self.abort_elicitations(&sid, &mut out).await;
                 if armed {
-                    let _ = self.call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid)).await;
+                    let _ = self
+                        .call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid))
+                        .await;
                 }
-                vec![result(id, json!({}))]
+                out.push(result(id, json!({})));
+                out
             }
             "tool_call/cancel" => {
                 let indices: Vec<i64> = p["stepIndices"]
@@ -333,7 +403,13 @@ impl Bridge {
                     .flatten()
                     .filter_map(Value::as_i64)
                     .collect();
-                match self.call("CancelCascadeSteps", lifecycle::cancel_steps(&sid, &indices)).await {
+                match self
+                    .call(
+                        "CancelCascadeSteps",
+                        lifecycle::cancel_steps(&sid, &indices),
+                    )
+                    .await
+                {
                     Ok(_) => vec![result(id, json!({}))],
                     Err(e) => vec![error(id, -32603, &e)],
                 }
@@ -361,16 +437,22 @@ impl Bridge {
                         // vocab-allow: the ACP close contract requires an idle state_update first
                         // The stream owes the cancelled rows and the idle update
                         // before the close response; a deadline bounds the wait.
-                        session.close_reply = Some((id.clone(), Instant::now() + std::time::Duration::from_secs(3)));
+                        session.close_reply = Some((
+                            id.clone(),
+                            Instant::now() + std::time::Duration::from_secs(3),
+                        ));
                     }
                 }
                 let _ = self
                     .call("CancelCascadeInvocation", lifecycle::close(&sid))
                     .await;
+                self.abort_elicitations(&sid, &mut prelude).await;
                 // Cancelling the parent leaves child work running; each child
                 // cascade is stopped on its own conversation id.
                 for conv in child_ids {
-                    let _ = self.call("CancelCascadeInvocation", lifecycle::close(&conv)).await;
+                    let _ = self
+                        .call("CancelCascadeInvocation", lifecycle::close(&conv))
+                        .await;
                 }
                 if let Some(session) = self.sessions.get_mut(&sid) {
                     return match &session.close_reply {
@@ -393,7 +475,10 @@ impl Bridge {
             }
             "quota/status" => {
                 self.seed_quota().await;
-                vec![result(id, self.quota.clone().unwrap_or_else(|| json!({"pools": []})))]
+                vec![result(
+                    id,
+                    self.quota.clone().unwrap_or_else(|| json!({"pools": []})),
+                )]
             }
             _ => vec![error(id, -32601, "Method not found")],
         }
@@ -451,7 +536,10 @@ impl Bridge {
             while let Some(frame) = stream.recv().await {
                 let done = frame["update"]["status"].as_str() == Some("CASCADE_RUN_STATUS_IDLE")
                     && frame["update"]["fullyIdle"].as_bool() == Some(true);
-                if tx.send(json!({"sid": parent, "child": child, "frame": frame})).is_err() {
+                if tx
+                    .send(json!({"sid": parent, "child": child, "frame": frame}))
+                    .is_err()
+                {
                     return;
                 }
                 if done {
@@ -490,20 +578,56 @@ impl Bridge {
         if session.closing && session.seen.settled() {
             out.extend(Self::flush_close(session));
         }
+        let completed = std::mem::take(&mut session.seen.completed_elicits);
         let closing = session.closing;
         let children = std::mem::take(&mut session.seen.new_children);
         let interactions = std::mem::take(&mut session.seen.interactions);
         if !closing {
             out.extend(
-                children
-                    .iter()
-                    .map(|conv| Out::Client(project::child_announcement(&sid, conv, &session.seen))),
+                children.iter().map(|conv| {
+                    Out::Client(project::child_announcement(&sid, conv, &session.seen))
+                }),
             );
             for conv in &children {
                 self.open_child_stream(&sid, conv);
             }
+            for elicit in completed {
+                out.push(Out::Client(
+                    json!({"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":elicit}}),
+                ));
+            }
         }
         for parked in interactions {
+            match parked.kind.as_str() {
+                "askQuestion" => {
+                    // Cancel the question and its prompt: the donor tends to
+                    // start a fresh one after a cancelled question.
+                    let _ = self
+                        .call("HandleCascadeUserInteraction", lifecycle::answer(&parked))
+                        .await;
+                    if parked.parent {
+                        if let Some(session) = self.sessions.get_mut(&sid) {
+                            session.seen.request_cancel();
+                        }
+                        let _ = self
+                            .call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid))
+                            .await;
+                    } else {
+                        let _ = self
+                            .call(
+                                "CancelCascadeInvocation",
+                                lifecycle::close(&parked.cascade_id),
+                            )
+                            .await;
+                    }
+                    continue;
+                }
+                "elicitation" => {
+                    self.forward_elicitation(&sid, parked, &mut out).await;
+                    continue;
+                }
+                _ => {}
+            }
             let parent_park = parked.parent;
             let answered = self
                 .call("HandleCascadeUserInteraction", lifecycle::answer(&parked))
@@ -526,6 +650,87 @@ impl Bridge {
         out
     }
 
+    /// Forward an elicitation to the client, or render it as text and cancel
+    /// when the option or the client's capabilities call for that.
+    async fn forward_elicitation(
+        &mut self,
+        sid: &str,
+        parked: project::PendingInteraction,
+        out: &mut Vec<Out>,
+    ) {
+        let url_mode = parked.url.is_some();
+        let capable = if url_mode {
+            self.client_url
+        } else {
+            self.client_form
+        };
+        if self.elicit_text || !capable {
+            if parked.parent {
+                out.push(update(
+                    sid,
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": format!("q{}", parked.step_index),
+                        "content": {"type": "text", "text": project::elicitation_text(&parked)},
+                    }),
+                ));
+            }
+            let _ = self
+                .call("HandleCascadeUserInteraction", lifecycle::answer(&parked))
+                .await;
+            return;
+        }
+        self.elicit_seq += 1;
+        let rid = format!("e{}", self.elicit_seq);
+        let mut request = json!({
+            "message": parked.message.clone().unwrap_or_default(),
+            "sessionId": sid,
+        });
+        if url_mode {
+            request["url"] = json!(parked.url);
+            request["elicitationId"] = json!(rid);
+        } else {
+            request["requestedSchema"] = parked
+                .schema
+                .clone()
+                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+        }
+        out.push(Out::Client(
+            json!({"jsonrpc":"2.0","id":rid,"method":"elicitation/create","params":request}),
+        ));
+        if let Some(session) = self.sessions.get_mut(sid) {
+            session.seen.elicit_ids.insert(
+                format!("{}:{}", parked.cascade_id, parked.step_index),
+                rid.clone(),
+            );
+        }
+        self.pending_elicits.insert(rid, (sid.to_owned(), parked));
+    }
+
+    /// Cancel forwarded elicitations when their session's work is cancelled:
+    /// the client request is withdrawn and the donor park is released.
+    async fn abort_elicitations(&mut self, sid: &str, out: &mut Vec<Out>) {
+        let rids: Vec<String> = self
+            .pending_elicits
+            .iter()
+            .filter(|(_, (session, _))| session == sid)
+            .map(|(rid, _)| rid.clone())
+            .collect();
+        for rid in rids {
+            if let Some((_, parked)) = self.pending_elicits.remove(&rid) {
+                out.push(Out::Client(
+                    json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":rid}}),
+                ));
+                let _ = self
+                    .call(
+                        "HandleCascadeUserInteraction",
+                        lifecycle::elicitation_answer(&parked, "cancel", None),
+                    )
+                    .await;
+            }
+        }
+    }
+
     /// Answer a waiting close request; the session is silent from here on.
     fn flush_close(session: &mut Session) -> Vec<Out> {
         match session.close_reply.take() {
@@ -538,7 +743,10 @@ impl Bridge {
     }
 
     fn next_close_deadline(&self) -> Option<Instant> {
-        self.sessions.values().filter_map(|s| s.close_reply.as_ref().map(|(_, d)| *d)).min()
+        self.sessions
+            .values()
+            .filter_map(|s| s.close_reply.as_ref().map(|(_, d)| *d))
+            .min()
     }
 
     fn expire_closes(&mut self, now: Instant) -> Vec<Out> {
@@ -559,21 +767,6 @@ async fn write(w: &mut (impl AsyncWrite + Unpin), value: Value) -> io::Result<()
     line.push(b'\n');
     w.write_all(&line).await?;
     w.flush().await
-}
-
-/// The language-server listener is a descendant of the ACP peer, not of the
-/// parent process. Return that peer's pid once it exists.
-fn acp_peer_pid(root: u32) -> Option<u32> {
-    let tasks = std::fs::read_dir(format!("/proc/{root}/task")).ok()?;
-    for task in tasks.flatten() {
-        let Ok(contents) = std::fs::read_to_string(task.path().join("children")) else {
-            continue;
-        };
-        if let Some(child) = contents.split_whitespace().find_map(|t| t.parse::<u32>().ok()) {
-            return Some(child);
-        }
-    }
-    None
 }
 
 async fn serve(program: &str, args: &[String]) -> io::Result<()> {
@@ -598,26 +791,37 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
     let mut donor_out = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut donor_in = child.stdin.take().unwrap();
     // vocab-allow: ACP method name
-    write(&mut donor_in, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"roger","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{}}})).await?;
-    let init = donor_out.next_line().await?.ok_or_else(|| io::Error::other("donor closed before initialize"))?;
+    write(&mut donor_in, json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"roger","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{"elicitation":{"form":{},"url":{}}}}})).await?;
+    let init = donor_out
+        .next_line()
+        .await?
+        .ok_or_else(|| io::Error::other("donor closed before initialize"))?;
     let init: Value = serde_json::from_str(&init)?;
     if init.get("error").is_some() {
-        return Err(io::Error::other(format!("donor initialize rejected: {init}")));
+        return Err(io::Error::other(format!(
+            "donor initialize rejected: {init}"
+        )));
     }
     // The listener binds only after a session exists. This session is never
     // prompted; native sessions are separate cascade ids.
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
     // vocab-allow: ACP method name
     write(&mut donor_in, json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[],"_meta":{"antigravity":{"disableBuiltInTools":true}}}})).await?;
-    let created = donor_out.next_line().await?.ok_or_else(|| io::Error::other("donor closed before session"))?;
+    let created = donor_out
+        .next_line()
+        .await?
+        .ok_or_else(|| io::Error::other("donor closed before session"))?;
     let created: Value = serde_json::from_str(&created)?;
     if created.get("error").is_some() || created["result"]["sessionId"].as_str().is_none() {
-        return Err(io::Error::other(format!("donor session rejected: {created}")));
+        return Err(io::Error::other(format!(
+            "donor session rejected: {created}"
+        )));
     }
-    // Port discovery walks the process tree of this pid. The listener is owned
-    // by the ACP peer, a child of the process we spawned.
-    let peer = acp_peer_pid(root_pid).unwrap_or(root_pid);
-    host.pid_slot().store(peer, std::sync::atomic::Ordering::Release);
+    // Port discovery walks the whole tree from the spawned process: the
+    // listener may bind in that process itself or in a session worker, and
+    // registered MCP servers add unrelated children, so no child is a safe guess.
+    host.pid_slot()
+        .store(root_pid, std::sync::atomic::Ordering::Release);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut bridge = Bridge {
@@ -626,11 +830,14 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
         sessions: HashMap::new(),
         quota: None,
         updates: tx,
+        elicit_text: false,
+        client_form: false,
+        client_url: false,
+        pending_elicits: HashMap::new(),
+        elicit_seq: 0,
     };
     // Drain unsolicited donor frames so the pipe cannot fill.
-    tokio::spawn(async move {
-        while donor_out.next_line().await.ok().flatten().is_some() {}
-    });
+    tokio::spawn(async move { while donor_out.next_line().await.ok().flatten().is_some() {} });
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     loop {
@@ -678,7 +885,10 @@ mod tests {
 
     #[test]
     fn local_paths_decode_escapes_and_keep_plus_literal() {
-        assert_eq!(local_path("file:///work%20two").as_deref(), Some("/work two"));
+        assert_eq!(
+            local_path("file:///work%20two").as_deref(),
+            Some("/work two")
+        );
         assert_eq!(local_path("file:///a+b").as_deref(), Some("/a+b"));
         assert_eq!(local_path("/native/path").as_deref(), Some("/native/path"));
         assert_eq!(local_path("file://host/remote"), None);

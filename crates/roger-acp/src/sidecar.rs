@@ -509,7 +509,13 @@ impl SidecarClient {
         if root_pid == 0 {
             return Err("sidecar donor process is not running".into());
         }
-        let candidates = discover_loopback_ports(root_pid);
+        // Prefer the port a unary call already proved; the process-tree scan
+        // can come up empty while the donor churns descriptors.
+        let cached = self.cached_port.lock().ok().and_then(|g| *g);
+        let candidates = match cached {
+            Some(port) => vec![port],
+            None => discover_loopback_ports(root_pid),
+        };
         if candidates.is_empty() {
             return Err(format!(
                 "no loopback sidecar listener found for donor pid {root_pid}"
@@ -519,7 +525,15 @@ impl SidecarClient {
         let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         let stream = match timeout(SIDECAR_RPC_TIMEOUT, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => return Err(format!("sidecar connect {addr}: {err}")),
+            Ok(Err(err)) => {
+                if cached.is_some()
+                    && let Ok(mut g) = self.cached_port.lock()
+                    && *g == Some(port)
+                {
+                    *g = None;
+                }
+                return Err(format!("sidecar connect {addr}: {err}"));
+            }
             Err(_) => return Err(format!("sidecar connect {addr} timed out")),
         };
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
@@ -561,7 +575,9 @@ impl SidecarClient {
             let mut buf: Vec<u8> = Vec::new();
             while let Some(frame) = body.frame().await {
                 let Ok(frame) = frame else { break };
-                let Some(chunk) = frame.data_ref() else { continue };
+                let Some(chunk) = frame.data_ref() else {
+                    continue;
+                };
                 buf.extend_from_slice(chunk);
                 loop {
                     if buf.len() < 5 {

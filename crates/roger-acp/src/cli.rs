@@ -917,9 +917,12 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let connecting = args
-        .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "connect" | "open" | "agent" | "msp" | "cascade"));
+    let connecting = args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "connect" | "open" | "agent" | "msp" | "cascade"
+        )
+    });
     let result = rt.block_on(dispatch(args));
     // A server disconnect ends the bridge even if the caller still holds stdin
     // open. Tokio's blocking stdin read cannot be cancelled by dropping it.

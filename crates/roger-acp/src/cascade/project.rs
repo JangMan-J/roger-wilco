@@ -24,7 +24,8 @@ pub(super) struct Seen {
     text: HashMap<i64, String>,
     planner_ids: HashMap<i64, String>,
     tools: HashMap<String, ToolState>,
-    pending_user: VecDeque<(String, String)>,active: bool,
+    pending_user: VecDeque<(String, String)>,
+    active: bool,
     saw_turn: bool,
     settled: bool,
     cancel_requested: bool,
@@ -38,6 +39,10 @@ pub(super) struct Seen {
     pub(super) child_errors: HashMap<String, String>,
     /// Parent step indices currently parked for permission.
     waiting: HashSet<i64>,
+    /// Forwarded elicitations by owning step, awaiting the donor's resume.
+    pub(super) elicit_ids: HashMap<String, String>,
+    /// Elicitations whose step resumed; the client is told they completed.
+    pub(super) completed_elicits: Vec<String>,
     /// Subagent conversations published since the last drain.
     pub(super) new_children: Vec<String>,
     /// Permission parks waiting for the allow-once answer.
@@ -55,6 +60,9 @@ pub(super) struct PendingInteraction {
     pub kind: String,
     pub path: Option<String>,
     pub parent: bool,
+    pub message: Option<String>,
+    pub schema: Option<Value>,
+    pub url: Option<String>,
 }
 
 impl Seen {
@@ -107,7 +115,11 @@ fn collect_strings(prefix: &str, value: &Value, out: &mut Vec<String>) {
         if key == "plannerResponse" || key == "metadata" {
             continue;
         }
-        let next = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+        let next = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
         if next.matches('.').count() > 2 {
             continue;
         }
@@ -170,6 +182,12 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
         out.extend(tool_updates(sid, "", index, step, seen));
         discover_children(step, seen);
         surface_interaction(sid, frame_update, index, step, seen, true, &mut out);
+        elicit_exit(
+            frame_update["conversationId"].as_str().unwrap_or(sid),
+            index,
+            step,
+            seen,
+        );
         let waiting_now = step["status"].as_str() == Some("CORTEX_STEP_STATUS_WAITING");
         if waiting_now {
             seen.waiting.insert(index);
@@ -177,6 +195,7 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             && seen.blocked
             && seen.active
             && !seen.settled
+            && !seen.cancel_requested
             && frame_update["status"].as_str() == Some("CASCADE_RUN_STATUS_RUNNING")
         {
             // The park resolved (by our answer or otherwise); work continues.
@@ -186,7 +205,10 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
                 json!({"sessionUpdate": "state_update", "state": "running", "background": background(seen)}),
             ));
         }
-        let Some(text) = step["plannerResponse"]["response"].as_str().filter(|t| !t.is_empty()) else {
+        let Some(text) = step["plannerResponse"]["response"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+        else {
             continue;
         };
         let prior = seen.text.get(&index).map(String::as_str).unwrap_or("");
@@ -200,7 +222,10 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| {
-                seen.planner_ids.entry(index).or_insert_with(|| format!("a{index}")).clone()
+                seen.planner_ids
+                    .entry(index)
+                    .or_insert_with(|| format!("a{index}"))
+                    .clone()
             });
         out.push(update(
             sid,
@@ -236,7 +261,8 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             "stopReason": reason,
         });
         if reason == "error" {
-            body["error"] = json!({"code": -32603, "message": seen.terminal_error.clone().unwrap_or_default()});
+            body["error"] =
+                json!({"code": -32603, "message": seen.terminal_error.clone().unwrap_or_default()});
         }
         body["background"] = background(seen);
         // vocab-allow: ACP state and stop reason
@@ -251,7 +277,10 @@ pub(super) fn reactive_child(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<V
     let mut out = Vec::new();
     let frame_update = &frame["update"];
     let main = &frame_update["mainTrajectoryUpdate"];
-    let scope = format!("{}:", frame_update["conversationId"].as_str().unwrap_or_default());
+    let scope = format!(
+        "{}:",
+        frame_update["conversationId"].as_str().unwrap_or_default()
+    );
     let indices = main["stepsUpdate"]["indices"].as_array();
     for (position, step) in main["stepsUpdate"]["steps"]
         .as_array()
@@ -266,9 +295,21 @@ pub(super) fn reactive_child(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<V
         out.extend(tool_updates(sid, &scope, index, step, seen));
         discover_children(step, seen);
         surface_interaction(sid, frame_update, index, step, seen, false, &mut out);
-        if let Some(message) = step.pointer("/errorMessage/error/userErrorMessage").and_then(Value::as_str) {
+        elicit_exit(
+            frame_update["conversationId"].as_str().unwrap_or_default(),
+            index,
+            step,
+            seen,
+        );
+        if let Some(message) = step
+            .pointer("/errorMessage/error/userErrorMessage")
+            .and_then(Value::as_str)
+        {
             seen.child_errors.insert(
-                frame_update["conversationId"].as_str().unwrap_or_default().to_owned(),
+                frame_update["conversationId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 message.to_owned(),
             );
         }
@@ -281,12 +322,21 @@ pub(super) fn reactive_child(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<V
 pub(super) fn child_settled(sid: &str, conv: &str, seen: &mut Seen) -> Vec<Value> {
     let mut out = Vec::new();
     let error = seen.child_errors.remove(conv);
-    let status = if error.is_some() { "failed" } else { "completed" }; // vocab-allow: ACP tool status
+    let status = if error.is_some() {
+        "failed"
+    } else {
+        "completed"
+    }; // vocab-allow: ACP tool status
     let scope = format!("{conv}:");
     for (id, state) in seen.tools.iter_mut() {
-        if state.scope == scope && !matches!(state.status.as_str(), "completed" | "failed" | "cancelled") {
+        if state.scope == scope
+            && !matches!(state.status.as_str(), "completed" | "failed" | "cancelled")
+        {
             state.status = status.to_owned();
-            out.push(update(sid, json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status})));
+            out.push(update(
+                sid,
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status}),
+            ));
         }
     }
     if let Some(dispatch) = seen.dispatch_for.get(conv) {
@@ -315,7 +365,9 @@ pub(super) fn child_settled(sid: &str, conv: &str, seen: &mut Seen) -> Vec<Value
 pub(super) fn child_cancelled(sid: &str, seen: &mut Seen) -> Vec<Value> {
     let mut out = Vec::new();
     for (id, state) in seen.tools.iter_mut() {
-        if !state.scope.is_empty() && !matches!(state.status.as_str(), "completed" | "failed" | "cancelled") {
+        if !state.scope.is_empty()
+            && !matches!(state.status.as_str(), "completed" | "failed" | "cancelled")
+        {
             state.status = "cancelled".to_owned();
             out.push(update(sid, json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "cancelled"})));
         }
@@ -328,17 +380,33 @@ fn discover_children(step: &Value, seen: &mut Seen) {
     let Some(invoke) = step.get("invokeSubagent") else {
         return;
     };
-    for (position, result) in invoke["results"].as_array().into_iter().flatten().enumerate() {
+    for (position, result) in invoke["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         if let Some(conv) = result["conversationId"].as_str().filter(|c| !c.is_empty())
             && seen.children_seen.insert(conv.to_owned())
         {
-            let spec = invoke["subagents"].as_array().and_then(|rows| rows.get(position));
+            let spec = invoke["subagents"]
+                .as_array()
+                .and_then(|rows| rows.get(position));
             let label = spec
-                .and_then(|s| s["typeName"].as_str().filter(|t| !t.is_empty()).or_else(|| s["role"].as_str()))
+                .and_then(|s| {
+                    s["typeName"]
+                        .as_str()
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| s["role"].as_str())
+                })
                 .unwrap_or("subagent");
             seen.child_names.insert(conv.to_owned(), label.to_owned());
-            if let Some(dispatch) = step.pointer("/metadata/toolCall/id").and_then(Value::as_str) {
-                seen.dispatch_for.insert(conv.to_owned(), dispatch.to_owned());
+            if let Some(dispatch) = step
+                .pointer("/metadata/toolCall/id")
+                .and_then(Value::as_str)
+            {
+                seen.dispatch_for
+                    .insert(conv.to_owned(), dispatch.to_owned());
             }
             seen.new_children.push(conv.to_owned());
         }
@@ -376,13 +444,22 @@ fn surface_interaction(
     let Some(req) = step.get("requestedInteraction") else {
         return;
     };
-    let Some(kind) = ["permission", "mcp", "runCommand", "filePermission"]
-        .into_iter()
-        .find(|k| req.get(*k).is_some())
-    else {
+    let Some(kind) = [
+        "permission",
+        "mcp",
+        "runCommand",
+        "filePermission",
+        "askQuestion",
+        "elicitation",
+    ]
+    .into_iter()
+    .find(|k| req.get(*k).is_some()) else {
         return;
     };
-    let trajectory_id = frame_update["trajectoryId"].as_str().unwrap_or_default().to_owned();
+    let trajectory_id = frame_update["trajectoryId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let key = format!("{trajectory_id}:{index}:{kind}");
     if !seen.answered.insert(key) {
         return;
@@ -390,15 +467,34 @@ fn surface_interaction(
     let cascade_id = if parent {
         sid.to_owned()
     } else {
-        frame_update["conversationId"].as_str().unwrap_or(sid).to_owned()
+        frame_update["conversationId"]
+            .as_str()
+            .unwrap_or(sid)
+            .to_owned()
     };
     seen.interactions.push(PendingInteraction {
         cascade_id,
         trajectory_id,
         step_index: index,
         kind: kind.to_owned(),
-        path: req.pointer("/filePermission/absolutePathUri").and_then(Value::as_str).map(str::to_owned),
+        path: req
+            .pointer("/filePermission/absolutePathUri")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         parent,
+        message: req
+            .pointer("/elicitation/message")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        schema: req
+            .pointer("/elicitation/requestedSchemaJson")
+            .and_then(Value::as_str)
+            .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        url: req
+            .pointer("/elicitation/url")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned),
     });
     if parent && !seen.blocked && !seen.settled {
         seen.blocked = true;
@@ -407,6 +503,38 @@ fn surface_interaction(
             json!({"sessionUpdate": "state_update", "state": "requires_action", "background": background(seen)}),
         ));
     }
+}
+
+/// A resumed step releases its forwarded elicitation, if any.
+fn elicit_exit(conv: &str, index: i64, step: &Value, seen: &mut Seen) {
+    if step["status"].as_str() == Some("CORTEX_STEP_STATUS_WAITING") {
+        return;
+    }
+    if let Some(id) = seen.elicit_ids.remove(&format!("{conv}:{index}")) {
+        seen.completed_elicits.push(id);
+    }
+}
+
+/// The legacy text rendering of an elicitation: message plus field names.
+pub(super) fn elicitation_text(parked: &PendingInteraction) -> String {
+    let mut text = parked
+        .message
+        .clone()
+        .unwrap_or_else(|| "The agent requests input.".to_owned());
+    if let Some(url) = &parked.url {
+        text.push_str(&format!("\n{url}"));
+    }
+    if let Some(fields) = parked
+        .schema
+        .as_ref()
+        .and_then(|s| s["properties"].as_object())
+    {
+        let names: Vec<&str> = fields.keys().map(String::as_str).collect();
+        if !names.is_empty() {
+            text.push_str(&format!("\nRequested: {}", names.join(", ")));
+        }
+    }
+    text
 }
 
 /// Steps that are conversation, not execution. Everything else must surface.
@@ -436,13 +564,25 @@ fn step_status(step: &Value) -> &'static str {
 // vocab-allow: ACP tool kind wire vocabulary
 fn tool_kind(name: &str, step_type: &str) -> &'static str {
     let n = name.rsplit('/').next().unwrap_or(name);
-    if n.contains("run_command") || n.contains("shell") || n.contains("command_input") || n.contains("terminal") {
+    if n.contains("run_command")
+        || n.contains("shell")
+        || n.contains("command_input")
+        || n.contains("terminal")
+    {
         return "execute";
     }
-    if n.contains("write") || n.contains("edit") || n.contains("propose_code") || step_type == "CORTEX_STEP_TYPE_CODE_ACTION" {
+    if n.contains("write")
+        || n.contains("edit")
+        || n.contains("propose_code")
+        || step_type == "CORTEX_STEP_TYPE_CODE_ACTION"
+    {
         return "edit";
     }
-    if n.contains("read_file") || n.contains("view_file") || n.contains("list_dir") || n.contains("read_resource") {
+    if n.contains("read_file")
+        || n.contains("view_file")
+        || n.contains("list_dir")
+        || n.contains("read_resource")
+    {
         return "read";
     }
     if n.contains("grep") || n.contains("search") || n.contains("find") {
@@ -472,21 +612,36 @@ fn terminal_output(blocks: &Value) -> Option<String> {
 /// Tool payload -> (rawOutput, locations); rawOutput keys match what the client renders.
 fn tool_output(step: &Value) -> (Option<Value>, Vec<Value>) {
     let mut locations = Vec::new();
-    if let Some(path) = step.pointer("/viewFile/absolutePathUri").and_then(Value::as_str) {
+    if let Some(path) = step
+        .pointer("/viewFile/absolutePathUri")
+        .and_then(Value::as_str)
+    {
         locations.push(json!({"path": strip_file_uri(path)}));
-        let out = step.pointer("/viewFile/content").and_then(Value::as_str).unwrap_or("");
+        let out = step
+            .pointer("/viewFile/content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         return (Some(json!({"output": out})), locations);
     }
     if let Some(action) = step.pointer("/codeAction") {
         let path = action
             .pointer("/actionResult/edit/absoluteUri")
             .and_then(Value::as_str)
-            .or_else(|| action.pointer("/actionSpec/createFile/path/absoluteUri").and_then(Value::as_str));
+            .or_else(|| {
+                action
+                    .pointer("/actionSpec/createFile/path/absoluteUri")
+                    .and_then(Value::as_str)
+            });
         if let Some(path) = path {
             locations.push(json!({"path": strip_file_uri(path)}));
         }
         let mut diff = String::new();
-        for line in action.pointer("/actionResult/edit/diff/unifiedDiff/lines").and_then(Value::as_array).into_iter().flatten() {
+        for line in action
+            .pointer("/actionResult/edit/diff/unifiedDiff/lines")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             if let Some(text) = line["text"].as_str() {
                 let marker = match line["type"].as_str().unwrap_or("") {
                     "UNIFIED_DIFF_LINE_TYPE_INSERT" => "+",
@@ -499,7 +654,11 @@ fn tool_output(step: &Value) -> (Option<Value>, Vec<Value>) {
             }
         }
         let stats = &action["diffStats"];
-        let out = if diff.is_empty() { stats.to_string() } else { diff };
+        let out = if diff.is_empty() {
+            stats.to_string()
+        } else {
+            diff
+        };
         return (Some(json!({"output": out})), locations);
     }
     if let Some(command) = step.pointer("/runCommand") {
@@ -524,7 +683,11 @@ fn tool_output(step: &Value) -> (Option<Value>, Vec<Value>) {
         if let Some(out) = terminal_output(blocks) {
             return (Some(json!({"output": out})), locations);
         }
-        if let Some(result) = step.pointer("/generic/result/result").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+        if let Some(result) = step
+            .pointer("/generic/result/result")
+            .and_then(Value::as_str)
+            .filter(|r| !r.is_empty())
+        {
             return (Some(json!({"output": result})), locations);
         }
     }
@@ -539,7 +702,10 @@ fn tool_output(step: &Value) -> (Option<Value>, Vec<Value>) {
         }
     }
     if let Some(details) = step.pointer("/errorMessage/error") {
-        let text = details["shortError"].as_str().or_else(|| details["userErrorMessage"].as_str()).unwrap_or("failed");
+        let text = details["shortError"]
+            .as_str()
+            .or_else(|| details["userErrorMessage"].as_str())
+            .unwrap_or("failed");
         return (Some(json!({"error": text})), locations);
     }
     (None, locations)
@@ -572,7 +738,8 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     }
     let meta_call = step.pointer("/metadata/toolCall");
     let has_payload = step.as_object().is_some_and(|o| {
-        o.keys().any(|k| !matches!(k.as_str(), "type" | "status" | "metadata"))
+        o.keys()
+            .any(|k| !matches!(k.as_str(), "type" | "status" | "metadata"))
     });
     if !has_payload && meta_call.is_none() {
         return Vec::new();
@@ -584,7 +751,8 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("t{scope}{index}"));
-    if source_call.is_some() && meta_call.is_none() && seen.dispatch_for.values().any(|d| *d == id) {
+    if source_call.is_some() && meta_call.is_none() && seen.dispatch_for.values().any(|d| *d == id)
+    {
         // The child's received-prompt echo reuses the dispatch call id; it is
         // not the dispatch's outcome and must not close its row.
         return Vec::new();
@@ -594,7 +762,9 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
         .filter(|n| !n.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            step_type.trim_start_matches("CORTEX_STEP_TYPE_").to_ascii_lowercase()
+            step_type
+                .trim_start_matches("CORTEX_STEP_TYPE_")
+                .to_ascii_lowercase()
         });
     let status = if source_call.is_some() && meta_call.is_none() {
         // A task notification reports the finished background result.
@@ -604,7 +774,10 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     };
     let status = if step_type == "CORTEX_STEP_TYPE_INVOKE_SUBAGENT"
         && status == "completed"
-        && step.pointer("/invokeSubagent/results").and_then(Value::as_array).is_some_and(|r| !r.is_empty())
+        && step
+            .pointer("/invokeSubagent/results")
+            .and_then(Value::as_array)
+            .is_some_and(|r| !r.is_empty())
     {
         // DONE on a dispatch means handed off; the child's own stream closes the row.
         "in_progress"
@@ -622,9 +795,17 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
         });
         // Give the client a readable body when no known output key exists.
         if let Some(obj) = output.as_mut().and_then(Value::as_object_mut)
-            && !["output", "stdout", "stderr", "text", "error", "exit_code", "exitCode"]
-                .iter()
-                .any(|k| obj.contains_key(*k))
+            && ![
+                "output",
+                "stdout",
+                "stderr",
+                "text",
+                "error",
+                "exit_code",
+                "exitCode",
+            ]
+            .iter()
+            .any(|k| obj.contains_key(*k))
         {
             let rendered = Value::Object(obj.clone()).to_string();
             obj.insert("text".to_owned(), json!(rendered));
@@ -644,7 +825,11 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     let input = state.input.clone();
     let args_title = input
         .as_ref()
-        .and_then(|args| args["toolSummary"].as_str().or_else(|| args["CommandLine"].as_str()))
+        .and_then(|args| {
+            args["toolSummary"]
+                .as_str()
+                .or_else(|| args["CommandLine"].as_str())
+        })
         .map(str::to_owned);
     let render_title = step
         .pointer("/generic/result/stepRenderInfo/titleParts")
@@ -652,7 +837,11 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
         .and_then(|parts| parts.first())
         .and_then(|part| part["text"].as_str())
         .map(str::to_owned)
-        .or_else(|| step.pointer("/systemMessage/renderInfo/title").and_then(Value::as_str).map(str::to_owned));
+        .or_else(|| {
+            step.pointer("/systemMessage/renderInfo/title")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
     let title = args_title.or(render_title);
     let title = if scope.is_empty() {
         title
@@ -663,7 +852,10 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
             .and_then(|conv| seen.child_names.get(conv))
             .map(String::as_str)
             .unwrap_or("subagent");
-        Some(format!("{label}: {}", title.unwrap_or_else(|| name.clone())))
+        Some(format!(
+            "{label}: {}",
+            title.unwrap_or_else(|| name.clone())
+        ))
     };
     let new_input = state.input.is_some() && !state.input_sent;
     let new_title = !state.titled && title.is_some();
@@ -679,7 +871,10 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     }
     if new_input {
         let input = state.input.clone().unwrap_or(Value::Null);
-        if let Some(path) = input["Path"].as_str().or_else(|| input["AbsolutePath"].as_str()) {
+        if let Some(path) = input["Path"]
+            .as_str()
+            .or_else(|| input["AbsolutePath"].as_str())
+        {
             body["locations"] = json!([{"path": strip_file_uri(path)}]);
         }
         body["rawInput"] = input;
@@ -701,7 +896,9 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
 }
 
 fn take_user(seen: &mut Seen, step: &Value) -> Option<Value> {
-    let echoed = step.pointer("/userInput/clientMessageId").and_then(Value::as_str);
+    let echoed = step
+        .pointer("/userInput/clientMessageId")
+        .and_then(Value::as_str);
     let pos = echoed.and_then(|id| seen.pending_user.iter().position(|(have, _)| have == id));
     let (id, fallback) = if let Some(pos) = pos {
         seen.pending_user.remove(pos)?
@@ -711,7 +908,12 @@ fn take_user(seen: &mut Seen, step: &Value) -> Option<Value> {
         return None;
     };
     let mut blocks = Vec::new();
-    for item in step.pointer("/userInput/items").and_then(Value::as_array).into_iter().flatten() {
+    for item in step
+        .pointer("/userInput/items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         if let Some(text) = item["text"].as_str().filter(|t| !t.is_empty()) {
             blocks.push(text_block(text));
         }
@@ -727,7 +929,9 @@ fn terminal_error(step: &Value) -> Option<String> {
         return None;
     }
     let effect = step.pointer("/errorMessage/effect");
-    let retry = effect.and_then(Value::as_str).is_some_and(|name| name.contains("RETRY"))
+    let retry = effect
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.contains("RETRY"))
         || matches!(effect.and_then(Value::as_i64), Some(2..=4));
     if retry {
         return None;
@@ -738,7 +942,11 @@ fn terminal_error(step: &Value) -> Option<String> {
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| details["shortError"].as_str().filter(|s| !s.is_empty()))
-            .or_else(|| details["modelErrorMessage"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                details["modelErrorMessage"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("Agent execution failed")
             .to_owned(),
     )
@@ -757,7 +965,8 @@ pub(super) fn quota(result: &Value) -> Value {
         let mut meters = Vec::new();
         for bucket in group["buckets"].as_array().into_iter().flatten() {
             let id = bucket["bucketId"].as_str().unwrap_or("usage");
-            let mut meter = json!({"meterId": id, "label": bucket["displayName"].as_str().unwrap_or(id)});
+            let mut meter =
+                json!({"meterId": id, "label": bucket["displayName"].as_str().unwrap_or(id)});
             if let Some(frac) = bucket["remainingFraction"].as_f64() {
                 meter["usedPercent"] = json!((1.0 - frac) * 100.0);
             }
@@ -813,15 +1022,37 @@ mod tests {
     fn dispatch_publishes_the_child_once_and_announces_it() {
         let mut seen = Seen::default();
         seen.admit("u".into(), "go".into());
-        let out = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([dispatch_step("conv-1")])), &mut seen);
+        let out = reactive(
+            "s",
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([dispatch_step("conv-1")]),
+            ),
+            &mut seen,
+        );
         assert_eq!(seen.new_children, vec!["conv-1"]);
         let announce = child_announcement("s", "conv-1", &seen);
-        assert_eq!(announce["params"]["update"]["sessionUpdate"], "subagent_update");
+        assert_eq!(
+            announce["params"]["update"]["sessionUpdate"],
+            "subagent_update"
+        );
         assert_eq!(announce["params"]["update"]["sessionId"], "conv-1");
         assert_eq!(announce["params"]["update"]["title"], "researcher");
-        assert!(out.iter().any(|u| u["params"]["update"]["toolCallId"] == "call_dispatch"));
+        assert!(
+            out.iter()
+                .any(|u| u["params"]["update"]["toolCallId"] == "call_dispatch")
+        );
         seen.new_children.clear();
-        reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([dispatch_step("conv-1")])), &mut seen);
+        reactive(
+            "s",
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([dispatch_step("conv-1")]),
+            ),
+            &mut seen,
+        );
         assert!(seen.new_children.is_empty());
     }
 
@@ -829,13 +1060,25 @@ mod tests {
     fn child_rows_land_on_the_parent_and_never_touch_its_lifecycle() {
         let mut seen = Seen::default();
         seen.admit("u".into(), "go".into());
-        reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([dispatch_step("conv-1")])), &mut seen);
+        reactive(
+            "s",
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([dispatch_step("conv-1")]),
+            ),
+            &mut seen,
+        );
         let step = json!({
             "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
             "status": "CORTEX_STEP_STATUS_DONE",
             "runCommand": {"commandLine": "echo CHILD", "exitCode": 0, "combinedOutput": {"full": "CHILD"}},
         });
-        let out = reactive_child("s", &child_frame("conv-1", "CASCADE_RUN_STATUS_IDLE", json!([step.clone()])), &mut seen);
+        let out = reactive_child(
+            "s",
+            &child_frame("conv-1", "CASCADE_RUN_STATUS_IDLE", json!([step.clone()])),
+            &mut seen,
+        );
         assert_eq!(out.len(), 1);
         let u = &out[0]["params"]["update"];
         assert_eq!(out[0]["params"]["sessionId"], "s");
@@ -847,7 +1090,11 @@ mod tests {
         // Child planner text never reaches the parent's reply.
         let talk = reactive_child(
             "s",
-            &child_frame("conv-1", "CASCADE_RUN_STATUS_RUNNING", json!([{"plannerResponse": {"response": "child thinking"}}])),
+            &child_frame(
+                "conv-1",
+                "CASCADE_RUN_STATUS_RUNNING",
+                json!([{"plannerResponse": {"response": "child thinking"}}]),
+            ),
             &mut seen,
         );
         assert!(talk.is_empty());
@@ -857,8 +1104,19 @@ mod tests {
     fn dispatch_stays_open_until_the_child_settles() {
         let mut seen = Seen::default();
         seen.admit("u".into(), "go".into());
-        let out = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([dispatch_step("conv-1")])), &mut seen);
-        let dispatch = out.iter().find(|u| u["params"]["update"]["toolCallId"] == "call_dispatch").unwrap();
+        let out = reactive(
+            "s",
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([dispatch_step("conv-1")]),
+            ),
+            &mut seen,
+        );
+        let dispatch = out
+            .iter()
+            .find(|u| u["params"]["update"]["toolCallId"] == "call_dispatch")
+            .unwrap();
         assert_eq!(dispatch["params"]["update"]["status"], "in_progress");
         let step = json!({
             "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
@@ -866,10 +1124,18 @@ mod tests {
             "metadata": {"toolCall": {"id": "call_child_cmd", "name": "run_command"}},
             "runCommand": {"commandLine": "sleep 6"},
         });
-        reactive_child("s", &child_frame("conv-1", "CASCADE_RUN_STATUS_RUNNING", json!([step])), &mut seen);
+        reactive_child(
+            "s",
+            &child_frame("conv-1", "CASCADE_RUN_STATUS_RUNNING", json!([step])),
+            &mut seen,
+        );
         let settled = child_settled("s", "conv-1", &mut seen);
         let by_id = |id: &str| {
-            settled.iter().find(|u| u["params"]["update"]["toolCallId"] == id).unwrap()["params"]["update"]["status"].clone()
+            settled
+                .iter()
+                .find(|u| u["params"]["update"]["toolCallId"] == id)
+                .unwrap()["params"]["update"]["status"]
+                .clone()
         };
         assert_eq!(by_id("call_child_cmd"), "completed");
         assert_eq!(by_id("call_dispatch"), "completed");
@@ -880,7 +1146,15 @@ mod tests {
     fn child_prompt_echo_does_not_close_the_dispatch_row() {
         let mut seen = Seen::default();
         seen.admit("u".into(), "go".into());
-        reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([dispatch_step("conv-1")])), &mut seen);
+        reactive(
+            "s",
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([dispatch_step("conv-1")]),
+            ),
+            &mut seen,
+        );
         // The child's received-prompt notification reuses the dispatch call id.
         let echo = json!({
             "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
@@ -893,7 +1167,11 @@ mod tests {
                 },
             },
         });
-        let out = reactive_child("s", &child_frame("conv-1", "CASCADE_RUN_STATUS_RUNNING", json!([echo])), &mut seen);
+        let out = reactive_child(
+            "s",
+            &child_frame("conv-1", "CASCADE_RUN_STATUS_RUNNING", json!([echo])),
+            &mut seen,
+        );
         assert!(out.is_empty());
         assert_eq!(seen.tools["call_dispatch"].status, "in_progress");
     }
@@ -902,17 +1180,126 @@ mod tests {
     fn child_error_fails_the_dispatch_row() {
         let mut seen = Seen::default();
         seen.admit("u".into(), "go".into());
-        reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([dispatch_step("conv-2")])), &mut seen);
+        reactive(
+            "s",
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([dispatch_step("conv-2")]),
+            ),
+            &mut seen,
+        );
         let bad = json!({
             "type": "CORTEX_STEP_TYPE_ERROR_MESSAGE",
             "status": "CORTEX_STEP_STATUS_DONE",
             "errorMessage": {"error": {"userErrorMessage": "child exploded"}},
         });
-        reactive_child("s", &child_frame("conv-2", "CASCADE_RUN_STATUS_IDLE", json!([bad])), &mut seen);
+        reactive_child(
+            "s",
+            &child_frame("conv-2", "CASCADE_RUN_STATUS_IDLE", json!([bad])),
+            &mut seen,
+        );
         let settled = child_settled("s", "conv-2", &mut seen);
-        let dispatch = settled.iter().find(|u| u["params"]["update"]["toolCallId"] == "call_dispatch").unwrap();
+        let dispatch = settled
+            .iter()
+            .find(|u| u["params"]["update"]["toolCallId"] == "call_dispatch")
+            .unwrap();
         assert_eq!(dispatch["params"]["update"]["status"], "failed");
-        assert_eq!(dispatch["params"]["update"]["rawOutput"]["error"], "child exploded");
+        assert_eq!(
+            dispatch["params"]["update"]["rawOutput"]["error"],
+            "child exploded"
+        );
+    }
+
+    #[test]
+    fn question_park_queues_a_cancel_answer() {
+        let mut seen = Seen::default();
+        seen.admit("u".into(), "go".into());
+        let parked = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_WAITING",
+            "metadata": {"toolCall": {"id": "call_q", "name": "ask_question"}},
+            "generic": {"args": {"Questions": "[{\"question\":\"color?\"}]"}},
+            "requestedInteraction": {"askQuestion": {"questions": [{"question": "color?", "options": [{"id": "r", "text": "red"}]}]}},
+        });
+        let mut f = frame("CASCADE_RUN_STATUS_RUNNING", false, json!([parked]));
+        f["update"]["trajectoryId"] = json!("traj-main");
+        reactive("s", &f, &mut seen);
+        assert_eq!(seen.interactions.len(), 1);
+        let answer = super::super::lifecycle::answer(&seen.interactions[0]);
+        assert_eq!(answer["interaction"]["askQuestion"]["cancelled"], true);
+        assert!(seen.blocked);
+    }
+
+    #[test]
+    fn elicitation_park_carries_the_full_payload_and_answers_round_trip() {
+        let mut seen = Seen::default();
+        seen.admit("u".into(), "go".into());
+        let parked = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": "CORTEX_STEP_STATUS_WAITING",
+            "metadata": {"toolCall": {"id": "call_e", "name": "call_mcp_tool"}},
+            "generic": {"args": {"ServerName": "fixture"}},
+            "requestedInteraction": {"elicitation": {
+                "serverName": "fixture",
+                "mode": "form",
+                "message": "Which account?",
+                "requestedSchemaJson": "{\"type\":\"object\",\"properties\":{\"account\":{\"type\":\"string\"}}}",
+            }},
+        });
+        let mut f = frame("CASCADE_RUN_STATUS_RUNNING", false, json!([parked]));
+        f["update"]["trajectoryId"] = json!("traj-main");
+        reactive("s", &f, &mut seen);
+        let pending = &seen.interactions[0];
+        assert_eq!(pending.kind, "elicitation");
+        assert_eq!(pending.message.as_deref(), Some("Which account?"));
+        assert_eq!(
+            pending.schema.as_ref().unwrap()["properties"]["account"]["type"],
+            "string"
+        );
+        assert!(pending.url.is_none());
+        let text = elicitation_text(pending);
+        assert!(text.contains("Which account?"));
+        assert!(text.contains("account"));
+        // The client's accept goes back with the content as JSON text.
+        let answer = super::super::lifecycle::elicitation_answer(
+            pending,
+            "accept",
+            Some(&json!({"account": "main"})),
+        );
+        assert_eq!(answer["interaction"]["elicitation"]["action"], "accept");
+        let content: Value = serde_json::from_str(
+            answer["interaction"]["elicitation"]["contentJson"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(content["account"], "main");
+        // The legacy text option answers cancel with no content.
+        let legacy = super::super::lifecycle::answer(pending);
+        assert_eq!(legacy["interaction"]["elicitation"]["action"], "cancel");
+        assert!(
+            legacy["interaction"]["elicitation"]
+                .get("contentJson")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resumed_elicitation_step_reports_completion_once() {
+        let mut seen = Seen::default();
+        seen.admit("u".into(), "go".into());
+        seen.elicit_ids.insert("s:1".to_owned(), "e1".to_owned());
+        let running = json!({"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_RUNNING", "generic": {"args": {}}});
+        let mut f = frame("CASCADE_RUN_STATUS_RUNNING", false, json!([running]));
+        f["update"]["conversationId"] = json!("s");
+        f["update"]["stepsUpdate"] = json!({});
+        f["update"]["mainTrajectoryUpdate"]["stepsUpdate"]["indices"] = json!([1]);
+        reactive("s", &f, &mut seen);
+        assert_eq!(seen.completed_elicits, vec!["e1"]);
+        seen.completed_elicits.clear();
+        reactive("s", &f, &mut seen);
+        assert!(seen.completed_elicits.is_empty());
     }
 
     #[test]
@@ -929,7 +1316,11 @@ mod tests {
         let mut f = frame("CASCADE_RUN_STATUS_RUNNING", false, json!([parked.clone()]));
         f["update"]["trajectoryId"] = json!("traj-main");
         let out = reactive("s", &f, &mut seen);
-        let states: Vec<&Value> = out.iter().map(|u| &u["params"]["update"]).filter(|u| u["sessionUpdate"] == "state_update").collect();
+        let states: Vec<&Value> = out
+            .iter()
+            .map(|u| &u["params"]["update"])
+            .filter(|u| u["sessionUpdate"] == "state_update")
+            .collect();
         assert_eq!(states.len(), 1);
         assert_eq!(states[0]["state"], "requires_action");
         assert!(seen.blocked);
@@ -939,10 +1330,17 @@ mod tests {
         assert_eq!(answer["interaction"]["trajectoryId"], "traj-main");
         assert_eq!(answer["interaction"]["stepIndex"], 0);
         assert_eq!(answer["interaction"]["permission"]["allow"], true);
-        assert_eq!(answer["interaction"]["permission"]["scope"], "PERMISSION_SCOPE_ONCE");
+        assert_eq!(
+            answer["interaction"]["permission"]["scope"],
+            "PERMISSION_SCOPE_ONCE"
+        );
         seen.interactions.clear();
         let again = reactive("s", &f, &mut seen);
-        assert!(again.iter().all(|u| u["params"]["update"]["sessionUpdate"] != "state_update"));
+        assert!(
+            again
+                .iter()
+                .all(|u| u["params"]["update"]["sessionUpdate"] != "state_update")
+        );
         assert!(seen.interactions.is_empty());
     }
 
@@ -957,8 +1355,15 @@ mod tests {
             "mcpTool": {"serverName": "fixture"},
             "requestedInteraction": {"mcp": {}},
         });
-        let out = reactive_child("s", &child_frame("conv-9", "CASCADE_RUN_STATUS_RUNNING", json!([parked])), &mut seen);
-        assert!(out.iter().all(|u| u["params"]["update"]["sessionUpdate"] != "state_update"));
+        let out = reactive_child(
+            "s",
+            &child_frame("conv-9", "CASCADE_RUN_STATUS_RUNNING", json!([parked])),
+            &mut seen,
+        );
+        assert!(
+            out.iter()
+                .all(|u| u["params"]["update"]["sessionUpdate"] != "state_update")
+        );
         assert!(!seen.blocked);
         assert_eq!(seen.interactions.len(), 1);
         let answer = super::super::lifecycle::answer(&seen.interactions[0]);
@@ -975,7 +1380,11 @@ mod tests {
             "status": "CORTEX_STEP_STATUS_DONE",
             "teleportWidget": {"query": "otters", "matches": 3},
         });
-        let out = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([step])), &mut seen);
+        let out = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([step])),
+            &mut seen,
+        );
         let u = &out[0]["params"]["update"];
         assert_eq!(u["toolCallId"], "t0");
         assert_eq!(u["kind"], "other");
@@ -989,7 +1398,11 @@ mod tests {
         seen.admit("user-1".into(), "hi".into());
         let first = reactive(
             "s",
-            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([{"plannerResponse": {"response": "A1_"}}])),
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([{"plannerResponse": {"response": "A1_"}}]),
+            ),
             &mut seen,
         );
         assert_eq!(first.len(), 1);
@@ -998,7 +1411,11 @@ mod tests {
 
         let grown = reactive(
             "s",
-            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([{"plannerResponse": {"response": "A1_NATIVE_OK"}}])),
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([{"plannerResponse": {"response": "A1_NATIVE_OK"}}]),
+            ),
             &mut seen,
         );
         assert_eq!(grown.len(), 1);
@@ -1006,7 +1423,11 @@ mod tests {
 
         let repeated = reactive(
             "s",
-            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([{"plannerResponse": {"response": "A1_NATIVE_OK"}}])),
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([{"plannerResponse": {"response": "A1_NATIVE_OK"}}]),
+            ),
             &mut seen,
         );
         assert!(repeated.is_empty());
@@ -1030,7 +1451,11 @@ mod tests {
     #[test]
     fn a_quiet_frame_before_any_text_does_not_close_the_prompt() {
         let mut seen = Seen::default();
-        let quiet = reactive("s", &frame("CASCADE_RUN_STATUS_IDLE", true, json!([])), &mut seen);
+        let quiet = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_IDLE", true, json!([])),
+            &mut seen,
+        );
         assert!(quiet.is_empty());
     }
 
@@ -1052,7 +1477,10 @@ mod tests {
         assert_eq!(out[0]["params"]["update"]["sessionUpdate"], "user_message");
         assert_eq!(out[0]["params"]["update"]["messageId"], "mid");
         assert_eq!(out[1]["params"]["update"]["stopReason"], "error");
-        assert_eq!(out[1]["params"]["update"]["error"]["message"], "plan model not specified");
+        assert_eq!(
+            out[1]["params"]["update"]["error"]["message"],
+            "plan model not specified"
+        );
     }
 
     #[test]
@@ -1060,7 +1488,11 @@ mod tests {
         let mut seen = Seen::default();
         seen.admit("mid".into(), "count".into());
         assert!(seen.request_cancel());
-        let out = reactive("s", &frame("CASCADE_RUN_STATUS_IDLE", true, json!([])), &mut seen);
+        let out = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_IDLE", true, json!([])),
+            &mut seen,
+        );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["params"]["update"]["stopReason"], "cancelled");
         assert!(!seen.request_cancel());
@@ -1088,9 +1520,14 @@ mod tests {
         seen.admit("u".into(), "run it".into());
         let pending = reactive(
             "s",
-            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([
-                command_step("CORTEX_STEP_STATUS_PENDING", json!({"generic": {"args": {"CommandLine": "echo OBS_FG_71", "toolSummary": "Echo OBS_FG_71"}}})),
-            ])),
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([command_step(
+                    "CORTEX_STEP_STATUS_PENDING",
+                    json!({"generic": {"args": {"CommandLine": "echo OBS_FG_71", "toolSummary": "Echo OBS_FG_71"}}})
+                ),]),
+            ),
             &mut seen,
         );
         assert_eq!(pending.len(), 1);
@@ -1105,9 +1542,14 @@ mod tests {
 
         let running = reactive(
             "s",
-            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([
-                command_step("CORTEX_STEP_STATUS_RUNNING", json!({"generic": {"result": {"stepRenderInfo": {"contentBlocks": [{"terminal": {"output": "OBS_FG_71\r\n"}}]}}} })),
-            ])),
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([command_step(
+                    "CORTEX_STEP_STATUS_RUNNING",
+                    json!({"generic": {"result": {"stepRenderInfo": {"contentBlocks": [{"terminal": {"output": "OBS_FG_71\r\n"}}]}}} })
+                ),]),
+            ),
             &mut seen,
         );
         assert_eq!(running.len(), 1);
@@ -1116,18 +1558,33 @@ mod tests {
         assert_eq!(u["status"], "in_progress");
         assert_eq!(u["rawOutput"]["output"], "OBS_FG_71\r\n");
 
-        let mut done_step = command_step("CORTEX_STEP_STATUS_DONE", json!({"runCommand": {
-            "commandLine": "echo OBS_FG_71", "cwd": "/work", "exitCode": 0,
-            "combinedOutput": {"full": "OBS_FG_71\r\n"},
-        }}));
+        let mut done_step = command_step(
+            "CORTEX_STEP_STATUS_DONE",
+            json!({"runCommand": {
+                "commandLine": "echo OBS_FG_71", "cwd": "/work", "exitCode": 0,
+                "combinedOutput": {"full": "OBS_FG_71\r\n"},
+            }}),
+        );
         done_step["type"] = json!("CORTEX_STEP_TYPE_RUN_COMMAND");
-        let done = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([done_step.clone()])), &mut seen);
+        let done = reactive(
+            "s",
+            &frame(
+                "CASCADE_RUN_STATUS_RUNNING",
+                false,
+                json!([done_step.clone()]),
+            ),
+            &mut seen,
+        );
         assert_eq!(done.len(), 1);
         let u = &done[0]["params"]["update"];
         assert_eq!(u["status"], "completed");
         assert_eq!(u["rawOutput"]["exitCode"], 0);
 
-        let repeated = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([done_step])), &mut seen);
+        let repeated = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([done_step])),
+            &mut seen,
+        );
         assert!(repeated.is_empty());
     }
 
@@ -1135,12 +1592,27 @@ mod tests {
     fn background_notification_completes_the_original_row_after_idle() {
         let mut seen = Seen::default();
         seen.admit("u".into(), "sleep".into());
-        let mut pending_step = command_step("CORTEX_STEP_STATUS_RUNNING", json!({"generic": {"args": {"CommandLine": "sleep 8; echo OBS_BG_71"}}}));
+        let mut pending_step = command_step(
+            "CORTEX_STEP_STATUS_RUNNING",
+            json!({"generic": {"args": {"CommandLine": "sleep 8; echo OBS_BG_71"}}}),
+        );
         pending_step["metadata"]["toolCall"]["id"] = json!("call_B");
-        pending_step["metadata"]["toolCall"]["argumentsJson"] = json!("{\"CommandLine\":\"sleep 8; echo OBS_BG_71\"}");
-        reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([pending_step])), &mut seen);
-        let settled = reactive("s", &frame("CASCADE_RUN_STATUS_IDLE", true, json!([])), &mut seen);
-        assert_eq!(settled.last().unwrap()["params"]["update"]["stopReason"], "end_turn");
+        pending_step["metadata"]["toolCall"]["argumentsJson"] =
+            json!("{\"CommandLine\":\"sleep 8; echo OBS_BG_71\"}");
+        reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([pending_step])),
+            &mut seen,
+        );
+        let settled = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_IDLE", true, json!([])),
+            &mut seen,
+        );
+        assert_eq!(
+            settled.last().unwrap()["params"]["update"]["stopReason"],
+            "end_turn"
+        );
 
         let notification = json!({
             "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
@@ -1152,7 +1624,11 @@ mod tests {
                 "agentMessage": {"sourceMetadata": {"tool": {"toolCall": {"id": "call_B", "name": "run_command"}}}},
             },
         });
-        let out = reactive("s", &frame("CASCADE_RUN_STATUS_IDLE", true, json!([notification])), &mut seen);
+        let out = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_IDLE", true, json!([notification])),
+            &mut seen,
+        );
         assert_eq!(out.len(), 1);
         let u = &out[0]["params"]["update"];
         assert_eq!(u["sessionUpdate"], "tool_call_update");
@@ -1180,7 +1656,11 @@ mod tests {
             "metadata": {"toolCall": {"id": "call_R", "name": "read_file", "argumentsJson": "{\"Path\":\"/work/obs.txt\"}"}},
             "viewFile": {"absolutePathUri": "file:///work/obs.txt", "content": "1: OBS_WRITE_71"},
         });
-        let out = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([write, read])), &mut seen);
+        let out = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([write, read])),
+            &mut seen,
+        );
         assert_eq!(out.len(), 2);
         let w = &out[0]["params"]["update"];
         assert_eq!(w["kind"], "edit");
@@ -1200,7 +1680,11 @@ mod tests {
             "status": "CORTEX_STEP_STATUS_RUNNING",
             "mcpTool": {"serverName": "tui", "toolName": "snapshot"},
         });
-        let out = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([step])), &mut seen);
+        let out = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([step])),
+            &mut seen,
+        );
         assert_eq!(out.len(), 1);
         let u = &out[0]["params"]["update"];
         assert_eq!(u["toolCallId"], "t0");
