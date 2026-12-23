@@ -15,6 +15,7 @@ mod http_mcp;
 mod interaction;
 #[cfg(unix)]
 mod lend;
+mod appserver;
 mod msp;
 mod observation;
 mod open_model;
