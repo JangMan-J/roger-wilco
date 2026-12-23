@@ -3,9 +3,11 @@
 //! Local targets work with `wilco` stopped: no peer socket or offers.
 //! Remote targets remain explicitly configured `peer`/`target` routes.
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, HashSet};
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +22,8 @@ use crate::{
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const CACHE_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+/// Outlast another process's probe of the same target.
+const PROBE_LOCK_TIMEOUT: Duration = Duration::from_secs(PROBE_TIMEOUT.as_secs() + 2);
 
 /// One selectable model advertised by a target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -695,6 +699,20 @@ pub struct CatalogTarget {
     pub exclude_models: Vec<String>,
 }
 
+impl CatalogTarget {
+    fn of(target: &TargetSpec) -> Self {
+        Self {
+            target: target.id.clone(),
+            harness: target.harness_name().to_owned(),
+            harness_label: target.harness_label.clone(),
+            acp_version: target.acp_version,
+            managed_v1_steering: target.managed_v1_steering == Some(true),
+            allow_models: target.allow_models.clone(),
+            exclude_models: target.exclude_models.clone(),
+        }
+    }
+}
+
 /// A local target that refused setup until the user signs in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedOutTarget {
@@ -724,6 +742,39 @@ pub struct CatalogListing {
     pub auth_required: Vec<SignedOutTarget>,
 }
 
+/// One JSON line of `roger acpx list --stream`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CatalogEvent {
+    /// First: the `--no-probe` listing. A `target` event follows for each unprobed target.
+    Listing(Box<CatalogListing>),
+    Target(TargetReport),
+}
+
+/// How one target answered its probe. Its rows replace earlier ones unless it failed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TargetReport {
+    pub target: String,
+    pub status: TargetStatus,
+    pub models: Vec<CatalogRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restore_agent_defaults: Vec<String>,
+    /// With `auth_required`: the target's own ACPv2 `authMethods`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_methods: Option<Json>,
+    /// With `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetStatus {
+    Ready,
+    AuthRequired,
+    Failed,
+}
+
 /// Options controlling catalog listing.
 #[derive(Clone, Debug, Default)]
 pub struct ListOptions {
@@ -744,10 +795,19 @@ pub struct OpenPlan {
     pub model_id: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct CatalogCache {
     version: u32,
     entries: BTreeMap<String, CachedTarget>,
+}
+
+impl Default for CatalogCache {
+    fn default() -> Self {
+        Self {
+            version: CACHE_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
 }
 
 /// Bumped when cached keys or evidence change; old readers miss cleanly and
@@ -774,14 +834,61 @@ struct CachedTarget {
 }
 
 /// One target's resolved listing evidence.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ResolvedTarget {
     version: u8,
     agent_default: bool,
+    restore_agent_default: bool,
     models: Vec<CatalogModel>,
     agent_caps: ModelCapabilities,
     model_caps: ModelCapabilities,
     current_model: Option<String>,
+}
+
+impl ResolvedTarget {
+    fn unknown(version: u8) -> Self {
+        Self {
+            version,
+            agent_default: false,
+            restore_agent_default: false,
+            models: Vec::new(),
+            agent_caps: ModelCapabilities::default(),
+            model_caps: ModelCapabilities::default(),
+            current_model: None,
+        }
+    }
+}
+
+impl CachedTarget {
+    fn resolve(&self, minimum_version: u8) -> ResolvedTarget {
+        ResolvedTarget {
+            version: self.detected_acp_version.unwrap_or(minimum_version),
+            agent_default: self.agent_default,
+            restore_agent_default: self.restore_agent_default,
+            models: self.models.clone(),
+            agent_caps: self.agent_caps.clone(),
+            model_caps: self.model_caps.clone(),
+            current_model: self.current_model.clone(),
+        }
+    }
+}
+
+/// What a probe learned, with the sign-in methods if the target refused a session without one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Probed {
+    resolved: ResolvedTarget,
+    sign_in: Option<Json>,
+}
+
+fn cache_key(target: &TargetSpec) -> String {
+    format!("target/{}", target.id)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn find_executable(program: &str) -> Option<PathBuf> {
@@ -893,27 +1000,29 @@ fn read_cache(path: &Path) -> CatalogCache {
         .ok()
         .and_then(|s| serde_json::from_str::<CatalogCache>(&s).ok())
         .filter(|c| c.version == CACHE_VERSION)
-        .unwrap_or_else(|| CatalogCache {
-            version: CACHE_VERSION,
-            entries: BTreeMap::new(),
-        })
+        .unwrap_or_default()
 }
 
 // Lock a stable sibling, not the file replaced by the atomic rename.
 async fn lock_cache(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    lock_file(Path::new(&name), CACHE_LOCK_TIMEOUT).await
+}
+
+async fn lock_file(path: &Path, patience: Duration) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut name = path.as_os_str().to_owned();
-    name.push(".lock");
     let file = std::fs::File::options()
         .create(true)
+        .read(true)
         .write(true)
         .truncate(false)
-        .open(name)?;
+        .open(path)?;
     // A stopped writer should not make a successful probe unusable. Yield
     // between attempts so other connections can progress on the same runtime.
-    let deadline = tokio::time::Instant::now() + CACHE_LOCK_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + patience;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -1057,11 +1166,7 @@ pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<C
     extract_session_models(&fallback, version)
 }
 
-/// The second value is the target's sign-in methods when it refused a session without one.
-async fn probe_target(
-    target: &TargetSpec,
-    refresh: bool,
-) -> Result<(ResolvedTarget, Option<Json>), String> {
+async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Probed, String> {
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
         return Err("catalog probe requires a local target".into());
     };
@@ -1089,12 +1194,13 @@ async fn probe_target(
     let resolved = ResolvedTarget {
         version: result.version,
         agent_default,
+        restore_agent_default: false,
         models,
         agent_caps,
         model_caps,
         current_model,
     };
-    Ok((resolved, sign_in))
+    Ok(Probed { resolved, sign_in })
 }
 
 /// Split agent-wide from session-scoped capability evidence for one probe.
@@ -1113,311 +1219,425 @@ pub use list_catalog as list_with_synthesis;
 
 /// Probe uncached local targets on demand, or all local targets on refresh.
 pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, String> {
-    if let Some(id) = &options.candidate
-        && (id.is_empty() || options.target.is_none() || options.refresh)
-    {
-        return Err("--candidate needs a model ID and --target, without --refresh".into());
+    let mut plan = Plan::new(options)?;
+    let probes = std::mem::take(&mut plan.probes);
+    for probe in &probes {
+        // Pinned rows only gain evidence. A cached agent default needs a fresh answer.
+        if probe.target.models.is_none() {
+            plan.resolved[probe.index] = None;
+        }
     }
-    let mut candidate = None;
-    let mut targets = load_targets(options.config_path.as_deref())?;
-    if let Some(id) = &options.target {
-        targets.retain(|target| target.id == *id);
-    }
-    // Select ownership before probing: twins share a cache key, and a filtered
-    // or unreachable v2 target must not fall back to its v1 sibling.
-    let native_v2: HashSet<_> = targets
-        .iter()
-        .filter(|t| t.acp_version == 2)
-        .map(|t| t.id.as_str())
-        .collect();
-    let cache_path = options.cache_path.clone().or_else(default_cache_path);
-    let mut cache = cache_path
-        .as_deref()
-        .map(read_cache)
-        .unwrap_or_else(|| CatalogCache {
-            version: CACHE_VERSION,
-            entries: BTreeMap::new(),
-        });
-
-    let mut to_probe: Vec<(usize, String, TargetSpec, bool)> = Vec::new();
-    let mut resolved: Vec<Option<ResolvedTarget>> = vec![None; targets.len()];
-    let mut unprobed = Vec::new();
     let mut auth_required = Vec::new();
-
-    for (idx, target) in targets.iter().enumerate() {
-        if target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
-            continue;
-        }
-        let cache_key = format!("target/{}", target.id);
-        let fp = target.fingerprint();
-        if let Some(pinned) = &target.models {
-            // Pinned identities stay authoritative; an explicit refresh may
-            // still enrich them with capability evidence.
-            let mut entry = ResolvedTarget {
-                version: target.acp_version,
-                agent_default: false,
-                models: pinned.clone(),
-                agent_caps: ModelCapabilities::default(),
-                model_caps: ModelCapabilities::default(),
-                current_model: None,
-            };
-            if !options.refresh
-                && let Some(cached) = cache.entries.get(&cache_key)
-                && cached.fingerprint == fp
-            {
-                entry.version = cached.detected_acp_version.unwrap_or(target.acp_version);
-                entry.agent_caps = cached.agent_caps.clone();
-                entry.model_caps = cached.model_caps.clone();
-                entry.current_model = cached.current_model.clone();
-            }
-            resolved[idx] = Some(entry);
-            if options.refresh
-                && !options.no_probe
-                && matches!(target.route, TargetRoute::Local { .. })
-            {
-                to_probe.push((idx, fp, target.clone(), true));
-            }
-            continue;
-        }
-        if !options.refresh
-            && let Some(entry) = cache.entries.get(&cache_key)
-            && entry.fingerprint == fp
-            && (options.no_probe
-                || options.candidate.is_some()
-                || (entry.detected_acp_version.is_some() && !entry.agent_default))
-        {
-            let version = entry.detected_acp_version.unwrap_or(target.acp_version);
-            resolved[idx] = Some(ResolvedTarget {
-                version,
-                agent_default: entry.agent_default,
-                models: entry.models.clone(),
-                agent_caps: entry.agent_caps.clone(),
-                model_caps: entry.model_caps.clone(),
-                current_model: entry.current_model.clone(),
-            });
-            continue;
-        }
-        if !matches!(target.route, TargetRoute::Local { .. }) {
-            continue;
-        }
-        // Skip the throwaway discovery session. The real session must still select
-        // and confirm this ID. Never publish it in the picker or the shared cache.
-        if let Some(id) = &options.candidate {
-            if target.lists_model(id) {
-                let canonical = target.canonical_model_id(id).to_owned();
-                candidate = Some(CatalogRow {
-                    key: format!("{}/{}", target.id, canonical),
-                    target: target.id.clone(),
-                    harness: target.harness_name().to_owned(),
-                    harness_label: target.harness_label.clone(),
-                    acp_version: target.acp_version,
-                    model_id: canonical.clone(),
-                    agent_default: false,
-                    managed_v1_steering: target.managed_v1_steering == Some(true),
-                    display_name: canonical,
-                    transport: target.transport_name().to_owned(),
-                    capabilities: ModelCapabilities::default(),
-                });
-            }
-        } else if !options.no_probe {
-            to_probe.push((idx, fp, target.clone(), false));
-        } else if options.candidate.is_none() {
-            unprobed.push(CatalogTarget {
-                target: target.id.clone(),
-                harness: target.harness_name().to_owned(),
-                harness_label: target.harness_label.clone(),
-                acp_version: target.acp_version,
-                managed_v1_steering: target.managed_v1_steering == Some(true),
-                allow_models: target.allow_models.clone(),
-                exclude_models: target.exclude_models.clone(),
-            });
-        }
-    }
-
-    if !to_probe.is_empty() {
-        let mut handles = Vec::with_capacity(to_probe.len());
-        let refresh = options.refresh;
-        for (idx, fp, target, pinned_only) in to_probe {
-            handles.push(async move {
-                let res = tokio::time::timeout(PROBE_TIMEOUT, probe_target(&target, refresh))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(format!(
-                            "probe timed out after {}s",
-                            PROBE_TIMEOUT.as_secs()
-                        ))
+    let mut probes = std::pin::pin!(run_probes(
+        probes,
+        options.refresh,
+        plan.cache_path.clone(),
+        plan.read_at_ms,
+    ));
+    while let Some((probe, result)) = probes.next().await {
+        let target = &probe.target;
+        match result {
+            Ok(probed) => {
+                if let Some(auth_methods) = probed.sign_in {
+                    eprintln!("roger acpx: {} needs a sign-in", target.id);
+                    auth_required.push(SignedOutTarget {
+                        target: target.id.clone(),
+                        harness: target.harness_name().to_owned(),
+                        harness_label: target.harness_label.clone(),
+                        auth_methods,
                     });
-                (idx, fp, target, pinned_only, res)
-            });
-        }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        // No lock during probes. Merge their results into the latest cache under
-        // one short lock so simultaneous lookups cannot erase sibling targets.
-        let results = futures::future::join_all(handles).await;
-        let writer = if let Some(path) = cache_path.as_deref() {
-            match lock_cache(path).await {
-                Ok(lock) => {
-                    cache = read_cache(path);
-                    Some((path, lock))
                 }
-                Err(err) => {
-                    eprintln!("roger acpx: catalog not cached: {err}");
-                    None
-                }
+                plan.resolved[probe.index] = Some(probed.resolved);
             }
-        } else {
-            None
-        };
-        let mut cache_dirty = false;
-        for (idx, fp, target, pinned_only, res) in results {
-            match res {
-                Ok((probed, sign_in)) => {
-                    if let Some(auth_methods) = sign_in {
-                        eprintln!("roger acpx: {} needs a sign-in", target.id);
-                        auth_required.push(SignedOutTarget {
-                            target: target.id.clone(),
-                            harness: target.harness_name().to_owned(),
-                            harness_label: target.harness_label.clone(),
-                            auth_methods,
-                        });
-                    }
-                    let cache_key = format!("target/{}", target.id);
-                    let models = if pinned_only {
-                        resolved[idx]
-                            .as_ref()
-                            .map(|r| r.models.clone())
-                            .unwrap_or_default()
-                    } else {
-                        probed.models.clone()
-                    };
-                    if probed.agent_default || !models.is_empty() {
-                        // A picker refresh must not turn a saved agent choice into a
-                        // literal model selection. Keep that history off the model list.
-                        let restore_agent_default = !pinned_only
-                            && !probed.agent_default
-                            && cache.entries.get(&cache_key).is_some_and(|old| {
-                                old.fingerprint == fp
-                                    && (old.agent_default || old.restore_agent_default)
-                            });
-                        cache.entries.insert(
-                            cache_key,
-                            CachedTarget {
-                                detected_acp_version: Some(probed.version),
-                                fingerprint: fp,
-                                probed_at_ms: now_ms,
-                                agent_default: probed.agent_default,
-                                restore_agent_default,
-                                models: models.clone(),
-                                agent_caps: probed.agent_caps.clone(),
-                                model_caps: probed.model_caps.clone(),
-                                current_model: probed.current_model.clone(),
-                            },
-                        );
-                        cache_dirty = true;
-                    } else if cache
-                        .entries
-                        .get(&cache_key)
-                        .is_some_and(|old| old.agent_default || old.restore_agent_default)
-                    {
-                        // Do not resurrect a withdrawn fallback on a later --no-probe startup.
-                        cache.entries.remove(&cache_key);
-                        cache_dirty = true;
-                    }
-                    resolved[idx] = Some(ResolvedTarget { models, ..probed });
-                }
-                Err(err) => {
-                    eprintln!(
-                        "roger acpx: probe {} (minimum wire v{}) failed: {err}",
-                        target.id, target.acp_version
-                    );
-                }
-            }
-        }
-        if cache_dirty && let Some((path, _lock)) = writer {
-            let _ = write_cache(path, &cache);
+            Err(err) => eprintln!(
+                "roger acpx: probe {} (minimum wire v{}) failed: {err}",
+                target.id, target.acp_version
+            ),
         }
     }
+    Ok(CatalogListing {
+        auth_required,
+        ..plan.listing()
+    })
+}
 
-    let mut rows = Vec::new();
-    let mut restore_agent_defaults = Vec::new();
-    for (target, resolved_target) in targets.iter().zip(resolved) {
-        let Some(mut res) = resolved_target else {
-            continue;
+/// Report what is known without starting an agent, then each unprobed target as
+/// its own probe finishes. `emit` is called in that order, never concurrently.
+pub async fn stream_catalog(
+    options: &ListOptions,
+    mut emit: impl FnMut(CatalogEvent),
+) -> Result<(), String> {
+    let mut plan = Plan::new(options)?;
+    let probes = std::mem::take(&mut plan.probes);
+    // A cached agent default is an answer here, as under `--no-probe`.
+    let probes: Vec<_> = probes
+        .into_iter()
+        .filter(|probe| plan.resolved[probe.index].is_none())
+        .collect();
+    let mut known = plan.listing();
+    known.unprobed_targets = probes
+        .iter()
+        .map(|p| CatalogTarget::of(&p.target))
+        .collect();
+    emit(CatalogEvent::Listing(Box::new(known)));
+    let mut probes = std::pin::pin!(run_probes(
+        probes,
+        false,
+        plan.cache_path.clone(),
+        plan.read_at_ms,
+    ));
+    while let Some((probe, result)) = probes.next().await {
+        let target = &probe.target;
+        let mut report = TargetReport {
+            target: target.id.clone(),
+            status: TargetStatus::Failed,
+            models: Vec::new(),
+            restore_agent_defaults: Vec::new(),
+            auth_methods: None,
+            reason: None,
         };
-        if res.agent_default {
-            res.current_model = Some("default".into());
-            res.models.push(CatalogModel {
-                id: "default".into(),
-                name: "Agent default".into(),
-            });
+        match result {
+            Ok(probed) => {
+                let (models, restore) = rows(target, &probed.resolved);
+                report.models = models;
+                report
+                    .restore_agent_defaults
+                    .extend(restore.then(|| target.id.clone()));
+                report.status = match probed.sign_in {
+                    Some(_) => TargetStatus::AuthRequired,
+                    None => TargetStatus::Ready,
+                };
+                report.auth_methods = probed.sign_in;
+            }
+            Err(err) => report.reason = Some(err),
         }
-        let current_canonical = res
-            .current_model
-            .as_deref()
-            .map(|id| {
-                if res.agent_default {
-                    "default"
-                } else {
-                    target.canonical_model_id(id)
-                }
-            })
-            .map(str::to_owned);
-        let mut seen = HashSet::new();
-        for model in &res.models {
-            let canonical_id = if res.agent_default {
-                "default"
-            } else {
-                target.canonical_model_id(&model.id)
-            };
-            if canonical_id.is_empty()
-                || !target.lists_model(&model.id)
-                || !seen.insert(canonical_id.to_owned())
-            {
+        emit(CatalogEvent::Target(report));
+    }
+    Ok(())
+}
+
+/// A target to ask, and its place in the configuration.
+struct TargetProbe {
+    index: usize,
+    fingerprint: String,
+    target: TargetSpec,
+}
+
+/// Evidence already on hand, and the probes that would complete it.
+struct Plan {
+    targets: Vec<TargetSpec>,
+    resolved: Vec<Option<ResolvedTarget>>,
+    probes: Vec<TargetProbe>,
+    unprobed: Vec<CatalogTarget>,
+    candidate: Option<CatalogRow>,
+    cache_path: Option<PathBuf>,
+    read_at_ms: u64,
+}
+
+impl Plan {
+    fn new(options: &ListOptions) -> Result<Self, String> {
+        if let Some(id) = &options.candidate
+            && (id.is_empty() || options.target.is_none() || options.refresh)
+        {
+            return Err("--candidate needs a model ID and --target, without --refresh".into());
+        }
+        let mut targets = load_targets(options.config_path.as_deref())?;
+        if let Some(id) = &options.target {
+            targets.retain(|target| target.id == *id);
+        }
+        // Select ownership before probing: twins share a cache key, and a filtered
+        // or unreachable v2 target must not fall back to its v1 sibling.
+        let native_v2: HashSet<_> = targets
+            .iter()
+            .filter(|t| t.acp_version == 2)
+            .map(|t| t.id.as_str())
+            .collect();
+        let cache_path = options.cache_path.clone().or_else(default_cache_path);
+        let read_at_ms = now_ms();
+        let cache = cache_path.as_deref().map(read_cache).unwrap_or_default();
+
+        let mut candidate = None;
+        let mut probes = Vec::new();
+        let mut resolved: Vec<Option<ResolvedTarget>> = vec![None; targets.len()];
+        let mut unprobed = Vec::new();
+        for (index, target) in targets.iter().enumerate() {
+            if target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
                 continue;
             }
-            let capabilities = ModelCapabilities::for_model(
-                &res.agent_caps,
-                &res.model_caps,
-                current_canonical.as_deref(),
-                canonical_id,
-            );
-            rows.push(CatalogRow {
-                key: format!("{}/{}", target.id, canonical_id),
-                target: target.id.clone(),
-                harness: target.harness_name().to_owned(),
-                harness_label: target.harness_label.clone(),
-                acp_version: res.version,
-                model_id: canonical_id.to_owned(),
-                agent_default: res.agent_default,
-                managed_v1_steering: !res.agent_default && target.managed_v1_steering == Some(true),
-                display_name: model.name.clone(),
-                transport: target.transport_name().to_owned(),
-                capabilities,
-            });
-        }
-        if !seen.is_empty()
-            && target.models.is_none()
-            && target.lists_model("default")
-            && cache
+            let fingerprint = target.fingerprint();
+            let cached = cache
                 .entries
-                .get(&format!("target/{}", target.id))
-                .is_some_and(|entry| {
-                    entry.restore_agent_default && entry.fingerprint == target.fingerprint()
-                })
-        {
-            restore_agent_defaults.push(target.id.clone());
+                .get(&cache_key(target))
+                .filter(|entry| !options.refresh && entry.fingerprint == fingerprint);
+            let local = matches!(target.route, TargetRoute::Local { .. });
+            let probe = || TargetProbe {
+                index,
+                fingerprint: fingerprint.clone(),
+                target: target.clone(),
+            };
+            if let Some(pinned) = &target.models {
+                // Pinned identities stay authoritative; an explicit refresh may
+                // still enrich them with capability evidence.
+                resolved[index] = Some(ResolvedTarget {
+                    agent_default: false,
+                    restore_agent_default: false,
+                    models: pinned.clone(),
+                    ..cached.map_or_else(
+                        || ResolvedTarget::unknown(target.acp_version),
+                        |entry| entry.resolve(target.acp_version),
+                    )
+                });
+                if options.refresh && !options.no_probe && local {
+                    probes.push(probe());
+                }
+                continue;
+            }
+            if let Some(entry) = cached {
+                resolved[index] = Some(entry.resolve(target.acp_version));
+                if options.no_probe
+                    || options.candidate.is_some()
+                    || (entry.detected_acp_version.is_some() && !entry.agent_default)
+                {
+                    continue;
+                }
+            }
+            if !local {
+                continue;
+            }
+            // Skip the throwaway discovery session. The real session must still select
+            // and confirm this ID. Never publish it in the picker or the shared cache.
+            if let Some(id) = &options.candidate {
+                if target.lists_model(id) {
+                    let canonical = target.canonical_model_id(id).to_owned();
+                    candidate = Some(CatalogRow {
+                        key: format!("{}/{}", target.id, canonical),
+                        target: target.id.clone(),
+                        harness: target.harness_name().to_owned(),
+                        harness_label: target.harness_label.clone(),
+                        acp_version: target.acp_version,
+                        model_id: canonical.clone(),
+                        agent_default: false,
+                        managed_v1_steering: target.managed_v1_steering == Some(true),
+                        display_name: canonical,
+                        transport: target.transport_name().to_owned(),
+                        capabilities: ModelCapabilities::default(),
+                    });
+                }
+            } else if !options.no_probe {
+                probes.push(probe());
+            } else {
+                unprobed.push(CatalogTarget::of(target));
+            }
         }
+        Ok(Self {
+            targets,
+            resolved,
+            probes,
+            unprobed,
+            candidate,
+            cache_path,
+            read_at_ms,
+        })
     }
 
-    Ok(CatalogListing {
-        version: 1,
-        models: rows,
-        candidate,
-        restore_agent_defaults,
-        unprobed_targets: unprobed,
-        auth_required,
-    })
+    fn listing(&self) -> CatalogListing {
+        let mut models = Vec::new();
+        let mut restore_agent_defaults = Vec::new();
+        for (target, resolved) in self.targets.iter().zip(&self.resolved) {
+            let Some(resolved) = resolved else { continue };
+            let (listed, restore) = rows(target, resolved);
+            models.extend(listed);
+            restore_agent_defaults.extend(restore.then(|| target.id.clone()));
+        }
+        CatalogListing {
+            version: 1,
+            models,
+            candidate: self.candidate.clone(),
+            restore_agent_defaults,
+            unprobed_targets: self.unprobed.clone(),
+            auth_required: Vec::new(),
+        }
+    }
+}
+
+/// One target's picker rows, and whether a saved agent default can be restored beside them.
+fn rows(target: &TargetSpec, resolved: &ResolvedTarget) -> (Vec<CatalogRow>, bool) {
+    let agent_default = CatalogModel {
+        id: "default".into(),
+        name: "Agent default".into(),
+    };
+    let canonical = |id: &str| match resolved.agent_default {
+        true => "default".to_owned(),
+        false => target.canonical_model_id(id).to_owned(),
+    };
+    let current = if resolved.agent_default {
+        Some("default".to_owned())
+    } else {
+        resolved.current_model.as_deref().map(canonical)
+    };
+    let mut seen = HashSet::new();
+    let mut rows = Vec::new();
+    for model in resolved
+        .models
+        .iter()
+        .chain(resolved.agent_default.then_some(&agent_default))
+    {
+        let model_id = canonical(&model.id);
+        if model_id.is_empty() || !target.lists_model(&model.id) || !seen.insert(model_id.clone()) {
+            continue;
+        }
+        let capabilities = ModelCapabilities::for_model(
+            &resolved.agent_caps,
+            &resolved.model_caps,
+            current.as_deref(),
+            &model_id,
+        );
+        rows.push(CatalogRow {
+            key: format!("{}/{}", target.id, model_id),
+            target: target.id.clone(),
+            harness: target.harness_name().to_owned(),
+            harness_label: target.harness_label.clone(),
+            acp_version: resolved.version,
+            model_id,
+            agent_default: resolved.agent_default,
+            managed_v1_steering: !resolved.agent_default
+                && target.managed_v1_steering == Some(true),
+            display_name: model.name.clone(),
+            transport: target.transport_name().to_owned(),
+            capabilities,
+        });
+    }
+    let restore = !rows.is_empty()
+        && target.models.is_none()
+        && target.lists_model("default")
+        && resolved.restore_agent_default;
+    (rows, restore)
+}
+
+/// Probe every target at once, yielding each result as it arrives.
+fn run_probes(
+    probes: Vec<TargetProbe>,
+    refresh: bool,
+    cache_path: Option<PathBuf>,
+    read_at_ms: u64,
+) -> impl futures::Stream<Item = (TargetProbe, Result<Probed, String>)> {
+    probes
+        .into_iter()
+        .map(move |probe| {
+            let cache_path = cache_path.clone();
+            async move {
+                let result = probe_once(&probe, refresh, cache_path.as_deref(), read_at_ms).await;
+                (probe, result)
+            }
+        })
+        .collect::<futures::stream::FuturesUnordered<_>>()
+}
+
+/// The last probe of a target, left in its lock file for a process that waited for it.
+#[derive(Serialize, Deserialize)]
+struct SharedProbe {
+    fingerprint: String,
+    refresh: bool,
+    finished_at_ms: u64,
+    result: Result<Probed, String>,
+}
+
+/// Ask one target, unless another process did so after this one read the cache.
+async fn probe_once(
+    probe: &TargetProbe,
+    refresh: bool,
+    cache_path: Option<&Path>,
+    read_at_ms: u64,
+) -> Result<Probed, String> {
+    // Without the lock (an unwritable cache), probing twice is better than not at all.
+    let mut lock = match cache_path {
+        Some(path) => {
+            let mut name = path.as_os_str().to_owned();
+            name.push(format!(".probe-{}", probe.target.id));
+            lock_file(Path::new(&name), PROBE_LOCK_TIMEOUT).await.ok()
+        }
+        None => None,
+    };
+    if let Some(file) = &mut lock
+        && let Ok(last) = serde_json::from_reader::<_, SharedProbe>(&mut *file)
+        && last.fingerprint == probe.fingerprint
+        && last.finished_at_ms > read_at_ms
+        && (last.refresh || !refresh)
+    {
+        return last.result;
+    }
+    let mut result = tokio::time::timeout(PROBE_TIMEOUT, probe_target(&probe.target, refresh))
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "probe timed out after {}s",
+                PROBE_TIMEOUT.as_secs()
+            ))
+        });
+    if let Ok(probed) = &mut result {
+        if let Some(pinned) = &probe.target.models {
+            probed.resolved.models.clone_from(pinned);
+        }
+        if let Some(path) = cache_path
+            && let Err(err) = record_probe(path, probe, &mut probed.resolved).await
+        {
+            eprintln!("roger acpx: catalog not cached: {err}");
+        }
+    }
+    if let Some(file) = &mut lock {
+        let shared = SharedProbe {
+            fingerprint: probe.fingerprint.clone(),
+            refresh,
+            finished_at_ms: now_ms(),
+            result,
+        };
+        let _ = file
+            .rewind()
+            .and_then(|()| file.set_len(0))
+            .and_then(|()| serde_json::to_writer(&mut *file, &shared).map_err(Into::into));
+        return shared.result;
+    }
+    result
+}
+
+/// Merge one probe into the latest cache under a short lock, so that
+/// simultaneous lookups cannot erase sibling targets.
+async fn record_probe(
+    path: &Path,
+    probe: &TargetProbe,
+    probed: &mut ResolvedTarget,
+) -> std::io::Result<()> {
+    let _lock = lock_cache(path).await?;
+    let mut cache = read_cache(path);
+    let key = cache_key(&probe.target);
+    let old = cache.entries.get(&key);
+    if probed.agent_default || !probed.models.is_empty() {
+        // A picker refresh must not turn a saved agent choice into a
+        // literal model selection. Keep that history off the model list.
+        probed.restore_agent_default = probe.target.models.is_none()
+            && !probed.agent_default
+            && old.is_some_and(|old| {
+                old.fingerprint == probe.fingerprint
+                    && (old.agent_default || old.restore_agent_default)
+            });
+        let entry = CachedTarget {
+            detected_acp_version: Some(probed.version),
+            fingerprint: probe.fingerprint.clone(),
+            probed_at_ms: now_ms(),
+            agent_default: probed.agent_default,
+            restore_agent_default: probed.restore_agent_default,
+            models: probed.models.clone(),
+            agent_caps: probed.agent_caps.clone(),
+            model_caps: probed.model_caps.clone(),
+            current_model: probed.current_model.clone(),
+        };
+        cache.entries.insert(key, entry);
+    } else if old.is_some_and(|old| old.agent_default || old.restore_agent_default) {
+        // Do not resurrect a withdrawn fallback on a later --no-probe startup.
+        cache.entries.remove(&key);
+    } else {
+        return Ok(());
+    }
+    let _ = write_cache(path, &cache);
+    Ok(())
 }

@@ -9,11 +9,15 @@ use crate::{
 };
 use roger::{Client, OfferOptions, Payload, Value, canon_string, now_unix_ms};
 use std::time::Duration;
-use std::{io::Read, path::PathBuf};
+use std::{
+    io::{Read, Write},
+    path::PathBuf,
+};
 
 const USAGE: &str = "\
 usage:
   roger acpx list [--json] [--target ID [--candidate MODEL]] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
+  roger acpx list --stream [--target ID] [--config PATH] [--cache PATH]
   roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--agent-default | --managed [--binding NAME]] <KEY>
   roger acpx owner --key KEY [--config PATH] [--state DIR] [--binding NAME] [--terminate]
   roger acpx msp -- PROGRAM [ARG]...    Translate an MSP stdio host to ACPv2
@@ -637,11 +641,13 @@ async fn run_owner_cli(args: &[String]) -> Result<(), String> {
 
 async fn run_list(args: &[String]) -> Result<(), String> {
     let mut json_out = false;
+    let mut stream = false;
     let mut opts = ListOptions::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--json" => json_out = true,
+            "--stream" => stream = true,
             "--refresh" => opts.refresh = true,
             "--no-probe" => opts.no_probe = true,
             "--candidate" => {
@@ -667,6 +673,19 @@ async fn run_list(args: &[String]) -> Result<(), String> {
     }
     if opts.candidate.is_some() && !json_out {
         return Err("--candidate requires --json".into());
+    }
+    if stream {
+        if opts.refresh || opts.no_probe || opts.candidate.is_some() {
+            return Err("--stream excludes --refresh, --no-probe and --candidate".into());
+        }
+        // A reader that leaves early does not stop the probes: they still fill the cache.
+        return catalog::stream_catalog(&opts, |event| {
+            if let Ok(line) = serde_json::to_string(&event) {
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+            }
+        })
+        .await;
     }
     let listing = catalog::list_with_synthesis(&opts).await?;
     if json_out {
