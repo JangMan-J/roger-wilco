@@ -255,9 +255,10 @@ pub(super) struct Merge {
     pub(super) skipped: Vec<(String, String)>,
 }
 
-/// The server environment as a registry map. ACP v2 sends `{name, value}`
-/// pairs; v1 sends a map. A malformed or duplicated pair refuses the entry:
-/// launching a server with a partial environment fails later, quietly.
+/// The server environment as a registry map. ACP v1 and v2 both send it as a
+/// list of `{name, value}` pairs; a map is accepted as a lenient extension.
+/// A malformed or duplicated pair refuses the entry: launching a server with
+/// a partial environment fails later, quietly.
 fn env_map(env: &Value) -> Result<Option<Value>, String> {
     match env {
         Value::Object(map) if !map.is_empty() => Ok(Some(Value::Object(map.clone()))),
@@ -577,7 +578,8 @@ mod tests {
                               "args": ["-y", "docs"], "env": {"TOKEN": "x"}})).unwrap(),
             ("docs".into(), json!({"command": "npx", "args": ["-y", "docs"], "env": {"TOKEN": "x"}}))
         );
-        // A v1 declaration has no type; an empty env is left out.
+        // A declaration without a type and with a command is stdio; an empty
+        // env is left out. The map form of env is the lenient extension.
         assert_eq!(
             translate(&json!({"name": "bare", "command": "run", "env": {}})).unwrap(),
             ("bare".into(), json!({"command": "run"}))
@@ -599,7 +601,8 @@ mod tests {
 
     #[test]
     fn translate_accepts_env_as_a_map_or_as_name_value_pairs() {
-        // ACP v2 carries env as a list of {name, value}; v1 carries a map.
+        // ACP v1 and v2 carry env as a list of {name, value}; a map is the
+        // lenient extension.
         let pairs = json!({"type": "stdio", "name": "notes", "command": "notes",
                            "env": [{"name": "TOKEN", "value": "x"}, {"name": "N", "value": "1"}]});
         assert_eq!(
