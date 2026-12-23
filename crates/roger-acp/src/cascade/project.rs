@@ -8,12 +8,22 @@ fn text_block(text: &str) -> Value {
     json!({"type": "text", "text": text})
 }
 
+/// What we already told the client about one tool call, so unchanged frames stay quiet.
+#[derive(Default)]
+struct ToolState {
+    status: String,
+    output: String,
+    input: Option<Value>,
+    input_sent: bool,
+    titled: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Seen {
     text: HashMap<i64, String>,
     planner_ids: HashMap<i64, String>,
-    pending_user: VecDeque<(String, String)>,
-    active: bool,
+    tools: HashMap<String, ToolState>,
+    pending_user: VecDeque<(String, String)>,active: bool,
     saw_turn: bool,
     settled: bool,
     cancel_requested: bool,
@@ -25,6 +35,7 @@ impl Seen {
     pub(super) fn admit(&mut self, id: String, text: String) {
         self.text.clear();
         self.planner_ids.clear();
+        self.tools.clear();
         self.pending_user.clear();
         self.pending_user.push_back((id, text));
         self.active = true;
@@ -41,6 +52,11 @@ impl Seen {
         }
         self.cancel_requested = true;
         true
+    }
+
+    /// Whether the current prompt has emitted its terminal state update.
+    pub(super) fn settled(&self) -> bool {
+        self.settled
     }
 }
 
@@ -76,12 +92,16 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
     let mut out = Vec::new();
     let frame_update = &frame["update"];
     let main = &frame_update["mainTrajectoryUpdate"];
-    if std::env::var_os("CASCADE_TRACE").is_some() {
+    if let Some(trace) = std::env::var_os("CASCADE_TRACE") {
+        let raw = trace.to_str().is_some_and(|v| v == "2" || v == "raw");
         let steps: Vec<String> = main["stepsUpdate"]["steps"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|step| {
+                if raw {
+                    return step.to_string();
+                }
                 let kind = step["type"].as_str().unwrap_or("-");
                 let status = step["status"].as_str().unwrap_or("-");
                 let text = step["plannerResponse"]["response"].as_str().map(str::len);
@@ -107,16 +127,17 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             .and_then(|rows| rows.get(position))
             .and_then(Value::as_i64)
             .unwrap_or(position as i64);
-        if step["type"].as_str() == Some("CORTEX_STEP_TYPE_USER_INPUT") {
-            if let Some(message) = take_user(seen, step) {
-                seen.saw_turn = true;
-                out.push(update(sid, message));
-            }
+        if step["type"].as_str() == Some("CORTEX_STEP_TYPE_USER_INPUT")
+            && let Some(message) = take_user(seen, step)
+        {
+            seen.saw_turn = true;
+            out.push(update(sid, message));
         }
         if let Some(message) = terminal_error(step) {
             seen.saw_turn = true;
             seen.terminal_error = Some(message);
         }
+        out.extend(tool_updates(sid, index, step, seen));
         let Some(text) = step["plannerResponse"]["response"].as_str().filter(|t| !t.is_empty()) else {
             continue;
         };
@@ -169,10 +190,267 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
         if reason == "error" {
             body["error"] = json!({"code": -32603, "message": seen.terminal_error.clone().unwrap_or_default()});
         }
+        body["background"] = background(seen);
         // vocab-allow: ACP state and stop reason
         out.push(update(sid, body));
     }
     out
+}
+
+/// Steps that are conversation, not execution. Everything else must surface.
+const QUIET_STEPS: &[&str] = &[
+    "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+    "CORTEX_STEP_TYPE_USER_INPUT",
+    "CORTEX_STEP_TYPE_ERROR_MESSAGE",
+    "CORTEX_STEP_TYPE_CHECKPOINT",
+    "CORTEX_STEP_TYPE_FINISH",
+    "CORTEX_STEP_TYPE_DUMMY",
+    "CORTEX_STEP_TYPE_CONVERSATION_HISTORY",
+    "CORTEX_STEP_TYPE_CONFIG",
+    "CORTEX_STEP_TYPE_EPHEMERAL_MESSAGE",
+];
+
+// vocab-allow: ACP tool status wire vocabulary
+fn step_status(step: &Value) -> &'static str {
+    match step["status"].as_str().unwrap_or("") {
+        "CORTEX_STEP_STATUS_RUNNING" | "CORTEX_STEP_STATUS_WAITING" => "in_progress",
+        "CORTEX_STEP_STATUS_DONE" => "completed",
+        "CORTEX_STEP_STATUS_ERROR" | "CORTEX_STEP_STATUS_INVALID" => "failed",
+        "CORTEX_STEP_STATUS_CANCELED" | "CORTEX_STEP_STATUS_CLEARED" => "cancelled",
+        _ => "pending",
+    }
+}
+
+// vocab-allow: ACP tool kind wire vocabulary
+fn tool_kind(name: &str, step_type: &str) -> &'static str {
+    let n = name.rsplit('/').next().unwrap_or(name);
+    if n.contains("run_command") || n.contains("shell") || n.contains("command_input") || n.contains("terminal") {
+        return "execute";
+    }
+    if n.contains("write") || n.contains("edit") || n.contains("propose_code") || step_type == "CORTEX_STEP_TYPE_CODE_ACTION" {
+        return "edit";
+    }
+    if n.contains("read_file") || n.contains("view_file") || n.contains("list_dir") || n.contains("read_resource") {
+        return "read";
+    }
+    if n.contains("grep") || n.contains("search") || n.contains("find") {
+        return "search";
+    }
+    if n.contains("url") || n.contains("web") || n.contains("fetch") {
+        return "fetch";
+    }
+    "other"
+}
+
+fn strip_file_uri(path: &str) -> &str {
+    path.strip_prefix("file://").unwrap_or(path)
+}
+
+/// Terminal content blocks render as plain output text.
+fn terminal_output(blocks: &Value) -> Option<String> {
+    let mut text = String::new();
+    for block in blocks.as_array().into_iter().flatten() {
+        if let Some(out) = block["terminal"]["output"].as_str() {
+            text.push_str(out);
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// Tool payload -> (rawOutput, locations); rawOutput keys match what the client renders.
+fn tool_output(step: &Value) -> (Option<Value>, Vec<Value>) {
+    let mut locations = Vec::new();
+    if let Some(path) = step.pointer("/viewFile/absolutePathUri").and_then(Value::as_str) {
+        locations.push(json!({"path": strip_file_uri(path)}));
+        let out = step.pointer("/viewFile/content").and_then(Value::as_str).unwrap_or("");
+        return (Some(json!({"output": out})), locations);
+    }
+    if let Some(action) = step.pointer("/codeAction") {
+        let path = action
+            .pointer("/actionResult/edit/absoluteUri")
+            .and_then(Value::as_str)
+            .or_else(|| action.pointer("/actionSpec/createFile/path/absoluteUri").and_then(Value::as_str));
+        if let Some(path) = path {
+            locations.push(json!({"path": strip_file_uri(path)}));
+        }
+        let mut diff = String::new();
+        for line in action.pointer("/actionResult/edit/diff/unifiedDiff/lines").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(text) = line["text"].as_str() {
+                let marker = match line["type"].as_str().unwrap_or("") {
+                    "UNIFIED_DIFF_LINE_TYPE_INSERT" => "+",
+                    "UNIFIED_DIFF_LINE_TYPE_DELETE" => "-",
+                    _ => " ",
+                };
+                diff.push_str(marker);
+                diff.push_str(text);
+                diff.push('\n');
+            }
+        }
+        let stats = &action["diffStats"];
+        let out = if diff.is_empty() { stats.to_string() } else { diff };
+        return (Some(json!({"output": out})), locations);
+    }
+    if let Some(command) = step.pointer("/runCommand") {
+        if let Some(cwd) = command["cwd"].as_str().filter(|c| !c.is_empty()) {
+            locations.push(json!({"path": cwd}));
+        }
+        let output = command
+            .pointer("/combinedOutput/full")
+            .and_then(Value::as_str)
+            .or_else(|| command["stdout"].as_str())
+            .unwrap_or("");
+        let mut out = json!({"output": output});
+        if let Some(code) = command["exitCode"].as_i64() {
+            out["exitCode"] = json!(code);
+        }
+        if let Some(err) = command["stderr"].as_str().filter(|e| !e.is_empty()) {
+            out["stderr"] = json!(err);
+        }
+        return (Some(out), locations);
+    }
+    if let Some(blocks) = step.pointer("/generic/result/stepRenderInfo/contentBlocks") {
+        if let Some(out) = terminal_output(blocks) {
+            return (Some(json!({"output": out})), locations);
+        }
+        if let Some(result) = step.pointer("/generic/result/result").and_then(Value::as_str).filter(|r| !r.is_empty()) {
+            return (Some(json!({"output": result})), locations);
+        }
+    }
+    if let Some(message) = step.pointer("/systemMessage") {
+        if let Some(blocks) = message.pointer("/renderInfo/contentBlocks")
+            && let Some(out) = terminal_output(blocks)
+        {
+            return (Some(json!({"output": out})), locations);
+        }
+        if let Some(text) = message["message"].as_str() {
+            return (Some(json!({"output": text})), locations);
+        }
+    }
+    if let Some(details) = step.pointer("/errorMessage/error") {
+        let text = details["shortError"].as_str().or_else(|| details["userErrorMessage"].as_str()).unwrap_or("failed");
+        return (Some(json!({"error": text})), locations);
+    }
+    (None, locations)
+}
+
+/// Open tool calls, as the v2 background snapshot carried on every state update.
+// vocab-allow: ACP background wire vocabulary
+pub(super) fn background(seen: &Seen) -> Value {
+    let rows: Vec<Value> = seen
+        .tools
+        .iter()
+        .filter(|(_, state)| matches!(state.status.as_str(), "pending" | "in_progress"))
+        .map(|(id, _)| json!({"type": "tool_call", "toolCallId": id}))
+        .collect();
+    Value::Array(rows)
+}
+
+/// Project one executing step as an ACPv2 `tool_call_update` upsert.
+/// Identity is the donor's own `metadata.toolCall.id`; task notifications carry
+/// the originating id in `agentMessage.sourceMetadata.tool.toolCall.id`, so background
+/// results land on the original row even after the prompt settled.
+fn tool_updates(sid: &str, index: i64, step: &Value, seen: &mut Seen) -> Vec<Value> {
+    let step_type = step["type"].as_str().unwrap_or("");
+    if QUIET_STEPS.contains(&step_type)
+        || step.get("plannerResponse").is_some()
+        || step.get("userInput").is_some()
+        || step.get("errorMessage").is_some()
+    {
+        return Vec::new();
+    }
+    let meta_call = step.pointer("/metadata/toolCall");
+    let has_payload = step.as_object().is_some_and(|o| {
+        o.keys().any(|k| !matches!(k.as_str(), "type" | "status" | "metadata"))
+    });
+    if !has_payload && meta_call.is_none() {
+        return Vec::new();
+    }
+    let source_call = step.pointer("/systemMessage/agentMessage/sourceMetadata/tool/toolCall");
+    let call = meta_call.or(source_call);
+    let id = call
+        .and_then(|c| c["id"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("t{index}"));
+    let name = call
+        .and_then(|c| c["name"].as_str())
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            step_type.trim_start_matches("CORTEX_STEP_TYPE_").to_ascii_lowercase()
+        });
+    let status = if source_call.is_some() && meta_call.is_none() {
+        // A task notification reports the finished background result.
+        "completed" // vocab-allow: ACP tool status
+    } else {
+        step_status(step)
+    };
+    let (mut output, locations) = tool_output(step);
+    if output.is_none() && matches!(status, "completed" | "failed" | "cancelled") {
+        // Unknown payload kinds still surface their body on the final update.
+        output = step.as_object().and_then(|o| {
+            o.iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "type" | "status" | "metadata"))
+                .map(|(_, v)| v.clone())
+                .next()
+        });
+    }
+    let output_text = output.as_ref().map(Value::to_string).unwrap_or_default();
+
+    let state = seen.tools.entry(id.clone()).or_default();
+    let first = state.status.is_empty();
+    if state.input.is_none() {
+        state.input = call
+            .and_then(|c| c["argumentsJson"].as_str())
+            .and_then(|args| serde_json::from_str::<Value>(args).ok())
+            .or_else(|| step.pointer("/generic/args").cloned());
+    }
+    let input = state.input.clone();
+    let args_title = input
+        .as_ref()
+        .and_then(|args| args["toolSummary"].as_str().or_else(|| args["CommandLine"].as_str()))
+        .map(str::to_owned);
+    let render_title = step
+        .pointer("/generic/result/stepRenderInfo/titleParts")
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(|part| part["text"].as_str())
+        .map(str::to_owned)
+        .or_else(|| step.pointer("/systemMessage/renderInfo/title").and_then(Value::as_str).map(str::to_owned));
+    let title = args_title.or(render_title);
+    let new_input = state.input.is_some() && !state.input_sent;
+    let new_title = !state.titled && title.is_some();
+    if !first && state.status == status && state.output == output_text && !new_input && !new_title {
+        return Vec::new();
+    }
+
+    // vocab-allow: ACP tool update wire vocabulary
+    let mut body = json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status});
+    if first {
+        body["name"] = json!(name);
+        body["kind"] = json!(tool_kind(&name, step_type));
+    }
+    if new_input {
+        let input = state.input.clone().unwrap_or(Value::Null);
+        if let Some(path) = input["Path"].as_str().or_else(|| input["AbsolutePath"].as_str()) {
+            body["locations"] = json!([{"path": strip_file_uri(path)}]);
+        }
+        body["rawInput"] = input;
+        state.input_sent = true;
+    }
+    if new_title {
+        body["title"] = json!(title.unwrap_or_default());
+        state.titled = true;
+    }
+    if !locations.is_empty() {
+        body["locations"] = json!(locations);
+    }
+    if let Some(output) = output {
+        body["rawOutput"] = output;
+    }
+    state.status = status.to_owned();
+    state.output = output_text;
+    vec![update(sid, body)]
 }
 
 fn take_user(seen: &mut Seen, step: &Value) -> Option<Value> {
@@ -203,7 +481,7 @@ fn terminal_error(step: &Value) -> Option<String> {
     }
     let effect = step.pointer("/errorMessage/effect");
     let retry = effect.and_then(Value::as_str).is_some_and(|name| name.contains("RETRY"))
-        || matches!(effect.and_then(Value::as_i64), Some(2 | 3 | 4));
+        || matches!(effect.and_then(Value::as_i64), Some(2..=4));
     if retry {
         return None;
     }
@@ -342,5 +620,148 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["params"]["update"]["stopReason"], "cancelled");
         assert!(!seen.request_cancel());
+    }
+
+    fn command_step(status: &str, payload: Value) -> Value {
+        let mut step = json!({
+            "type": "CORTEX_STEP_TYPE_GENERIC",
+            "status": status,
+            "metadata": {"toolCall": {
+                "id": "call_1",
+                "name": "run_command",
+                "argumentsJson": "{\"CommandLine\":\"echo OBS_FG_71\",\"toolSummary\":\"Echo OBS_FG_71\"}",
+            }},
+        });
+        for (key, value) in payload.as_object().unwrap() {
+            step[key] = value.clone();
+        }
+        step
+    }
+
+    #[test]
+    fn command_steps_upsert_one_row_through_the_lifecycle() {
+        let mut seen = Seen::default();
+        seen.admit("u".into(), "run it".into());
+        let pending = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([
+                command_step("CORTEX_STEP_STATUS_PENDING", json!({"generic": {"args": {"CommandLine": "echo OBS_FG_71", "toolSummary": "Echo OBS_FG_71"}}})),
+            ])),
+            &mut seen,
+        );
+        assert_eq!(pending.len(), 1);
+        let u = &pending[0]["params"]["update"];
+        assert_eq!(u["sessionUpdate"], "tool_call_update");
+        assert_eq!(u["toolCallId"], "call_1");
+        assert_eq!(u["name"], "run_command");
+        assert_eq!(u["kind"], "execute");
+        assert_eq!(u["status"], "pending");
+        assert_eq!(u["title"], "Echo OBS_FG_71");
+        assert_eq!(u["rawInput"]["CommandLine"], "echo OBS_FG_71");
+
+        let running = reactive(
+            "s",
+            &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([
+                command_step("CORTEX_STEP_STATUS_RUNNING", json!({"generic": {"result": {"stepRenderInfo": {"contentBlocks": [{"terminal": {"output": "OBS_FG_71\r\n"}}]}}} })),
+            ])),
+            &mut seen,
+        );
+        assert_eq!(running.len(), 1);
+        let u = &running[0]["params"]["update"];
+        assert_eq!(u["toolCallId"], "call_1");
+        assert_eq!(u["status"], "in_progress");
+        assert_eq!(u["rawOutput"]["output"], "OBS_FG_71\r\n");
+
+        let mut done_step = command_step("CORTEX_STEP_STATUS_DONE", json!({"runCommand": {
+            "commandLine": "echo OBS_FG_71", "cwd": "/work", "exitCode": 0,
+            "combinedOutput": {"full": "OBS_FG_71\r\n"},
+        }}));
+        done_step["type"] = json!("CORTEX_STEP_TYPE_RUN_COMMAND");
+        let done = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([done_step.clone()])), &mut seen);
+        assert_eq!(done.len(), 1);
+        let u = &done[0]["params"]["update"];
+        assert_eq!(u["status"], "completed");
+        assert_eq!(u["rawOutput"]["exitCode"], 0);
+
+        let repeated = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([done_step])), &mut seen);
+        assert!(repeated.is_empty());
+    }
+
+    #[test]
+    fn background_notification_completes_the_original_row_after_idle() {
+        let mut seen = Seen::default();
+        seen.admit("u".into(), "sleep".into());
+        let mut pending_step = command_step("CORTEX_STEP_STATUS_RUNNING", json!({"generic": {"args": {"CommandLine": "sleep 8; echo OBS_BG_71"}}}));
+        pending_step["metadata"]["toolCall"]["id"] = json!("call_B");
+        pending_step["metadata"]["toolCall"]["argumentsJson"] = json!("{\"CommandLine\":\"sleep 8; echo OBS_BG_71\"}");
+        reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([pending_step])), &mut seen);
+        let settled = reactive("s", &frame("CASCADE_RUN_STATUS_IDLE", true, json!([])), &mut seen);
+        assert_eq!(settled.last().unwrap()["params"]["update"]["stopReason"], "end_turn");
+
+        let notification = json!({
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "systemMessage": {
+                "message": "Task finished",
+                "eventType": "task_notification",
+                "renderInfo": {"title": "Sleep and echo OBS_BG_71 finished", "contentBlocks": [{"terminal": {"output": "OBS_BG_71\r\n", "exitCode": 0}}]},
+                "agentMessage": {"sourceMetadata": {"tool": {"toolCall": {"id": "call_B", "name": "run_command"}}}},
+            },
+        });
+        let out = reactive("s", &frame("CASCADE_RUN_STATUS_IDLE", true, json!([notification])), &mut seen);
+        assert_eq!(out.len(), 1);
+        let u = &out[0]["params"]["update"];
+        assert_eq!(u["sessionUpdate"], "tool_call_update");
+        assert_eq!(u["toolCallId"], "call_B");
+        assert_eq!(u["status"], "completed");
+        assert_eq!(u["rawOutput"]["output"], "OBS_BG_71\r\n");
+    }
+
+    #[test]
+    fn write_and_read_steps_surface_paths_and_payloads() {
+        let mut seen = Seen::default();
+        seen.admit("u".into(), "write".into());
+        let write = json!({
+            "type": "CORTEX_STEP_TYPE_CODE_ACTION",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"toolCall": {"id": "call_W", "name": "write_file", "argumentsJson": "{\"Path\":\"/work/obs.txt\",\"Content\":\"OBS_WRITE_71\"}"}},
+            "codeAction": {
+                "actionSpec": {"createFile": {"path": {"absoluteUri": "file:///work/obs.txt"}}},
+                "actionResult": {"edit": {"absoluteUri": "file:///work/obs.txt", "diff": {"unifiedDiff": {"lines": [{"text": "OBS_WRITE_71", "type": "UNIFIED_DIFF_LINE_TYPE_INSERT"}]}}}},
+            },
+        });
+        let read = json!({
+            "type": "CORTEX_STEP_TYPE_VIEW_FILE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "metadata": {"toolCall": {"id": "call_R", "name": "read_file", "argumentsJson": "{\"Path\":\"/work/obs.txt\"}"}},
+            "viewFile": {"absolutePathUri": "file:///work/obs.txt", "content": "1: OBS_WRITE_71"},
+        });
+        let out = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([write, read])), &mut seen);
+        assert_eq!(out.len(), 2);
+        let w = &out[0]["params"]["update"];
+        assert_eq!(w["kind"], "edit");
+        assert_eq!(w["locations"][0]["path"], "/work/obs.txt");
+        assert_eq!(w["rawOutput"]["output"], "+OBS_WRITE_71\n");
+        let r = &out[1]["params"]["update"];
+        assert_eq!(r["kind"], "read");
+        assert_eq!(r["rawOutput"]["output"], "1: OBS_WRITE_71");
+    }
+
+    #[test]
+    fn unknown_execution_steps_still_surface() {
+        let mut seen = Seen::default();
+        seen.admit("u".into(), "mcp".into());
+        let step = json!({
+            "type": "CORTEX_STEP_TYPE_MCP_TOOL",
+            "status": "CORTEX_STEP_STATUS_RUNNING",
+            "mcpTool": {"serverName": "tui", "toolName": "snapshot"},
+        });
+        let out = reactive("s", &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([step])), &mut seen);
+        assert_eq!(out.len(), 1);
+        let u = &out[0]["params"]["update"];
+        assert_eq!(u["toolCallId"], "t0");
+        assert_eq!(u["name"], "mcp_tool");
+        assert_eq!(u["kind"], "other");
+        assert_eq!(u["status"], "in_progress");
     }
 }

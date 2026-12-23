@@ -11,6 +11,8 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
     sync::mpsc,
+    // no-poll: one-shot close deadline (see expire_closes)
+    time::{Instant, sleep_until},
 };
 
 enum Out {
@@ -36,6 +38,11 @@ struct Session {
     model: Option<String>,
     seen: project::Seen,
     streaming: bool,
+    closing: bool,
+    /// Set once the close reply went out; the session then stays silent.
+    closed: bool,
+    /// The close request waiting for cancellation to settle on the stream.
+    close_reply: Option<(Value, Instant)>,
 }
 
 struct Bridge {
@@ -134,7 +141,8 @@ impl Bridge {
                 match self.call("SendUserCascadeMessage", params).await {
                     Ok(_) => vec![
                         result(id, json!({"messageId": mid})),
-                        update(&sid, json!({"sessionUpdate":"state_update","state":"running"})),
+                        // Just admitted: no open tool calls can be listed yet.
+                        update(&sid, json!({"sessionUpdate":"state_update","state":"running","background":[]})),
                     ],
                     Err(e) => vec![error(id, -32603, &e)],
                 }
@@ -162,9 +170,16 @@ impl Bridge {
                 };
                 match self.call("LoadTrajectory", params).await {
                     Ok(_) => {
-                        self.sessions.entry(sid.clone()).or_default();
+                        let session = self.sessions.entry(sid.clone()).or_default();
+                        session.closing = false;
+                        session.closed = false;
+                        session.close_reply = None;
                         self.open_stream(&sid);
-                        vec![result(id, json!({"sessionId": sid}))]
+                        vec![
+                            // vocab-allow: ACP state_update wire value required before the resume response
+                            update(&sid, json!({"sessionUpdate":"state_update","state":"idle","background":[]})),
+                            result(id, json!({"sessionId": sid})),
+                        ]
                     }
                     Err(e) => vec![error(id, -32002, &e)],
                 }
@@ -217,8 +232,35 @@ impl Bridge {
                 }
             }
             "session/close" => {
-                let _ = self.call("DeleteCascadeTrajectory", lifecycle::close(&sid)).await;
-                self.sessions.remove(&sid);
+                let already_settled = self
+                    .sessions
+                    .get(&sid)
+                    .is_none_or(|s| s.seen.settled() && !s.closing);
+                if let Some(session) = self.sessions.get_mut(&sid) {
+                    session.seen.request_cancel();
+                    session.closing = true;
+                    if !already_settled && session.close_reply.is_none() {
+                        // vocab-allow: the ACP close contract requires an idle state_update first
+                        // The stream owes the cancelled rows and the idle update
+                        // before the close response; a deadline bounds the wait.
+                        session.close_reply = Some((id.clone(), Instant::now() + std::time::Duration::from_secs(3)));
+                    }
+                }
+                let _ = self
+                    .call("CancelCascadeInvocation", lifecycle::close(&sid))
+                    .await;
+                if let Some(session) = self.sessions.get_mut(&sid) {
+                    return match &session.close_reply {
+                        // Our request: the stream owes the final updates first.
+                        Some((pending, _)) if *pending == id => vec![],
+                        // A duplicate close while the first waits: answer at once.
+                        Some(_) => vec![result(id, json!({}))],
+                        None => {
+                            session.closed = true;
+                            vec![result(id, json!({}))]
+                        }
+                    };
+                }
                 vec![result(id, json!({}))]
             }
             "quota/status" => {
@@ -264,10 +306,44 @@ impl Bridge {
         let Some(session) = self.sessions.get_mut(sid) else {
             return vec![];
         };
-        project::reactive(sid, &envelope["frame"], &mut session.seen)
+        if session.closed || (session.closing && session.seen.settled()) {
+            return Self::flush_close(session);
+        }
+        let mut out: Vec<Out> = project::reactive(sid, &envelope["frame"], &mut session.seen)
             .into_iter()
             .map(Out::Client)
-            .collect()
+            .collect();
+        if session.closing && session.seen.settled() {
+            out.extend(Self::flush_close(session));
+        }
+        out
+    }
+
+    /// Answer a waiting close request; the session is silent from here on.
+    fn flush_close(session: &mut Session) -> Vec<Out> {
+        match session.close_reply.take() {
+            Some((id, _)) => {
+                session.closed = true;
+                vec![result(id, json!({}))]
+            }
+            None => vec![],
+        }
+    }
+
+    fn next_close_deadline(&self) -> Option<Instant> {
+        self.sessions.values().filter_map(|s| s.close_reply.as_ref().map(|(_, d)| *d)).min()
+    }
+
+    fn expire_closes(&mut self, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        for session in self.sessions.values_mut() {
+            if session.close_reply.as_ref().is_some_and(|(_, d)| *d <= now) {
+                let (id, _) = session.close_reply.take().unwrap();
+                session.closed = true;
+                out.push(result(id, json!({})));
+            }
+        }
+        out
     }
 }
 
@@ -351,6 +427,7 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
     loop {
+        let deadline = bridge.next_close_deadline();
         let frames = tokio::select! {
             line = stdin.next_line() => {
                 let Some(line) = line? else { break };
@@ -360,6 +437,13 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
                 let Some(envelope) = envelope else { break };
                 bridge.project(envelope)
             }
+            () = async {
+                match deadline {
+                    // no-poll: close deadline; fires once per pending close
+                    Some(d) => sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            } => bridge.expire_closes(Instant::now()),
         };
         for out in frames {
             let Out::Client(v) = out;

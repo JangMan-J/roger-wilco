@@ -110,9 +110,10 @@ pub(super) fn rewind(p: &Value) -> Result<Value, &'static str> {
     Ok(json!({"cascadeId": sid, "stepIndex": index, "conversationOnly": true}))
 }
 
-/// `session/close` -> DeleteCascadeTrajectory.
+/// `session/close` stops the invocation and its background work.
+/// The cascade itself stays in place so a later resume can load it.
 pub(super) fn close(sid: &str) -> Value {
-    json!({"cascadeId": sid})
+    json!({"cascadeId": sid, "killBackgroundTasks": true})
 }
 
 /// `tool_call/cancel` -> CancelCascadeSteps for the selected step indices.
