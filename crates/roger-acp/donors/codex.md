@@ -12,8 +12,7 @@ copies are taken away before it starts, so the target's command is this script, 
 
 ```json
 { "id": "codex", "harness_label": "Codex", "acp_version": 2, "transport": "local",
-  "command": "/bin/sh", "args": ["host-tools.sh", "/path/to/codex-acp", "/path/to/the/codex/it/runs"],
-  "subagents": true }
+  "command": "/bin/sh", "args": ["host-tools.sh", "/path/to/codex-acp", "/path/to/the/codex/it/runs"] }
 ```
 
 Give `host-tools.sh` as an absolute path.
@@ -37,20 +36,19 @@ catalog=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/host-tools-models-$(id -u).json
     | .apply_patch_tool_type = null
     | .tool_mode = "direct"
     | .supports_search_tool = false
-    | .multi_agent_version = "v1"
+    | .multi_agent_version = "disabled"
     | .experimental_supported_tools = ((.experimental_supported_tools // [])
         - ["clock", "send_message_to_user_async", "send_user_message_async"])]}
   | select(.models | length > 0)' >"$catalog.$$"
 mv "$catalog.$$" "$catalog"
 
-# Sub-agents use codex's v1 tools: v2 encrypts the task, so Roger could not see it. The catalog
-# field decides, not the feature flags. The target also needs "subagents": true.
+# Sub-agents are off. The catalog field decides it: the feature flags alone leave the tools on.
 CODEX_CONFIG=$(jq -nc --arg catalog "$catalog" '{
   model_catalog_json: $catalog,
   web_search: "disabled",
   features: {shell_tool: false, view_image: false, sleep_tool: false, goals: false,
              tool_suggest: false, model_catalog_lookup: false,
-             multi_agent: true, multi_agent_v2: false}}')
+             multi_agent: false, multi_agent_v2: false}}')
 export CODEX_CONFIG
 exec "$acp"
 ```
@@ -80,9 +78,9 @@ none. No session with codex's own tools was run beside it, so nothing here says 
 
 ### Stopped by the person
 
-**Fail with sub-agents,** which are on: a sub-agent goes on after the stop (below). Without them, `session/cancel` passes: the
-host's `bash` was gone 0.11 s after Escape, and codex sends `notifications/cancelled` to the lent tool at once. A command the model starts in the background, or through another host tool that holds a terminal, runs on, as with any model
-in the host.
+**Pass,** with sub-agents off, which is the default. `session/cancel`: the host's `bash` was gone 0.11 s after Escape, and codex sends
+`notifications/cancelled` to the lent tool at once. That run still offered sub-agents and used none. A command the model starts in
+the background, or through another host tool that holds a terminal, runs on, as with any model in the host.
 
 ### Compaction
 
@@ -121,29 +119,19 @@ A tool that only the donor has passes if Roger sees what it was called with, wha
 
 ### Sub-agents
 
-**Stop fails; the rest is seen at Roger, in part in the host.** ACP: subagents, `subagent_update`, `session_message`. On, with codex's v1 tools
-(`multi_agent_version: "v1"`, `"subagents": true`). The v2 tools encrypt the task: it is not readable at the child's first request,
-on the wire to the model or in memory, and the AIR route's `task` field held only a placeholder.
+**Off,** by the operator's default for every donor: they are too hard to observe. `multi_agent_version: "disabled"` in the catalog;
+`multi_agent: false` alone leaves the tools on. With it, codex's own record of the tools it was offered lists none for delegating,
+and asked to delegate it answered that it could not.
 
-**Shown,** one long session in the host, five children: Roger received for each the call, the task word for word, the child's tool
-calls and text, and the end (finished, or `error` with the service's message for a child given a model it cannot use). The
-children's `read`, `edit` and `bash` ran as host rows. Escape while a child ran a command ended the command in 0.11 s, but **not the
-child**: it ran 25 s more, tried another tool (refused, the loan being over) and finished. codex did not pass the stop down. `n1-children` sends
-`session/cancel` to each running child too; that codex obeys it is not yet measured: no new tool call and no new tokens after it is what would pass.
+Turning them on is a setting the person makes (`multi_agent_version: "v1"`, `multi_agent: true`, `"subagents": true` on the target).
+What was seen then, one session: the v2 tools encrypt the task, which is not readable at the child's first request, on the wire or in
+memory. With v1 Roger received the call, the task, the child's tool calls and its end. Every child call to a lent tool was refused by
+the installed host. A child did not stop with its parent: it ran 25 s more and started another tool call. v1 lacks v2's task names,
+`list_agents`, `followup_task`, `send_message` and `interrupt_agent`. The work on stopping and naming children stays on `n1-children`,
+not tried against codex.
 
-The host needs `lends its tools to a sub-agent the donor announced` (pi-acp 86067765b). Without it every child call is refused with
-`No active Pi tool loan for this session`. It takes children announced on the root session, which is all v1 makes at its default
-depth of 1.
-
-**Short of:** the stop above. Once the parent closes a child its state becomes
-`unknown`, and that is what the host lists. The host does not show the task, and its token count leaves the children out. Roger's
-record keeps the children's tool calls but not `subagent_update`, `session_message` or the state of a child that finished.
-
-**Against v2:** v1 has no task names, `list_agents`, `followup_task`, `send_message` (which starts no new work and can reach the
-parent) or `interrupt_agent`, and no nesting by default. It has `send_input` with `interrupt`, `resume_agent` and `close_agent`.
-
-**With sub-agents off** (`multi_agent_version: "disabled"`), asked to delegate, codex started another agent itself: `codex exec`
-through the host's `bash`, and once a second harness through a terminal tool, whose command Escape did not end.
+**What happens instead,** when asked to delegate with them off: codex started another agent itself, `codex exec` through the host's
+`bash`, and once a second harness through a terminal tool, whose command Escape did not end. The shell is not blocked.
 
 ## Limits
 
