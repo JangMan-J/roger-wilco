@@ -10,9 +10,9 @@ You have not been here before, and whoever comes next has not either. Take one e
 
 1. Read the entry. What it says was tried, do not try again on the same version.
 2. Try the next way in. The donor's own documents first, then what it sends and receives, then its binary.
-3. If the donor refuses, write down what it said and try anyway. An error is a record of what the donor said. What it does is the answer.
+3. If the donor refuses, write down what it said and try anyway. Send what would have come next, as if it had not refused. See whether the thing happened in spite of the error. Then try the donor's other ways of speaking. An error is a record of what the donor said. What it does is the answer.
 4. Look at what happened: the file, the process, the answer that streamed back. Not at what was reported.
-5. Change the entry to what is now true, with the version, the exact message sent and the exact reply. Put in the next way in.
+5. Change the entry to what is now true, with the version, the exact message sent and the exact reply, or, if nothing was sent yet, the name found and where. Put in the next way in.
 
 An entry never says that something is not possible. If you have run out of ideas, say what you tried and leave the next line to the next person.
 

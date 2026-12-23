@@ -16,7 +16,7 @@ Listing asks each donor which models it has and reports each donor as it answers
 
 Roger records at four moments: an event received from the host, one about to be delivered to the donor, one received from the donor, one about to be delivered to the host. The record is committed before anything else happens to the event. If it cannot be committed, the action does not take place.
 
-A record holds the event as it came or as it goes, its direction and its position in this session. Input that is not a protocol message is recorded as well, and so is the way a process ended.
+A record holds the event as it came or as it goes, its direction and its position in this session. It is signed with this Roger's key, so that it can be shown later who made it. Input that is not a protocol message is recorded as well, and so is the way a process ended.
 
 A record of an event delivered to the host names the records it was derived from. An event with nothing to name was made up, and is not delivered.
 
