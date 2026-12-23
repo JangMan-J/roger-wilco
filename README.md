@@ -78,6 +78,8 @@ If a local agent opens a session without listing models, the picker shows **Agen
 
 For local targets, put the executable in `command` and each argument in its own `args` entry. Roger passes the strings directly, without shell splitting.
 
+A client can send `capabilities._meta["roger.toolPolicy"] = {"deny":["tool_name"]}` at initialize. A local target with `hooks.deny_policy` maps exact names through optional `aliases`, supplies its native denial `reply`, and declares either a fail-closed `on_failure` handler or independent `native_settings` denial rules. Roger installs the gate before launching that donor. A target that cannot enforce the requested ban rejects initialize; an empty list adds no gate. This is a tool-name policy, not a sandbox for other tools.
+
 ```json
 {
   "targets": [
