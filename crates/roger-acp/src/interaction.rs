@@ -5,13 +5,13 @@ use crate::{
     RawJsonRpcRequest, RawJsonRpcResponse, TransportFrame, observation,
 };
 use futures::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
 const KEY: &str = "roger.toolPolicy";
 
-#[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
     deny: BTreeSet<String>,
@@ -64,14 +64,6 @@ impl Policy {
         &self.deny
     }
 
-    pub(crate) fn owner_offer(&self) -> Value {
-        let mut offer = crate::local_offer();
-        if !self.deny.is_empty() {
-            offer["capabilities"]["_meta"][KEY] = json!(self);
-        }
-        offer
-    }
-
     fn option<'a>(&self, params: &'a Map<String, Value>, ingress: &Ingress) -> Option<&'a str> {
         let session = params
             .get("sessionId")?
@@ -102,8 +94,7 @@ impl Policy {
         let name = call
             .and_then(|c| c["name"].as_str())
             .or_else(|| id.and_then(|id| ingress.tools.observed_name(session, id)));
-        let denied = ingress.managed.as_ref().is_some_and(|link| link.read)
-            || name.is_some_and(|name| self.deny.contains(name));
+        let denied = name.is_some_and(|name| self.deny.contains(name));
         // Persistent choices would outlive this connection's policy.
         let kind = if denied { "reject_once" } else { "allow_once" };
         let options = params.get("options")?.as_array()?;

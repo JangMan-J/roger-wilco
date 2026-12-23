@@ -2,7 +2,7 @@
 //! A delivery is intent, not confirmation that the other side acted.
 use crate::{
     Channel, ConnectTo, Error, RawJsonRpcMessage as Message, RawJsonRpcParams::Object,
-    RawJsonRpcResponse as Reply, TransportFrame, acp_error, drive_endpoint, owner, stdio,
+    RawJsonRpcResponse as Reply, TransportFrame, acp_error, drive_endpoint, state, stdio,
 };
 use agent_client_protocol::ConnectionDriver;
 use futures::StreamExt;
@@ -101,12 +101,12 @@ impl std::fmt::Debug for Records {
 
 impl Records {
     pub fn open(donor: &str, model: &str) -> io::Result<Self> {
-        let root = owner::state_dir()
+        let root = state::state_dir()
             .map_err(io::Error::other)?
             .join("records");
-        owner::private_directory(&root)?;
+        let _root = state::private_directory(&root)?;
         let dir = root.join(uuid::Uuid::now_v7().to_string());
-        owner::private_directory(&dir)?;
+        let _dir = state::private_directory(&dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

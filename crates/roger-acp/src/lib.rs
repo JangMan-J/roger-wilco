@@ -8,6 +8,8 @@
 mod cascade;
 pub mod catalog;
 mod cli;
+#[cfg(unix)]
+mod group;
 mod hooks;
 mod http_mcp;
 mod interaction;
@@ -15,11 +17,12 @@ mod msp;
 mod observation;
 mod open_model;
 pub mod outcome;
-mod owner;
 mod probe;
 mod records;
 mod recovery;
 pub mod sidecar;
+mod state;
+mod steering;
 mod synthesis;
 mod target;
 mod vendor;
@@ -101,10 +104,10 @@ fn complete_v2(request: &mut RawJsonRpcRequest) {
         }
         params.entry("info").or_insert_with(client_info);
         params.entry("capabilities").or_insert_with(|| json!({}));
-        // This client opt-in terminates at a managed owner. It is never a donor capability.
+        // The host addresses an insertion to a Roger receipt, not a donor ID.
         for name in ["capabilities", "clientCapabilities"] {
             if let Some(caps) = params.get_mut(name) {
-                synthesis::managed::strip_steering_marker(caps);
+                steering::strip_steering_marker(caps);
             }
         }
     }
@@ -115,17 +118,7 @@ pub async fn serve_agent_with_transport<T: ConnectTo<Agent>>(
     transport: T,
     config: AcpAgentConfig,
 ) -> Result<(), Error> {
-    serve_connection(
-        transport,
-        config,
-        ServeMode::Auto,
-        None,
-        None,
-        true,
-        None,
-        None,
-    )
-    .await
+    serve_connection(transport, config, ServeMode::Auto, None, None, true, None).await
 }
 
 // The SDK's Stdio wrapper hides the line driver's cooperative finish hook.
@@ -158,7 +151,6 @@ pub async fn serve_catalog_stdio_with_auth(
         None,
         false,
         None,
-        None,
     )
     .await
 }
@@ -180,7 +172,6 @@ pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
         None,
         None,
         true,
-        None,
         None,
     )
     .await
@@ -211,7 +202,6 @@ pub async fn serve_adaptive_v2_with_transport<T: ConnectTo<Agent>>(
         None,
         true,
         None,
-        None,
     )
     .await
 }
@@ -233,7 +223,6 @@ pub async fn serve_adaptive_v2_stdio_with_auth(
         None,
         true,
         None,
-        None,
     )
     .await
 }
@@ -246,17 +235,7 @@ pub async fn serve_with_hooks<T: ConnectTo<Agent>>(
     hooks: Option<&HookSpec>,
     allow_subagents: bool,
 ) -> Result<(), Error> {
-    serve_connection(
-        transport,
-        config,
-        mode,
-        None,
-        hooks,
-        allow_subagents,
-        None,
-        None,
-    )
-    .await
+    serve_connection(transport, config, mode, None, hooks, allow_subagents, None).await
 }
 
 fn replay(channel: Channel, frames: Vec<TransportFrame>) -> Channel {
@@ -293,12 +272,6 @@ async fn replay_pump(real: Channel, peer: Channel, injected: Vec<TransportFrame>
 
 // Only a live endpoint gets an overlay. Discovery and advertisement rechecks
 // use the original configuration, without hook arguments or credentials.
-pub(crate) struct ManagedEndpoint {
-    pub exit: target::ExitObserver,
-    pub link: synthesis::managed::ManagedLink,
-}
-
-#[allow(clippy::too_many_arguments)] // one transport, one policy per setting, one exit observer
 pub(crate) async fn serve_connection(
     transport: impl ConnectTo<Agent>,
     config: AcpAgentConfig,
@@ -307,17 +280,12 @@ pub(crate) async fn serve_connection(
     spec: Option<&HookSpec>,
     allow_subagents: bool,
     open_policy: impl Into<open_model::OpenPolicy>,
-    managed: Option<ManagedEndpoint>,
 ) -> Result<(), Error> {
     let mut open_policy = open_policy.into();
     let mut state = Ingress::native(allow_subagents);
     state.policy = open_policy
         .local_interactions
         .then(interaction::Policy::default);
-    let exit = managed.map(|ctx| {
-        state.managed = Some(ctx.link);
-        ctx.exit
-    });
     let (mut host, driver) = transport.into_channel_and_future();
     let serve = async move {
         // Command hooks may be loaded at donor startup. Read the connection's
@@ -373,10 +341,9 @@ pub(crate) async fn serve_connection(
             None
         };
         if matches!(mode, ServeMode::AdaptiveV2 | ServeMode::SynthesizeV2) {
-            return serve_adaptive_endpoint(host, config, auth, child, state, open_policy, exit)
-                .await;
+            return serve_adaptive_endpoint(host, config, auth, child, state, open_policy).await;
         }
-        serve_endpoint(host, config, mode, auth, child, state, open_policy, exit).await
+        serve_endpoint(host, config, mode, auth, child, state, open_policy).await
     };
     drive_endpoint(driver, serve).await
 }
@@ -395,7 +362,6 @@ async fn serve_adaptive_endpoint(
     endpoint: AcpAgentConfig,
     mut state: Ingress,
     open_policy: open_model::OpenPolicy,
-    exit: Option<target::ExitObserver>,
 ) -> Result<(), Error> {
     let detected = Arc::new(std::sync::atomic::AtomicU8::new(2));
     let detected_for_serve = detected.clone();
@@ -405,16 +371,11 @@ async fn serve_adaptive_endpoint(
         .sidecar_client
         .as_ref()
         .map(|client| client.pid_slot());
-    let connect = target::connect(
-        endpoint,
-        ingress,
-        exit,
-        pid_slot,
-        open_policy.records.clone(),
-    );
+    let connect = target::connect(endpoint, ingress, pid_slot, open_policy.records.clone());
     let vendor_rpc = open_policy.vendor_rpc.clone();
     let wire_events = open_policy.wire_events.clone();
     let context_usage = open_policy.context_usage.clone();
+    let mut steering = open_policy.v1_steering;
     let serve = async move {
         let Some(mut first) = client.rx.next().await else {
             return Ok(());
@@ -432,6 +393,9 @@ async fn serve_adaptive_endpoint(
                         .map_err(acp_error)?;
                     return Ok(());
                 }
+                steering &= matches!(&request.params, Some(RawJsonRpcParams::Object(p))
+                    if p.get("capabilities").is_some_and(|caps|
+                       caps["_meta"][steering::STEERING] == steering::STEERING_VERSION));
                 complete_v2(request);
                 if let Some(RawJsonRpcParams::Object(params)) = &mut request.params {
                     synthesis::offer_compatibility(params);
@@ -524,7 +488,7 @@ async fn serve_adaptive_endpoint(
                     state.hooks.take(),
                     state.session_stager.take(),
                     std::mem::take(&mut state.subagents),
-                    state.managed.clone(),
+                    steering,
                     vendor_rpc,
                     wire_events,
                     context_usage,
@@ -588,7 +552,6 @@ async fn swallow_initialize_pump(
     }
 }
 
-#[allow(clippy::too_many_arguments)] // mirrors `serve_connection`
 async fn serve_endpoint(
     host: Channel,
     config: AcpAgentConfig,
@@ -597,7 +560,6 @@ async fn serve_endpoint(
     endpoint: AcpAgentConfig,
     state: Ingress,
     open_policy: open_model::OpenPolicy,
-    exit: Option<target::ExitObserver>,
 ) -> Result<(), Error> {
     let detected = Arc::new(std::sync::atomic::AtomicU8::new(match mode {
         ServeMode::Pinned(1) => 1,
@@ -618,7 +580,7 @@ async fn serve_endpoint(
     let records = open_policy.records.clone();
     let serve = async move {
         tokio::try_join!(
-            target::connect(endpoint, ingress, exit, pid_slot, records),
+            target::connect(endpoint, ingress, pid_slot, records),
             negotiate(client, agent, versions, &config, state, auth)
         )?;
         Ok::<(), Error>(())
@@ -736,7 +698,6 @@ impl Subagents {
 struct Ingress {
     policy: Option<interaction::Policy>,
     question_serial: u64,
-    managed: Option<synthesis::managed::ManagedLink>,
     subagents: Subagents,
     version: Option<u64>,
     started: bool,
@@ -750,46 +711,6 @@ struct Ingress {
     // Keep saved (None) entries only when answering status locally.
     sessions: BTreeMap<String, Option<OpenSession>>,
     local_status: bool,
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn managed_http_offer_never_constructs_proxy() {
-    for managed in [None, Some(false), Some(true)] {
-        let mut ingress = Ingress::native(false);
-        ingress.managed = managed.map(synthesis::managed::ManagedLink::new);
-        let request: RawJsonRpcMessage = serde_json::from_value(json!({
-            "jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}
-        }))
-        .unwrap();
-        let RawJsonRpcMessage::Request(request) = request else {
-            unreachable!()
-        };
-        ingress
-            .pending
-            .insert(request.id.clone(), Pending::Initialize(Some(request)));
-        let mut reply = synthesis::to_frame(json!({"jsonrpc":"2.0","id":1,"result":{
-            "protocolVersion":1,"agentCapabilities":{"mcpCapabilities":{"http":true}}
-        }}))
-        .unwrap();
-        let bridge = ingress
-            .response(
-                &mut reply,
-                &AcpAgentConfig::new("fixture"),
-                Some(&[ProtocolVersion::V1]),
-            )
-            .await;
-        assert_eq!(bridge.is_some(), managed.is_none());
-        assert_eq!(
-            matches!(
-                reply,
-                TransportFrame::Single(RawJsonRpcMessage::Response(
-                    RawJsonRpcResponse::Error { .. }
-                ))
-            ),
-            managed == Some(true)
-        );
-    }
 }
 
 impl Ingress {
@@ -1022,36 +943,11 @@ impl Ingress {
             *reply = RawJsonRpcResponse::new(id.clone(), Err(Box::new(err.into())));
             return None;
         }
-        if let Some(managed) = &self.managed
-            && matches!(pending, Pending::Initialize(_))
-            && let RawJsonRpcResponse::Result { result, id } = reply
-        {
-            // Check the unexpanded native handshake. A proxy or independent
-            // probe cannot establish that this donor can use the gated route.
-            if managed.read
-                && (result["protocolVersion"] != 1
-                    || result["agentCapabilities"]["mcpCapabilities"]["acp"] != true)
-            {
-                *reply = RawJsonRpcResponse::new(
-                    id.clone(),
-                    Err(Box::new(RawJsonRpcError::new(
-                        -32602,
-                        if result["protocolVersion"] == 2 {
-                            "Native v2 selected; managed read requires synthesized turn correlation"
-                        } else {
-                            "Managed read requires native MCP over ACP"
-                        },
-                    ))),
-                );
-                return None;
-            }
-            managed.set_native_version(result["protocolVersion"].as_u64());
-        }
         match (pending, reply) {
             (Pending::Initialize(offer), RawJsonRpcResponse::Result { result, .. }) => {
                 // A native peer's metadata is not evidence of Roger's private contract.
                 if let Some(session) = result.pointer_mut("/capabilities/session") {
-                    synthesis::managed::strip_steering_marker(session);
+                    steering::strip_steering_marker(session);
                 }
                 if let Some(init) = &mut self.setup_init {
                     init.clone_from(result);
@@ -1067,11 +963,6 @@ impl Ingress {
                     self.local_status = true;
                 } else {
                     self.local_status = false;
-                }
-                // Managed authority comes from this handshake, not an HTTP
-                // proxy or a separate probe. Keep normal setup/status handling.
-                if self.managed.is_some() {
-                    return None;
                 }
                 if self.pending.is_empty()
                     && let Some(request) = offer
@@ -1604,7 +1495,6 @@ async fn serve_local(
                 auth,
                 hooks.as_ref(),
                 allow_subagents,
-                None,
                 None,
             )
             .await;

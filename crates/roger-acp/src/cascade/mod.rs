@@ -1,7 +1,6 @@
 //! ACPv2 adapter for a native cascade language-server loopback host.
 //! Host commands are unary Connect calls; a per-session stream projects updates.
 //! The adapter owns the donor process and presents ACPv2 on stdin/stdout.
-mod group;
 mod lifecycle;
 mod profile;
 mod project;
@@ -1035,7 +1034,8 @@ async fn serve(
     let root_pid = child.id().unwrap_or(0);
     // Lives until `serve` returns; its drop covers members left after the
     // clean path and every early error return.
-    let donor_group = group::Group::new(&child);
+    #[cfg(unix)]
+    let _donor_group = crate::group::Group::new(&child);
     let mut donor_out = BufReader::new(child.stdout.take().unwrap()).lines();
     let donor_in = child.stdin.take().unwrap();
     let (donor_tx, donor_replies) = mpsc::unbounded_channel();
@@ -1115,11 +1115,6 @@ async fn serve(
     // leader is killed and whatever remains in the group is terminated.
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     let _ = child.kill().await;
-    if let Some(group) = &donor_group
-        && group.is_empty() == Some(false)
-    {
-        group.terminate();
-    }
     Ok(())
 }
 

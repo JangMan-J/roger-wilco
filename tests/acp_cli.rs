@@ -107,7 +107,7 @@ fn cold_local_candidate_is_filtered_without_a_probe_or_cache_entry() {
     let config = home.join("targets.json");
     let local = json!({"id":"agy", "harness_label":"Antigravity", "transport":"local",
         "command":["python3", "-c", "import pathlib;pathlib.Path('launched').touch()"],
-        "managed_v1_steering":true, "allow_models":["carbon", "hidden-one"], "exclude_models":["hidden-*"]});
+        "allow_models":["carbon", "hidden-one"], "exclude_models":["hidden-*"]});
     let list = |target: &serde_json::Value, id: &str| {
         std::fs::write(&config, json!({"targets":[target]}).to_string()).unwrap();
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
@@ -148,7 +148,6 @@ fn cold_local_candidate_is_filtered_without_a_probe_or_cache_entry() {
     let result = list(&local, "carbon");
     assert_eq!(result["models"], json!([]));
     assert_eq!(result["candidate"]["key"], "agy/carbon");
-    assert_eq!(result["candidate"]["managed_v1_steering"], true);
     for id in ["hidden-one", "unlisted"] {
         assert!(list(&local, id).get("candidate").is_none());
     }

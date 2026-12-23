@@ -390,7 +390,7 @@ pub(super) fn prepare(spec: &ProfileSpec) -> io::Result<Option<(String, PathBuf)
     }
     let dir = match (&spec.profile_dir, &spec.profile_name) {
         (Some(p), None) => p.clone(),
-        (None, Some(name)) => crate::owner::state_dir()
+        (None, Some(name)) => crate::state::state_dir()
             .map_err(io::Error::other)?
             .join("cascade")
             .join(name),

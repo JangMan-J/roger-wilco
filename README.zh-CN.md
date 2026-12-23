@@ -124,15 +124,13 @@ roger-wilco = { version = "0.1.9", bins = ["roger", "wilco"], locked = true }
 
 ### 引导进行中的 ACP 回合
 
-对接受重叠 v1 提示词的本地 ACP 智能体，在其目标上设置 `"managed_v1_steering": true`。这是显式启用（opt-in），不是能力探测。Roger 只提供 v2，包括在发现期间和客户端请求 v1 时。除非路由被固定为 v2，对端可以在回复中选择 v1。版本被拒绝即结束协商；对端拒绝兼容字段时，可以收到一次纯 v2 重试。只有选择了 v1 的受管连接，才能协商在进行中的回合里插入一条额外文本指令。钩子、启用的子智能体和 `managed_read` 与此设置不兼容。
+对于能同时处理两条 v1 提示词的本地智能体，在目标配置中设置 `"v1_steering": true`。Roger 通过 `roger acp open <key>` 启动智能体。只有智能体选择 v1 且客户端也启用此功能时，才能在进行中的回合里插入一条文本指令。Pi-ACP 会在 `/acpx-options` 中显示是否可以插入。
 
-Pi-ACP 为每个 Pi 对话用单独的 Roger 绑定打开已启用的具名模型。显式的 Pi 工具、MCP 或权限审查设置则走普通路由。**Agent default** 保持不固定、走普通路由。查看 `/acpx-options` 里的实时引导状态行。没有它，引导指令保持排队。后续输入仍是独立回合。摘要使用独立的供体（donor，被适配的原生智能体）。
-
-其他客户端可以启动 `roger acp open --managed --binding <conversation> <key>`。在 `initialize` 时把 `capabilities._meta["pi.sameTurnSteering"]` 设为 `"messageId/1"`，并检查回复中 `capabilities.session._meta` 里的同一个值。发送额外的 `session/prompt` 时，使用新的 `idempotencyKey`、一个文本块，并把 `_meta["pi.sameTurnSteering"]` 设为**主**回执的 `messageId`。迟到的指令无法引导下一个回合。确认插入的指令有自己的回执，但共享主回合的最终空闲状态。有些智能体（包括 Antigravity）会在被引导的回答仍在流式输出时就结束第一个请求。在那个 `end_turn` 之后，同一会话的前台输出会重新启动十秒等待，等第二个回复。模型目录和用量更新不会重启等待，取消之后的输出也不会。等待超时后，Roger 断开连接并记录一个不确定结果。不要把这条指令当作新提示词重发。
+在 `initialize` 时把 `capabilities._meta["pi.sameTurnSteering"]` 设为 `"messageId/1"`，并检查回复中 `capabilities.session._meta` 里的同一个值。发送额外的 `session/prompt` 时，使用新的 `idempotencyKey`、一个文本块，并把 `_meta["pi.sameTurnSteering"]` 设为**主**回执的 `messageId`。迟到的指令无法引导下一个回合。确认插入的指令有自己的回执，但共享主回合的最终空闲状态。有些智能体（包括 Antigravity）会在被引导的回答仍在流式输出时就结束第一个请求。在那个 `end_turn` 之后，同一会话的前台输出会重新启动十秒等待，等第二个回复。模型目录和用量更新不会重启等待，取消之后的输出也不会。等待超时后，Roger 断开连接。不要把这条指令当作新提示词重发。
 
 最终空闲状态只携带一组词元计数。主结果完整时 Roger 采用主结果，否则在引导结果完整时采用引导结果。它不会把可能重叠的计数相加。如果主请求已经返回 `end_turn`，而剩余请求确认了一次会话级取消，空闲状态报告 `cancelled`。只取消指令本身，则主结果保持完整。
 
-客户端断开后，新的写入者可以按 ID 和工作区恢复仍在运行、无工具借用（no-loan）的会话，无需重放。不同的存活会话、变更的工作区或重放游标都会被拒绝。新启动的所有者（owner）进程会把旧 ID 报告为缺失；这允许开一个新会话，而不是重试被中断的工作。
+客户端断开时，Roger 会结束本地智能体。再次打开会启动新进程。
 
 ## 接入 MCP 客户端
 

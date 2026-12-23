@@ -7,7 +7,7 @@ mod project;
 mod setup;
 mod updates;
 
-use crate::synthesis::managed::{STEERING, STEERING_VERSION};
+use crate::steering::{STEERING, STEERING_VERSION};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io, process::Stdio, time::Duration};
 use tokio::{

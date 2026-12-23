@@ -18,8 +18,7 @@ const USAGE: &str = "\
 usage:
   roger acpx list [--json] [--target ID [--candidate MODEL]] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
   roger acpx list --stream [--target ID] [--config PATH] [--cache PATH]
-  roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--agent-default | --managed [--binding NAME]] <KEY>
-  roger acpx owner --key KEY [--config PATH] [--state DIR] [--binding NAME] [--terminate]
+  roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--agent-default] <KEY>
   roger acpx msp -- PROGRAM [ARG]...    Translate an MSP stdio host to ACPv2
   roger acpx cascade -- PROGRAM [ARG]... Translate a cascade loopback host to ACPv2
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
@@ -357,7 +356,6 @@ async fn run_agent(args: &[String]) -> Result<(), String> {
         hooks.as_ref(),
         allow_subagents,
         None,
-        None,
     )
     .await;
     served.map_err(|e| format!("stdio ACP agent: {e}"))
@@ -604,41 +602,6 @@ async fn run_connect(args: &[String]) -> Result<(), String> {
     connect_peer_stdio(&client, &peer).await
 }
 
-async fn run_owner_cli(args: &[String]) -> Result<(), String> {
-    let mut key = None;
-    let mut config_path = None;
-    let mut binding = None;
-    let mut terminate = false;
-    let mut state = None;
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--terminate" => terminate = true,
-            "--binding" => binding = Some(next_value(&mut it, "--binding")?),
-            "--key" => key = Some(next_value(&mut it, "--key")?),
-            "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
-            "--state" => state = Some(PathBuf::from(next_value(&mut it, "--state")?)),
-            other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
-        }
-    }
-    let key = key.ok_or_else(|| format!("missing --key for owner\n{USAGE}"))?;
-    let state = match state {
-        Some(s) => s,
-        None => crate::owner::state_dir()?,
-    };
-    if terminate {
-        return crate::owner::connect_owner(
-            &key,
-            config_path.as_deref(),
-            &state,
-            binding.as_deref(),
-            true,
-        )
-        .await;
-    }
-    crate::owner::run_owner(&key, config_path.as_deref(), &state, binding.as_deref()).await
-}
-
 async fn run_list(args: &[String]) -> Result<(), String> {
     let mut json_out = false;
     let mut stream = false;
@@ -708,15 +671,11 @@ async fn run_open(args: &[String]) -> Result<(), String> {
     let mut config_path = None;
     let mut home = HomeOptions::new();
     let mut key: Option<String> = None;
-    let mut managed = false;
     let mut agent_default = false;
-    let mut binding = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--managed" => managed = true,
             "--agent-default" => agent_default = true,
-            "--binding" => binding = Some(next_value(&mut it, "--binding")?),
             "--config" => config_path = Some(PathBuf::from(next_value(&mut it, "--config")?)),
             "--data-dir" => {
                 home.data_dir = Some(PathBuf::from(next_value(&mut it, "--data-dir")?));
@@ -735,23 +694,6 @@ async fn run_open(args: &[String]) -> Result<(), String> {
         }
     }
     let key = key.ok_or_else(|| format!("missing <KEY> for open\n{USAGE}"))?;
-    if managed {
-        if agent_default {
-            return Err("--agent-default cannot be combined with --managed".into());
-        }
-        let state = crate::owner::state_dir()?;
-        return crate::owner::connect_owner(
-            &key,
-            config_path.as_deref(),
-            &state,
-            binding.as_deref(),
-            false,
-        )
-        .await;
-    }
-    if binding.is_some() {
-        return Err("--binding requires --managed".into());
-    }
     let plan = catalog::resolve_open(&key, config_path.as_deref())?;
     if agent_default
         && (plan.model_id != "default" || !matches!(plan.target.route, TargetRoute::Local { .. }))
@@ -785,7 +727,6 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                     plan.target.hooks.as_ref(),
                     allow_subagents,
                     open_policy.clone(),
-                    None,
                 )
             })
             .await
@@ -932,7 +873,6 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "cascade" => until_shutdown(crate::cascade::run(rest)).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
-        "owner" => run_owner_cli(rest).await,
         "hook" => run_hook(rest).await,
         other => Err(format!("unknown command {other:?}\n{USAGE}")),
     }
@@ -940,11 +880,20 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
 
 /// Run `roger acpx` with the arguments after the subcommand and return its exit status.
 pub fn run(args: &[String]) -> i32 {
+    #[cfg(unix)]
+    if let [mode, descriptor, program, rest @ ..] = args
+        && mode == "__donor"
+    {
+        return crate::target::guard::run(descriptor, program, rest).unwrap_or_else(|e| {
+            eprintln!("roger acp: donor: {e}");
+            1
+        });
+    }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    if args.first().is_some_and(|command| {
-        matches!(command.as_str(), "owner" | "msp" | "cascade")
-            || (command == "open" && args.iter().any(|arg| arg == "--managed"))
-    }) {
+    if args
+        .first()
+        .is_some_and(|command| matches!(command.as_str(), "open" | "msp" | "cascade"))
+    {
         // One process per connection: do not multiply host CPU count by N.
         runtime.worker_threads(2);
     }

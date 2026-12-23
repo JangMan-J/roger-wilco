@@ -1,12 +1,9 @@
 use super::*;
 use std::time::Duration;
 
-fn managed(steering: bool, read: bool) -> Synth {
-    let mut link = managed::ManagedLink::new(read);
-    link.v1_steering = steering;
-    link.set_native_version(Some(1));
+fn enabled() -> Synth {
     Synth {
-        managed: Some(link),
+        steering: true,
         ..synth()
     }
 }
@@ -31,7 +28,7 @@ fn running(s: &mut Synth) -> Value {
 fn marked(id: i64, text: &str, key: Option<&str>) -> Value {
     let mut f = prompt(id, text, key);
     // with_nonce("t") issues the first native request, then this primary receipt.
-    f["params"]["_meta"] = json!({managed::STEERING:"msg-t-2", "fixture.keep":true});
+    f["params"]["_meta"] = json!({crate::steering::STEERING:"msg-t-2", "fixture.keep":true});
     f
 }
 
@@ -55,7 +52,7 @@ fn steering(s: &mut Synth) -> Value {
 
 #[test]
 fn opt_in_early_steer_reply_does_not_end_the_primary_turn() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let p1 = running(&mut s);
     let p2 = steering(&mut s);
     assert_ne!(p1, p2);
@@ -80,7 +77,7 @@ fn opt_in_early_steer_reply_does_not_end_the_primary_turn() {
 
 #[test]
 fn opt_in_late_steer_reply_defers_primary_idle() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let p1 = running(&mut s);
     let p2 = steering(&mut s);
     assert!(
@@ -102,7 +99,7 @@ fn opt_in_late_steer_reply_defers_primary_idle() {
 // assistant's reply. Use the actual pump so a stale sleep is observable.
 #[tokio::test(start_paused = true)]
 async fn active_steered_output_outlives_the_primary_reply_grace() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let first = running(&mut s);
     let second = steering(&mut s);
     s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
@@ -138,7 +135,7 @@ async fn active_steered_output_outlives_the_primary_reply_grace() {
 
 #[tokio::test(start_paused = true)]
 async fn only_foreground_progress_on_the_pending_live_turn_extends_steering() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let first = running(&mut s);
     steering(&mut s);
     s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
@@ -165,7 +162,7 @@ async fn close_and_request_cancel_do_not_keep_steering_alive() {
         request(json!(5), "session/close", json!({"sessionId":S})),
         notification("$/cancel_request", json!({"requestId":2})),
     ] {
-        let mut s = managed(true, false);
+        let mut s = enabled();
         let first = running(&mut s);
         steering(&mut s);
         s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
@@ -185,7 +182,7 @@ fn steered_turn_uses_one_complete_usage_record_in_either_order() {
     let second = json!({"inputTokens":11,"outputTokens":2,"totalTokens":13});
     for early in [false, true] {
         for primary in [Value::Null, first.clone()] {
-            let mut s = managed(true, false);
+            let mut s = enabled();
             let a = ok(
                 running(&mut s),
                 json!({"stopReason":"end_turn","usage":primary}),
@@ -214,7 +211,7 @@ fn steered_turn_uses_one_complete_usage_record_in_either_order() {
 fn session_cancellation_confirmed_by_the_last_native_request_stops_the_turn() {
     for requested in [true, false] {
         for as_error in [true, false] {
-            let mut s = managed(true, false);
+            let mut s = enabled();
             let first = running(&mut s);
             let second = steering(&mut s);
             s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
@@ -239,7 +236,7 @@ fn session_cancellation_confirmed_by_the_last_native_request_stops_the_turn() {
 
 #[test]
 fn opt_in_late_steer_error_does_not_invent_insertion_or_lose_idle() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let p1 = running(&mut s);
     let p2 = steering(&mut s);
     assert!(
@@ -256,7 +253,7 @@ fn opt_in_late_steer_error_does_not_invent_insertion_or_lose_idle() {
 
 #[test]
 fn opt_in_cancel_clears_held_work_but_waits_for_both_native_replies() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let p1 = running(&mut s);
     let p2 = steering(&mut s);
     assert!(s.on_client(prompt(3, "queued", Some("queued"))).is_empty());
@@ -275,7 +272,7 @@ fn opt_in_cancel_clears_held_work_but_waits_for_both_native_replies() {
 
 #[test]
 fn opt_in_request_cancel_is_lowered_to_only_the_native_steer_id() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let p1 = running(&mut s);
     let p2 = steering(&mut s);
     let out = s.on_client(notification("$/cancel_request", json!({"requestId":2})));
@@ -296,7 +293,7 @@ fn opt_in_request_cancel_is_lowered_to_only_the_native_steer_id() {
 
 #[test]
 fn opt_in_close_waits_for_both_prompt_responses() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     s.native.close = true;
     let p1 = running(&mut s);
     let p2 = steering(&mut s);
@@ -314,7 +311,7 @@ fn opt_in_close_waits_for_both_prompt_responses() {
 
 #[test]
 fn opt_in_malformed_success_fails_closed_instead_of_inventing_a_retryable_receipt() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let p1 = running(&mut s);
     let p2 = steering(&mut s);
     assert!(
@@ -329,7 +326,7 @@ fn opt_in_malformed_success_fails_closed_instead_of_inventing_a_retryable_receip
 
 #[test]
 fn opted_in_control_still_queues_before_running_and_during_requires_action() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let p1 = v1_id(&s.on_client(prompt(1, "first", None)));
     assert!(s.on_client(prompt(2, "not running", Some("k2"))).is_empty());
     assert_eq!(
@@ -357,7 +354,7 @@ async fn already_waiting_native_completion_wins_a_race_with_marked_input() {
     // Both reads are ready before the pump starts. Only work with no observed
     // native terminal reply can be steered; scheduler choice is not authority.
     for _ in 0..32 {
-        let mut s = managed(true, false);
+        let mut s = enabled();
         let p1 = running(&mut s);
         let (client, mut host) = Channel::duplex();
         let (agent, mut peer) = Channel::duplex();
@@ -386,7 +383,7 @@ async fn already_waiting_native_completion_wins_a_race_with_marked_input() {
 
 #[test]
 fn steering_must_name_the_live_primary_and_cannot_fall_back_to_a_later_turn() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     let first = running(&mut s);
     let stale = marked(2, "delayed", Some("k2"));
     s.on_agent(ok(first, json!({"stopReason":"end_turn"})));
@@ -402,12 +399,12 @@ fn steering_must_name_the_live_primary_and_cannot_fall_back_to_a_later_turn() {
 
 #[test]
 fn steering_needs_one_text_block_a_key_and_a_primary_receipt() {
-    let mut s = managed(true, false);
+    let mut s = enabled();
     running(&mut s);
     let mut invalid = marked(2, "steer", Some("k"));
-    invalid["params"]["_meta"][managed::STEERING] = json!(true);
+    invalid["params"]["_meta"][crate::steering::STEERING] = json!(true);
     let mut boolean = marked(2, "steer", Some("k"));
-    boolean["params"]["_meta"][managed::STEERING] = json!(false);
+    boolean["params"]["_meta"][crate::steering::STEERING] = json!(false);
     let mut image = marked(2, "steer", Some("k"));
     image["params"]["prompt"][0]["type"] = json!("image");
     for f in [
@@ -425,15 +422,10 @@ fn steering_needs_one_text_block_a_key_and_a_primary_receipt() {
 }
 
 #[test]
-fn serial_default_and_managed_read_refusal_do_not_change() {
-    let mut ordinary = managed(false, false);
+fn unmarked_prompts_are_serial_by_default() {
+    let mut ordinary = synth();
     let p1 = running(&mut ordinary);
     assert!(ordinary.on_client(prompt(2, "later", None)).is_empty());
     let out = ordinary.on_agent(ok(p1, json!({"stopReason":"end_turn"})));
     assert_eq!(agent(&out)[0]["params"]["prompt"][0]["text"], "later");
-    let mut read = managed(true, true);
-    running(&mut read);
-    let refused = read.on_client(prompt(2, "refuse", Some("new-key")));
-    assert_eq!(labels(&refused), ["err2:-32000"]);
-    assert!(agent(&refused).is_empty());
 }

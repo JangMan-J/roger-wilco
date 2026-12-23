@@ -52,6 +52,15 @@ for line in lines:
             continue
         with history.open("a") as f:
             print(json.dumps(p["prompt"]), file=f)
+        if text == "primary":
+            say(sid, "working")
+            second = json.loads(next(lines))
+            assert second["method"] == "session/prompt", second
+            assert "pi.sameTurnSteering" not in second["params"].get("_meta", {})
+            send(dict(id=second["id"], result=dict(stopReason="end_turn")))
+            say(sid, second["params"]["prompt"][0]["text"])
+            send(dict(id=mid, result=dict(stopReason="end_turn")))
+            continue
         if text in ("sparse", "explicit"):
             update(sid, dict(sessionUpdate="tool_call_update", toolCallId="t", name="read"))
             call = dict(toolCallId="t")
@@ -680,7 +689,7 @@ async fn connect(tmp: &tempfile::TempDir) -> Peer {
     peer.send(
         json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
         "protocolVersion": 2, "info": {"name": "test", "version": "1"},
-        "capabilities": {"elicitation": {"form": {}}}}}),
+        "capabilities": {"_meta":{"pi.sameTurnSteering":"messageId/1"},"elicitation": {"form": {}}}}}),
     )
     .await;
     let init = peer.until(|v| v["id"] == 0).await.pop().unwrap();
@@ -708,7 +717,9 @@ async fn new_session(tmp: &tempfile::TempDir) -> Peer {
 #[tokio::test(flavor = "multi_thread")]
 async fn v2_client_drives_a_v1_agent_through_synthesis() {
     let tmp = tempfile::tempdir().unwrap();
-    let catalog = catalog(&tmp);
+    let mut catalog = catalog(&tmp);
+    catalog["targets"][0]["v1_steering"] = json!(true);
+    std::fs::write(tmp.path().join("targets.json"), catalog.to_string()).unwrap();
 
     // The bare listing key opens the same ACPx route as the prefixed key.
     let pinned = tmp.path().join("pinned.json");
@@ -801,6 +812,30 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
     peer.send(prompt(7, "again", "k5")).await;
     let again = peer.stopped().await;
     assert_eq!(text_of(&again), "again#5");
+
+    // The donor waits for the second prompt before finishing the first.
+    assert_eq!(
+        peer.seen[0]["result"]["capabilities"]["session"]["_meta"]["pi.sameTurnSteering"],
+        "messageId/1"
+    );
+    peer.send(prompt(8, "primary", "k6")).await;
+    let running = peer
+        .until(|v| v["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .await;
+    let mut insertion = prompt(9, "change course", "k7");
+    insertion["params"]["_meta"] = json!({"pi.sameTurnSteering":running[2]["result"]["messageId"]});
+    peer.send(insertion).await;
+    let finished = peer.stopped().await;
+    assert_eq!(
+        kinds(&finished),
+        [
+            "user_message",
+            "ok:9",
+            "agent_message_chunk",
+            "state:stopped"
+        ]
+    );
+    assert_eq!(text_of(&finished), "change course");
 
     // Keys are never echoed back to the client.
     assert!(

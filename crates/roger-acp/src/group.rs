@@ -1,4 +1,4 @@
-//! Process-group ownership for the cascade donor.
+//! Process-group ownership for a donor.
 //!
 //! The donor frontend starts its own children (session worker, language
 //! server, and one process per registered MCP server). Terminating only the
@@ -13,7 +13,6 @@ pub(super) struct Group {
     pgid: i32,
 }
 
-#[cfg(unix)]
 impl Group {
     /// Create the group for `child`. Call after `Command::process_group(0)`
     /// was applied at spawn, so the id is the group actually created.
@@ -24,7 +23,7 @@ impl Group {
 
     /// `Some(false)` while any member remains, `Some(true)` when none does
     /// (ESRCH), `None` when the probe cannot tell.
-    pub(super) fn is_empty(&self) -> Option<bool> {
+    fn is_empty(&self) -> Option<bool> {
         // A non-positive ID would address every process the caller can
         // signal; it is never a group this type created.
         if self.pgid <= 1 {
@@ -41,7 +40,7 @@ impl Group {
     /// TERM the group, allow a short grace period, then KILL what remains.
     /// Synchronous on purpose: this also runs from `Drop`, where no await
     /// is possible.
-    pub(super) fn terminate(&self) {
+    fn terminate(&self) {
         if self.pgid <= 1 {
             return;
         }
@@ -57,7 +56,6 @@ impl Group {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Group {
     fn drop(&mut self) {
         // Clean teardown has already signalled the group and reaped the
@@ -69,18 +67,10 @@ impl Drop for Group {
     }
 }
 
-#[cfg(not(unix))]
-impl Group {
-    pub(super) fn new(_: &tokio::process::Child) -> Option<Self> {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_live_group_is_reported_present_and_an_unused_id_as_empty() {
         // The test process's own group exists; the guard is forgotten so its

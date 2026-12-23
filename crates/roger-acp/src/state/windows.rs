@@ -1,7 +1,4 @@
-//! Private binding files and a local-only, user-SID restricted byte pipe.
-//! "sock" is a readiness marker, not a second authority or transport.
-use futures::FutureExt;
-use roger_crypto::windows::{owner_sid, pipe_path};
+use roger_crypto::windows::owner_sid;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::{
@@ -9,22 +6,13 @@ use std::os::windows::{
     fs::{MetadataExt, OpenOptionsExt},
     io::AsRawHandle,
 };
-use std::path::{Path, PathBuf};
-use std::ptr::{from_mut, null_mut};
-use tokio::io::AsyncWriteExt;
-use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+use std::path::Path;
+use std::ptr::null_mut;
 use windows_sys::Win32::{
-    Foundation::{ERROR_PIPE_BUSY, LocalFree},
+    Foundation::LocalFree,
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
-    System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW},
 };
-
-pub(super) use tokio::net::windows::named_pipe::{
-    NamedPipeClient as Client, NamedPipeServer as Stream,
-};
-pub(super) type SocketReader = tokio::io::ReadHalf<Stream>;
-pub(super) type SocketWriter = tokio::io::WriteHalf<Stream>;
 
 fn secured<T>(
     directory: bool,
@@ -59,12 +47,12 @@ fn secured<T>(
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "expected private owner binding",
+        "expected private ACP directory",
     )
 }
 
-pub(super) fn private_dir(dir: &Path) -> io::Result<File> {
-    // Pin the directory against replacement while the binding files are used.
+fn private_dir(dir: &Path) -> io::Result<File> {
+    // Pin the directory against replacement while session files are used.
     let file = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -124,7 +112,7 @@ pub(super) fn private_dir(dir: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn create_dir(dir: &Path) -> io::Result<File> {
+pub(crate) fn private_directory(dir: &Path) -> io::Result<File> {
     fs::create_dir_all(dir.parent().ok_or_else(denied)?)?;
     let name: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
     secured(true, |attrs| {
@@ -138,82 +126,4 @@ pub(super) fn create_dir(dir: &Path) -> io::Result<File> {
         Ok(())
     })?;
     private_dir(dir)
-}
-
-pub(super) struct Listener {
-    name: PathBuf,
-    pending: Stream,
-}
-
-fn instance(name: &Path, first: bool) -> io::Result<Stream> {
-    secured(false, |attrs| {
-        // SAFETY: the descriptor is valid until CreateNamedPipe returns.
-        unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(first)
-                .reject_remote_clients(true)
-                .create_with_security_attributes_raw(name, from_mut(attrs).cast())
-        }
-    })
-}
-
-pub(super) fn bind(path: &Path) -> io::Result<Listener> {
-    let name = pipe_path(path);
-    let pending = instance(&name, true)?;
-    File::create_new(path)?;
-    Ok(Listener { name, pending })
-}
-
-pub(super) async fn accept(listener: &mut Listener) -> io::Result<Stream> {
-    let connected = listener.pending.connect().await;
-    let next = instance(&listener.name, false)?;
-    let stream = std::mem::replace(&mut listener.pending, next);
-    connected?;
-    Ok(stream)
-}
-
-pub(super) fn admit(stream: Stream) -> Option<(SocketReader, SocketWriter)> {
-    // The kernel already checked the protected pipe DACL against the
-    // connecting token. The shared handshake still checks all binding pins.
-    Some(tokio::io::split(stream))
-}
-
-pub(super) async fn connect(path: &Path) -> io::Result<Client> {
-    let name = pipe_path(path);
-    let stream = match ClientOptions::new().open(&name) {
-        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-            let wide: Vec<_> = name.as_os_str().encode_wide().chain([0]).collect();
-            tokio::task::spawn_blocking(move || {
-                // SAFETY: terminated name remains live throughout this bounded wait.
-                if unsafe { WaitNamedPipeW(wide.as_ptr(), 5000) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                ClientOptions::new().open(&name)
-            })
-            .await
-            .map_err(io::Error::other)?
-        }
-        result => result,
-    }
-    .map_err(|e| {
-        if e.kind() == io::ErrorKind::NotFound {
-            io::Error::new(io::ErrorKind::ConnectionRefused, e)
-        } else {
-            e
-        }
-    })?;
-    let mut pid = 0;
-    let run = fs::read_to_string(path.with_file_name(super::PID_FILE))?;
-    // SAFETY: check the connected server before transmitting any bearer.
-    if unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle(), &mut pid) } == 0
-        || super::live_owner(&run) != Some(pid)
-    {
-        return Err(denied());
-    }
-    Ok(stream)
-}
-
-pub(super) fn try_send(writer: &mut SocketWriter, bytes: &[u8]) -> bool {
-    // One poll, with no future retained across a Synth withdrawal.
-    matches!(writer.write(bytes).now_or_never(), Some(Ok(n)) if n == bytes.len())
 }
