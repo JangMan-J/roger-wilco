@@ -190,7 +190,8 @@ fn tokens(n: u64) -> String {
     if n < 1000 {
         n.to_string()
     } else {
-        format!("{}.{}k", n / 1000, n % 1000 / 100)
+        let tenths = (n + 50) / 100;
+        format!("{}.{}k", tenths / 10, tenths % 10)
     }
 }
 
