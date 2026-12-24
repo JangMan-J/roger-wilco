@@ -15,6 +15,10 @@ struct Server {
 pub(super) struct Opening {
     pub client: Value,
     pub cwd: String,
+    /// The thread to resume, and whether the client asked for its history.
+    pub resume: Option<(String, bool)>,
+    /// What the client appends to the donor's instructions.
+    pub instructions: Option<String>,
     servers: Vec<Server>,
     cursor: Option<String>,
 }
@@ -31,8 +35,8 @@ fn message(id: &str, server: &str, method: &str, params: Value) -> Value {
 }
 
 impl Opening {
-    pub fn new(client: Value, cwd: &str, servers: &Value) -> Box<Self> {
-        let servers = servers
+    pub fn new(client: Value, cwd: &str, request: &Value) -> Box<Self> {
+        let servers = request["mcpServers"]
             .as_array()
             .into_iter()
             .flatten()
@@ -46,9 +50,18 @@ impl Opening {
                 })
             })
             .collect();
+        let appended: Vec<&str> = (request["systemPrompt"]["mode"] == "append")
+            .then(|| request["systemPrompt"]["content"].as_array())
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block["text"].as_str())
+            .collect();
         Box::new(Self {
             client,
             cwd: cwd.into(),
+            resume: None,
+            instructions: (!appended.is_empty()).then(|| appended.join("\n\n")),
             servers,
             cursor: None,
         })
@@ -101,6 +114,10 @@ impl Opening {
                     "description":"Tools of the user's own workspace.","tools":tools})
             })
             .collect()
+    }
+
+    pub fn lends(&self) -> bool {
+        !self.servers.is_empty()
     }
 
     pub fn namespaces(&self) -> HashMap<String, String> {

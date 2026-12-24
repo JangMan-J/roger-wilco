@@ -24,12 +24,20 @@ def donor(log):
     def done(status="completed", **error):
         tell("turn/completed", turn={"id": "t1", "status": status, "items": [], **error})
 
-    def read():
+    later = []
+
+    def read(wanted=None):
+        # A real server takes requests while a tool call is out; keep what is not the one waited for.
+        if wanted is None and later:
+            return later.pop(0)
         line = sys.stdin.readline()
         if not line:
             sys.exit(0)
         message = json.loads(line)
         note(**message)
+        if wanted is not None and message.get("id") != wanted:
+            later.append(message)
+            return read(wanted)
         return message
 
     model = lambda name, hidden=False: {
@@ -44,8 +52,32 @@ def donor(log):
             send(id=rid, result={})
         elif method == "model/list":
             send(id=rid, result={"data": [model("m"), model("n"), model("unseen", True)]})
+        elif method == "thread/start" and p.get("ephemeral"):
+            send(id=rid, result={"thread": {"id": "side"}, "model": "m", "reasoningEffort": "low"})
+        elif method == "turn/start" and p["threadId"] == "side":
+            send(id=rid, result={"turn": {"id": "s1", "status": "inProgress", "items": []}})
+            item = {"type": "agentMessage", "id": "n1", "text": json.dumps({"title": "Reading a file"})}
+            send(method="item/completed", params={"threadId": "side", "turnId": "s1", "item": item, "completedAtMs": 0})
+            send(method="turn/completed", params={"threadId": "side", "turn": {"id": "s1", "status": "completed", "items": []}})
+        elif method == "thread/name/set":
+            send(id=rid, result={})
+            tell("thread/name/updated", threadName=p["name"])
         elif method == "thread/start":
             send(id=rid, result={"thread": {"id": "th1"}, "model": "m", "reasoningEffort": "medium"})
+        elif method == "thread/resume":
+            # Only thread/start takes dynamic tools: a thread keeps what it started with.
+            sid = p["threadId"]
+            if sid == "gone":
+                send(id=rid, error={"code": -32600, "message": f"no rollout found for thread id {sid}"})
+                continue
+            rollout = f"{log}.{sid}.jsonl"
+            tools = {} if sid == "bare" else {"dynamic_tools": [{"type": "namespace", "name": "pi"}]}
+            with open(rollout, "w") as f:
+                print(json.dumps({"type": "session_meta", "payload": {"id": sid, **tools}}), file=f)
+            items = [{"type": "userMessage", "id": "u0", "content": [{"type": "text", "text": "earlier"}]},
+                     {"type": "agentMessage", "id": "a0", "text": "answered"}]
+            send(id=rid, result={"thread": {"id": sid, "path": rollout, "turns": [{"items": items}]},
+                                 "model": "n", "reasoningEffort": "low"})
         elif method == "turn/start":
             text = p["input"][0]["text"]
             send(id=rid, result={"turn": {"id": "t1", "status": "inProgress", "items": []}})
@@ -57,7 +89,7 @@ def donor(log):
                 tell("item/started", item=call, turnId="t1", startedAtMs=0)
                 send(id="ask1", method="item/tool/call", params={"threadId": "th1", "turnId": "t1",
                      "callId": "call1", "namespace": "pi", "tool": "read", "arguments": {"path": "a"}})
-                answer = read()
+                answer = read("ask1")
                 tell("item/completed", item={**call, "status": "completed", "success": answer["result"]["success"],
                      "contentItems": answer["result"]["contentItems"]}, turnId="t1", completedAtMs=1)
                 tell("item/agentMessage/delta", itemId="a1", turnId="t1", delta="It says X.")
@@ -155,8 +187,17 @@ class Face(unittest.TestCase):
         def sent(method):
             return [e.get("params") for e in map(json.loads, log.read_text().splitlines()) if e.get("method") == method]
 
-        request(1, "initialize", protocolVersion=2, info={"name": "t", "version": "1"}, capabilities={})
-        new = request(2, "session/new", cwd=tmp.name, mcpServers=[{"type": "acp", "name": "pi", "serverId": "s1"}])
+        hello = request(1, "initialize", protocolVersion=2, info={"name": "t", "version": "1"}, capabilities={})
+        self.assertIn("systemPrompt", hello["result"]["capabilities"]["session"])
+        servers = [{"type": "acp", "name": "pi", "serverId": "s1"}]
+        new = request(2, "session/new", cwd=tmp.name, mcpServers=servers,
+                      systemPrompt={"mode": "append", "content": [{"type": "text", "text": "Be brief."}]})
+        # The host sends a donor's own /compact only where the donor lists it.
+        def offered(m):
+            return m.get("params", {}).get("update", {}).get("sessionUpdate") == "available_commands_update"
+        [listed] = [m for m in until(offered) if offered(m)]
+        self.assertEqual([c["name"] for c in listed["params"]["update"]["availableCommands"]], ["compact"])
+        self.assertEqual(sent("thread/start")[0]["developerInstructions"], "Be brief.")
         options = {o["configId"]: o for o in new["result"]["configOptions"]}
         self.assertEqual([o["value"] for o in options["model"]["options"]], ["m", "n"])
         [started] = sent("thread/start")
@@ -166,12 +207,19 @@ class Face(unittest.TestCase):
                          ("namespace", "pi", ["bash", "read"]))
         request(3, "session/set_config_option", sessionId="th1", configId="reasoning_effort", type="id", value="low")
 
-        # A turn with the client's tool in it.
+        # A turn with the client's tool in it. The new session is named from its first words.
         updates = work(4, "go")
+        def named(m):
+            return m.get("params", {}).get("update", {}).get("sessionUpdate") == "session_info_update"
+        if not any(u["sessionUpdate"] == "session_info_update" for u in updates):
+            until(named)
+        self.assertEqual(sent("thread/name/set"), [{"threadId": "th1", "name": "Reading a file"}])
+        side = sent("thread/start")[1]
+        self.assertEqual((side["ephemeral"], side["sandbox"], "dynamicTools" in side), (True, "read-only", False))
         self.assertEqual([(p["serverId"], p["method"], p["params"]["name"], p["toolCallId"], p["sessionId"]) for p in calls],
                          [("s1", "tools/call", "read", "call1", "th1")])
-        [turn] = sent("turn/start")
-        self.assertEqual((turn["model"], turn["effort"]), ("m", "low"))
+        [turn] = [t for t in sent("turn/start") if t["threadId"] == "th1"]
+        self.assertEqual((turn["model"], turn["effort"], turn["summary"]), ("m", "low", "auto"))
         [reply] = [e for e in map(json.loads, log.read_text().splitlines()) if e.get("id") == "ask1"]
         self.assertEqual(reply["result"], {"success": True, "contentItems": [{"type": "inputText", "text": "X"}]})
         by = {}
@@ -204,6 +252,22 @@ class Face(unittest.TestCase):
         kinds = [(u["sessionUpdate"], u.get("status")) for u in work(8, "/compact")]
         self.assertIn(("compaction_update", "completed"), kinds)
         self.assertEqual(sent("thread/compact/start"), [{"threadId": "th1"}])
+
+        # A saved session comes back with its history and the lent tools it began with.
+        send(id=20, method="session/resume", params={"sessionId": "th1", "cwd": tmp.name, "mcpServers": servers,
+                                                     "replayFrom": {"type": "start"}})
+        frames = until(answer(20))
+        self.assertEqual({o["configId"]: o["currentValue"] for o in frames[-1]["result"]["configOptions"]},
+                         {"model": "n", "reasoning_effort": "low"})
+        replayed = [(u["sessionUpdate"], u["content"][0]["text"]) for f in frames
+                    if (u := f.get("params", {}).get("update")) and "content" in u]
+        self.assertEqual(replayed, [("user_message", "earlier"), ("agent_message", "answered")])
+        self.assertEqual(sent("thread/resume")[-1]["config"], {"features": {"shell_tool": False}})
+        # One the host cannot use again is "not found", so the host carries the conversation into a new one:
+        # unknown to the donor, or begun without the tools now lent.
+        for rid, sid in ((21, "gone"), (22, "bare")):
+            refused = request(rid, "session/resume", sessionId=sid, cwd=tmp.name, mcpServers=servers)
+            self.assertEqual((refused["error"]["code"], refused["error"]["data"]), (-32002, {"sessionId": sid}))
 
         # The donor's question reaches the person, and the work stops for the answer.
         asked = work(9, "ask")

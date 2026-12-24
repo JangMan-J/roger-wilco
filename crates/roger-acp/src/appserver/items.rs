@@ -1,6 +1,6 @@
 //! What the donor reports, as ACP session updates.
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, io};
 
 /// A provider's JSON error body passed on as the message: the sentence in it.
 pub(super) fn plain(message: &Value) -> String {
@@ -45,6 +45,52 @@ pub(super) fn ended(sid: &str, turn: &Value, usage: Value) -> Value {
         state["usage"] = usage;
     }
     state
+}
+
+/// Whether the thread was started with tools of the client's. Only `thread/start`
+/// takes them, so a thread begun without has none for good.
+pub(super) fn has_lent_tools(thread: &Value) -> bool {
+    let Some(path) = thread["path"].as_str() else {
+        return false;
+    };
+    let mut first = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| io::BufRead::read_line(&mut io::BufReader::new(file), &mut first))
+        .is_ok()
+        && serde_json::from_str::<Value>(&first).is_ok_and(|meta| {
+            meta["payload"]["dynamic_tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        })
+}
+
+/// The messages of a resumed thread, for a client that asked for its history.
+pub(super) fn history(thread: &Value) -> Vec<Value> {
+    thread["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+        .filter_map(|item| {
+            let (kind, content) = match item["type"].as_str()? {
+                "userMessage" => (
+                    "user_message",
+                    item["content"]
+                        .as_array()?
+                        .iter()
+                        .filter(|block| block["type"] == "text")
+                        .map(|block| json!({"type":"text","text":block["text"]}))
+                        .collect(),
+                ),
+                "agentMessage" => (
+                    "agent_message",
+                    vec![json!({"type":"text","text":item["text"]})],
+                ),
+                _ => return None,
+            };
+            Some(json!({"sessionUpdate":kind,"messageId":item["id"],"content":content}))
+        })
+        .collect()
 }
 
 pub(super) fn questions(questions: &Value) -> String {

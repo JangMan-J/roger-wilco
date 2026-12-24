@@ -3,6 +3,7 @@
 //! What the donor is told about its own tools is the caller's `--config`.
 mod items;
 mod lent;
+mod title;
 
 use serde_json::{Map, Value, json};
 use std::{collections::HashMap, io, process::Stdio, time::Duration};
@@ -25,6 +26,8 @@ enum Asked {
     /// `turn/start` or `turn/steer` for one client prompt.
     Prompt(String, Value, Value),
     Compact(String, Value, Value),
+    /// The side thread that will name a session.
+    Side(title::Title),
     Quiet,
 }
 
@@ -47,6 +50,8 @@ struct Session {
     usage: Value,
     /// Items whose text has already streamed.
     streamed: std::collections::HashSet<String>,
+    /// The working directory of a new session that has no name yet.
+    unnamed: Option<String>,
 }
 
 #[derive(Default)]
@@ -57,6 +62,8 @@ struct Bridge {
     lent: HashMap<String, Lent>,
     models: Vec<Value>,
     sessions: HashMap<String, Session>,
+    /// Side threads by their id, each naming a session.
+    titles: HashMap<String, title::Title>,
 }
 
 fn result(id: Value, body: Value) -> Out {
@@ -65,6 +72,13 @@ fn result(id: Value, body: Value) -> Out {
 
 fn error(id: Value, code: i64, message: &str) -> Out {
     Out::Client(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}))
+}
+
+/// A session the client cannot use again, in the protocol's words.
+fn unknown(opening: Box<lent::Opening>) -> Out {
+    let sid = opening.resume.map(|(sid, _)| sid);
+    Out::Client(json!({"jsonrpc":"2.0","id":opening.client,"error":{
+        "code":-32002,"message":"Session not found","data":{"sessionId":sid}}}))
 }
 
 fn update(sid: &str, body: Value) -> Out {
@@ -155,7 +169,11 @@ impl Bridge {
                     "capabilities":{"experimentalApi":true}}),
             )],
             "initialize" => vec![error(id, -32602, "Expected ACP protocol version 2")],
-            "session/new" => self.open(id, p),
+            "session/new" => self.open(id, p, None),
+            "session/resume" if !sid.is_empty() => {
+                let replay = !p["replayFrom"].is_null();
+                self.open(id, p, Some((sid, replay)))
+            }
             "session/close" => {
                 self.sessions.remove(&sid);
                 let unsubscribe =
@@ -168,6 +186,11 @@ impl Bridge {
             "session/set_config_option" => self.select(id, &sid, p),
             "session/set_title" => match (self.sessions.contains_key(&sid), p["title"].as_str()) {
                 (true, Some(title)) => {
+                    // A name the person gave is not replaced by a generated one.
+                    self.titles.retain(|_, pending| pending.session != sid);
+                    if let Some(session) = self.sessions.get_mut(&sid) {
+                        session.unnamed = None;
+                    }
                     let name = self.ask(
                         Asked::Quiet,
                         "thread/name/set",
@@ -181,11 +204,12 @@ impl Bridge {
         }
     }
 
-    fn open(&mut self, id: Value, p: &Value) -> Vec<Out> {
+    fn open(&mut self, id: Value, p: &Value, resume: Option<(String, bool)>) -> Vec<Out> {
         let Some(cwd) = p["cwd"].as_str() else {
             return vec![error(id, -32602, "Expected cwd")];
         };
-        let opening = lent::Opening::new(id, cwd, &p["mcpServers"]);
+        let mut opening = lent::Opening::new(id, cwd, p);
+        opening.resume = resume;
         self.list_or_start(opening)
     }
 
@@ -198,11 +222,20 @@ impl Bridge {
         if self.models.is_empty() {
             return vec![self.ask(Asked::Models(Some(opening)), "model/list", json!({}))];
         }
-        let mut params = json!({"cwd":opening.cwd,"dynamicTools":opening.declared()});
+        let (method, mut params) = match &opening.resume {
+            Some((sid, _)) => ("thread/resume", json!({"threadId":sid,"cwd":opening.cwd})),
+            None => (
+                "thread/start",
+                json!({"cwd":opening.cwd,"dynamicTools":opening.declared()}),
+            ),
+        };
         if !self.config.is_empty() {
             params["config"] = Value::Object(self.config.clone());
         }
-        vec![self.ask(Asked::Thread(opening), "thread/start", params)]
+        if let Some(instructions) = &opening.instructions {
+            params["developerInstructions"] = json!(instructions);
+        }
+        vec![self.ask(Asked::Thread(opening), method, params)]
     }
 
     fn prompt(&mut self, id: Value, sid: &str, p: &Value) -> Vec<Out> {
@@ -231,11 +264,27 @@ impl Bridge {
                 params,
             )];
         }
-        let mut start = json!({"threadId":sid,"input":input,"model":session.model});
+        let mut start = json!({"threadId":sid,"input":input,"model":session.model,"summary":"auto"});
         if let Some(effort) = &session.effort {
             start["effort"] = json!(effort);
         }
-        vec![self.ask(Asked::Prompt(sid.into(), id, prompt), "turn/start", start)]
+        let words = input.iter().find_map(|block| block["text"].as_str());
+        let side = match (words, session.unnamed.take()) {
+            (Some(words), Some(cwd)) => Some(title::Title::new(
+                sid,
+                &cwd,
+                words,
+                &session.model,
+                &self.models,
+            )),
+            _ => None,
+        };
+        let mut out = vec![self.ask(Asked::Prompt(sid.into(), id, prompt), "turn/start", start)];
+        if let Some(side) = side {
+            let params = side.thread(&self.config);
+            out.push(self.ask(Asked::Side(side), "thread/start", params));
+        }
+        out
     }
 
     fn select(&mut self, id: Value, sid: &str, p: &Value) -> Vec<Out> {
@@ -326,10 +375,18 @@ impl Bridge {
                 Asked::Init(id) | Asked::Prompt(_, id, _) | Asked::Compact(_, id, _) => {
                     vec![failed(id)]
                 }
+                Asked::Thread(opening)
+                    if opening.resume.is_some()
+                        && said["message"]
+                            .as_str()
+                            .is_some_and(|m| m.starts_with("no rollout found")) =>
+                {
+                    vec![unknown(opening)]
+                }
                 Asked::Models(Some(opening)) | Asked::Thread(opening) => {
                     vec![failed(opening.client)]
                 }
-                Asked::Models(None) | Asked::Quiet => Vec::new(),
+                Asked::Models(None) | Asked::Side(_) | Asked::Quiet => Vec::new(),
             };
         }
         match step {
@@ -340,7 +397,7 @@ impl Bridge {
                     json!({"protocolVersion":2,
                         "info":{"name":"roger-appserver","version":env!("CARGO_PKG_VERSION")},
                         "capabilities":{"session":{"prompt":{"image":{},"embeddedContext":{}},
-                            "mcp":{"acp":{}},"title":{}}}}),
+                            "mcp":{"acp":{}},"title":{},"systemPrompt":{}}}}),
                 ),
             ],
             Asked::Models(opening) => {
@@ -357,24 +414,55 @@ impl Bridge {
                 let Some(sid) = v["thread"]["id"].as_str() else {
                     return vec![error(opening.client, -32603, "The donor started no thread")];
                 };
+                if opening.resume.is_some()
+                    && opening.lends()
+                    && !items::has_lent_tools(&v["thread"])
+                {
+                    return vec![unknown(opening)];
+                }
                 let session = Session {
                     model: v["model"].as_str().unwrap_or_default().into(),
                     effort: v["reasoningEffort"].as_str().map(str::to_owned),
                     servers: opening.namespaces(),
+                    unnamed: opening.resume.is_none().then(|| opening.cwd.clone()),
                     ..Session::default()
                 };
                 let selectors = self.selectors(&session);
                 self.sessions.insert(sid.into(), session);
-                vec![result(
-                    opening.client,
-                    json!({"sessionId":sid,"configOptions":selectors}),
-                )]
+                let mut out = Vec::new();
+                let mut body = json!({"configOptions":selectors});
+                match opening.resume {
+                    Some((_, true)) => out.extend(
+                        items::history(&v["thread"])
+                            .into_iter()
+                            .map(|message| update(sid, message)),
+                    ),
+                    Some(_) => {}
+                    None => body["sessionId"] = json!(sid),
+                }
+                out.push(result(opening.client, body));
+                // The host sends a donor's own /compact only where the donor lists it.
+                out.push(update(
+                    sid,
+                    json!({"sessionUpdate":"available_commands_update","availableCommands":[
+                        {"type":"command","name":"compact",
+                         "description":"Summarize the conversation to free up context"}]}),
+                ));
+                out
             }
             Asked::Prompt(sid, id, prompt) => self.inserted(&sid, id, prompt),
             Asked::Compact(sid, id, prompt) => {
                 let mut out = self.inserted(&sid, id, prompt);
                 out.push(running(&sid));
                 out
+            }
+            Asked::Side(side) => {
+                let Some(thread) = v["thread"]["id"].as_str() else {
+                    return Vec::new();
+                };
+                let params = side.ask(thread);
+                self.titles.insert(thread.into(), side);
+                vec![self.ask(Asked::Quiet, "turn/start", params)]
             }
             Asked::Quiet => Vec::new(),
         }
@@ -435,6 +523,16 @@ impl Bridge {
 
     fn notice(&mut self, method: &str, p: &Value) -> Vec<Out> {
         let sid = p["threadId"].as_str().unwrap_or_default().to_owned();
+        if let Some(side) = self.titles.get_mut(&sid) {
+            return match method {
+                "item/completed" => {
+                    side.answered(&p["item"]);
+                    Vec::new()
+                }
+                "turn/completed" => self.name(&sid),
+                _ => Vec::new(),
+            };
+        }
         let Some(session) = self.sessions.get_mut(&sid) else {
             return Vec::new();
         };
@@ -505,6 +603,22 @@ impl Bridge {
             )],
             _ => Vec::new(),
         }
+    }
+}
+
+impl Bridge {
+    /// The side thread is done: give its session the name, and drop the thread.
+    fn name(&mut self, thread: &str) -> Vec<Out> {
+        let Some(side) = self.titles.remove(thread) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(title) = side.named {
+            let params = json!({"threadId":side.session,"name":title});
+            out.push(self.ask(Asked::Quiet, "thread/name/set", params));
+        }
+        out.push(self.ask(Asked::Quiet, "thread/unsubscribe", json!({"threadId":thread})));
+        out
     }
 }
 
