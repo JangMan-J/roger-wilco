@@ -234,6 +234,8 @@ pub struct SidecarRpcSpec {
     pub quota: Option<SidecarQuotaSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<SidecarTitleSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<crate::compaction::CompactionSpec>,
 }
 
 /// Merge only the title into the sidecar's conversation annotations.
@@ -284,8 +286,15 @@ impl SidecarRpcSpec {
         if self.token_header.trim().is_empty() {
             return Err("sidecar_rpc.token_header cannot be empty".into());
         }
-        if self.step_cancel.is_none() && self.quota.is_none() && self.title.is_none() {
-            return Err("sidecar_rpc requires step_cancel, quota, or title".into());
+        if self.step_cancel.is_none()
+            && self.quota.is_none()
+            && self.title.is_none()
+            && self.compaction.is_none()
+        {
+            return Err("sidecar_rpc requires step_cancel, quota, title, or compaction".into());
+        }
+        if let Some(compaction) = &self.compaction {
+            compaction.validate()?;
         }
         if let Some(title) = &self.title {
             if !title.path.starts_with('/') {
@@ -391,6 +400,16 @@ impl SidecarClient {
 
     pub fn has_quota(&self) -> bool {
         self.spec.quota.is_some()
+    }
+
+    pub(crate) fn compaction(&self) -> Option<&crate::compaction::CompactionSpec> {
+        self.spec.compaction.as_ref()
+    }
+
+    /// Ports of the one server that serves a session. Every server answers for every
+    /// session, so with several the owner is the process holding the session's file.
+    pub(crate) fn owner_ports(&self, session_file: &str) -> Vec<u16> {
+        owner_ports(self.pid.load(Ordering::Acquire), session_file)
     }
 
     pub fn has_title(&self) -> bool {
@@ -606,7 +625,6 @@ impl SidecarClient {
         path: &str,
         payload: &Value,
     ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Value>, String> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let root_pid = self.pid.load(Ordering::Acquire);
         if root_pid == 0 {
             return Err("sidecar donor process is not running".into());
@@ -623,13 +641,21 @@ impl SidecarClient {
                 "no loopback sidecar listener found for donor pid {root_pid}"
             ));
         }
-        let port = candidates[0];
+        self.stream_port(candidates[0], path, payload).await
+    }
+
+    pub(crate) async fn stream_port(
+        &self,
+        port: u16,
+        path: &str,
+        payload: &Value,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Value>, String> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         let stream = match timeout(SIDECAR_RPC_TIMEOUT, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(err)) => {
-                if cached.is_some()
-                    && let Ok(mut g) = self.cached_port.lock()
+                if let Ok(mut g) = self.cached_port.lock()
                     && *g == Some(port)
                 {
                     *g = None;
@@ -769,7 +795,7 @@ impl SidecarClient {
         Err(last_err)
     }
 
-    async fn post_to_port(
+    pub(crate) async fn post_to_port(
         &self,
         port: u16,
         path: &str,
@@ -816,7 +842,10 @@ impl SidecarClient {
             Err(_) => return Err(format!("sidecar body {addr} timed out")),
         };
         if !(200..300).contains(&status) {
-            return Ok((status, Value::Null));
+            return Ok((
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            ));
         }
         if bytes.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok((status, json!({})));
@@ -929,7 +958,7 @@ fn project_quota_pools(spec: &SidecarQuotaSpec, body: &Value) -> Vec<Value> {
 }
 
 #[cfg(target_os = "linux")]
-fn discover_loopback_ports(root_pid: u32) -> Vec<u16> {
+fn process_tree(root_pid: u32) -> Vec<u32> {
     const MAX_TREE_PIDS: usize = 64;
     let mut pids = Vec::new();
     let mut visited = HashSet::new();
@@ -957,9 +986,14 @@ fn discover_loopback_ports(root_pid: u32) -> Vec<u16> {
             }
         }
     }
+    pids
+}
 
+/// Loopback ports the named processes listen on.
+#[cfg(target_os = "linux")]
+fn listening(root_pid: u32, pids: &[u32]) -> Vec<u16> {
     let mut inodes = HashSet::new();
-    for pid in &pids {
+    for pid in pids {
         let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
             continue;
         };
@@ -1024,8 +1058,41 @@ fn discover_loopback_ports(root_pid: u32) -> Vec<u16> {
     ports
 }
 
+#[cfg(target_os = "linux")]
+fn discover_loopback_ports(root_pid: u32) -> Vec<u16> {
+    listening(root_pid, &process_tree(root_pid))
+}
+
+#[cfg(target_os = "linux")]
+fn owner_ports(root_pid: u32, session_file: &str) -> Vec<u16> {
+    if root_pid == 0 {
+        return Vec::new();
+    }
+    let mut servers: Vec<(u32, Vec<u16>)> = process_tree(root_pid)
+        .into_iter()
+        .map(|pid| (pid, listening(root_pid, &[pid])))
+        .filter(|(_, ports)| !ports.is_empty())
+        .collect();
+    if servers.len() > 1 {
+        servers.retain(|(pid, _)| {
+            std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                fds.flatten().any(|fd| {
+                    std::fs::read_link(fd.path())
+                        .is_ok_and(|held| held.file_name().is_some_and(|name| name == session_file))
+                })
+            })
+        });
+    }
+    servers.into_iter().flat_map(|(_, ports)| ports).collect()
+}
+
 #[cfg(not(target_os = "linux"))]
 fn discover_loopback_ports(_root_pid: u32) -> Vec<u16> {
+    Vec::new()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn owner_ports(_root_pid: u32, _session_file: &str) -> Vec<u16> {
     Vec::new()
 }
 

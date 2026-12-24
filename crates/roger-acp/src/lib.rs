@@ -8,6 +8,7 @@
 mod cascade;
 pub mod catalog;
 mod cli;
+mod compaction;
 #[cfg(unix)]
 mod group;
 mod hooks;
@@ -378,6 +379,10 @@ async fn serve_adaptive_endpoint(
     let vendor_rpc = open_policy.vendor_rpc.clone();
     let wire_events = open_policy.wire_events.clone();
     let context_usage = open_policy.context_usage.clone();
+    let compaction = open_policy
+        .sidecar_client
+        .clone()
+        .and_then(compaction::start);
     let mut steering = open_policy.v1_steering;
     let serve = async move {
         let Some(mut first) = client.rx.next().await else {
@@ -495,6 +500,7 @@ async fn serve_adaptive_endpoint(
                     vendor_rpc,
                     wire_events,
                     context_usage,
+                    compaction,
                 ),
                 negotiate(
                     inner,
