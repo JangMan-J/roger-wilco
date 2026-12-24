@@ -180,6 +180,8 @@ struct Watch {
     hook: Option<(Instant, Instant)>,
     after: Option<u64>,
     open: Option<Open>,
+    /// Given up on after an unconfirmed cancel; a late checkpoint still belongs to it.
+    given_up: Option<String>,
 }
 
 fn number(v: Option<&Value>) -> Option<u64> {
@@ -214,6 +216,7 @@ impl Watch {
             hook: None,
             after: None,
             open: None,
+            given_up: None,
         }
     }
 
@@ -299,14 +302,18 @@ impl Watch {
     }
 
     fn begin(&mut self, requested: bool, began: Instant) {
-        let id = format!("compact-{}", uuid::Uuid::now_v7());
+        let id = match self.given_up.take() {
+            Some(id) => id,
+            None => format!("compact-{}", uuid::Uuid::now_v7()),
+        };
         self.update(
             json!({"sessionUpdate":"compaction_update","compactionId":id,"status":"in_progress"}),
         );
         self.open = Some(Open {
             id,
             requested,
-            running: false,
+            // One the donor started is known by its hook, seen while it ran.
+            running: !requested,
             cancelled: false,
             error: None,
             began,
@@ -384,17 +391,20 @@ impl Watch {
     }
 
     async fn cancel(&mut self) {
-        let Some(open) = &mut self.open else {
-            return;
-        };
-        open.cancelled = true;
-        open.deadline = Some(Instant::now() + STOP);
-        let Some(port) = self.port else {
+        let (Some(_), Some(port)) = (&self.open, self.port) else {
             return;
         };
         let body = json!({ &self.spec.session_field: self.sid });
-        if let Err(error) = self.call(port, &self.spec.cancel_path, &body).await {
-            eprintln!("acpx: the donor did not cancel its compaction: {error}");
+        match self.call(port, &self.spec.cancel_path, &body).await {
+            Ok(_) => {
+                if let Some(open) = &mut self.open {
+                    open.cancelled = true;
+                    open.deadline = Some(Instant::now() + STOP);
+                }
+            }
+            // Refused: it goes on, and the stream ends it.
+            Err(error) => self.update(json!({"sessionUpdate":"notice","severity":"warning",
+                "title":format!("The donor did not cancel the compaction: {error}")})),
         }
     }
 
@@ -531,7 +541,10 @@ impl Watch {
 
     fn expired(&mut self) {
         match &self.open {
-            Some(open) if open.cancelled => self.end("cancelled", Value::Null),
+            Some(open) if open.cancelled => {
+                self.given_up = Some(open.id.clone());
+                self.fail("the donor did not confirm the cancel");
+            }
             Some(_) => self.fail("the donor did not start compacting"),
             None => {
                 if let Some((began, _)) = self.hook {

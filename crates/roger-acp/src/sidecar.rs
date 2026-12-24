@@ -701,7 +701,13 @@ impl SidecarClient {
             use http_body_util::BodyExt as _;
             let mut body = response.into_body();
             let mut buf: Vec<u8> = Vec::new();
-            while let Some(frame) = body.frame().await {
+            loop {
+                // A quiet stream must not outlive the one who reads it.
+                let frame = tokio::select! {
+                    frame = body.frame() => frame,
+                    _ = tx.closed() => break,
+                };
+                let Some(frame) = frame else { break };
                 let Ok(frame) = frame else { break };
                 let Some(chunk) = frame.data_ref() else {
                     continue;

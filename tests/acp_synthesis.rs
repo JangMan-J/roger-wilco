@@ -2241,6 +2241,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 frames.put((running, checkpoint(7, "manual summary")))
                 frames.put((idle, dict(fullyIdle=True)))
         elif self.path == "/rpc/Cancel":
+            if manual == 3:
+                # Refused: the compaction goes on and ends by itself.
+                self.send_response(500)
+                self.send_header("Content-Length", "22")
+                self.end_headers()
+                self.wfile.write(b'{"message": "not now"}')
+                frames.put((running, {}))
+                frames.put((running, checkpoint(9, "kept summary")))
+                frames.put((idle, dict(fullyIdle=True)))
+                return
             out = {}
             frames.put(("CASCADE_RUN_STATUS_CANCELING", dict(activeHook=hook)))
             frames.put(("CASCADE_RUN_STATUS_CANCELING", {}))
@@ -2320,12 +2330,12 @@ for line in sys.stdin:
                 send(id=turn, result=dict(stopReason="end_turn"))
             else:
                 waiting = (turn, None)
-                frames.put((running, {}))
                 if text == "automatic":
+                    frames.put((running, {}))
                     frames.put((running, checkpoint(5, "automatic summary")))
+                    frames.put((idle, dict(fullyIdle=True)))
                 else:
-                    frames.put((running, dict(mainTrajectoryUpdate=dict(lastStepError=dict(shortError="Summary unavailable")))))
-                frames.put((idle, dict(fullyIdle=True)))
+                    frames.put((idle, dict(fullyIdle=True, mainTrajectoryUpdate=dict(lastStepError=dict(shortError="Summary unavailable")))))
     elif m == "session/set_title":
         send(id=rid, error={"code":-32601,"message":"Method not found: session/set_title"})
     elif m == "session/prompt":
@@ -2641,6 +2651,7 @@ for line in sys.stdin:
         (101, "/compact", "completed", "manual summary"),
         (102, "/compact", "cancelled", ""),
         (103, "failed", "failed", ""),
+        (104, "/compact", "completed", "kept summary"),
     ] {
         let start = peer.seen.len();
         peer.send(turn(id, text)).await;
@@ -2657,7 +2668,7 @@ for line in sys.stdin:
             }
             peer.send(json!({"jsonrpc":"2.0","id":id+20,"method":"session/list","params":{}}))
                 .await;
-        } else if status == "cancelled" {
+        } else if status == "cancelled" || id == 104 {
             peer.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s-sidecar-1"}})).await;
         }
         peer.stopped().await;
@@ -2737,8 +2748,12 @@ for line in sys.stdin:
     };
     let request = json!({"cascadeId":"s-sidecar-1", "blocking":false, "propagateError":true,
         "items":[{"item":{"slashCommand":{"info":{"name":"compact"}}}}]});
-    assert_eq!(bodies("/rpc/Send"), [request.clone(), request]);
-    assert_eq!(bodies("/rpc/Cancel"), [json!({"cascadeId":"s-sidecar-1"})]);
+    assert_eq!(
+        bodies("/rpc/Send"),
+        [request.clone(), request.clone(), request]
+    );
+    let cancel = json!({"cascadeId":"s-sidecar-1"});
+    assert_eq!(bodies("/rpc/Cancel"), [cancel.clone(), cancel]);
     let cancel_calls: Vec<&Value> = logged
         .iter()
         .filter(|r| r["http"] == "/rpc/CancelSteps")
