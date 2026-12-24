@@ -42,8 +42,7 @@ catalog=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/host-tools-models-$(id -u).json
   | select(.models | length > 0)' >"$catalog.$$"
 mv "$catalog.$$" "$catalog"
 
-# Sub-agents are off: codex encrypts the task it gives them. The catalog field decides; the
-# feature flags alone leave the tools on.
+# Sub-agents are off. The catalog field decides it: the feature flags alone leave the tools on.
 CODEX_CONFIG=$(jq -nc --arg catalog "$catalog" '{
   model_catalog_json: $catalog,
   web_search: "disabled",
@@ -79,9 +78,9 @@ none. No session with codex's own tools was run beside it, so nothing here says 
 
 ### Stopped by the person
 
-**Pass.** `session/cancel`. The host's `bash` was gone 0.11 s after Escape, and codex sends `notifications/cancelled` to the lent tool
-at once. A command the model starts in the background, or through another host tool that holds a terminal, runs on, as with any model
-in the host.
+**Pass,** with sub-agents off, which is the default. `session/cancel`: the host's `bash` was gone 0.11 s after Escape, and codex sends
+`notifications/cancelled` to the lent tool at once. That run still offered sub-agents and used none. A command the model starts in
+the background, or through another host tool that holds a terminal, runs on, as with any model in the host.
 
 ### Compaction
 
@@ -120,23 +119,19 @@ A tool that only the donor has passes if Roger sees what it was called with, wha
 
 ### Sub-agents
 
-**Fail, accessible.** ACP: subagents, `session_message`. Off, because what a sub-agent was told to do cannot be read.
+**Off,** by the operator's default for every donor: they are too hard to observe. `multi_agent_version: "disabled"` in the catalog;
+`multi_agent: false` alone leaves the tools on. With it, codex's own record of the tools it was offered lists none for delegating,
+and asked to delegate it answered that it could not.
 
-**Shown:** with codex's v2 tools (`spawn_agent`, `send_message`, `followup_task`) the client gets the child, its tool calls and its
-reply, and no task. The codex source marks the task and message arguments encrypted (`with_encrypted`, rust-v0.178.0,
-`multi_agents_spec.rs`). It is not readable at the child's first request, which carries `encrypted_content`, nor on the wire to the
-model, which is sent the same, nor in memory: codex is given ciphertext and passes it on.
+Turning them on is a setting the person makes (`multi_agent_version: "v1"`, `multi_agent: true`, `"subagents": true` on the target).
+What was seen then, one session: the v2 tools encrypt the task, which is not readable at the child's first request, on the wire or in
+memory. With v1 Roger received the call, the task, the child's tool calls and its end. Every child call to a lent tool was refused by
+the installed host. A child did not stop with its parent: it ran 25 s more and started another tool call. v1 lacks v2's task names,
+`list_agents`, `followup_task`, `send_message` and `interrupt_agent`. The work on stopping and naming children stays on `n1-children`,
+not tried against codex.
 
-**Tried, not a way in:** the adapter's private route for JetBrains AIR clients (ACP v1) sends `subagent_spawned` with a `task` field
-documented to hold the prompt. With v2 tools it held `Delegated task for Reply`, a placeholder the adapter writes when codex gives
-none (2.16.1; 2.17.0 not tried).
-
-**Way in, tried:** the v1 tools encrypt nothing. With `.multi_agent_version = "v1"` in the catalog, `multi_agent: true` and
-`"subagents": true` on the target, the client received `session_message` with the task word for word, then the child's tool calls and
-its reply.
-
-**Next:** the operator's choice to switch v1 on. v1 has no `followup_task` or `list_agents`; it has `send_input`, `resume_agent` and
-`close_agent`, none of which were tried. Ask also whether codex keeps offering v1.
+**What happens instead,** when asked to delegate with them off: codex started another agent itself, `codex exec` through the host's
+`bash`, and once a second harness through a terminal tool, whose command Escape did not end. The shell is not blocked.
 
 ## Limits
 
@@ -145,3 +140,10 @@ Codex cancels a call to a lent tool after **300 s** (`codex-mcp/src/rmcp_client.
 `tool_timeout_sec`. The host's `bash` moves a command to the background after 60 s, so a long command does not reach the limit.
 
 **Next:** a lent tool that does not move to the background and takes longer than 300 s still fails.
+
+## Open faults in Roger
+
+`roger acp open` sometimes dies before its first reply, on `n1-next` (2e8a5a2), 23 December 2026. In 60 runs of
+`tests/acp_process.py` at load average 24, two failed this way on `n1-next` and four on `n1-children`; one printed
+`open local/m: Internal error: "Broken pipe (os error 32)"`, and the host got an empty line and left with status 1. It is not a
+donor's doing: the test's donor is a small script. Cause unknown.
