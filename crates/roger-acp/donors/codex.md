@@ -20,6 +20,10 @@ second. Replace the final `export` and `exec` with `exec "$acp" acp appserver --
   from GPT-6.2 Sol low to GPT-6.1 Sol medium.
 - **Stop.** Escape ended the host shell and its foreground sleep within 0.118 s in one check. On the resumed thread
   the sleep also disappeared and Codex recorded `turn_aborted`. This says nothing about background commands.
+- **Reasoning activity.** A separate check with [Pi-ACP `ce2046aac`](https://github.com/JangKLabs/pi-acp/commit/ce2046aac804260ab7149837957d953ccdf09f46)
+  resumed the same thread on GPT-6.2 Sol high. Codex sent `item/started` and `item/completed` for a reasoning item
+  without a summary. Roger sent `agent_thought` with the item ID and `_meta["roger/thought"]` set to `started` and
+  then `completed`. Pi showed `thinking` and then `thought for 5s` (5,038 ms between events). Only the answer was saved.
 
 **Next:** check a public summary, an actual provider error and a measurable context reduction in a long session.
 `turn/start.summary: "auto"` yielded no visible summary here. The [rollout field](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/turn_context.rs#L1061)
