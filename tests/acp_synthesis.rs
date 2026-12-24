@@ -2189,11 +2189,10 @@ def stream(handler, session):
     def emit(status, fields):
         raw = json.dumps(dict(update=dict(conversationId=session, status=status, **fields))).encode()
         handler.wfile.write(b"\0" + len(raw).to_bytes(4, "big") + raw)
+    emit(idle, dict(fullyIdle=True, **checkpoint(3, "old history")))
     if session != sid:
-        emit(idle, dict(fullyIdle=True, **checkpoint(3, "old fork history")))
         handler.wfile.write(b"\2\0\0\0\2{}")
         return
-    emit(idle, dict(fullyIdle=True, mainTrajectoryUpdate=dict(stepsUpdate={})))
     while True:
         emit(*frames.get())
 cancel_event = threading.Event()
@@ -2316,14 +2315,17 @@ for line in sys.stdin:
         send(id=rid, result={"sessions":[{"sessionId": sid, "cwd":"/tmp", **annotations}]})
         if waiting:
             turn, text = waiting
-            waiting = None
-            frames.put((running, {}))
-            if text == "automatic":
-                frames.put((running, checkpoint(5, "automatic summary")))
+            if text is None:
+                waiting = None
+                send(id=turn, result=dict(stopReason="end_turn"))
             else:
-                frames.put((running, dict(mainTrajectoryUpdate=dict(lastStepError=dict(shortError="Summary unavailable")))))
-            frames.put((idle, dict(fullyIdle=True)))
-            send(id=turn, result=dict(stopReason="end_turn"))
+                waiting = (turn, None)
+                frames.put((running, {}))
+                if text == "automatic":
+                    frames.put((running, checkpoint(5, "automatic summary")))
+                else:
+                    frames.put((running, dict(mainTrajectoryUpdate=dict(lastStepError=dict(shortError="Summary unavailable")))))
+                frames.put((idle, dict(fullyIdle=True)))
     elif m == "session/set_title":
         send(id=rid, error={"code":-32601,"message":"Method not found: session/set_title"})
     elif m == "session/prompt":
@@ -2644,8 +2646,16 @@ for line in sys.stdin:
         peer.send(turn(id, text)).await;
         peer.until(phase).await;
         if text != "/compact" {
-            // The list request releases the held donor turn without a timer.
+            // Release the checkpoint first, then its ACP turn. The two
+            // transports otherwise race, and the prompt can settle first.
             peer.send(json!({"jsonrpc":"2.0","id":id+10,"method":"session/list","params":{}}))
+                .await;
+            peer.until(phase).await;
+            if status == "completed" {
+                peer.until(|f| f["params"]["update"]["sessionUpdate"] == "notice")
+                    .await;
+            }
+            peer.send(json!({"jsonrpc":"2.0","id":id+20,"method":"session/list","params":{}}))
                 .await;
         } else if status == "cancelled" {
             peer.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s-sidecar-1"}})).await;
