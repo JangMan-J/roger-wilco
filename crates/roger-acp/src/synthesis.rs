@@ -82,6 +82,8 @@ struct Work {
     message_id: Option<String>,
     quota_warning: Option<String>,
     stopping: bool,
+    /// The work is a compaction asked of the donor's server, not a prompt to the donor.
+    compacting: bool,
     steering: Option<Steering>,
 }
 
@@ -284,6 +286,8 @@ struct Session {
     vendor_baseline: Option<Value>,
     /// Context window by model id, from the target's setup reply.
     windows: HashMap<String, u64>,
+    /// Roger can ask the donor's server to compact this session.
+    compactable: bool,
 }
 
 impl Session {
@@ -364,6 +368,9 @@ enum Reverse {
 }
 
 pub(crate) struct Synth {
+    /// Where a target with a compaction server is asked about its sessions.
+    compaction: Option<tokio::sync::mpsc::UnboundedSender<crate::compaction::Command>>,
+    compaction_events: Option<tokio::sync::mpsc::UnboundedReceiver<crate::compaction::Event>>,
     steering: bool,
     subagents: crate::Subagents,
     session_stager: Option<SessionStager>,
@@ -505,6 +512,8 @@ impl Synth {
     pub(crate) fn with_nonce(nonce: &str) -> Self {
         Self {
             subagents: crate::Subagents::Allowed,
+            compaction: None,
+            compaction_events: None,
             session_stager: None,
             sessions: HashMap::new(),
             pending: HashMap::new(),
@@ -982,6 +991,12 @@ impl Synth {
                 {
                     // Cancel first; the close goes out after the stop update.
                     work.stopping = true;
+                    if work.compacting
+                        && let Some(commands) = &self.compaction
+                    {
+                        let cancel = crate::compaction::Command::Cancel(session.clone());
+                        let _ = commands.send(cancel);
+                    }
                     s.closing = Some((id, params));
                     out.push(Out::Agent(notification(
                         "session/cancel",
@@ -993,7 +1008,7 @@ impl Synth {
                     if self.native.close {
                         out.extend(forward(self, Pending::Close { session }, method, params));
                     } else {
-                        self.sessions.remove(&session);
+                        self.forget(&session);
                         out.push(Out::Client(result(id, json!({}))));
                     }
                 }
@@ -1065,14 +1080,21 @@ impl Synth {
                     return vec![Out::Agent(message)];
                 };
                 let mut out = self.drop_held(&session);
+                let mut compacting = false;
                 if let Some(work) = self
                     .sessions
                     .get_mut(&session)
                     .and_then(|s| s.work.as_mut())
                 {
                     work.stopping = true;
+                    compacting = work.compacting;
                 }
-                out.push(Out::Agent(message));
+                if compacting {
+                    // Its server holds the only work; the donor has no prompt to cancel.
+                    self.compact(crate::compaction::Command::Cancel(session.clone()));
+                } else {
+                    out.push(Out::Agent(message));
+                }
                 out.extend(self.withdraw(&session, false));
                 out
             }
@@ -1285,7 +1307,10 @@ impl Synth {
                 || s.closing.is_some()
                 || !s.held.is_empty()
                 || !s.work.as_ref().is_some_and(|w| {
-                    w.message_id == steering_for && !w.stopping && w.steering.is_none()
+                    w.message_id == steering_for
+                        && !w.stopping
+                        && !w.compacting
+                        && w.steering.is_none()
                 }))
         {
             return vec![Out::Client(error(
@@ -1329,7 +1354,93 @@ impl Synth {
         vec![Out::Agent(frame)]
     }
 
+    fn compact(&self, command: crate::compaction::Command) {
+        if let Some(commands) = &self.compaction {
+            let _ = commands.send(command);
+        }
+    }
+
+    fn forget(&mut self, session: &str) {
+        self.sessions.remove(session);
+        self.compact(crate::compaction::Command::Unwatch(session.to_owned()));
+    }
+
+    /// `/compact` alone, for a target whose server compacts: asked there, not of the donor.
+    fn dispatch_compaction(&mut self, session: &str, sub: Submission) -> Vec<Out> {
+        let s = self.sessions.entry(session.to_owned()).or_default();
+        s.work = Some(Work {
+            sub,
+            message_id: None,
+            quota_warning: None,
+            stopping: false,
+            compacting: true,
+            steering: None,
+        });
+        match self.insert(session) {
+            Ok(out) => {
+                self.compact(crate::compaction::Command::Compact(session.to_owned()));
+                out
+            }
+            Err(failed) => {
+                let work = self.sessions.get_mut(session).and_then(|s| s.work.take());
+                work.into_iter()
+                    .flat_map(|w| w.sub.client_ids)
+                    .map(|id| Out::Client(error(id, -32603, &failed.to_string())))
+                    .collect()
+            }
+        }
+    }
+
+    /// What the donor's server showed of a compaction.
+    fn on_compaction(&mut self, event: crate::compaction::Event) -> io::Result<Vec<Out>> {
+        use crate::compaction::Event;
+        Ok(match event {
+            Event::Update(session, body) if self.sessions.contains_key(&session) => {
+                vec![Out::Client(update(&session, body))]
+            }
+            Event::Done(session, stop) => {
+                let asked = self
+                    .sessions
+                    .get(&session)
+                    .and_then(|s| s.work.as_ref())
+                    .is_some_and(|w| w.compacting);
+                if asked {
+                    self.finish_work(&session, Ok(json!({"stopReason": stop})))?
+                } else {
+                    Vec::new()
+                }
+            }
+            Event::Ready(session) => {
+                let default = self.default_commands.clone();
+                let Some(s) = self.sessions.get_mut(&session) else {
+                    return Ok(Vec::new());
+                };
+                s.compactable = true;
+                let mut commands = s.commands.clone().or(default).unwrap_or_else(|| json!([]));
+                if !offer_compaction(&mut commands) {
+                    return Ok(Vec::new());
+                }
+                s.commands = Some(commands.clone());
+                vec![Out::Client(update(
+                    &session,
+                    json!({"sessionUpdate":"available_commands_update","availableCommands":commands}),
+                ))]
+            }
+            Event::Update(..) => Vec::new(),
+        })
+    }
+
     fn dispatch(&mut self, session: &str, sub: Submission) -> Vec<Out> {
+        if self.compaction.is_some() {
+            if matches!(sub.prompt["prompt"].as_array().map(Vec::as_slice),
+                Some([block]) if block["type"] == "text"
+                    && block["text"].as_str().is_some_and(|t| t.trim() == "/compact"))
+            {
+                return self.dispatch_compaction(session, sub);
+            }
+            // A session this connection did not set up, such as a fork.
+            self.compact(crate::compaction::Command::Watch(session.to_owned()));
+        }
         let v1_id = self.next("roger-synth-prompt");
         let params = sub.prompt.clone();
         self.prompts.insert(v1_id.clone(), session.to_owned());
@@ -1339,6 +1450,7 @@ impl Synth {
             message_id: None,
             quota_warning: None,
             stopping: false,
+            compacting: false,
             steering: None,
         });
         vec![Out::Agent(request(json!(v1_id), "session/prompt", params))]
@@ -1660,7 +1772,7 @@ impl Synth {
                 );
                 out.push(Out::Agent(request(id, "session/close", params)));
             } else {
-                self.sessions.remove(session);
+                self.forget(session);
                 out.push(Out::Client(result(id, json!({}))));
             }
         } else if let Some(next) = s.held.pop_front() {
@@ -1994,6 +2106,9 @@ impl Synth {
             "available_commands_update" => {
                 if let Some(commands) = o.get_mut("availableCommands") {
                     available_commands(commands);
+                    if self.sessions.get(session).is_some_and(|s| s.compactable) {
+                        offer_compaction(commands);
+                    }
                     self.sessions
                         .entry(session.to_owned())
                         .or_default()
@@ -2056,7 +2171,7 @@ impl Synth {
                 s.replay = None;
                 s.pending_system_append = None;
                 if !s.active {
-                    self.sessions.remove(&session);
+                    self.forget(&session);
                 }
                 // Muse can lose an empty session after an immediate first-turn
                 // cancellation. Only a definitive miss for this exact restore
@@ -2137,6 +2252,7 @@ impl Synth {
                     s.pending_system_append = append;
                     s.vendor_baseline = Some(json!({}));
                     s.activate(cwd)?;
+                    self.compact(crate::compaction::Command::Watch(session.clone()));
                 }
                 vec![Out::Client(result(
                     id,
@@ -2153,6 +2269,9 @@ impl Synth {
                 let s = self.sessions.entry(session.clone()).or_default();
                 s.activate(cwd)?;
                 s.replay = None;
+                if let Some(commands) = &self.compaction {
+                    let _ = commands.send(crate::compaction::Command::Watch(session.clone()));
+                }
                 let mut res = res;
                 if let Some(inventory) = s.silent_load.take()
                     && (res.is_object() || res.is_null())
@@ -2213,7 +2332,7 @@ impl Synth {
             }
             Pending::Close { session } => {
                 let mut out = self.withdraw(&session, true);
-                self.sessions.remove(&session);
+                self.forget(&session);
                 out.push(Out::Client(result(id, res)));
                 out
             }
@@ -2698,6 +2817,20 @@ fn config_options(options: &mut Value) {
     }
 }
 
+/// Add `/compact` unless the donor lists its own. No `input`: the donor would take text
+/// after it as the next task.
+fn offer_compaction(commands: &mut Value) -> bool {
+    let Some(commands) = commands.as_array_mut() else {
+        return false;
+    };
+    if commands.iter().any(|c| c["name"] == "compact") {
+        return false;
+    }
+    commands.push(json!({"type":"command","name":"compact",
+        "description":"Summarize the conversation to free up context"}));
+    true
+}
+
 fn available_commands(commands: &mut Value) {
     for command in commands.as_array_mut().into_iter().flatten() {
         let Some(c) = command.as_object_mut() else {
@@ -2836,8 +2969,12 @@ pub(crate) async fn run(
     vendor_rpc: Option<crate::vendor::VendorRpcSpec>,
     wire_events: Option<crate::vendor::WireEventsSpec>,
     context_usage: Option<crate::vendor::ContextUsageSpec>,
+    compaction: Option<crate::compaction::Compaction>,
 ) -> Result<(), Error> {
+    let (commands, events) = compaction.map(|c| (c.commands, c.events)).unzip();
     let synth = Synth {
+        compaction: commands,
+        compaction_events: events,
         steering,
         subagents,
         session_stager,
@@ -2856,6 +2993,7 @@ async fn pump(
     mut agent: Channel,
     mut hooks: Option<tokio::sync::mpsc::UnboundedReceiver<HookRequest>>,
 ) -> Result<(), Error> {
+    let mut compactions = synth.compaction_events.take();
     let send = |client: &Channel, agent: &Channel, outs: Vec<Out>| -> Result<(), Error> {
         for out in outs {
             let (tx, value) = match out {
@@ -2909,6 +3047,10 @@ async fn pump(
                 let (outcome,frames)=synth.hook(request.event);
                 if let Some(reply)=request.reply {let _=reply.send(outcome);}
                 send(&client,&agent,frames)?;
+            }
+            event = async { compactions.as_mut()?.recv().await }, if compactions.is_some() => {
+                let Some(event) = event else { compactions = None; continue };
+                send(&client, &agent, synth.on_compaction(event).map_err(crate::acp_error)?)?;
             }
             frame = client.rx.next() => {
                 check_deadline()?;
