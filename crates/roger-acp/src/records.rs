@@ -1,8 +1,9 @@
-//! Ordinary local open: commit session events at the host and donor boundaries.
+//! Ordinary local open: commit every frame that passes the host and donor boundaries,
+//! before passing it on. Nothing is picked out: a frame nobody expected is the one that
+//! is wanted later. Setup requests can carry credentials, so the files are the owner's only.
 //! A delivery is intent, not confirmation that the other side acted.
 use crate::{
-    Channel, ConnectTo, Error, RawJsonRpcMessage as Message, RawJsonRpcParams::Object,
-    RawJsonRpcResponse as Reply, TransportFrame, acp_error, drive_endpoint, state, stdio,
+    Channel, ConnectTo, Error, TransportFrame, acp_error, drive_endpoint, state, stdio,
 };
 use agent_client_protocol::ConnectionDriver;
 use futures::StreamExt;
@@ -20,68 +21,6 @@ pub(super) enum Direction {
     ToDonor,
     FromDonor,
     ToHost,
-}
-
-// Look at the ACP envelope only. Keep the whole selected message, including
-// tool output and donor fields. Session setup *requests* can carry credentials.
-fn session_event(frame: &TransportFrame) -> bool {
-    let TransportFrame::Single(message) = frame else {
-        return false;
-    };
-    match message {
-        Message::Request(req) => matches!(
-            req.method.as_ref(),
-            "session/prompt"
-                | "session/cancel"
-                | "session/set_title"
-                | "session/set_model"
-                | "session/set_config_option"
-        ),
-        Message::Notification(note) => match note.method.as_ref() {
-            "session/cancel" => true,
-            "session/update" => {
-                let Some(Object(params)) = &note.params else {
-                    return false;
-                };
-                let Some(update) = params.get("update") else {
-                    return false;
-                };
-                match update["sessionUpdate"].as_str() {
-                    Some(
-                        "tool_call"
-                        | "tool_call_update"
-                        | "tool_call_content_chunk"
-                        | "terminal_update"
-                        | "agent_message"
-                        | "agent_message_chunk"
-                        | "agent_thought"
-                        | "agent_thought_chunk"
-                        | "user_message"
-                        | "user_message_chunk"
-                        | "config_option_update"
-                        | "compaction_update"
-                        | "compaction_summary_chunk",
-                    ) => true,
-                    Some("state_update") => {
-                        matches!(update["stopReason"].as_str(), Some("cancelled" | "error"))
-                    }
-                    Some("session_info_update") => update.get("title").is_some(),
-                    _ => false,
-                }
-            }
-            _ => false,
-        },
-        Message::Response(Reply::Error { .. }) => true,
-        Message::Response(Reply::Result { result, .. }) => [
-            "messageId",
-            "sessionId",
-            "configOptions",
-            "title",
-            "stopReason",
-        ]
-        .iter()
-        .any(|key| result.get(*key).is_some()),
-    }
 }
 
 #[derive(Clone)]
@@ -124,11 +63,7 @@ impl Records {
     }
 
     fn append(&self, direction: Direction, frames: &[TransportFrame]) -> Result<(), Error> {
-        let mut events = frames
-            .iter()
-            .filter(|frame| session_event(frame))
-            .peekable();
-        if events.peek().is_none() {
+        if frames.is_empty() {
             return Ok(());
         }
         let txn = self.client.database().begin_write().map_err(acp_error)?;
@@ -140,7 +75,7 @@ impl Records {
                 .map_or(0, |(k, _)| k.value());
             let donor = self.donor.as_ref();
             let model = self.model.as_ref();
-            for frame in events {
+            for frame in frames {
                 position = position
                     .checked_add(1)
                     .ok_or_else(|| acp_error("ACP record position exhausted"))?;

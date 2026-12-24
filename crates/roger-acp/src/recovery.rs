@@ -8,7 +8,7 @@ use crate::{
     TransportFrame::{self, Single},
     acp_error,
     catalog::TargetSpec,
-    drive_endpoint, observation,
+    drive_endpoint, model_error, observation,
     records::Records,
     synthesis,
 };
@@ -157,9 +157,20 @@ impl State {
         host: &Channel,
         peer: &Channel,
         target: &TargetSpec,
-        reply: Reply,
+        mut reply: Reply,
     ) -> Result<(), Error> {
         if let Some(pending) = self.pending.remove(reply.id()) {
+            if matches!(
+                pending,
+                Pending::Prompt { .. } | Pending::Setup(_) | Pending::Resume(..)
+            ) && let Reply::Error { error, .. } = &mut reply
+                && !target
+                    .worker_stopped
+                    .as_ref()
+                    .is_some_and(|rule| rule.code == error.code && rule.message == error.message)
+            {
+                model_error::rejection(&target.harness_label, error);
+            }
             match (pending, &reply) {
                 (Pending::Initialize(request), Reply::Result { result, .. })
                     if result["protocolVersion"] == 2 =>
@@ -256,9 +267,14 @@ impl State {
         send(host, reply)
     }
 
-    fn forward_event(&mut self, host: &Channel, frame: TransportFrame) -> Result<(), Error> {
-        if let Single(Message::Notification(note)) = &frame
-            && let Some(Object(p)) = &note.params
+    fn forward_event(
+        &mut self,
+        host: &Channel,
+        label: &str,
+        mut frame: TransportFrame,
+    ) -> Result<(), Error> {
+        if let Single(Message::Notification(note)) = &mut frame
+            && let Some(Object(p)) = &mut note.params
             && let Some(sid) = p.get("sessionId").and_then(Value::as_str)
         {
             match note.method.as_ref() {
@@ -289,6 +305,9 @@ impl State {
                         {
                             *completed = true;
                         }
+                    }
+                    if update["stopReason"] == "error" {
+                        model_error::terminal(label, p.get_mut("update").expect("matched state"));
                     }
                 }
                 _ => {}
@@ -325,6 +344,33 @@ impl State {
     }
 }
 
+fn session_update(frame: &TransportFrame) -> Option<(&str, &Value)> {
+    let Single(Message::Notification(note)) = frame else {
+        return None;
+    };
+    let Some(Object(p)) = &note.params else {
+        return None;
+    };
+    if note.method.as_ref() != "session/update" {
+        return None;
+    }
+    Some((p.get("sessionId")?.as_str()?, p.get("update")?))
+}
+
+fn repeats_error(held: &TransportFrame, next: Option<&TransportFrame>) -> bool {
+    let Some((sid, chunk)) = session_update(held) else {
+        return false;
+    };
+    let Some((other, state)) = next.and_then(session_update) else {
+        return false;
+    };
+    sid == other && state["sessionUpdate"] == "state_update"
+        // vocab-allow: ACP state_update wire value
+        && state["state"] == "idle" && state["stopReason"] == "error"
+        && chunk["content"]["text"].as_str().and_then(|s| s.strip_suffix("\n\n"))
+            == state["error"]["message"].as_str()
+}
+
 pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
     target: &TargetSpec,
     records: &Records,
@@ -355,16 +401,27 @@ pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
                     }
                 }
                 let mut reading = true;
+                let mut paragraph = None;
                 loop {
                     tokio::select! {
                         biased;
-                        frame = peer.rx.next() => match frame {
-                            None => return Ok::<_, Error>(reading),
-                            Some(Single(Message::Response(reply))) => {
-                                state.reply(&host, &peer, target, reply)?;
-                                if state.closing { return Ok(false); }
+                        frame = peer.rx.next() => {
+                            if let Some(held) = paragraph.take()
+                                && !repeats_error(&held, frame.as_ref())
+                            {
+                                host.tx.unbounded_send(held).map_err(acp_error)?;
                             }
-                            Some(frame) => state.forward_event(&host, frame)?,
+                            match frame {
+                                None => return Ok::<_, Error>(reading),
+                                Some(Single(Message::Response(reply))) => {
+                                    state.reply(&host, &peer, target, reply)?;
+                                    if state.closing { return Ok(false); }
+                                }
+                                Some(frame) if session_update(&frame).is_some_and(|(_, u)| model_error::echo_candidate(u)) => {
+                                    paragraph = Some(frame);
+                                }
+                                Some(frame) => state.forward_event(&host, &target.harness_label, frame)?,
+                            }
                         },
                         frame = async { if first.is_some() { first.take() } else { host.rx.next().await } }, if reading => match frame {
                             None => { reading = false; peer.tx.close_channel(); }

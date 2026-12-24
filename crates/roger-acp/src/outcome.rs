@@ -223,7 +223,13 @@ impl OutcomeTracker {
             .filter(|m| !m.is_empty())
             .unwrap_or("Agent stopped because of an error.");
         let retryable = spec.error_retryable(&record);
-        let matched = self.rules.iter().find(|r| r.matches(code, message));
+        // A provider may use one rate-limit code for throttling and exhaustion.
+        // A retryable stop is not proof that the account has run out.
+        let matched = self
+            .rules
+            .iter()
+            .find(|r| r.matches(code, message))
+            .filter(|r| r.class != "usage_limit" || retryable != Some(true));
         let class = matched
             .map(|r| r.class.as_str())
             .unwrap_or("provider_error");
@@ -238,7 +244,7 @@ impl OutcomeTracker {
         }
         update["stopReason"] = json!("error");
         update["error"] = json!({
-            "code": -32000,
+            "code": -32603,
             "message": message,
             "data": Value::Object(data),
         });

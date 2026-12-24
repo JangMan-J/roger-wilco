@@ -59,6 +59,11 @@ def run(case, folder):
             emit(method='usage/changed', params=dict(tier='test', observedAtMs=1893456000000,
                  window=dict(usedPercent=27, resetsAtMs=1893474000000, windowDurationMins=300),
                  weekly=dict(usedPercent=100, resetsAtMs=1894060800000)))
+        elif case == 'exhausted':
+            event('turn/completed', turnId=turn, terminal='failed',
+                  error=dict(kind='modelError', message='Subscription quota exhausted.', retryable=False,
+                             quota=dict(limitKind='tierLimit', resetsAtMs=1797884527000)))
+            return
         elif case == 'question':
             q = dict(id='color', header='Color', question='Which paint color?', selection=dict(mode='single'),
                      options=[dict(label='Blue'), dict(label='Red')])

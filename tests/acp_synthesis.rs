@@ -52,6 +52,20 @@ for line in lines:
             continue
         with history.open("a") as f:
             print(json.dumps(p["prompt"]), file=f)
+        if text in ("blocked", "recovered"):
+            warning = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h18m24s.\n"
+            update(sid, dict(sessionUpdate="agent_message_chunk", messageId="step-1",
+                             content=dict(type="text", text=warning)))
+            if text == "recovered":
+                say(sid, "done")
+            send(dict(id=mid, result=dict(stopReason="end_turn")))
+            continue
+        if text == "air":
+            failure = dict(id="one:error", revision=1, severity="error", category="limit",
+                           title="You've hit your usage limit", actions=[], resetsAt="2026-12-23T21:00:00Z")
+            send(dict(id=mid, result=dict(stopReason="end_turn",
+                      _meta=dict(jetbrains=dict(air=dict(version=1, sessionFailure=failure))))))
+            continue
         if text == "primary":
             say(sid, "working")
             second = json.loads(next(lines))
@@ -675,12 +689,34 @@ async fn headless_failure_replaces_initialize_not_its_id() {
 #[tokio::test]
 async fn acpx_opens_the_normalized_route() {
     let tmp = tempfile::tempdir().unwrap();
-    catalog(&tmp);
+    catalog_with(&tmp, &V1_AGENT.replace("v1-peer", "Antigravity ACP Server"));
     let mut peer = spawn_peer(&tmp, "acpx", "acpx/py/m");
     peer.send(init_request()).await;
     let reply = peer.until(|v| v["id"] == 7).await.pop().unwrap();
     assert_eq!(reply["result"]["protocolVersion"], 2, "{reply}");
-    assert_eq!(reply["result"]["info"]["name"], "v1-peer");
+    assert_eq!(reply["result"]["info"]["name"], "Antigravity ACP Server");
+    peer.send(setup_request()).await;
+    peer.until(|f| f["id"] == 8).await;
+    peer.send(prompt(9, "blocked", "limit")).await;
+    let blocked = peer.stopped().await;
+    let terminal = &blocked.last().unwrap()["params"]["update"];
+    assert_eq!(terminal["stopReason"], "error");
+    assert_eq!(terminal["error"]["code"], -32003);
+    assert!(
+        terminal["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("Resets in 4h18m24s.")
+    );
+    assert_eq!(text_of(&blocked), "");
+
+    peer.send(prompt(10, "recovered", "next")).await;
+    let recovered = peer.stopped().await;
+    assert_eq!(text_of(&recovered), "done");
+    assert_eq!(
+        recovered.last().unwrap()["params"]["update"]["stopReason"],
+        "end_turn"
+    );
 }
 
 async fn connect(tmp: &tempfile::TempDir) -> Peer {
@@ -775,6 +811,7 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
     let failed = peer.until(|v| v["id"] == 4).await;
     assert_eq!(kinds(&failed), ["err:4"]);
     assert_eq!(failed[0]["error"]["code"], -32000);
+    assert_eq!(failed[0]["error"]["message"], "Py: Sign in to continue.");
 
     // An unexpected question is text, not a pending reverse request.
     peer.send(prompt(5, "ask", "k3")).await;
@@ -836,6 +873,20 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
         ]
     );
     assert_eq!(text_of(&finished), "change course");
+
+    peer.send(prompt(10, "air", "k8")).await;
+    let air = peer.stopped().await;
+    let state = &air.last().unwrap()["params"]["update"];
+    assert_eq!(state["stopReason"], "error");
+    assert_eq!(state["error"]["code"], -32003);
+    assert_eq!(
+        state["error"]["message"],
+        "Py: You've hit your usage limit. Resets at 2026-12-23T21:00:00Z."
+    );
+    assert_eq!(
+        state["_meta"]["jetbrains"]["air"]["sessionFailure"]["revision"],
+        1
+    );
 
     // Keys are never echoed back to the client.
     assert!(
@@ -1988,11 +2039,13 @@ for line in sys.stdin:
         send(id=rid, result=dict(sessionId=sid))
     elif m == "session/prompt":
         txt = p["prompt"][0]["text"]
-        if txt == "LIMIT":
+        if txt in ("LIMIT", "BUSY"):
             # vocab-allow: ACP stopReason wire value
             send(id=rid, result=dict(stopReason="end_turn"))
             write_later(dict(event="ended", scope="main", status="failed",
-                             err=dict(code="provider.rate_limit", msg="Quota exhausted", retry=False)))
+                             err=dict(code="provider.rate_limit",
+                                      msg="Quota exhausted" if txt=="LIMIT" else "Too many requests. Try again later.",
+                                      retry=txt=="BUSY")))
         else:
             send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text="ok"))))
             # vocab-allow: ACP stopReason wire value
@@ -2081,19 +2134,67 @@ for line in sys.stdin:
     );
     let terminal = &frames.last().unwrap()["params"]["update"];
     assert_eq!(terminal["stopReason"], "error");
-    assert_eq!(terminal["error"]["message"], "Quota exhausted");
+    assert_eq!(terminal["error"]["code"], -32003);
+    assert_eq!(terminal["error"]["message"], "Logged: Quota exhausted");
     assert_eq!(terminal["error"]["data"]["class"], "usage_limit");
+
+    peer.send(json!({
+        "jsonrpc":"2.0","id":10,"method":"session/prompt",
+        "params":{"sessionId":"s-log-1","idempotencyKey":"k-busy","prompt":[{"type":"text","text":"BUSY"}]}
+    }))
+    .await;
+    let busy = peer.stopped().await;
+    assert!(!busy.iter().any(|f| f["method"] == "quota/status_update"));
+    let error = &busy.last().unwrap()["params"]["update"]["error"];
+    assert_eq!(error["code"], -32603);
+    assert_eq!(
+        error["message"],
+        "Logged: Too many requests. Try again later."
+    );
 }
 
 #[tokio::test]
 async fn sidecar_rpc_cancels_v1_tool_step_reports_quota_and_lowers_setup_meta() {
     const SIDECAR_DONOR: &str = r#"
-import http.server, json, os, pathlib, sys, threading
+import http.server, json, os, pathlib, queue, sys, threading, time
 
 token = os.environ["SYNTH_SIDECAR_TOKEN"]
 assert len(token) >= 16
 journal = pathlib.Path(os.environ["SYNTH_JOURNAL"])
 sid = "s-sidecar-1"
+annotations = {"title": "Original", "tags": ["keep"]}
+frames = queue.Queue()
+has_steps = False
+manual = 0
+waiting = None
+running = "CASCADE_RUN_STATUS_RUNNING"
+idle = "CASCADE_RUN_STATUS_IDLE"
+hook = dict(hookType="HOOK_TYPE_PRE_INVOCATION", hookName="context_summary",
+            startedAt="2026-12-24T01:19:32.036592446Z")
+
+# Reduced agy 1.6.3 StreamAgentStateUpdates frames. Preserve the gap between
+# clearing activeHook and publishing the checkpoint in the following frame.
+def checkpoint(index, summary):
+    step = dict(type="CORTEX_STEP_TYPE_CHECKPOINT", status="CORTEX_STEP_STATUS_DONE",
+        metadata=dict(startedAt="2026-12-24T01:19:32.036592206Z", completedAt="2026-12-24T01:19:43.036536911Z",
+            modelUsage=dict(inputTokens="17571", cacheReadTokens="17618", responseOutputTokens="670")),
+        checkpoint=dict(includedStepIndexEnd=index, sessionSummary=summary))
+    return dict(mainTrajectoryUpdate=dict(lastStepType=step["type"], stepsUpdate=dict(indices=[index], steps=[step])),
+        contextWindowUsage=dict(estimatedTokensUsed=19886, maxContextTokens=25000, estimatedAfterCompaction=True))
+
+def stream(handler, session):
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/connect+json")
+    handler.end_headers()
+    def emit(status, fields):
+        raw = json.dumps(dict(update=dict(conversationId=session, status=status, **fields))).encode()
+        handler.wfile.write(b"\0" + len(raw).to_bytes(4, "big") + raw)
+    emit(idle, dict(fullyIdle=True, **checkpoint(3, "old history")))
+    if session != sid:
+        handler.wfile.write(b"\2\0\0\0\2{}")
+        return
+    while True:
+        emit(*frames.get())
 cancel_event = threading.Event()
 
 def record(item):
@@ -2112,7 +2213,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         n = int(self.headers.get("Content-Length", "0"))
-        body = json.loads(self.rfile.read(n).decode() or "{}")
+        global manual
+        data = self.rfile.read(n)
+        if self.path == "/rpc/Stream":
+            body = json.loads(data[5:])
+            assert body["subscriberId"]
+            return stream(self, body["conversationId"])
+        body = json.loads(data or "{}")
         record({"http": self.path, "body": body})
         if self.path == "/rpc/Steps":
             out = {"steps": [
@@ -2123,6 +2230,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/rpc/CancelSteps":
             out = {}
             cancel_event.set()
+        elif self.path == "/rpc/Metadata":
+            out = {"numSteps": 5} if has_steps else {}
+        elif self.path == "/rpc/Send":
+            manual += 1
+            out = {}
+            frames.put((running, dict(activeHook=hook)))
+            if manual == 1:
+                frames.put((running, {}))
+                frames.put((running, checkpoint(7, "manual summary")))
+                frames.put((idle, dict(fullyIdle=True)))
+        elif self.path == "/rpc/Cancel":
+            if manual == 3:
+                # Refused: the compaction goes on and ends by itself.
+                self.send_response(500)
+                self.send_header("Content-Length", "22")
+                self.end_headers()
+                self.wfile.write(b'{"message": "not now"}')
+                frames.put((running, {}))
+                frames.put((running, checkpoint(9, "kept summary")))
+                frames.put((idle, dict(fullyIdle=True)))
+                return
+            out = {}
+            frames.put(("CASCADE_RUN_STATUS_CANCELING", dict(activeHook=hook)))
+            frames.put(("CASCADE_RUN_STATUS_CANCELING", {}))
+            frames.put((idle, dict(fullyIdle=True, executorMetadata=dict(
+                terminationReason="EXECUTOR_TERMINATION_REASON_USER_CANCELED"))))
+        elif self.path == "/rpc/UpdateAnnotations" and body.get("cascadeId") == sid:
+            if not body.get("mergeAnnotations"):
+                annotations.clear()
+            annotations.update(body["annotations"])
+            out = {}
         elif self.path == "/rpc/Quota":
             out = {"response": {"groups": [{"displayName": "Core Pool", "buckets": [
                 {"bucketId": "p-weekly", "displayName": "Weekly", "window": "weekly",
@@ -2173,16 +2311,47 @@ for line in sys.stdin:
     if m == "initialize":
         send(id=rid, result=dict(
             protocolVersion=1,
-            agentCapabilities=dict(sessionCapabilities=dict(fork={}, additionalDirectories={}), mcpCapabilities=dict(http=True)),
+            agentCapabilities=dict(sessionCapabilities=dict(fork={}, list={}, additionalDirectories={}), mcpCapabilities=dict(http=True)),
             agentInfo=dict(name="d", version="1")))
     elif m == "session/new":
         record({"new_meta": p.get("_meta")})
         send(id=rid, result=dict(sessionId=sid))
+        send(method="session/update", params=dict(sessionId=sid, update=dict(
+            sessionUpdate="available_commands_update", availableCommands=[dict(name="plan", description="Plan")])))
     elif m == "session/fork":
         record({"fork_meta": p.get("_meta")})
         send(id=rid, result=dict(sessionId="s-forked-1"))
+    elif m == "session/list":
+        send(id=rid, result={"sessions":[{"sessionId": sid, "cwd":"/tmp", **annotations}]})
+        if waiting:
+            turn, text = waiting
+            if text is None:
+                waiting = None
+                send(id=turn, result=dict(stopReason="end_turn"))
+            else:
+                waiting = (turn, None)
+                if text == "automatic":
+                    frames.put((running, {}))
+                    frames.put((running, checkpoint(5, "automatic summary")))
+                    frames.put((idle, dict(fullyIdle=True)))
+                else:
+                    frames.put((idle, dict(fullyIdle=True, mainTrajectoryUpdate=dict(lastStepError=dict(shortError="Summary unavailable")))))
+    elif m == "session/set_title":
+        send(id=rid, error={"code":-32601,"message":"Method not found: session/set_title"})
     elif m == "session/prompt":
-        threading.Thread(target=handle_prompt, args=(rid,), daemon=True).start()
+        text = p["prompt"][0]["text"]
+        record({"prompt": text})
+        has_steps = True
+        frames.put((running, dict(activeHook=hook)))
+        if text == "go":
+            time.sleep(.005)
+            frames.put((running, {}))
+            threading.Thread(target=handle_prompt, args=(rid,), daemon=True).start()
+        elif text in ("automatic", "failed"):
+            # The host releases the stream only after it sees in_progress.
+            waiting = (rid, text)
+        else:
+            send(id=rid, error=dict(code=-32602, message="Unexpected text prompt"))
     elif m == "session/close":
         send(id=rid, result={})
 "#;
@@ -2191,6 +2360,33 @@ for line in sys.stdin:
     let script = tmp.path().join("donor.py");
     let journal = tmp.path().join("journal.jsonl");
     std::fs::write(&script, SIDECAR_DONOR).unwrap();
+    let compaction = json!({
+        "stream_path": "/rpc/Stream",
+        "send_path": "/rpc/Send",
+        "cancel_path": "/rpc/Cancel",
+        "metadata_path": "/rpc/Metadata",
+        "session_field": "cascadeId",
+        "stream_session_field": "conversationId",
+        "subscriber_field": "subscriberId",
+        "session_file": "{session_id}.db",
+        "send_body": {"items":[{"item":{"slashCommand":{"info":{"name":"compact"}}}}],"blocking":false,"propagateError":true},
+        "steps_count_pointer": "/numSteps",
+        "hook": "context_summary",
+        "checkpoint": "CORTEX_STEP_TYPE_CHECKPOINT",
+        "done": "CORTEX_STEP_STATUS_DONE",
+        "running": "CASCADE_RUN_STATUS_RUNNING",
+        "canceling": "CASCADE_RUN_STATUS_CANCELING",
+        "idle": "CASCADE_RUN_STATUS_IDLE",
+        "frame": {"update":"/update",
+            "hook":"/activeHook/hookName","status":"/status","error":"/mainTrajectoryUpdate/lastStepError/shortError","steps":"/mainTrajectoryUpdate/stepsUpdate/steps",
+            "indices":"/mainTrajectoryUpdate/stepsUpdate/indices","after":"/contextWindowUsage/estimatedTokensUsed",
+            "after_estimated":"/contextWindowUsage/estimatedAfterCompaction"},
+        "step": {"type":"/type","status":"/status","summary":"/checkpoint/sessionSummary",
+            "first":"/checkpoint/includedStepIndexStart","last":"/checkpoint/includedStepIndexEnd",
+            "input":"/metadata/modelUsage/inputTokens","cached":"/metadata/modelUsage/cacheReadTokens",
+            "output":"/metadata/modelUsage/responseOutputTokens","started":"/metadata/startedAt",
+            "completed":"/metadata/completedAt"},
+    });
     let cfg = json!({"targets": [{
         "id": "bridged",
         "harness_label": "Bridged",
@@ -2210,6 +2406,14 @@ for line in sys.stdin:
             "token_env": "SYNTH_SIDECAR_TOKEN",
             "token_header": "x-synth-csrf",
             "headers": {"Connect-Protocol-Version": "1"},
+            "compaction": compaction,
+            "title": {
+                "path": "/rpc/UpdateAnnotations",
+                "session_field": "cascadeId",
+                "annotations_field": "annotations",
+                "title_field": "title",
+                "merge_field": "mergeAnnotations"
+            },
             "step_cancel": {
                 "steps_path": "/rpc/Steps",
                 "exclude_tools":["choose"],
@@ -2255,6 +2459,7 @@ for line in sys.stdin:
     let init = peer.until(|v| v["id"] == 7).await;
     let init_res = &init.last().unwrap()["result"];
     assert_eq!(init_res["capabilities"]["quota"], json!({}));
+    assert_eq!(init_res["capabilities"]["session"]["title"], json!({}));
     let synth_list = init_res["capabilities"]["_meta"]["roger.synthesis"]["synthesized"]
         .as_array()
         .unwrap();
@@ -2285,6 +2490,51 @@ for line in sys.stdin:
     );
     assert_eq!(quota_note["params"]["pools"][1]["state"], "exhausted");
 
+    let turn = |id: i64, text: &str| {
+        let mut p = prompt(id, text, &format!("sidecar-{id}"));
+        p["params"]["sessionId"] = json!("s-sidecar-1");
+        p
+    };
+    let offered = |v: &Value| {
+        let u = &v["params"]["update"];
+        u["sessionUpdate"] == "available_commands_update"
+            && u["availableCommands"].as_array().is_some_and(|commands| {
+                commands.iter().any(|c| c["name"] == "plan")
+                    && commands.iter().any(|c| c["name"] == "compact")
+            })
+    };
+    if !peer.seen.iter().any(offered) {
+        let announced =
+            tokio::time::timeout(std::time::Duration::from_secs(3), peer.until(offered)).await;
+        assert!(
+            announced.is_ok(),
+            "no compact command alongside plan: {:#?}",
+            peer.seen
+        );
+    }
+    let cmds =
+        &peer.seen.iter().find(|v| offered(v)).unwrap()["params"]["update"]["availableCommands"];
+    let compact: Vec<_> = cmds
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["name"] == "compact")
+        .collect();
+    assert_eq!(compact.len(), 1);
+    assert!(compact[0].get("input").is_none());
+
+    peer.send(turn(93, "/compact")).await;
+    let empty = peer.stopped().await;
+    assert!(
+        empty
+            .iter()
+            .any(|f| f["params"]["update"]["title"] == "Nothing to compact yet.")
+    );
+    assert_eq!(
+        empty.last().unwrap()["params"]["update"]["stopReason"],
+        "end_turn"
+    );
+
     peer.send(json!({"jsonrpc":"2.0","id":81,"method":"quota/status","params":{}}))
         .await;
     let q_reply = peer.until(|v| v["id"] == 81).await;
@@ -2301,6 +2551,21 @@ for line in sys.stdin:
     }))
     .await;
     peer.until(|v| v["id"] == 82).await;
+
+    peer.send(json!({"jsonrpc":"2.0","id":83,"method":"session/set_title",
+        "params":{"sessionId":"not-on-this-connection","title":"Do not send"}}))
+        .await;
+    assert_eq!(
+        peer.until(|v| v["id"] == 83).await.last().unwrap()["error"]["code"],
+        -32002
+    );
+    peer.send(json!({"jsonrpc":"2.0","id":84,"method":"session/set_title",
+        "params":{"sessionId":"s-sidecar-1","title":"N1 — native"}}))
+        .await;
+    assert_eq!(
+        peer.until(|v| v["id"] == 84).await.last().unwrap()["result"],
+        json!({"title":"N1 — native"})
+    );
 
     peer.send(json!({
         "jsonrpc": "2.0",
@@ -2367,6 +2632,93 @@ for line in sys.stdin:
         peer.seen
     );
 
+    peer.send(json!({"jsonrpc":"2.0","id":94,"method":"session/list","params":{"cwd":"/tmp"}}))
+        .await;
+    let listed = peer.until(|v| v["id"] == 94).await;
+    let native_row = &listed.last().unwrap()["result"]["sessions"][0];
+    assert_eq!(native_row["sessionId"], "s-sidecar-1");
+    assert_eq!(native_row["title"], "N1 — native");
+    assert_eq!(native_row["tags"], json!(["keep"]));
+
+    let phase = |v: &Value| v["params"]["update"]["sessionUpdate"] == "compaction_update";
+    assert!(
+        !peer.seen.iter().any(phase),
+        "short hook or replayed checkpoint"
+    );
+    let mut ids = std::collections::HashSet::new();
+    for (id, text, status, summary) in [
+        (100, "automatic", "completed", "automatic summary"),
+        (101, "/compact", "completed", "manual summary"),
+        (102, "/compact", "cancelled", ""),
+        (103, "failed", "failed", ""),
+        (104, "/compact", "completed", "kept summary"),
+    ] {
+        let start = peer.seen.len();
+        peer.send(turn(id, text)).await;
+        peer.until(phase).await;
+        if text != "/compact" {
+            // Release the checkpoint first, then its ACP turn. The two
+            // transports otherwise race, and the prompt can settle first.
+            peer.send(json!({"jsonrpc":"2.0","id":id+10,"method":"session/list","params":{}}))
+                .await;
+            peer.until(phase).await;
+            if status == "completed" {
+                peer.until(|f| f["params"]["update"]["sessionUpdate"] == "notice")
+                    .await;
+            }
+            peer.send(json!({"jsonrpc":"2.0","id":id+20,"method":"session/list","params":{}}))
+                .await;
+        } else if status == "cancelled" || id == 104 {
+            peer.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s-sidecar-1"}})).await;
+        }
+        peer.stopped().await;
+        let events = &peer.seen[start..];
+        let updates: Vec<_> = events
+            .iter()
+            .filter(|f| phase(f))
+            .map(|f| &f["params"]["update"])
+            .collect();
+        assert_eq!(updates.len(), 2, "{events:#?}");
+        assert_eq!(updates[0]["status"], "in_progress");
+        let key = updates[0]["compactionId"].as_str().unwrap();
+        assert!(!key.is_empty() && ids.insert(key.to_owned()));
+        assert_eq!(updates[1]["compactionId"], key);
+        assert_eq!(updates[1]["status"], status);
+        if status == "completed" {
+            assert_eq!(
+                updates[1]["summary"],
+                json!([{"type":"text","text":summary}])
+            );
+        } else if status == "failed" {
+            assert_eq!(updates[1]["error"], "Summary unavailable");
+        }
+        if text == "automatic" {
+            assert!(events.iter().any(|f| {
+                let u = &f["params"]["update"];
+                u["sessionUpdate"] == "notice"
+                    && u["title"].as_str().is_some_and(|t| {
+                        ["5 steps", "35.2k", "19.9k", "670"]
+                            .iter()
+                            .all(|part| t.contains(part))
+                    })
+            }));
+        }
+        if text == "/compact" {
+            let receipts: Vec<_> = events.iter().filter(|f| f["id"] == id).collect();
+            assert_eq!(receipts.len(), 1);
+            assert!(receipts[0]["result"]["messageId"].is_string());
+            let reason = if status == "cancelled" {
+                "cancelled"
+            } else {
+                "end_turn"
+            };
+            assert_eq!(
+                events.last().unwrap()["params"]["update"]["stopReason"],
+                reason
+            );
+        }
+    }
+
     let logged: Vec<Value> = std::fs::read_to_string(&journal)
         .unwrap()
         .lines()
@@ -2386,6 +2738,22 @@ for line in sys.stdin:
             .iter()
             .any(|r| r["fork_meta"]["vendor_ns"]["forkPoint"] == json!({"messageId": "step-3"}))
     );
+    assert!(!logged.iter().any(|v| v["prompt"] == "/compact"));
+    let bodies = |path: &str| {
+        logged
+            .iter()
+            .filter(|v| v["http"] == path)
+            .map(|v| v["body"].clone())
+            .collect::<Vec<_>>()
+    };
+    let request = json!({"cascadeId":"s-sidecar-1", "blocking":false, "propagateError":true,
+        "items":[{"item":{"slashCommand":{"info":{"name":"compact"}}}}]});
+    assert_eq!(
+        bodies("/rpc/Send"),
+        [request.clone(), request.clone(), request]
+    );
+    let cancel = json!({"cascadeId":"s-sidecar-1"});
+    assert_eq!(bodies("/rpc/Cancel"), [cancel.clone(), cancel]);
     let cancel_calls: Vec<&Value> = logged
         .iter()
         .filter(|r| r["http"] == "/rpc/CancelSteps")

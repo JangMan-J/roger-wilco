@@ -38,7 +38,7 @@ fn iso_duration(period: &str) -> Option<&'static str> {
 }
 
 /// Epoch milliseconds -> RFC 3339 UTC, without a calendar dependency.
-fn rfc3339(ms: i64) -> Option<String> {
+pub(crate) fn rfc3339(ms: i64) -> Option<String> {
     let secs = ms.div_euclid(1000);
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
