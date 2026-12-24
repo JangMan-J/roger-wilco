@@ -75,9 +75,9 @@ fn error(id: Value, code: i64, message: &str) -> Out {
 }
 
 /// A session the client cannot use again, in the protocol's words.
-fn unknown(opening: Box<lent::Opening>) -> Out {
-    let sid = opening.resume.map(|(sid, _)| sid);
-    Out::Client(json!({"jsonrpc":"2.0","id":opening.client,"error":{
+fn unknown(client: Value, resume: Option<(String, bool)>) -> Out {
+    let sid = resume.map(|(sid, _)| sid);
+    Out::Client(json!({"jsonrpc":"2.0","id":client,"error":{
         "code":-32002,"message":"Session not found","data":{"sessionId":sid}}}))
 }
 
@@ -264,7 +264,8 @@ impl Bridge {
                 params,
             )];
         }
-        let mut start = json!({"threadId":sid,"input":input,"model":session.model,"summary":"auto"});
+        let mut start =
+            json!({"threadId":sid,"input":input,"model":session.model,"summary":"auto"});
         if let Some(effort) = &session.effort {
             start["effort"] = json!(effort);
         }
@@ -381,7 +382,7 @@ impl Bridge {
                             .as_str()
                             .is_some_and(|m| m.starts_with("no rollout found")) =>
                 {
-                    vec![unknown(opening)]
+                    vec![unknown(opening.client, opening.resume)]
                 }
                 Asked::Models(Some(opening)) | Asked::Thread(opening) => {
                     vec![failed(opening.client)]
@@ -418,7 +419,7 @@ impl Bridge {
                     && opening.lends()
                     && !items::has_lent_tools(&v["thread"])
                 {
-                    return vec![unknown(opening)];
+                    return vec![unknown(opening.client, opening.resume)];
                 }
                 let session = Session {
                     model: v["model"].as_str().unwrap_or_default().into(),
@@ -617,7 +618,11 @@ impl Bridge {
             let params = json!({"threadId":side.session,"name":title});
             out.push(self.ask(Asked::Quiet, "thread/name/set", params));
         }
-        out.push(self.ask(Asked::Quiet, "thread/unsubscribe", json!({"threadId":thread})));
+        out.push(self.ask(
+            Asked::Quiet,
+            "thread/unsubscribe",
+            json!({"threadId":thread}),
+        ));
         out
     }
 }
