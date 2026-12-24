@@ -97,21 +97,28 @@ pub(super) fn item(item: &Value, done: bool, streamed: &HashSet<String>) -> Vec<
         "agentMessage" if done && !streamed.contains(id) => vec![json!({
             "sessionUpdate":"agent_message","messageId":id,
             "content":[{"type":"text","text":item["text"]}]})],
-        "reasoning" if done && !streamed.contains(id) => {
-            let content: Vec<_> = item["summary"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(|text| json!({"type":"text","text":text}))
-                .collect();
-            if content.is_empty() {
-                return Vec::new();
+        "agentMessage" => Vec::new(),
+        "reasoning" => {
+            // The item can begin and end without a public summary. Omit content
+            // rather than clearing earlier chunks or inventing text.
+            let phase = if done { "completed" } else { "started" };
+            let mut thought = json!({"sessionUpdate":"agent_thought","messageId":id,
+                "_meta":{"roger/thought":phase}});
+            if done && !streamed.contains(id) {
+                let content: Vec<_> = item["summary"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|text| json!({"type":"text","text":text}))
+                    .collect();
+                if !content.is_empty() {
+                    thought["content"] = Value::Array(content);
+                }
             }
-            vec![json!({"sessionUpdate":"agent_thought","messageId":id,"content":content})]
+            vec![thought]
         }
-        "agentMessage" | "reasoning" => Vec::new(),
         "contextCompaction" => vec![
             json!({"sessionUpdate":"compaction_update","compactionId":id,
             "status": if done { "completed" } else { "in_progress" }}),

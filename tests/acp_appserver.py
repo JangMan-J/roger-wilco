@@ -113,10 +113,14 @@ def donor(log):
             send(id=rid, result={"turn": {"id": "t1", "status": "inProgress", "items": []}})
             tell("turn/started", turn={"id": "t1"})
             if text == "go":
+                silent = {"type": "reasoning", "id": "r0", "summary": []}
+                tell("item/started", item=silent, turnId="t1", startedAtMs=1)
+                tell("item/completed", item=silent, turnId="t1", completedAtMs=6)
+                tell("item/started", item={**silent, "id": "r1"}, turnId="t1", startedAtMs=7)
                 tell("item/reasoning/summaryTextDelta", itemId="r1", turnId="t1", summaryIndex=0, delta="Looking.")
                 for item_id, summary in (("r1", "Looking."), ("r2", "Found it.")):
                     tell("item/completed", item={"type": "reasoning", "id": item_id, "summary": [summary]},
-                         turnId="t1", completedAtMs=0)
+                         turnId="t1", completedAtMs=8)
                 call = {"type": "dynamicToolCall", "id": "call1", "namespace": "workspace", "tool": "pi_mcp__files__read",
                         "arguments": {"path": "a"}, "status": "inProgress"}
                 tell("item/started", item=call, turnId="t1", startedAtMs=0)
@@ -270,8 +274,15 @@ class Face(unittest.TestCase):
             "requestId": calls[0]["requestId"]} for u in by["tool_call_update"]))
         self.assertEqual([u["content"]["text"] for u in by["agent_message_chunk"]], ["It says X."])
         self.assertEqual([u["content"]["text"] for u in by["agent_thought_chunk"]], ["Looking."])
-        with self.subTest("summary only on completion"):
-            self.assertEqual([u["content"][0]["text"] for u in by.get("agent_thought", [])], ["Found it."])
+        # The donor can announce reasoning without sharing any words. A completion
+        # without content leaves prior chunks intact.
+        thoughts = [u for u in updates if u["sessionUpdate"].startswith("agent_thought")]
+        self.assertEqual([(u["messageId"], u.get("_meta", {}).get("roger/thought"), u.get("content"))
+                          for u in thoughts], [
+            ("r0", "started", None), ("r0", "completed", None),
+            ("r1", "started", None), ("r1", None, {"type": "text", "text": "Looking."}),
+            ("r1", "completed", None), ("r2", "completed", [{"type": "text", "text": "Found it."}]),
+        ])
         self.assertNotIn("agent_message", by)
         self.assertEqual((by["usage_update"][-1]["used"], by["usage_update"][-1]["size"]), (9, 100))
         self.assertEqual(updates[-1]["stopReason"], "end_turn")
