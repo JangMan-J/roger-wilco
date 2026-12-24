@@ -1,6 +1,6 @@
 //! What the donor reports, as ACP session updates.
 use serde_json::{Value, json};
-use std::{collections::HashSet, io};
+use std::collections::HashSet;
 
 /// A provider's JSON error body passed on as the message: the sentence in it.
 pub(super) fn plain(message: &Value) -> String {
@@ -47,48 +47,23 @@ pub(super) fn ended(sid: &str, turn: &Value, usage: Value) -> Value {
     state
 }
 
-/// Whether the thread was started with tools of the client's. Only `thread/start`
-/// takes them, so a thread begun without has none for good.
-pub(super) fn has_lent_tools(thread: &Value) -> bool {
-    let Some(path) = thread["path"].as_str() else {
-        return false;
-    };
-    let mut first = String::new();
-    std::fs::File::open(path)
-        .and_then(|file| io::BufRead::read_line(&mut io::BufReader::new(file), &mut first))
-        .is_ok()
-        && serde_json::from_str::<Value>(&first).is_ok_and(|meta| {
-            meta["payload"]["dynamic_tools"]
-                .as_array()
-                .is_some_and(|tools| !tools.is_empty())
-        })
-}
-
-/// The messages of a resumed thread, for a client that asked for its history.
+/// Replay retained messages and observations, without executing a tool again.
 pub(super) fn history(thread: &Value) -> Vec<Value> {
+    let streamed = HashSet::new();
     thread["turns"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
-        .filter_map(|item| {
-            let (kind, content) = match item["type"].as_str()? {
-                "userMessage" => (
-                    "user_message",
-                    item["content"]
-                        .as_array()?
-                        .iter()
-                        .filter(|block| block["type"] == "text")
-                        .map(|block| json!({"type":"text","text":block["text"]}))
-                        .collect(),
-                ),
-                "agentMessage" => (
-                    "agent_message",
-                    vec![json!({"type":"text","text":item["text"]})],
-                ),
-                _ => return None,
-            };
-            Some(json!({"sessionUpdate":kind,"messageId":item["id"],"content":content}))
+        .flat_map(|entry| {
+            if entry["type"] == "userMessage" {
+                let content: Vec<_> = entry["content"].as_array().into_iter().flatten()
+                    .filter(|block| block["type"] == "text")
+                    .map(|block| json!({"type":"text","text":block["text"]}))
+                    .collect();
+                return vec![json!({"sessionUpdate":"user_message","messageId":entry["id"],"content":content})];
+            }
+            item(entry, entry["status"] != "inProgress", &streamed)
         })
         .collect()
 }
@@ -116,23 +91,37 @@ pub(super) fn item(item: &Value, done: bool, streamed: &HashSet<String>) -> Vec<
         return Vec::new();
     };
     match kind {
-        "userMessage" | "hookPrompt" | "plan" | "enteredReviewMode" | "exitedReviewMode" => {
-            Vec::new()
-        }
+        "userMessage" | "hookPrompt" | "functionCallOutput" | "plan" | "enteredReviewMode"
+        | "exitedReviewMode" => Vec::new(),
         // Text that streamed is already there.
         "agentMessage" if done && !streamed.contains(id) => vec![json!({
             "sessionUpdate":"agent_message","messageId":id,
             "content":[{"type":"text","text":item["text"]}]})],
+        "reasoning" if done && !streamed.contains(id) => {
+            let content: Vec<_> = item["summary"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|text| json!({"type":"text","text":text}))
+                .collect();
+            if content.is_empty() {
+                return Vec::new();
+            }
+            vec![json!({"sessionUpdate":"agent_thought","messageId":id,"content":content})]
+        }
         "agentMessage" | "reasoning" => Vec::new(),
         "contextCompaction" => vec![
             json!({"sessionUpdate":"compaction_update","compactionId":id,
             "status": if done { "completed" } else { "in_progress" }}),
         ],
         _ => {
-            let title = match (
-                item["namespace"].as_str().or(item["server"].as_str()),
-                item["tool"].as_str(),
-            ) {
+            let tool = item["tool"].as_str().map(|name| match kind {
+                "dynamicToolCall" => super::lent::host_name(name),
+                _ => name,
+            });
+            let title = match (item["namespace"].as_str().or(item["server"].as_str()), tool) {
                 (Some(space), Some(tool)) => format!("{space}: {tool}"),
                 (_, Some(tool)) => tool.to_owned(),
                 _ => kind.to_owned(),
@@ -145,12 +134,18 @@ pub(super) fn item(item: &Value, done: bool, streamed: &HashSet<String>) -> Vec<
             };
             let mut update = json!({"sessionUpdate":"tool_call_update","toolCallId":id,
                 "title":title,"kind":"other","status":status});
-            if let Some(tool) = item["tool"].as_str() {
-                update["name"] = json!(tool);
+            if let Some(tool) = tool {
+                // A host tool can itself start with mcp__. Only its qualified
+                // name identifies the lending server on the observation.
+                update["name"] = match (kind, item["namespace"].as_str()) {
+                    ("dynamicToolCall", Some(space)) => json!(format!("{space}/{tool}")),
+                    _ => json!(tool),
+                };
             }
             if done {
                 update["rawOutput"] = item.clone();
-            } else {
+            }
+            if !done || item.get("arguments").is_some() {
                 update["rawInput"] = item.get("arguments").unwrap_or(item).clone();
             }
             vec![update]

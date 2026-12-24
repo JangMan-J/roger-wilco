@@ -1,8 +1,25 @@
 //! The client's tools: read from its `acp` MCP servers, declared to a thread, and called.
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io::{BufRead, BufReader},
+};
 
 const VERSION: &str = "2026-07-28";
+
+// The donor reserves mcp__ for its own MCP tools. Escape the escape prefix too,
+// so an existing host function cannot collide with an alias.
+fn declared_name(name: &str) -> String {
+    if name.starts_with("mcp__") || name.starts_with("pi_") {
+        format!("pi_{name}")
+    } else {
+        name.into()
+    }
+}
+
+pub(super) fn host_name(name: &str) -> &str {
+    name.strip_prefix("pi_").unwrap_or(name)
+}
 
 struct Server {
     name: String,
@@ -105,7 +122,7 @@ impl Opening {
                     .tools
                     .iter()
                     .map(|tool| {
-                        json!({"type":"function","name":tool["name"],
+                        json!({"type":"function","name":declared_name(tool["name"].as_str().unwrap_or_default()),
                             "description":tool["description"].as_str().unwrap_or_default(),
                             "inputSchema":tool["inputSchema"]})
                     })
@@ -116,8 +133,49 @@ impl Opening {
             .collect()
     }
 
-    pub fn lends(&self) -> bool {
-        !self.servers.is_empty()
+    /// A resumed thread keeps the dynamic tools saved in its rollout. Compare the
+    /// identities, not descriptions or schemas, before routing calls to this client.
+    pub fn matches_rollout(&self, thread: &Value) -> bool {
+        fn names(tools: &Value) -> Option<BTreeMap<String, BTreeSet<String>>> {
+            let mut namespaces = BTreeMap::new();
+            for namespace in tools.as_array()? {
+                if namespace["type"] != "namespace" {
+                    return None;
+                }
+                let name = namespace["name"].as_str().filter(|s| !s.is_empty())?;
+                let mut functions = BTreeSet::new();
+                for function in namespace["tools"].as_array()? {
+                    if function["type"] != "function" {
+                        return None;
+                    }
+                    let name = function["name"].as_str().filter(|s| !s.is_empty())?;
+                    if !functions.insert(name.to_owned()) {
+                        return None;
+                    }
+                }
+                if namespaces.insert(name.to_owned(), functions).is_some() {
+                    return None;
+                }
+            }
+            Some(namespaces)
+        }
+
+        let read = || -> Option<bool> {
+            let file = std::fs::File::open(thread["path"].as_str()?).ok()?;
+            let mut first = String::new();
+            BufReader::new(file).read_line(&mut first).ok()?;
+            let meta: Value = serde_json::from_str(&first).ok()?;
+            if meta["type"] != "session_meta" || !meta["payload"].is_object() {
+                return None;
+            }
+            let empty = json!([]);
+            let saved = match meta["payload"].get("dynamic_tools") {
+                None | Some(Value::Null) => &empty,
+                Some(tools) => tools,
+            };
+            Some(names(saved)? == names(&self.declared())?)
+        };
+        read().unwrap_or(false)
     }
 
     pub fn namespaces(&self) -> HashMap<String, String> {
@@ -131,7 +189,7 @@ impl Opening {
 /// The donor's `item/tool/call` as the client's `tools/call`.
 pub(super) fn call(next: u64, server: &str, sid: &str, p: &Value) -> (String, Value) {
     let key = format!("roger:call:{next}");
-    let params = json!({"name":p["tool"],"arguments":p["arguments"],"_meta":meta()});
+    let params = json!({"name":host_name(p["tool"].as_str().unwrap_or_default()),"arguments":p["arguments"],"_meta":meta()});
     let mut request = message(&key, server, "tools/call", params);
     request["params"]["sessionId"] = json!(sid);
     request["params"]["toolCallId"] = p["callId"].clone();
