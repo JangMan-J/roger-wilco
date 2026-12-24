@@ -3,7 +3,7 @@
 //! Evidence about a tool is not permission to execute it.
 use crate::acp_error;
 use agent_client_protocol::{
-    Channel, Error, RawJsonRpcId as Id, RawJsonRpcMessage as Message,
+    Channel, Error, RawJsonRpcError, RawJsonRpcId as Id, RawJsonRpcMessage as Message,
     RawJsonRpcNotification as Notification,
     RawJsonRpcParams::Object,
     RawJsonRpcResponse as Reply,
@@ -80,6 +80,36 @@ pub(super) async fn run(
                             meta_spec.apply_request(request.method.as_ref(), params);
                         }
                         if is_v1() && let Some(sc) = &sidecar {
+                            if request.method.as_ref() == "session/set_title" && sc.has_title() {
+                                let id = request.id.clone();
+                                let fields = if let Some(Object(p)) = &request.params {
+                                    p.get("sessionId").and_then(text)
+                                        .zip(p.get("title").and_then(Value::as_str))
+                                } else {
+                                    None
+                                };
+                                match fields {
+                                    Some((sid, title)) if state.sessions.contains_key(sid) => {
+                                        let (sid, title, sc) = (sid.to_owned(), title.to_owned(), sc.clone());
+                                        sidecar_tasks.push(Box::pin(async move {
+                                            vec![sc.handle_title_request(id, sid, title).await]
+                                        }));
+                                    }
+                                    fields => {
+                                        let (code, message) = if fields.is_some() {
+                                            (-32002, "Session not open on this connection")
+                                        } else {
+                                            (-32602, "Expected sessionId and title")
+                                        };
+                                        let reply = Reply::Error {
+                                            id, error: Box::new(RawJsonRpcError::new(code, message)),
+                                        };
+                                        host.tx.unbounded_send(Single(Message::Response(reply)))
+                                            .map_err(acp_error)?;
+                                    }
+                                }
+                                continue;
+                            }
                             if request.method.as_ref() == "tool_call/cancel"
                                 && sc.has_step_cancel()
                             {
@@ -1322,7 +1352,7 @@ impl Accounting {
         let Some(Object(p)) = &r.params else { return };
         let sid = p.get("sessionId").and_then(text);
         let request = match (r.method.as_ref(), sid) {
-            ("session/new", _) => Pending::New,
+            ("session/new" | "session/fork", _) => Pending::New,
             ("session/load" | "session/resume", Some(id)) => Pending::Restore(id.into()),
             ("session/prompt", Some(id)) => Pending::Prompt(id.into(), None),
             ("session/close", Some(id)) => {

@@ -232,6 +232,18 @@ pub struct SidecarRpcSpec {
     pub step_cancel: Option<StepCancelSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<SidecarQuotaSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<SidecarTitleSpec>,
+}
+
+/// Merge only the title into the sidecar's conversation annotations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarTitleSpec {
+    pub path: String,
+    pub session_field: String,
+    pub annotations_field: String,
+    pub title_field: String,
+    pub merge_field: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,8 +284,30 @@ impl SidecarRpcSpec {
         if self.token_header.trim().is_empty() {
             return Err("sidecar_rpc.token_header cannot be empty".into());
         }
-        if self.step_cancel.is_none() && self.quota.is_none() {
-            return Err("sidecar_rpc requires step_cancel or quota".into());
+        if self.step_cancel.is_none() && self.quota.is_none() && self.title.is_none() {
+            return Err("sidecar_rpc requires step_cancel, quota, or title".into());
+        }
+        if let Some(title) = &self.title {
+            if !title.path.starts_with('/') {
+                return Err("sidecar_rpc.title.path must start with '/'".into());
+            }
+            if [
+                &title.session_field,
+                &title.annotations_field,
+                &title.merge_field,
+                &title.title_field,
+            ]
+            .iter()
+            .any(|name| name.trim().is_empty())
+                || title.session_field == title.annotations_field
+                || title.session_field == title.merge_field
+                || title.annotations_field == title.merge_field
+            {
+                return Err(
+                    "sidecar_rpc.title requires nonempty fields and distinct top-level field names"
+                        .into(),
+                );
+            }
         }
         if let Some(step) = &self.step_cancel {
             if !step.steps_path.starts_with('/') || !step.cancel_path.starts_with('/') {
@@ -359,7 +393,18 @@ impl SidecarClient {
         self.spec.quota.is_some()
     }
 
+    pub fn has_title(&self) -> bool {
+        self.spec.title.is_some()
+    }
+
     pub fn annotate_initialize(&self, init_result: &mut Value) {
+        if self.has_title()
+            && let Some(session) = init_result
+                .pointer_mut("/capabilities/session")
+                .and_then(Value::as_object_mut)
+        {
+            session.entry("title").or_insert_with(|| json!({}));
+        }
         if self.has_quota()
             && let Some(caps) = init_result
                 .get_mut("capabilities")
@@ -378,6 +423,13 @@ impl SidecarClient {
         }
         if self.has_quota() && !synth.iter().any(|v| v.as_str() == Some("quota/status")) {
             synth.push(json!("quota/status"));
+        }
+        if self.has_title()
+            && !synth
+                .iter()
+                .any(|v| v.as_str() == Some("session/set_title"))
+        {
+            synth.push(json!("session/set_title"));
         }
     }
 
@@ -479,6 +531,30 @@ impl SidecarClient {
                 error: fail.into_jsonrpc(),
             }),
         }
+    }
+
+    pub async fn handle_title_request(
+        self: Arc<Self>,
+        id: Id,
+        session: String,
+        title: String,
+    ) -> Message {
+        let spec = self.spec.title.as_ref().expect("configured title sidecar");
+        let body = json!({
+            &spec.session_field: session,
+            &spec.annotations_field: { &spec.title_field: title },
+            &spec.merge_field: true,
+        });
+        Message::Response(match self.call(&spec.path, &body).await {
+            Ok(_) => Reply::Result {
+                id,
+                result: json!({"title": title}),
+            },
+            Err(message) => Reply::Error {
+                id,
+                error: RpcFail::Internal(message).into_jsonrpc(),
+            },
+        })
     }
 
     pub async fn handle_quota_request(self: Arc<Self>, id: Id) -> Vec<Message> {

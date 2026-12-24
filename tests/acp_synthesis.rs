@@ -2162,6 +2162,7 @@ token = os.environ["SYNTH_SIDECAR_TOKEN"]
 assert len(token) >= 16
 journal = pathlib.Path(os.environ["SYNTH_JOURNAL"])
 sid = "s-sidecar-1"
+annotations = {"title": "Original", "tags": ["keep"]}
 cancel_event = threading.Event()
 
 def record(item):
@@ -2191,6 +2192,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/rpc/CancelSteps":
             out = {}
             cancel_event.set()
+        elif self.path == "/rpc/UpdateAnnotations" and body.get("cascadeId") == sid:
+            if not body.get("mergeAnnotations"):
+                annotations.clear()
+            annotations.update(body["annotations"])
+            out = {}
         elif self.path == "/rpc/Quota":
             out = {"response": {"groups": [{"displayName": "Core Pool", "buckets": [
                 {"bucketId": "p-weekly", "displayName": "Weekly", "window": "weekly",
@@ -2241,7 +2247,7 @@ for line in sys.stdin:
     if m == "initialize":
         send(id=rid, result=dict(
             protocolVersion=1,
-            agentCapabilities=dict(sessionCapabilities=dict(fork={}, additionalDirectories={}), mcpCapabilities=dict(http=True)),
+            agentCapabilities=dict(sessionCapabilities=dict(fork={}, list={}, additionalDirectories={}), mcpCapabilities=dict(http=True)),
             agentInfo=dict(name="d", version="1")))
     elif m == "session/new":
         record({"new_meta": p.get("_meta")})
@@ -2249,6 +2255,10 @@ for line in sys.stdin:
     elif m == "session/fork":
         record({"fork_meta": p.get("_meta")})
         send(id=rid, result=dict(sessionId="s-forked-1"))
+    elif m == "session/list":
+        send(id=rid, result={"sessions":[{"sessionId": sid, "cwd":"/tmp", **annotations}]})
+    elif m == "session/set_title":
+        send(id=rid, error={"code":-32601,"message":"Method not found: session/set_title"})
     elif m == "session/prompt":
         threading.Thread(target=handle_prompt, args=(rid,), daemon=True).start()
     elif m == "session/close":
@@ -2278,6 +2288,13 @@ for line in sys.stdin:
             "token_env": "SYNTH_SIDECAR_TOKEN",
             "token_header": "x-synth-csrf",
             "headers": {"Connect-Protocol-Version": "1"},
+            "title": {
+                "path": "/rpc/UpdateAnnotations",
+                "session_field": "cascadeId",
+                "annotations_field": "annotations",
+                "title_field": "title",
+                "merge_field": "mergeAnnotations"
+            },
             "step_cancel": {
                 "steps_path": "/rpc/Steps",
                 "exclude_tools":["choose"],
@@ -2323,6 +2340,7 @@ for line in sys.stdin:
     let init = peer.until(|v| v["id"] == 7).await;
     let init_res = &init.last().unwrap()["result"];
     assert_eq!(init_res["capabilities"]["quota"], json!({}));
+    assert_eq!(init_res["capabilities"]["session"]["title"], json!({}));
     let synth_list = init_res["capabilities"]["_meta"]["roger.synthesis"]["synthesized"]
         .as_array()
         .unwrap();
@@ -2369,6 +2387,21 @@ for line in sys.stdin:
     }))
     .await;
     peer.until(|v| v["id"] == 82).await;
+
+    peer.send(json!({"jsonrpc":"2.0","id":83,"method":"session/set_title",
+        "params":{"sessionId":"not-on-this-connection","title":"Do not send"}}))
+        .await;
+    assert_eq!(
+        peer.until(|v| v["id"] == 83).await.last().unwrap()["error"]["code"],
+        -32002
+    );
+    peer.send(json!({"jsonrpc":"2.0","id":84,"method":"session/set_title",
+        "params":{"sessionId":"s-sidecar-1","title":"N1 — native"}}))
+        .await;
+    assert_eq!(
+        peer.until(|v| v["id"] == 84).await.last().unwrap()["result"],
+        json!({"title":"N1 — native"})
+    );
 
     peer.send(json!({
         "jsonrpc": "2.0",
@@ -2434,6 +2467,14 @@ for line in sys.stdin:
         "{:#?}",
         peer.seen
     );
+
+    peer.send(json!({"jsonrpc":"2.0","id":94,"method":"session/list","params":{"cwd":"/tmp"}}))
+        .await;
+    let listed = peer.until(|v| v["id"] == 94).await;
+    let native_row = &listed.last().unwrap()["result"]["sessions"][0];
+    assert_eq!(native_row["sessionId"], "s-sidecar-1");
+    assert_eq!(native_row["title"], "N1 — native");
+    assert_eq!(native_row["tags"], json!(["keep"]));
 
     let logged: Vec<Value> = std::fs::read_to_string(&journal)
         .unwrap()
