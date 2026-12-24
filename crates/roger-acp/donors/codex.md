@@ -2,10 +2,35 @@
 
 [How to use these pages](README.md) · [Words](../design/glossary.md) · [Settled](../design/defense-ledger.md)
 
-The donor is codex-acp, which runs the codex app-server. Everything below was seen on 23 December 2026 with codex-acp 2.16.1 and the
-codex 0.178.0 it carries, unless it says otherwise. codex-acp 2.17.0 and codex 0.180.0 were out that day and not tried.
+## Direct app-server · Codex 0.180.0
 
-## How it is started
+**Accessible, short checks only.** On 23 December 2026, Pi-ACP `584b79c9c` ran the [Roger bridge](../src/appserver/mod.rs)
+under the same `codex` ID in a scratch catalog. The installed route stayed on codex-acp 2.17.0.
+[ACP messages and revisions](https://github.com/JangKLabs/pi-acp/blob/0214a5d206eaf488784a899c05208bafcf69c16c/docs/acp-coverage.md#v2-messages).
+
+The launch script uses the model catalog and feature settings below. Pass Roger as its first argument and Codex as its
+second. Replace the final `export` and `exec` with `exec "$acp" acp appserver --config "$CODEX_CONFIG" -- "$codex" app-server`.
+
+- **Resume and tools.** After `/compact` and a restart, the same thread recalled the earlier key and byte count.
+  Its saved `pi` namespace held 35 functions. Codex called `pi_mcp__context7__resolve_library_id`; the host received
+  `mcp__context7__resolve_library_id` once and showed one row. Only `thread/start` takes `dynamicTools`. On resume Roger
+  compares names, not listing order or connection-local server IDs. A mismatch gets `-32002` so the host can start fresh.
+- **Name, model and effort.** The generated and manual names reached Codex's session index. After Roger waited for
+  `thread/name/set` and returned `{title}`, Pi confirmed `/name` without warning. The same rollout recorded the switch
+  from GPT-6.2 Sol low to GPT-6.1 Sol medium.
+- **Stop.** Escape ended the host shell and its foreground sleep within 0.118 s in one check. On the resumed thread
+  the sleep also disappeared and Codex recorded `turn_aborted`. This says nothing about background commands.
+
+**Next:** check a public summary, an actual provider error and a measurable context reduction in a long session.
+`turn/start.summary: "auto"` yielded no visible summary here. The [rollout field](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/turn_context.rs#L1061)
+is hardcoded to `none`; check `item/reasoning/summaryTextDelta` or a completed item's `summary` instead.
+The short compaction preserved recall but did not shrink the context.
+
+## Adapter route · codex-acp
+
+The remaining checks used codex-acp 2.16.1 with Codex 0.178.0 on 23 December 2026 unless noted otherwise.
+
+### How it is started
 
 The host's tools are lent through ACP (`mcpServers` of type `acp`, `mcp/message`) and codex takes them without being told. Its own
 copies are taken away before it starts, so the target's command is this script, not the adapter:
