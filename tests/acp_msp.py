@@ -297,6 +297,9 @@ async def drive(binary, work):
         saved = await inspect(20, "session/options", sessionId=sid, cwd=str(work))
         assert saved["result"]["configOptions"][1]["currentValue"] == "medium"
         assert (await inspect(21, "session/status", sessionId=sid))["result"] == {"status": "saved"}
+        for rid, method, extra in ((40, "auth/login", {"methodId": "m"}), (41, "auth/logout", {}),
+                                   (42, "providers/list", {})):
+            assert (await inspect(rid, method, **extra))["error"]["code"] == -32601
     finally:
         release.touch()
         proc.stdin.close()

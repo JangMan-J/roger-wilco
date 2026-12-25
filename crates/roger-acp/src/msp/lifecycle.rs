@@ -105,5 +105,6 @@ pub(super) fn fork_params(
             .ok_or("Unknown fork cursor")?;
         params["cutPoint"] = json!({"lastTurnId":cut});
     }
+    params["history"] = json!("snapshot");
     Ok(params)
 }

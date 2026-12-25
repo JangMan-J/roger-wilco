@@ -1946,3 +1946,113 @@ fn auth_and_config_methods_are_renamed() {
     ));
     assert_eq!(labels(&out), ["err3:-32601"]);
 }
+
+#[test]
+fn terminal_auth_env_wire_drop_and_vendor_errors_settle_cleanly() {
+    let donor_init = json!({
+        "protocolVersion": 1,
+        "agentInfo": {"name": "donor", "version": "1.0"},
+        "agentCapabilities": {"loadSession": true},
+        "authMethods": [
+            {"id": "term-login", "name": "CLI login", "type": "terminal", "args": ["login"], "env": {"MODE": "tui"}},
+            {"id": "agent-login", "name": "In-band", "type": "agent"}
+        ]
+    });
+    // Without client terminal-auth capability, terminal methods are withheld.
+    let mut plain = synth();
+    let _ = plain.on_client(request(
+        json!(1),
+        "initialize",
+        json!({"protocolVersion": 2, "info": {"name": "h", "version": "1"}}),
+    ));
+    let plain_res = client(&plain.on_agent(ok(json!(1), donor_init.clone())));
+    assert_eq!(
+        plain_res[0]["result"]["authMethods"],
+        json!([{"methodId": "agent-login", "name": "In-band", "type": "agent"}])
+    );
+
+    // With client terminal-auth capability, terminal env map becomes EnvVariable pairs.
+    let mut with_term = synth();
+    let _ = with_term.on_client(request(
+        json!(1),
+        "initialize",
+        json!({"protocolVersion": 2, "info": {"name": "h", "version": "1"}, "capabilities": {"auth": {"terminal": {}}}}),
+    ));
+    let term_res = client(&with_term.on_agent(ok(json!(1), donor_init)));
+    assert_eq!(
+        term_res[0]["result"]["authMethods"][0]["env"],
+        json!([{"name": "MODE", "value": "tui"}])
+    );
+
+    // WireAction::Drop absorbs matched vendor notifications instead of forwarding them.
+    let mut s = synth();
+    s.wire_events = Some(crate::vendor::WireEventsSpec {
+        rules: vec![crate::vendor::WireRule {
+            method: "_v/models/update".into(),
+            action: crate::vendor::WireAction::Drop,
+            session_pointer: None,
+            update_pointer: None,
+            compaction: false,
+        }],
+    });
+    assert!(
+        client(&s.on_agent(json!({"jsonrpc": "2.0", "method": "_v/models/update", "params": {}})))
+            .is_empty()
+    );
+
+    // VendorForkLoad and VendorUsage donor errors settle the caller instead of hanging.
+    let mut v = synth();
+    v.vendor_rpc = Some(crate::vendor::VendorRpcSpec {
+        quota_status_method: None,
+        usage_method: Some("_v/session/usage".into()),
+        rules: vec![crate::vendor::VendorRule {
+            method: "session/fork".into(),
+            donor_method: "_v/session/fork".into(),
+            mapper: crate::vendor::Mapper::Fork,
+            params: Default::default(),
+            inject_session: false,
+            session_pointer: Some("/newSessionId".into()),
+            load_after: true,
+        }],
+    });
+    let _ = v.on_client(request(
+        json!(39),
+        "session/new",
+        json!({"cwd": "/w", "mcpServers": []}),
+    ));
+    let _ = v.on_agent(ok(json!(39), json!({"sessionId": S})));
+    let fork_req = agent(&v.on_client(request(
+        json!(40),
+        "session/fork",
+        json!({"sessionId": S, "cwd": "/w"}),
+    )));
+    let load_req = agent(&v.on_agent(ok(
+        fork_req[0]["id"].clone(),
+        json!({"newSessionId": "child-bad"}),
+    )));
+    let fork_err = client(&v.on_agent(json!({
+        "jsonrpc": "2.0",
+        "id": load_req[0]["id"],
+        "error": {"code": -32603, "message": "load failed"}
+    })));
+    assert_eq!(fork_err.len(), 1);
+    assert_eq!(fork_err[0]["id"], json!(40));
+    assert_eq!(fork_err[0]["error"]["code"], json!(-32603));
+
+    let pid = v1_id(&v.on_client(prompt(41, "hi", None)));
+    let _ = v.on_agent(agent_update(
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "yo"}}),
+    ));
+    let usage_req = agent(&v.on_agent(ok(pid, json!({"stopReason": "end_turn"}))));
+    assert_eq!(usage_req[0]["method"], "_v/session/usage");
+    let settled = client(&v.on_agent(json!({
+        "jsonrpc": "2.0",
+        "id": usage_req[0]["id"],
+        "error": {"code": -32601, "message": "no usage"}
+    })));
+    assert!(settled.iter().any(|f| {
+        f["params"]["update"]["sessionUpdate"] == "state_update"
+            && f["params"]["update"]["state"] == "idle"
+            && f["params"]["update"]["stopReason"] == "end_turn"
+    }));
+}

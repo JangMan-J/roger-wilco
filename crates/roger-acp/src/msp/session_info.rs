@@ -40,15 +40,16 @@ impl Bridge {
         if session["sessionId"] != sid {
             return vec![error(id, -32603, "Session read returned another session")];
         }
-        let Some(model) = nonblank(&session["modelId"]) else {
-            return vec![error(id, -32603, "Missing MSP session model")];
-        };
+        let model = nonblank(&session["modelId"]).map(str::to_owned);
         if let Some(bound) = self.sessions.get(&sid).filter(|s| s.bound) {
-            return self.preview(id, Some(&sid), Some(model.into()), bound.standing.clone());
+            return self.preview(id, Some(&sid), model, bound.standing.clone());
         }
+        let Some(model) = model else {
+            return self.preview(id, Some(&sid), None, None);
+        };
         // A stored session has no active catalog row. session/read gives the model
         // but omits the standing tier, including when item history is requested.
-        self.effort_page(id, sid, model.into(), None)
+        self.effort_page(id, sid, model, None)
     }
 
     fn effort_page(

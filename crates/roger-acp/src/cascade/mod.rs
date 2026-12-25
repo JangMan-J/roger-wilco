@@ -502,11 +502,11 @@ impl Bridge {
                     return vec![error(id, -32602, "Expected a nonempty text prompt")];
                 };
                 if !self.sessions.contains_key(&sid) {
-                    return vec![error(id, -32002, "Session not found")];
+                    return vec![missing(id, &sid)];
                 }
                 self.first_send_gate().await;
                 let Some(session) = self.sessions.get_mut(&sid) else {
-                    return vec![error(id, -32002, "Session not found")];
+                    return vec![missing(id, &sid)];
                 };
                 if let Some(model) = session.model.clone() {
                     params["cascadeConfig"] = lifecycle::planner_config(Some(&model));

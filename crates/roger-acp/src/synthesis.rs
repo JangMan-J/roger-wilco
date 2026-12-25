@@ -406,6 +406,7 @@ pub(crate) struct Synth {
     agent_name: String,
     default_commands: Option<Value>,
     unlisted_model: bool,
+    terminal_auth: bool,
     native: Native,
     negotiated: Value,
     nonce: String,
@@ -522,6 +523,7 @@ impl Synth {
             agent_name: String::new(),
             default_commands: None,
             unlisted_model: false,
+            terminal_auth: false,
             native: Native::default(),
             negotiated: Value::Null,
             nonce: nonce.to_owned(),
@@ -898,12 +900,17 @@ impl Synth {
             vec![Out::Agent(request(id.clone(), method, params))]
         };
         match method {
-            "initialize" => forward(
-                self,
-                Pending::Initialize,
-                method,
-                initialize_params(&params),
-            ),
+            "initialize" => {
+                self.terminal_auth = params
+                    .pointer("/capabilities/auth/terminal")
+                    .is_some_and(Value::is_object);
+                forward(
+                    self,
+                    Pending::Initialize,
+                    method,
+                    initialize_params(&params),
+                )
+            }
             "session/new" => {
                 let cwd = params.get("cwd").cloned();
                 let (v1, append) = environment(params, &self.negotiated, self.subagents.allowed());
@@ -1850,6 +1857,14 @@ impl Synth {
                 Ok(vec![Out::Client(message)])
             }
             (Some(m), None) => {
+                if self
+                    .wire_events
+                    .as_ref()
+                    .and_then(|w| w.rule(m))
+                    .is_some_and(|r| r.action == crate::vendor::WireAction::Drop)
+                {
+                    return Ok(Vec::new());
+                }
                 let unwrapped = self.wire_events.as_ref().and_then(|w| {
                     w.unwrap(m, &params)
                         .map(|p| (p, w.rule(m).is_some_and(|r| r.compaction)))
@@ -2205,6 +2220,21 @@ impl Synth {
                     return Ok(vec![Out::Client(error(id, -32602, reason))]);
                 }
             }
+            if let Pending::VendorForkLoad { client_id, session } = pending {
+                self.forget(&session);
+                let mut message = message;
+                message["id"] = client_id;
+                return Ok(vec![Out::Client(message)]);
+            }
+            if let Pending::VendorUsage { session } = pending {
+                let completion = self
+                    .sessions
+                    .get_mut(&session)
+                    .and_then(|s| s.pending_idle.take())
+                    .unwrap_or_else(|| json!({"stopReason":"end_turn"}));
+                let out = self.set_state(&session, State::Stopped, Some(completion));
+                return Ok(self.close_work(&session, out));
+            }
             if let Pending::Resume { session, .. } = pending
                 && let Some(s) = self.sessions.get_mut(&session)
             {
@@ -2232,6 +2262,11 @@ impl Synth {
         Ok(match pending {
             Pending::Initialize => {
                 let (mut v2, native) = initialize_result(&res);
+                if !self.terminal_auth
+                    && let Some(methods) = v2["authMethods"].as_array_mut()
+                {
+                    methods.retain(|m| m["type"] != "terminal");
+                }
                 if self.steering {
                     v2["capabilities"]["session"]["_meta"][steering::STEERING] =
                         json!(steering::STEERING_VERSION);
@@ -2683,6 +2718,15 @@ pub(crate) fn auth_methods(init: &Value) -> Value {
             let mut m = m.as_object()?.clone();
             rename(&mut m, "id", "methodId");
             m.entry("type").or_insert(json!("agent"));
+            if let Some(Value::Object(env)) = m.get("env").cloned() {
+                let pairs: Vec<Value> = env
+                    .into_iter()
+                    .filter_map(|(name, value)| {
+                        Some(json!({"name": name, "value": value.as_str()?}))
+                    })
+                    .collect();
+                m.insert("env".into(), Value::Array(pairs));
+            }
             Some(Value::Object(m))
         })
         .collect()

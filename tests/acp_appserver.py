@@ -91,7 +91,7 @@ def donor(log):
         elif method == "model/list":
             send(id=rid, result={"data": [model("m"), model("n"), model("unseen", True)]})
         elif method == "config/read":
-            chosen = {"/w": ("n", "low"), "/plain": (None, None)}.get(p["cwd"], ("m", "medium"))
+            chosen = {"/w": ("n", "low"), "/plain": (None, None), "/stale": ("unlisted", "high")}.get(p["cwd"], ("m", "medium"))
             send(id=rid, result={"config": {"model": chosen[0], "model_reasoning_effort": chosen[1]}})
         elif method == "account/read":
             assert p == {}
@@ -746,6 +746,16 @@ class Face(unittest.TestCase):
             self.assertEqual(sent("config/read")[-1], {"cwd": "/w"})
             # Nothing configured: the donor's default model, and no effort made up for it.
             self.assertEqual(current(request(201, "session/options", cwd="/plain", sessionId=None)), {"model": "m"})
+            stale_opts = request(301, "session/options", cwd="/stale")["result"]["configOptions"]
+            self.assertTrue(all(len(o["options"]) >= 1 for o in stale_opts))
+            dup_mcp = request(302, "session/new", cwd=tmp.name, mcpServers=[
+                {"type": "acp", "name": "dup", "serverId": "s1"},
+                {"type": "acp", "name": "dup", "serverId": "s2"}])
+            self.assertEqual(dup_mcp.get("error", {}).get("code"), -32602)
+            for rid, method, extra in ((303, "session/prompt", {"prompt": [{"type": "text", "text": "x"}]}),
+                                       (304, "session/set_config_option", {"configId": "model", "type": "id", "value": "m"})):
+                miss = request(rid, method, sessionId="gone", **extra)
+                self.assertEqual((miss["error"]["code"], miss["error"].get("data")), (-32002, {"sessionId": "gone"}))
             for rid, bad in enumerate(({}, {"cwd": "w"}), 202):
                 self.assertEqual(request(rid, "session/options", **bad).get("error", {}).get("code"), -32602)
             lost = request(204, "session/options", cwd="/w", sessionId="gone")
@@ -773,6 +783,11 @@ class Face(unittest.TestCase):
             self.assertEqual(request(219, "auth/status").get("result"), {"state": "unauthenticated"})
             self.assertEqual(request(220, "quota/status").get("error", {}).get("code"), -32000)
             request(221, "session/new", cwd=tmp.name, mcpServers=servers)
+            held_cancel = hold(306)
+            send(method="session/cancel", params={"sessionId": "th1"})
+            cancelled_frames = until(idle)
+            self.assertEqual([f["params"]["requestId"] for f in cancelled_frames if f.get("method") == "$/cancel_request"],
+                             [held_cancel])
 
             def auth_turn(rid, **change):
                 send(id=rid, method="session/prompt", params={"sessionId": "th1", "prompt": [

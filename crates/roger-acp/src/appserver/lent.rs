@@ -58,21 +58,26 @@ fn message(id: &str, server: &str, method: &str, params: Value) -> Value {
 }
 
 impl Opening {
-    pub fn new(client: Value, cwd: &str, request: &Value) -> Box<Self> {
-        let servers = request["mcpServers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| s["type"] == "acp")
-            .filter_map(|s| {
-                Some(Server {
-                    name: s["name"].as_str()?.into(),
-                    id: s["serverId"].as_str()?.into(),
-                    tools: Vec::new(),
-                    listed: false,
-                })
-            })
-            .collect();
+    pub fn new(client: Value, cwd: &str, request: &Value) -> Result<Box<Self>, &'static str> {
+        let mut seen = BTreeSet::new();
+        let mut servers = Vec::new();
+        for s in request["mcpServers"].as_array().into_iter().flatten() {
+            if s["type"] != "acp" {
+                continue;
+            }
+            let (Some(name), Some(id)) = (s["name"].as_str(), s["serverId"].as_str()) else {
+                continue;
+            };
+            if name.is_empty() || !seen.insert(name.to_owned()) {
+                return Err("Expected unique nonempty ACP server names");
+            }
+            servers.push(Server {
+                name: name.into(),
+                id: id.into(),
+                tools: Vec::new(),
+                listed: false,
+            });
+        }
         let appended: Vec<&str> = (request["systemPrompt"]["mode"] == "append")
             .then(|| request["systemPrompt"]["content"].as_array())
             .flatten()
@@ -80,7 +85,7 @@ impl Opening {
             .flatten()
             .filter_map(|block| block["text"].as_str())
             .collect();
-        Box::new(Self {
+        Ok(Box::new(Self {
             client,
             cwd: cwd.into(),
             resume: None,
@@ -89,7 +94,7 @@ impl Opening {
             instructions: (!appended.is_empty()).then(|| appended.join("\n\n")),
             servers,
             cursor: None,
-        })
+        }))
     }
 
     /// The next `tools/list` still owed, keyed by its request id.

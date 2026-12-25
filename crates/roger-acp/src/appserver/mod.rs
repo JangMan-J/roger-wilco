@@ -198,7 +198,7 @@ impl Bridge {
             json!({"type":"select","configId":"model","category":"model",
             "name":"Model","currentValue":model,"options":listed}),
         ];
-        if let Some(effort) = effort {
+        if let Some(effort) = effort.filter(|_| !efforts.is_empty()) {
             selectors.push(
                 json!({"type":"select","configId":"reasoning_effort","category":"thought_level",
                 "name":"Reasoning","currentValue":effort,"options":efforts}),
@@ -442,7 +442,10 @@ impl Bridge {
             Ok(choices) => choices,
             Err(message) => return vec![error(id, -32602, message)],
         };
-        let mut opening = lent::Opening::new(id, cwd, p);
+        let mut opening = match lent::Opening::new(id.clone(), cwd, p) {
+            Ok(opening) => opening,
+            Err(message) => return vec![error(id, -32602, message)],
+        };
         opening.resume = resume;
         opening.fork = fork;
         opening.choices = choices;
@@ -524,7 +527,7 @@ impl Bridge {
     fn prompt(&mut self, id: Value, sid: &str, p: &Value) -> Vec<Out> {
         let open = self.sessions.get_mut(sid);
         let Some(session) = open.filter(|s| s.closing.is_empty()) else {
-            return vec![error(id, -32002, "Session not found")];
+            return vec![unknown(id, sid)];
         };
         let Some(input) = input(&p["prompt"]) else {
             return vec![error(id, -32602, "Expected a prompt")];
@@ -622,7 +625,7 @@ impl Bridge {
         let config = p["configId"].as_str().unwrap_or_default();
         let value = p["value"].as_str().unwrap_or_default();
         let Some(mut session) = self.sessions.remove(sid) else {
-            return vec![error(id, -32002, "Session not found")];
+            return vec![unknown(id, sid)];
         };
         let chosen = self.choose(&mut session, config, value);
         let selectors = self.selectors(&session.model, session.effort.as_deref());
@@ -1075,7 +1078,8 @@ impl Bridge {
                 session.streamed.clear();
                 let state = items::ended(&sid, &p["turn"], session.usage.take());
                 let closing = !session.closing.is_empty();
-                let mut out = vec![update(&sid, state)];
+                let mut out = self.withdraw(&sid);
+                out.push(update(&sid, state));
                 if closing {
                     out.push(self.unload(&sid));
                 }

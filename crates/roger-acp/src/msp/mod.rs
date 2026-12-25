@@ -393,6 +393,19 @@ impl Bridge {
                 Err(msg) => vec![error(id, -32602, msg)],
             };
         }
+        if !matches!(
+            method,
+            "session/prompt"
+                | "tool_call/cancel"
+                | "session/set_config_option"
+                | "session/close"
+                | "session/compact"
+                | "_msp/session/compact"
+                | "subagent/list"
+                | "_msp/subagent/list"
+        ) {
+            return vec![error(id, -32601, "Method not found")];
+        }
         let Some(session) = self.sessions.get_mut(sid) else {
             return vec![missing(id, sid)];
         };
