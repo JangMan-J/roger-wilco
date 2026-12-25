@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, io, process::Stdio, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::mpsc,
     // no-poll: one-shot close deadline (see expire_closes)
@@ -23,17 +23,19 @@ enum Out {
 }
 
 fn result(id: Value, body: Value) -> Out {
-    Out::Client(json!({"jsonrpc":"2.0","id":id,"result":body}))
+    Out::Client(crate::acp::result(id, body))
 }
 
 fn error(id: Value, code: i64, msg: &str) -> Out {
-    Out::Client(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}}))
+    Out::Client(crate::acp::error(id, code, msg))
+}
+
+fn missing(id: Value, sid: &str) -> Out {
+    Out::Client(crate::acp::missing(id, sid, "Resource not found"))
 }
 
 fn update(sid: &str, body: Value) -> Out {
-    Out::Client(
-        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":body}}),
-    )
+    Out::Client(crate::acp::update(sid, body))
 }
 
 /// The summary field paths a workspace root can live at, in preference order.
@@ -258,8 +260,28 @@ impl Bridge {
         }
     }
 
+    /// A unary donor call preserving HTTP status and JSON body (with the same
+    /// bounded listener retry window as `call`).
+    async fn call_status(&self, name: &str, payload: Value) -> Result<(u16, Value), String> {
+        let host = self.host.clone().ok_or("No cascade host")?;
+        let path = lifecycle::rpc(name);
+        loop {
+            match host.call_status(&path, &payload).await {
+                Err(why)
+                    if self.listener_pending()
+                        && why.contains("no loopback sidecar listener found") =>
+                {
+                    // no-poll: bounded post-bootstrap listener bind backoff (see listener_until)
+                    sleep(LISTENER_RETRY_INTERVAL).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
     fn listener_pending(&self) -> bool {
-        self.listener_until.is_some_and(|until| Instant::now() < until)
+        self.listener_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// Close the donor's stdin; its exit on EOF is the clean teardown.
@@ -323,7 +345,11 @@ impl Bridge {
     /// Merge client-declared servers into the managed registry. Entries that
     /// cannot be translated, carry an OAuth hint, or collide with a
     /// profile-declared name are skipped with a stderr line.
-    fn merge_declarations(&mut self, declared: &[Value], registry: &profile::Registry) -> Result<(), String> {
+    fn merge_declarations(
+        &mut self,
+        declared: &[Value],
+        registry: &profile::Registry,
+    ) -> Result<(), String> {
         let mut entries = Vec::new();
         for server in declared {
             match profile::translate(server) {
@@ -363,9 +389,11 @@ impl Bridge {
         let caps = json!({
             "session": {
                 "prompt": {"image": {}},
-                "title": {}, "list": {}, "fork": {}, "additionalDirectories": {},
+                "title": {}, "list": {}, "fork": {}, "delete": {}, "status": {},
+                "additionalDirectories": {},
                 "systemPrompt": {},
             },
+            "auth": {"status": {}},
             "quota": {},
         });
         let mut caps = caps;
@@ -498,7 +526,7 @@ impl Bridge {
                 }
                 match self.call("SendUserCascadeMessage", params).await {
                     Ok(_) => vec![
-                        result(id, json!({"messageId": mid})),
+                        result(id, crate::acp::receipt(&mid)),
                         // Just admitted: no open tool calls can be listed yet.
                         update(
                             &sid,
@@ -516,27 +544,27 @@ impl Bridge {
                     .call("GetAllCascadeTrajectories", lifecycle::list())
                     .await
                 {
-                Ok(v) => {
-                    let mut rows: Vec<(Option<String>, Value)> = Vec::new();
-                    if let Some(map) = v["trajectorySummaries"].as_object() {
-                        for (key, summary) in map {
-                            let Some(row) = session_info(key, summary) else {
-                                continue;
-                            };
-                            if let Some(filter) = p["cwd"].as_str().filter(|c| !c.is_empty())
-                                && row["cwd"].as_str() != Some(filter)
-                            {
-                                continue;
+                    Ok(v) => {
+                        let mut rows: Vec<(Option<String>, Value)> = Vec::new();
+                        if let Some(map) = v["trajectorySummaries"].as_object() {
+                            for (key, summary) in map {
+                                let Some(row) = session_info(key, summary) else {
+                                    continue;
+                                };
+                                if let Some(filter) = p["cwd"].as_str().filter(|c| !c.is_empty())
+                                    && row["cwd"].as_str() != Some(filter)
+                                {
+                                    continue;
+                                }
+                                let activity = row["updatedAt"].as_str().and_then(activity_key);
+                                rows.push((activity, row));
                             }
-                            let activity = row["updatedAt"].as_str().and_then(activity_key);
-                            rows.push((activity, row));
                         }
+                        rows.sort_by(|a, b| b.0.cmp(&a.0));
+                        let sessions: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
+                        vec![result(id, json!({"sessions": sessions}))]
                     }
-                    rows.sort_by(|a, b| b.0.cmp(&a.0));
-                    let sessions: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
-                    vec![result(id, json!({"sessions": sessions}))]
-                }
-                Err(e) => vec![error(id, -32603, &e)],
+                    Err(e) => vec![error(id, -32603, &e)],
                 }
             }
             "session/resume" => {
@@ -563,7 +591,7 @@ impl Bridge {
                             result(id, json!({"sessionId": sid})),
                         ]
                     }
-                    Err(e) => vec![error(id, -32002, &e)],
+                    Err(_) => vec![missing(id, &sid)],
                 }
             }
             "session/fork" => {
@@ -698,6 +726,174 @@ impl Bridge {
                     id,
                     self.quota.clone().unwrap_or_else(|| json!({"pools": []})),
                 )]
+            }
+            "auth/status" => {
+                if !self.bootstrapped
+                    && let Err(why) = self.bootstrap().await
+                {
+                    let unauth = why.contains("-32000")
+                        || why.to_ascii_lowercase().contains("authentication required");
+                    let state = if unauth { "unauthenticated" } else { "unknown" };
+                    return vec![result(id, json!({"state": state}))];
+                }
+                match self
+                    .call_status("GetAuthStatus", lifecycle::auth_status())
+                    .await
+                {
+                    Ok((200..300, v)) => {
+                        let state = match v
+                            .pointer("/authResult/hasValidAuth")
+                            .and_then(Value::as_bool)
+                        {
+                            Some(true) => "authenticated",
+                            Some(false) => "unauthenticated",
+                            None => "unknown",
+                        };
+                        vec![result(id, json!({"state": state}))]
+                    }
+                    Ok((401, _)) => vec![result(id, json!({"state": "unauthenticated"}))],
+                    Ok((code, _)) => vec![error(id, -32603, &format!("sidecar HTTP {code}"))],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/status" => {
+                if sid.is_empty() {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                }
+                if let Some(session) = self.sessions.get(&sid)
+                    && !session.closed
+                {
+                    let state_name = if session.seen.settled() {
+                        // vocab-allow: ACP state_update wire value
+                        "idle"
+                    } else {
+                        "running"
+                    };
+                    return vec![result(
+                        id,
+                        json!({
+                            "status": "open",
+                            "state": {
+                                "sessionUpdate": "state_update",
+                                "state": state_name,
+                            },
+                        }),
+                    )];
+                }
+                if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                    return reply;
+                }
+                match self
+                    .call_status("GetConversationMetadata", lifecycle::metadata(&sid))
+                    .await
+                {
+                    Ok((200..300, _)) => vec![result(id, json!({"status": "saved"}))],
+                    Ok((404, _)) => vec![missing(id, &sid)],
+                    Ok((code, _)) => vec![error(id, -32603, &format!("sidecar HTTP {code}"))],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/set_title" => {
+                if sid.is_empty() {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                }
+                let Some(raw_title) = p["title"].as_str() else {
+                    return vec![error(id, -32602, "Missing title")];
+                };
+                let title = match lifecycle::validate_title(raw_title) {
+                    Ok(t) => t,
+                    Err(why) => return vec![error(id, -32602, why)],
+                };
+                if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                    return reply;
+                }
+                let is_open = self.sessions.get(&sid).is_some_and(|s| !s.closed);
+                if !is_open {
+                    match self
+                        .call_status("GetConversationMetadata", lifecycle::metadata(&sid))
+                        .await
+                    {
+                        Ok((200..300, _)) => {}
+                        Ok((404, _)) => return vec![missing(id, &sid)],
+                        Ok((code, _)) => {
+                            return vec![error(id, -32603, &format!("sidecar HTTP {code}"))];
+                        }
+                        Err(e) => return vec![error(id, -32603, &e)],
+                    }
+                }
+                match self
+                    .call_status(
+                        "UpdateConversationAnnotations",
+                        lifecycle::set_title(&sid, &title),
+                    )
+                    .await
+                {
+                    Ok((200..300, _)) => {
+                        let mut out = Vec::new();
+                        if is_open {
+                            out.push(update(
+                                &sid,
+                                json!({
+                                    "sessionUpdate": "session_info_update",
+                                    "title": title,
+                                }),
+                            ));
+                        }
+                        out.push(result(id, json!({"title": title})));
+                        out
+                    }
+                    Ok((404, _)) => vec![missing(id, &sid)],
+                    Ok((code, _)) => vec![error(id, -32603, &format!("sidecar HTTP {code}"))],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/delete" => {
+                if sid.is_empty() {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                }
+                if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                    return reply;
+                }
+                let mut prelude = Vec::new();
+                let mut child_ids = Vec::new();
+                if let Some(session) = self.sessions.get_mut(&sid) {
+                    child_ids.extend(session.children.keys().cloned());
+                    for (_, handle) in session.children.drain() {
+                        handle.abort();
+                    }
+                    session.seen.request_cancel();
+                    session.closing = true;
+                    session.closed = true;
+                    session.close_reply = None;
+                }
+                if self.sessions.contains_key(&sid) {
+                    let _ = self
+                        .call("CancelCascadeInvocation", lifecycle::close(&sid))
+                        .await;
+                    self.abort_elicitations(&sid, &mut prelude).await;
+                    for conv in child_ids {
+                        let _ = self
+                            .call("CancelCascadeInvocation", lifecycle::close(&conv))
+                            .await;
+                    }
+                }
+                match self
+                    .call_status("DeleteCascadeTrajectory", lifecycle::delete(&sid))
+                    .await
+                {
+                    Ok((200..300, _)) => {
+                        self.sessions.remove(&sid);
+                        prelude.push(result(id, json!({})));
+                        prelude
+                    }
+                    Ok((404, v)) if v.get("code").and_then(Value::as_str) == Some("not_found") => {
+                        self.sessions.remove(&sid);
+                        prelude.push(result(id, json!({})));
+                        prelude
+                    }
+                    Ok((code, _)) => vec![error(id, -32603, &format!("sidecar HTTP {code}"))],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
             }
             _ => vec![error(id, -32601, "Method not found")],
         }
@@ -904,6 +1100,7 @@ impl Bridge {
         let rid = format!("e{}", self.elicit_seq);
         let mut request = json!({
             "message": parked.message.clone().unwrap_or_default(),
+            "mode": if url_mode {"url"} else {"form"},
             "sessionId": sid,
         });
         if url_mode {
@@ -918,7 +1115,7 @@ impl Bridge {
         out.push(Out::Client(
             json!({"jsonrpc":"2.0","id":rid,"method":"elicitation/create","params":request}),
         ));
-        if let Some(session) = self.sessions.get_mut(sid) {
+        if url_mode && let Some(session) = self.sessions.get_mut(sid) {
             session.seen.elicit_ids.insert(
                 format!("{}:{}", parked.cascade_id, parked.step_index),
                 rid.clone(),
@@ -938,9 +1135,7 @@ impl Bridge {
             .collect();
         for rid in rids {
             if let Some((_, parked)) = self.pending_elicits.remove(&rid) {
-                out.push(Out::Client(
-                    json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":rid}}),
-                ));
+                out.push(Out::Client(crate::acp::cancel(rid)));
                 let _ = self
                     .call(
                         "HandleCascadeUserInteraction",
@@ -982,14 +1177,8 @@ impl Bridge {
     }
 }
 
-async fn write(w: &mut (impl AsyncWrite + Unpin), value: Value) -> io::Result<()> {
-    let mut line = serde_json::to_vec(&value)?;
-    line.push(b'\n');
-    w.write_all(&line).await?;
-    w.flush().await
-}
-
 async fn serve(
+    mut acp: crate::acp::Adapter,
     program: &str,
     args: &[String],
     profile: &profile::ProfileSpec,
@@ -1001,7 +1190,10 @@ async fn serve(
     let prepared = profile::prepare(profile)?;
     let registry = prepared.clone();
     if let Some((flag, dir)) = prepared {
-        if launch_args.iter().any(|a| a == &flag || a.starts_with(&format!("{flag}="))) {
+        if launch_args
+            .iter()
+            .any(|a| a == &flag || a.starts_with(&format!("{flag}=")))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("donor args already contain {flag}; remove it when using managed profile"),
@@ -1070,7 +1262,9 @@ async fn serve(
         bootstrapped: false,
         bootstrap_timeout,
         listener_until: None,
-        registry: registry.as_ref().map(|(_, dir)| profile::Registry::new(dir, profile)),
+        registry: registry
+            .as_ref()
+            .map(|(_, dir)| profile::Registry::new(dir, profile)),
     };
     // Forward donor replies (the bootstrap's) to the bridge and discard
     // anything else, so the pipe cannot fill.
@@ -1079,19 +1273,20 @@ async fn serve(
             let Ok(frame) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if frame.get("method").is_none() && frame.get("id").is_some() && donor_tx.send(frame).is_err() {
+            if frame.get("method").is_none()
+                && frame.get("id").is_some()
+                && donor_tx.send(frame).is_err()
+            {
                 return;
             }
         }
     });
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
     loop {
         let deadline = bridge.next_close_deadline();
         let frames = tokio::select! {
-            line = stdin.next_line() => {
-                let Some(line) = line? else { break };
-                bridge.client(serde_json::from_str(&line)?).await
+            line = acp.next() => {
+                let Some(frame) = line? else { break };
+                bridge.client(frame).await
             }
             envelope = rx.recv() => {
                 let Some(envelope) = envelope else { break };
@@ -1107,7 +1302,7 @@ async fn serve(
         };
         for out in frames {
             let Out::Client(v) = out;
-            write(&mut stdout, v).await?;
+            acp.emit(v)?;
         }
     }
     bridge.close_donor();
@@ -1122,16 +1317,19 @@ pub(super) async fn run(args: &[String]) -> Result<(), String> {
     let parsed = profile::parse_args(args)?;
     let mcp_expected = profile::registry_names(&parsed.profile)
         .map_err(|e| format!("cascade MCP registry: {e}"))?;
-    serve(
-        &parsed.program,
-        &parsed.donor_args,
-        &parsed.profile,
-        mcp_expected,
-        Duration::from_millis(parsed.mcp_ready_wait_ms),
-        Duration::from_millis(parsed.bootstrap_timeout_ms),
-    )
+    crate::acp::Adapter::serve(|acp| {
+        serve(
+            acp,
+            &parsed.program,
+            &parsed.donor_args,
+            &parsed.profile,
+            mcp_expected,
+            Duration::from_millis(parsed.mcp_ready_wait_ms),
+            Duration::from_millis(parsed.bootstrap_timeout_ms),
+        )
+    })
     .await
-        .map_err(|e| format!("cascade transport: {e}"))
+    .map_err(|e| format!("cascade transport: {e}"))
 }
 
 #[cfg(test)]

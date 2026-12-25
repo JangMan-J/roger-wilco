@@ -16,7 +16,8 @@ def host(roger, action):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
     ) as proc:
-        Path("roger").write_text(str(proc.pid))
+        Path("roger.tmp").write_text(str(proc.pid))
+        Path("roger.tmp").rename("roger")
         for i, (method, params) in enumerate(
             [
                 (
@@ -38,16 +39,26 @@ def host(roger, action):
             )
             proc.stdin.flush()
             while True:
-                frame = json.loads(proc.stdout.readline())
+                line = proc.stdout.readline()
+                if not line:
+                    assert action == "kill-roger-before-receipt" and i == 2, (action, i)
+                    Path("eof.tmp").write_text(str(i))
+                    Path("eof.tmp").rename("eof")
+                    proc.wait(timeout=8)
+                    return
+                frame = json.loads(line)
                 if frame.get("id") == i:
                     assert "result" in frame, frame
                     break
+        assert action != "kill-roger-before-receipt"
+        Path("received.tmp").write_text("2")
+        Path("received.tmp").rename("received")
         if action == "close":
             proc.stdin.close()
         proc.wait(timeout=8)
 
 
-def busy():
+def busy(hold=False):
     for line in sys.stdin:
         req = json.loads(line)
         if req["method"] == "initialize":
@@ -63,14 +74,20 @@ def busy():
             worker = subprocess.Popen(
                 ["sleep", "90"], start_new_session=sys.platform == "linux"
             )
+            if not hold:
+                print(
+                    json.dumps(
+                        dict(jsonrpc="2.0", id=req["id"], result=dict(messageId="p"))
+                    ),
+                    flush=True,
+                )
             Path("starting").write_text(f"{os.getppid()} {os.getpid()} {worker.pid}")
             Path("starting").rename("busy")
-            result = dict(messageId="p")
+            worker.wait()
+            continue
         else:
             continue
         print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)
-        if req["method"] == "session/prompt":
-            worker.wait()
 
 
 def target():
@@ -117,12 +134,19 @@ class Groups(unittest.TestCase):
             with self.subTest(route=route, action=action), tempfile.TemporaryDirectory() as root:
                 self.check_group(Path(root), route, action)
 
-        for action in ("close", "kill-host", "kill-roger"):
+        for action in (
+            "close",
+            "kill-host",
+            "kill-roger-before-receipt",
+            "kill-roger",
+        ):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as root:
                 self.check_open(Path(root), action)
 
     def check_open(self, root, action):
-        command = [sys.executable, "-I", str(Path(__file__).resolve()), "busy"]
+        before_receipt = action == "kill-roger-before-receipt"
+        script = [sys.executable, "-I", str(Path(__file__).resolve())]
+        command = [*script, "busy", *(["hold"] if before_receipt else [])]
         (root / "targets.json").write_text(
             json.dumps(
                 {
@@ -139,24 +163,31 @@ class Groups(unittest.TestCase):
             )
         )
         host_proc = subprocess.Popen(
-            [*command[:-1], "host", sys.argv[1], action],
+            [*script, "host", sys.argv[1], action],
             cwd=root,
             env=dict(os.environ, XDG_STATE_HOME=str(root)),
         )
         pids = []
         try:
+            ready = [root / "roger", root / "busy"]
+            if not before_receipt:
+                ready.append(root / "received")
             deadline = time.monotonic() + 5
-            while not (root / "busy").exists() or not (root / "busy").stat().st_size:
+            while not all(p.exists() and p.stat().st_size for p in ready):
                 self.assertLess(time.monotonic(), deadline, host_proc.poll())
                 time.sleep(0.01)
+            if before_receipt:
+                self.assertFalse((root / "received").exists())
             roger = int((root / "roger").read_text())
             pids = [roger, *map(int, (root / "busy").read_text().split())]
             if action == "kill-host":
                 host_proc.kill()
-            elif action == "kill-roger":
+            elif action in ("kill-roger-before-receipt", "kill-roger"):
                 send(roger, signal.SIGKILL)
             status = host_proc.wait(timeout=6)
             self.assertEqual(status, -signal.SIGKILL if action == "kill-host" else 0)
+            self.assertEqual((root / "eof").exists(), before_receipt)
+            self.assertEqual((root / "received").exists(), not before_receipt)
             deadline = time.monotonic() + 4
             while any(send(p, 0) for p in pids) and time.monotonic() < deadline:
                 time.sleep(0.02)
@@ -212,7 +243,7 @@ if __name__ == "__main__":
     if sys.argv[1] == "host":
         host(*sys.argv[2:])
     elif sys.argv[1] == "busy":
-        busy()
+        busy(sys.argv[2:] == ["hold"])
     elif sys.argv[1] == "target":
         target()
     else:

@@ -331,9 +331,7 @@ impl Relay {
             let Some(call) = self.calls.remove(&id) else {
                 continue;
             };
-            let frame = synthesis::to_frame(
-                json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}}),
-            )?;
+            let frame = synthesis::to_frame(crate::acp::cancel(id))?;
             host.tx.unbounded_send(frame).map_err(acp_error)?;
             if let Some((code, message)) = error {
                 let _ = call.output.send(failure(&call.id, code, message));
@@ -430,13 +428,14 @@ impl Relay {
             .as_object_mut()
             .expect("object")
             .remove("inputResponses");
-        let mut p = json!({"serverId":loan.server,"method":method,"params":params});
-        if let Some(sid) = &loan.session {
-            p["sessionId"] = json!(sid);
-        }
+        use agent_client_protocol::v2::schema::{MessageMcpRequest, SessionId};
+        let server = loan.server.clone();
+        let session = loan.session.clone().map(SessionId::from);
         let serial = self.serial();
         let rid = format!("{}{serial}", self.prefix);
-        p["requestId"] = json!(rid);
+        let p = MessageMcpRequest::new(server, rid.clone(), method)
+            .params(params.as_object().cloned())
+            .session_id(session);
         self.calls.insert(
             rid.clone(),
             Call {
@@ -450,8 +449,13 @@ impl Relay {
                     + std::time::Duration::from_millis(self.profile.timeout_ms()),
             },
         );
-        synthesis::to_frame(json!({"jsonrpc":"2.0","id":rid,"method":"mcp/message","params":p}))
-            .map(Some)
+        Ok(Some(TransportFrame::Single(Message::request(
+            agent_client_protocol::v2::schema::CLIENT_METHOD_NAMES
+                .mcp_message
+                .into(),
+            json!(p),
+            rid,
+        )?)))
     }
 
     pub(super) fn intercept(&mut self, frame: &TransportFrame) -> bool {
@@ -577,13 +581,12 @@ async fn socket(listener: UnixListener, key: u64, tx: mpsc::UnboundedSender<Even
                 if line.len() as u64 > MAX_FRAME || line.last() != Some(&b'\n') {
                     return Ok(());
                 }
-                if let Ok(rpc) = serde_json::from_slice::<Value>(&line) {
-                    if tx
+                if let Ok(rpc) = serde_json::from_slice::<Value>(&line)
+                    && tx
                         .send(Event::Frame(key, connection, rpc, output.clone()))
                         .is_err()
-                    {
-                        return Ok(());
-                    }
+                {
+                    return Ok(());
                 }
             }
         };

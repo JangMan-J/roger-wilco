@@ -50,6 +50,37 @@ for line in lines:
         if text == "fail":
             send(dict(id=mid, error=dict(code=-32000, message="Authentication required")))
             continue
+        if text == "correlate cancel":
+            send(dict(method="_prompt_dispatched", params=dict(nativeId=mid)))
+            cancellations = []
+            waiting = None
+            for line in lines:
+                control = json.loads(line)
+                if control["method"] == "_cancel_wait":
+                    waiting = control["id"]
+                    continue
+                if control["method"] == "$/cancel_request":
+                    target = control["params"]["requestId"]
+                    cancellations.append(target)
+                    if target == waiting and waiting is not None:
+                        send(dict(id=waiting, error=dict(code=-32800, message="cancelled")))
+                        waiting = None
+                    continue
+                assert control["method"] == "_cancel_barrier", control
+                send(dict(id=control["id"], result=dict(cancellations=cancellations)))
+                finish = control["params"].get("finish")
+                if finish is None:
+                    continue
+                if finish in ("cancel", "race"):
+                    if finish == "race":
+                        say(sid, "inserted before stop")
+                    send(dict(id=mid, error=dict(code=-32800, message="cancelled")))
+                else:
+                    with history.open("a") as f:
+                        print(json.dumps(p["prompt"]), file=f)
+                    send(dict(id=mid, result=dict(stopReason="end_turn")))
+                break
+            continue
         with history.open("a") as f:
             print(json.dumps(p["prompt"]), file=f)
         if text in ("blocked", "recovered"):
@@ -888,6 +919,8 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
         1
     );
 
+    check_selective_cancellation(&mut peer).await;
+
     // Keys are never echoed back to the client.
     assert!(
         !peer
@@ -895,6 +928,98 @@ async fn v2_client_drives_a_v1_agent_through_synthesis() {
             .iter()
             .any(|v| v.to_string().contains("idempotencyKey"))
     );
+}
+
+async fn check_selective_cancellation(peer: &mut Peer) {
+    fn cancel(id: Value) -> Value {
+        json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}})
+    }
+    async fn dispatch(peer: &mut Peer, id: i64, key: &str) -> Value {
+        peer.send(prompt(id, "correlate cancel", key)).await;
+        peer.until(|f| f["method"] == "_prompt_dispatched")
+            .await
+            .last()
+            .unwrap()["params"]["nativeId"]
+            .clone()
+    }
+    async fn barrier(peer: &mut Peer, id: i64, finish: Option<&str>) -> Vec<Value> {
+        peer.send(
+            json!({"jsonrpc":"2.0","id":id,"method":"_cancel_barrier","params":{"finish":finish}}),
+        )
+        .await;
+        peer.until(|f| f["id"] == id).await
+    }
+
+    let native = dispatch(peer, 21, "selective").await;
+    let mut retry = prompt(0, "correlate cancel", "selective");
+    retry["id"] = json!("retry");
+    peer.send(retry).await;
+    // The same digits can identify an unrelated, unchanged request.
+    peer.send(json!({"jsonrpc":"2.0","id":"21","method":"_cancel_wait","params":{}}))
+        .await;
+    peer.send(cancel(json!("21"))).await;
+    peer.send(cancel(native.clone())).await; // A native ID is not a host request ID.
+    let unrelated = barrier(peer, 90, None).await;
+    assert_eq!(unrelated[0]["id"], "21", "{unrelated:#?}");
+    assert_eq!(unrelated[0]["error"]["code"], -32800);
+    assert_eq!(
+        unrelated.last().unwrap()["result"]["cancellations"],
+        json!(["21"]),
+        "unknown native ID crossed the bridge"
+    );
+
+    peer.send(cancel(json!("21"))).await;
+    peer.send(cancel(json!("retry"))).await;
+    peer.send(cancel(json!(21))).await; // Both waiters name the same native request.
+    let translated = barrier(peer, 91, Some("cancel")).await;
+    assert_eq!(
+        translated.len(),
+        1,
+        "prompt answered before native disposition: {translated:#?}"
+    );
+    let forwarded = translated[0]["result"]["cancellations"].as_array().unwrap();
+    assert_eq!(forwarded, &[json!("21"), native.clone()]);
+    let refused = peer.until(|f| f["id"] == "retry").await;
+    assert_eq!(kinds(&refused), ["err:21", "err:\"retry\""]);
+    assert!(refused.iter().all(|f| f["error"]["code"] == -32800));
+
+    let next = dispatch(peer, 22, "selective").await;
+    assert_ne!(native, next);
+    for target in [json!(21), json!("retry"), next] {
+        peer.send(cancel(target)).await;
+    }
+    let late = barrier(peer, 92, Some("complete")).await;
+    assert_eq!(late[0]["result"]["cancellations"], json!([]));
+    let resumed = peer.stopped().await;
+    assert_eq!(
+        kinds(&resumed),
+        ["user_message", "state:running", "ok:22", "state:stopped"]
+    );
+    assert_eq!(
+        resumed[0]["params"]["update"]["messageId"],
+        resumed[2]["result"]["messageId"]
+    );
+
+    let racing = dispatch(peer, 23, "insert-race").await;
+    peer.send(cancel(json!(23))).await;
+    let raced = barrier(peer, 93, Some("race")).await;
+    assert_eq!(raced[0]["result"]["cancellations"], json!([racing]));
+    let stopped = peer.stopped().await;
+    assert_eq!(
+        kinds(&stopped),
+        [
+            "user_message",
+            "state:running",
+            "ok:23",
+            "agent_message_chunk",
+            "state:stopped"
+        ]
+    );
+    assert_eq!(
+        stopped[0]["params"]["update"]["messageId"],
+        stopped[2]["result"]["messageId"]
+    );
+    assert_eq!(stopped[4]["params"]["update"]["stopReason"], "cancelled");
 }
 
 async fn close(peer: &mut Peer) -> Vec<Value> {
@@ -1559,6 +1684,8 @@ for line in sys.stdin:
         info = dict(name="fixture", version="1")
         if sys.argv[2] == "2":
             caps = dict(session={})
+            if sys.argv[3] == "false":
+                caps["session"]["status"] = {}
             if sys.argv[3] != "default":
                 caps["_meta"] = dict(policy=dict(capabilitiesConfig=dict(enableSubagents=True)))
             result = dict(protocolVersion=2, info=info, capabilities=caps)
@@ -1571,18 +1698,28 @@ for line in sys.stdin:
         assert m["params"] == expected, m
         hook("Start")
         result = dict(sessionId="parent")
+    elif m["method"] == "session/status":
+        result = dict(status="open", state=dict(state="idle", background=[dict(type="subagent", sessionId="kid")]))
     else:
         hook("Stop")
         for child in ["kid", "other"]:
             send(method="session/update", params=dict(sessionId="parent",
                 update=dict(sessionUpdate="subagent_update", sessionId=child, title="wire")))
         send(method="session/update", params=dict(sessionId="parent",
+            update=dict(sessionUpdate="state_update", state="running", background=[
+                dict(type="subagent", sessionId="kid"),
+                dict(type="tool_call", toolCallId="background-tool"),
+                dict(type="subagent", sessionId="other"),
+                dict(type="terminal", terminalId="background-terminal")], _meta=dict(keep="metadata"))))
+        send(method="session/update", params=dict(sessionId="parent",
+            update=dict(sessionUpdate="state_update", state="idle", background=[dict(type="subagent", sessionId="kid")])))
+        send(method="session/update", params=dict(sessionId="parent",
             update=dict(sessionUpdate="tool_call_update", toolCallId="kept", status="completed")))
         result = {}
     send(id=m["id"], result=result)
 "#;
     for version in [1, 2] {
-        for policy in [None, Some(true), Some(false)] {
+        for policy in [Some(false), None, Some(true)] {
             let tmp = tempfile::tempdir().unwrap();
             let mut config = catalog_with(&tmp, PEER);
             let target = &mut config["targets"][0];
@@ -1621,6 +1758,20 @@ for line in sys.stdin:
             peer.send(json!({"jsonrpc":"2.0","id":9,"method":"_finish","params":{}}))
                 .await;
             peer.until(|v| v["id"] == 9).await;
+            if version == 2 {
+                peer.send(json!({"jsonrpc":"2.0","id":10,"method":"session/status",
+                    "params":{"sessionId":"parent"}}))
+                    .await;
+                let status = peer.until(|v| v["id"] == 10).await;
+                assert_eq!(
+                    status.last().unwrap()["result"]["state"]["background"],
+                    if policy == Some(true) {
+                        json!([{"type":"subagent","sessionId":"kid"}])
+                    } else {
+                        json!([])
+                    }
+                );
+            }
             let updates: Vec<_> = peer
                 .seen
                 .iter()
@@ -1631,6 +1782,30 @@ for line in sys.stdin:
                 })
                 .collect();
             assert_eq!(updates.last().unwrap()["toolCallId"], "kept", "{updates:?}");
+            let states: Vec<_> = updates
+                .iter()
+                .filter(|u| u["sessionUpdate"] == "state_update")
+                .collect();
+            assert_eq!(states.len(), 2, "{updates:?}");
+            let mut expected = vec![
+                json!({"type":"tool_call","toolCallId":"background-tool"}),
+                json!({"type":"terminal","terminalId":"background-terminal"}),
+            ];
+            if policy == Some(true) {
+                expected.insert(0, json!({"type":"subagent","sessionId":"kid"}));
+                expected.insert(2, json!({"type":"subagent","sessionId":"other"}));
+            }
+            assert_eq!(states[0]["background"], json!(expected), "{updates:?}");
+            assert_eq!(states[0]["_meta"]["keep"], "metadata");
+            assert_eq!(
+                states[1]["background"],
+                if policy == Some(true) {
+                    json!([{"type":"subagent","sessionId":"kid"}])
+                } else {
+                    json!([])
+                },
+                "{updates:?}"
+            );
             let children: Vec<_> = updates
                 .iter()
                 .filter(|u| u["sessionUpdate"] == "subagent_update")
@@ -2110,7 +2285,14 @@ for line in sys.stdin:
         _child: child,
     };
     peer.send(init_request()).await;
-    peer.until(|v| v["id"] == 7).await;
+    let init = peer.until(|v| v["id"] == 7).await;
+    assert_eq!(
+        init.last().unwrap()["result"]["capabilities"]["quota"],
+        json!({})
+    );
+    peer.send(json!({"jsonrpc":"2.0","id":11,"method":"quota/status","params":{}}))
+        .await;
+    assert!(peer.until(|v| v["id"] == 11).await.last().unwrap()["error"].is_object());
     peer.send(json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":"/tmp"}}))
         .await;
     peer.until(|v| v["id"] == 8).await;
@@ -2137,6 +2319,16 @@ for line in sys.stdin:
     assert_eq!(terminal["error"]["code"], -32003);
     assert_eq!(terminal["error"]["message"], "Logged: Quota exhausted");
     assert_eq!(terminal["error"]["data"]["class"], "usage_limit");
+    peer.send(json!({"jsonrpc":"2.0","id":12,"method":"quota/status","params":{}}))
+        .await;
+    let snapshot = peer.until(|v| v["id"] == 12).await;
+    assert_eq!(
+        snapshot.last().unwrap()["result"],
+        frames
+            .iter()
+            .find(|f| f["method"] == "quota/status_update")
+            .unwrap()["params"]
+    );
 
     peer.send(json!({
         "jsonrpc":"2.0","id":10,"method":"session/prompt",

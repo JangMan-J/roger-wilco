@@ -5,6 +5,7 @@
 //! agent process and bridges it over `roger::Client`
 //! ACP streams, or bridges a local stdio ACP client to a local or remote agent.
 
+mod acp;
 mod appserver;
 mod cascade;
 pub mod catalog;
@@ -23,6 +24,7 @@ mod observation;
 mod open_model;
 pub mod outcome;
 mod probe;
+mod proxy;
 mod records;
 mod recovery;
 pub mod sidecar;
@@ -88,7 +90,10 @@ fn client_info() -> Value {
 
 /// Roger's own offer, independent of an attachment's optional authority.
 fn local_offer() -> Value {
-    json!({"protocolVersion":2,"info":client_info(),"capabilities":{}})
+    json!(v2::schema::InitializeRequest::new(
+        ProtocolVersion::V2,
+        v2::schema::Implementation::new("roger-acp", env!("CARGO_PKG_VERSION"))
+    ))
 }
 
 // A legacy client or a v1 response pin does not change the outbound offer.
@@ -286,72 +291,94 @@ pub(crate) async fn serve_connection(
     allow_subagents: bool,
     open_policy: impl Into<open_model::OpenPolicy>,
 ) -> Result<(), Error> {
-    let mut open_policy = open_policy.into();
+    let (host, driver) = transport.into_channel_and_future();
+    drive_endpoint(
+        driver,
+        acp::run(host, |peer| {
+            ingest(
+                peer,
+                config,
+                mode,
+                auth,
+                spec,
+                allow_subagents,
+                open_policy.into(),
+            )
+        }),
+    )
+    .await
+}
+
+// One donor lifetime. A recorded open keeps the host's SDK connection
+// outside recovery, which may start more than one ingestion lifetime.
+async fn ingest(
+    mut host: Channel,
+    config: AcpAgentConfig,
+    mode: ServeMode,
+    auth: Option<Value>,
+    spec: Option<&HookSpec>,
+    allow_subagents: bool,
+    mut open_policy: open_model::OpenPolicy,
+) -> Result<(), Error> {
     let mut state = Ingress::native(allow_subagents);
     state.msp_adapter = open_policy.msp_adapter;
     state.policy = open_policy
         .local_interactions
         .then(interaction::Policy::default);
-    let (mut host, driver) = transport.into_channel_and_future();
-    let serve = async move {
-        // Command hooks may be loaded at donor startup. Read the connection's
-        // immutable policy before launching any target that declares this gate.
-        let mut initialize_id = None;
-        if state.policy.is_some() && spec.is_some_and(|s| s.deny_policy.is_some()) {
-            let Some(first) = host.rx.next().await else {
-                return Ok(());
-            };
-            if let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = &first
-                && request.method.as_ref() == "initialize"
-            {
-                initialize_id = Some(request.id.clone());
-                match interaction::Policy::from_offer(request) {
-                    Ok(Some(policy)) => state.policy = Some(policy),
-                    Ok(None) => {}
-                    Err(error) => return reject_offer(&host, request.id.clone(), error),
-                }
-            }
-            host = replay(host, vec![first]);
-        }
-        let mut child = config.clone();
-        if let Some(spec) = open_policy.sidecar_rpc.clone() {
-            open_policy.sidecar_client = Some(sidecar::SidecarClient::prepare(&mut child, spec));
-        }
-        let _lifetime = if let Some(spec) = spec {
-            let (server, endpoint, pending, rx) = HookServer::bind(spec).await?;
-            let exe = std::env::current_exe().map_err(acp_error)?;
-            let result = match state.policy.as_ref() {
-                Some(policy) => {
-                    HookMount::stage_with_policy(spec, &endpoint, &exe, policy.denied())
-                }
-                None => HookMount::stage(spec, &endpoint, &exe),
-            };
-            let mount = match result {
-                Ok(mount) => mount,
-                Err(error) => {
-                    return match initialize_id {
-                        Some(id) => reject_offer(&host, id, error),
-                        None => Err(error),
-                    };
-                }
-            };
-            let (name, value) = mount.env();
-            child = child
-                .env(name, value)
-                .args(mount.extra_args().iter().cloned());
-            state.tools.pending_hooks = Some(pending);
-            state.hooks = Some(rx);
-            state.session_stager = mount.session_stager();
-            Some((server, mount))
-        } else {
-            None
+    // Command hooks may be loaded at donor startup. Read the connection's
+    // immutable policy before launching any target that declares this gate.
+    let mut initialize_id = None;
+    if state.policy.is_some() && spec.is_some_and(|s| s.deny_policy.is_some()) {
+        let Some(first) = host.rx.next().await else {
+            return Ok(());
         };
-        if matches!(mode, ServeMode::AdaptiveV2 | ServeMode::SynthesizeV2) {
-            return serve_adaptive_endpoint(host, config, auth, child, state, open_policy).await;
+        if let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = &first
+            && request.method.as_ref() == "initialize"
+        {
+            initialize_id = Some(request.id.clone());
+            match interaction::Policy::from_offer(request) {
+                Ok(Some(policy)) => state.policy = Some(policy),
+                Ok(None) => {}
+                Err(error) => return reject_offer(&host, request.id.clone(), error),
+            }
         }
-        serve_endpoint(host, config, mode, auth, child, state, open_policy).await
+        host = replay(host, vec![first]);
+    }
+    let mut child = config.clone();
+    if let Some(spec) = open_policy.sidecar_rpc.clone() {
+        open_policy.sidecar_client = Some(sidecar::SidecarClient::prepare(&mut child, spec));
+    }
+    let _lifetime = if let Some(spec) = spec {
+        let (server, endpoint, pending, rx) = HookServer::bind(spec).await?;
+        let exe = std::env::current_exe().map_err(acp_error)?;
+        let result = match state.policy.as_ref() {
+            Some(policy) => HookMount::stage_with_policy(spec, &endpoint, &exe, policy.denied()),
+            None => HookMount::stage(spec, &endpoint, &exe),
+        };
+        let mount = match result {
+            Ok(mount) => mount,
+            Err(error) => {
+                return match initialize_id {
+                    Some(id) => reject_offer(&host, id, error),
+                    None => Err(error),
+                };
+            }
+        };
+        let (name, value) = mount.env();
+        child = child
+            .env(name, value)
+            .args(mount.extra_args().iter().cloned());
+        state.tools.pending_hooks = Some(pending);
+        state.hooks = Some(rx);
+        state.session_stager = mount.session_stager();
+        Some((server, mount))
+    } else {
+        None
     };
-    drive_endpoint(driver, serve).await
+    if matches!(mode, ServeMode::AdaptiveV2 | ServeMode::SynthesizeV2) {
+        return serve_adaptive_endpoint(host, config, auth, child, state, open_policy).await;
+    }
+    serve_endpoint(host, config, mode, auth, child, state, open_policy).await
 }
 
 fn reject_offer(host: &Channel, id: RawJsonRpcId, error: Error) -> Result<(), Error> {
@@ -626,23 +653,41 @@ async fn drive_endpoint(
 // requests use a separate ID space.
 enum Pending {
     Initialize(Option<RawJsonRpcRequest>),
+    Status,
     List {
         cursor: Option<String>,
         filter_cwd: Option<String>,
+        archived: v2::schema::SessionArchiveFilter,
     },
     New(String),
+    Fork {
+        source: String,
+        cwd: String,
+    },
+    Archive(String, bool),
+    Title(String),
     Close(String),
     Delete(String),
     Restore {
         id: String,
         cwd: String,
-        snapshot: Option<Value>,
+        snapshot: Option<v2::schema::StateUpdate>,
+        title: MaybeUndefined<String>,
     },
+}
+
+// Only observed identities, not a second history. Only active sessions can
+// supplement a page; the peer owns saved rows and pagination.
+#[derive(Default)]
+struct NativeSession {
+    open: Option<OpenSession>,
+    archived: bool,
+    title: Option<String>,
 }
 
 struct OpenSession {
     cwd: String,
-    state: Value,
+    state: Option<v2::schema::StateUpdate>,
 }
 
 // One connection can host several parents. A child hook can precede the
@@ -668,16 +713,28 @@ impl Subagents {
         matches!(self, Self::Allowed)
     }
 
+    fn filter_background(state: &mut Value) {
+        if let Some(background) = state.get_mut("background").and_then(Value::as_array_mut) {
+            background.retain(|item| item["type"] != "subagent");
+        }
+    }
+
     fn retain_params(&mut self, params: &mut Value) -> bool {
         params.as_object_mut().is_none_or(|p| self.retain(p))
     }
 
-    // Only a reference to a distinct child is a subagent announcement.
+    // Hide disabled children in both announcements and background snapshots.
     // Leave tool patches (including child references) and usage untouched.
     fn retain(&mut self, params: &mut serde_json::Map<String, Value>) -> bool {
         let Self::Disabled(warned) = self else {
             return true;
         };
+        if let Some(update) = params.get_mut("update")
+            && update["sessionUpdate"] == "state_update"
+        {
+            Self::filter_background(update);
+            return true;
+        }
         let Some(parent) = params.get("sessionId").and_then(Value::as_str) else {
             return true;
         };
@@ -719,9 +776,7 @@ struct Ingress {
     session_stager: Option<SessionStager>,
     // Only native ingress uses this slot. Synthesis lowers its own setup.
     setup_init: Option<Value>,
-    // Listing also needs open sessions when the peer provides its own status.
-    // Keep saved (None) entries only when answering status locally.
-    sessions: BTreeMap<String, Option<OpenSession>>,
+    sessions: BTreeMap<String, NativeSession>,
     local_status: bool,
 }
 
@@ -751,10 +806,17 @@ impl Ingress {
         let answer = match sid {
             None => Err(RawJsonRpcError::new(-32602, "Invalid params")),
             Some(sid) => match self.sessions.get(sid) {
-                Some(Some(session)) => Ok(json!({"status":"open","state":session.state})),
-                Some(None) => Ok(json!({"status":"saved"})),
-                None => Err(RawJsonRpcError::new(-32002, "Resource not found")
-                    .data(json!({"sessionId":sid}))),
+                Some(session) => {
+                    use v2::schema::{SessionStatus, SessionStatusResponse};
+                    Ok(match &session.open {
+                        Some(open) => json!(
+                            SessionStatusResponse::new(SessionStatus::Open)
+                                .state(open.state.clone())
+                        ),
+                        None => json!(SessionStatusResponse::new(SessionStatus::Saved)),
+                    })
+                }
+                None => Err(Error::from(v2::schema::Error::session_not_found(sid)).into()),
             },
         };
         Some(RawJsonRpcResponse::new(
@@ -763,40 +825,70 @@ impl Ingress {
         ))
     }
 
+    fn restoring(&mut self, sid: &str) -> Option<&mut Pending> {
+        self.pending
+            .values_mut()
+            .find(|item| matches!(item, Pending::Restore { id, .. } if id == sid))
+    }
+
     fn close(&mut self, sid: &str) {
-        if self.local_status {
-            if let Some(row) = self.sessions.get_mut(sid) {
-                *row = None;
-            }
-        } else {
-            self.sessions.remove(sid);
+        if let Some(session) = self.sessions.get_mut(sid) {
+            session.open = None;
         }
     }
 
-    fn supplement_list(&self, result: &mut Value, filter_cwd: Option<&str>) {
+    fn supplement_list(
+        &mut self,
+        result: &mut Value,
+        filter_cwd: Option<&str>,
+        archived: v2::schema::SessionArchiveFilter,
+    ) {
+        use v2::schema::{SessionArchiveFilter, SessionInfo};
         let Some(rows) = result.get_mut("sessions").and_then(Value::as_array_mut) else {
             return;
         };
-        let mut missing: BTreeMap<_, _> = self
-            .sessions
-            .iter()
-            .filter_map(|(sid, session)| {
-                let cwd = &session.as_ref()?.cwd;
-                filter_cwd
-                    .is_none_or(|filter| filter == cwd)
-                    .then_some((sid.as_str(), cwd))
-            })
-            .collect();
-        for row in rows.iter() {
-            if let Some(id) = row["sessionId"].as_str() {
-                missing.remove(id);
+        let reports_archive = self
+            .setup_init
+            .as_ref()
+            .is_some_and(|init| init["capabilities"]["session"]["archive"].is_object());
+        let mut listed = HashSet::new();
+        for row in rows.iter_mut() {
+            let Some(id) = row["sessionId"].as_str() else {
+                continue;
+            };
+            listed.insert(id.to_owned());
+            // A listed identity is enough for fallback status, not a reason to
+            // retain the peer's catalog when it already answers status itself.
+            if !self.local_status && !self.sessions.contains_key(id) {
+                continue;
+            }
+            let session = self.sessions.entry(id.to_owned()).or_default();
+            if let Some(flag) = row["archived"].as_bool() {
+                session.archived = flag;
+            }
+            if row.get("title").is_none()
+                && let Some(title) = &session.title
+            {
+                row["title"] = json!(title);
             }
         }
-        rows.extend(
-            missing
-                .into_iter()
-                .map(|(id, cwd)| json!({"sessionId":id,"cwd":cwd})),
-        );
+        rows.extend(self.sessions.iter().filter_map(|(id, session)| {
+            let active = session.open.as_ref()?;
+            let matches = match archived {
+                SessionArchiveFilter::Only => session.archived,
+                SessionArchiveFilter::Include => true,
+                SessionArchiveFilter::Exclude => !session.archived,
+                _ => false,
+            };
+            if !matches || listed.contains(id) || filter_cwd.is_some_and(|cwd| cwd != active.cwd) {
+                return None;
+            }
+            Some(json!(
+                SessionInfo::new(id.as_str(), active.cwd.as_str())
+                    .title(session.title.clone())
+                    .archived(reports_archive.then_some(session.archived))
+            ))
+        }));
     }
 
     fn deliver(&mut self, client: &Channel, mut frame: TransportFrame) -> Result<(), Error> {
@@ -816,7 +908,7 @@ impl Ingress {
             && let TransportFrame::Single(RawJsonRpcMessage::Request(request)) = frame
             && matches!(
                 request.method.as_ref(),
-                "session/new" | "session/resume" | "session/load"
+                "session/new" | "session/resume" | "session/load" | "session/fork"
             )
             && let Some(RawJsonRpcParams::Object(params)) = &mut request.params
         {
@@ -864,6 +956,14 @@ impl Ingress {
                 "session/new" if v2 || self.session_stager.is_some() => {
                     Some(Pending::New(field("cwd").unwrap_or_default()))
                 }
+                "session/fork" if v2 => field("sessionId").map(|source| Pending::Fork {
+                    source,
+                    cwd: field("cwd").unwrap_or_default(),
+                }),
+                "session/archive" | "session/unarchive" if v2 => field("sessionId")
+                    .map(|id| Pending::Archive(id, request.method.as_ref() == "session/archive")),
+                "session/set_title" if v2 => field("sessionId").map(Pending::Title),
+                "session/status" if v2 => Some(Pending::Status),
                 "session/close" if v2 => field("sessionId").map(Pending::Close),
                 "session/delete" if v2 => field("sessionId").map(Pending::Delete),
                 "session/list" => {
@@ -871,6 +971,9 @@ impl Ingress {
                     (v2 || cursor.is_some()).then(|| Pending::List {
                         cursor,
                         filter_cwd: field("cwd"),
+                        archived: field("archived")
+                            .and_then(|s| serde_json::from_value(json!(s)).ok())
+                            .unwrap_or(v2::schema::SessionArchiveFilter::Exclude),
                     })
                 }
                 "session/load" | "session/resume" if matches!(self.version, Some(1 | 2)) => {
@@ -878,6 +981,7 @@ impl Ingress {
                         id,
                         cwd: field("cwd").unwrap_or_default(),
                         snapshot: None,
+                        title: MaybeUndefined::Undefined,
                     })
                 }
                 _ => None,
@@ -897,6 +1001,20 @@ impl Ingress {
         config: &AcpAgentConfig,
         versions: Option<&[ProtocolVersion]>,
     ) -> Option<http_mcp::Handshake> {
+        use serde::Deserialize;
+        use v2::schema::{
+            ForkSessionResponse, IdleStateUpdate, SetSessionTitleResponse, StateUpdate,
+        };
+        if self.version == Some(2)
+            && !self.subagents.allowed()
+            && let TransportFrame::Single(RawJsonRpcMessage::Notification(n)) = &mut *frame
+            && n.method.as_ref() == "session/update"
+            && let Some(RawJsonRpcParams::Object(p)) = &mut n.params
+            && let Some(update) = p.get_mut("update")
+            && update["sessionUpdate"] == "state_update"
+        {
+            Subagents::filter_background(update);
+        }
         if self.version == Some(2)
             && let TransportFrame::Single(RawJsonRpcMessage::Notification(n)) = &*frame
             && let Some(RawJsonRpcParams::Object(p)) = &n.params
@@ -907,21 +1025,32 @@ impl Ingress {
                 "session/delete" => {
                     self.sessions.remove(sid);
                 }
-                "session/update"
-                    if self.local_status
-                        && p.get("update")
-                            .is_some_and(|u| u["sessionUpdate"] == "state_update") =>
-                {
-                    // Resume may send its snapshot before it acknowledges the request.
-                    // Commit that state only on success.
-                    if let Some(Pending::Restore { snapshot, .. }) = self
-                        .pending
-                        .values_mut()
-                        .find(|item| matches!(item, Pending::Restore{id,..} if id==sid))
-                    {
-                        *snapshot = Some(p["update"].clone());
-                    } else if let Some(Some(session)) = self.sessions.get_mut(sid) {
-                        session.state.clone_from(&p["update"]);
+                "session/update" if let Some(update) = p.get("update") => {
+                    // Current state and metadata can precede the resume ACK.
+                    // Commit them only on success, including an explicit title clear.
+                    match update["sessionUpdate"].as_str() {
+                        Some("session_info_update") if update.get("title").is_some() => {
+                            if let Ok(info) = v2::schema::SessionInfoUpdate::deserialize(update)
+                                && !info.title.is_undefined()
+                            {
+                                if let Some(Pending::Restore { title, .. }) = self.restoring(sid) {
+                                    *title = info.title;
+                                } else if let Some(session) = self.sessions.get_mut(sid) {
+                                    session.title = info.title.take();
+                                }
+                            }
+                        }
+                        Some("state_update") if self.local_status => {
+                            let state = v2::schema::StateUpdate::deserialize(update).ok();
+                            if let Some(Pending::Restore { snapshot, .. }) = self.restoring(sid) {
+                                *snapshot = state;
+                            } else if let Some(open) =
+                                self.sessions.get_mut(sid).and_then(|s| s.open.as_mut())
+                            {
+                                open.state = state;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 _ => {}
@@ -947,7 +1076,8 @@ impl Ingress {
             *reply = RawJsonRpcResponse::new(id.clone(), Err(Box::new(error.into())));
             return None;
         }
-        if let (Pending::New(_), RawJsonRpcResponse::Result { result, id }) = (&pending, &*reply)
+        if let (Pending::New(_) | Pending::Fork { .. }, RawJsonRpcResponse::Result { result, id }) =
+            (&pending, &*reply)
             && let Some(sid) = result.get("sessionId").and_then(Value::as_str)
             && let Some(stager) = &self.session_stager
             && let Err(err) = stager.stage_session(sid)
@@ -995,32 +1125,69 @@ impl Ingress {
             (request, RawJsonRpcResponse::Result { result, .. }) if self.version == Some(2) => {
                 match request {
                     Pending::New(cwd) => {
-                        if let Some(sid) = result["sessionId"].as_str() {
-                            self.sessions.insert(
-                                sid.into(),
-                                Some(OpenSession {
-                                    cwd,
-                                    state: synthesis::initial_state(),
-                                }),
-                            );
+                        if let Some(id) = result["sessionId"].as_str() {
+                            // vocab-allow: ACP StateUpdate variant
+                            let state = Some(StateUpdate::Idle(IdleStateUpdate::new()));
+                            self.sessions.entry(id.to_owned()).or_default().open =
+                                Some(OpenSession { cwd, state });
                         }
                     }
-                    Pending::Restore { id, cwd, snapshot } => {
-                        self.sessions.insert(
-                            id,
-                            Some(OpenSession {
-                                cwd,
-                                state: snapshot.unwrap_or_else(synthesis::initial_state),
-                            }),
-                        );
+                    Pending::Fork { source, cwd } => {
+                        if let Ok(fork) = ForkSessionResponse::deserialize(&*result)
+                            && fork.session_id.0.as_ref() != source
+                        {
+                            // A fork copies history, not live work or background entities.
+                            let id = fork.session_id.to_string();
+                            let stopped = IdleStateUpdate::new().background(Vec::new());
+                            // vocab-allow: ACP StateUpdate variant
+                            let state = Some(StateUpdate::Idle(stopped));
+                            self.sessions.entry(id).or_default().open =
+                                Some(OpenSession { cwd, state });
+                        }
+                    }
+                    Pending::Restore {
+                        id,
+                        cwd,
+                        snapshot,
+                        title,
+                    } => {
+                        let session = self.sessions.entry(id).or_default();
+                        session.open = Some(OpenSession {
+                            cwd,
+                            state: snapshot,
+                        });
+                        if !title.is_undefined() {
+                            session.title = title.take();
+                        }
+                    }
+                    Pending::Archive(id, archived) => {
+                        let session = self.sessions.entry(id).or_default();
+                        session.archived = archived;
+                        if archived {
+                            session.open = None;
+                        }
+                    }
+                    Pending::Title(id) => {
+                        if let Ok(stored) = SetSessionTitleResponse::deserialize(&*result) {
+                            self.sessions.entry(id).or_default().title = Some(stored.title);
+                        }
+                    }
+                    Pending::Status => {
+                        if !self.subagents.allowed()
+                            && let Some(state) = result.get_mut("state")
+                        {
+                            Subagents::filter_background(state);
+                        }
                     }
                     Pending::Close(sid) => self.close(&sid),
                     Pending::Delete(sid) => {
                         self.sessions.remove(&sid);
                     }
-                    Pending::List { filter_cwd, .. } => {
-                        self.supplement_list(result, filter_cwd.as_deref())
-                    }
+                    Pending::List {
+                        filter_cwd,
+                        archived,
+                        ..
+                    } => self.supplement_list(result, filter_cwd.as_deref(), archived),
                     Pending::Initialize(_) => unreachable!(),
                 }
             }

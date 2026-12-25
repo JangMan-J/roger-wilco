@@ -209,6 +209,9 @@ def scripted(name):
                     req = reverse("tools/list", str(index), serverId=server["serverId"], params=params)
                     emit(**{**req, "id": msg["id"]})
                     reply = json.loads(sys.stdin.readline())
+                    while reply.get("method") == "mcp/message":
+                        notes.append(reply)
+                        reply = json.loads(sys.stdin.readline())
                     assert reply["id"] == msg["id"]
             if p.get("_meta", {}).get("fail"):
                 emit(id=msg["id"], error={"code": -32002, "message": "missing"})
@@ -348,13 +351,18 @@ def hook_peer(native):
 
 def ingress_peer(native_status):
     cancelled = []
+    resumes = []
     for line in sys.stdin:
         msg = json.loads(line)
         method, p = msg["method"], msg.get("params", {})
         if method == "initialize":
             result = handshake("native")
+            caps = result["capabilities"]["session"]
+            caps.update(fork={}, title={}, delete={})
             if native_status:
-                result["capabilities"]["session"]["status"] = {}
+                caps["status"] = {}
+            else:
+                caps["archive"] = {}
         elif method == "session/new":
             result = {"sessionId": "fresh"}
         elif method == "session/list":
@@ -373,6 +381,30 @@ def ingress_peer(native_status):
         elif p.get("_meta", {}).get("reject"):
             emit(id=msg["id"], error={"code": -32603, "message": "declined"})
             continue
+        elif method == "session/fork":
+            result = {"sessionId": "branch"}
+        elif method == "session/set_title":
+            result = {"title": p["title"].strip()}
+        elif method == "session/resume":
+            resumes.append(p)
+            def update(tag, **fields):
+                emit(method="session/update", params={"sessionId": p["sessionId"],
+                     "update": {"sessionUpdate": tag, **fields}})
+            if "replayFrom" in p:
+                update("user_message", messageId="start", content=[{"type": "text", "text": "first"}])
+                update("cursor_update", cursorId="cut", capabilities={"fork": {}},
+                       anchor={"type": "user_message", "messageId": "start", "position": "after"})
+                update("replay_complete")
+                update("session_info_update", title="Source")
+            update("state_update", state=STOP_STATE)
+            result = {}
+        elif method == "session/status":
+            assert native_status
+            result = {"status": "saved"}
+        elif method == "_disconnect":
+            return
+        elif method == "_resumes":
+            result = {"items": resumes}
         else:
             result = {}
         emit(id=msg["id"], result=result)
@@ -423,11 +455,23 @@ def recovering_peer():
             with history.open("a") as f:
                 print("cancel", file=f)
             continue
+        elif method == "tool_call/cancel":
+            assert bound and p["sessionId"] == sid
+            result = {}
         elif method == "session/prompt":
             assert bound and p["sessionId"] == sid
             text = p["prompt"][0]["text"]
             with history.open("a") as f:
                 print(text, file=f)
+            if text == "grant":
+                emit(id=msg["id"], result={"messageId": "grant-msg"})
+                emit(method="session/update", params={"sessionId": sid, "update": {
+                    "sessionUpdate": "tool_call_update", "toolCallId": "live-tool",
+                    "status": "in_progress", "capabilities": {"cancel": {}}}})
+                emit(method="session/update", params={"sessionId": sid, "update": {
+                    "sessionUpdate": "state_update", "state": STOP_STATE,
+                    "background": [{"type": "tool_call", "toolCallId": "live-tool"}]}})
+                continue
             if text == "finished":
                 emit(method="session/update", params={"sessionId": sid, "update": {
                     "sessionUpdate": "state_update", "state": STOP_STATE, "stopReason": "end_turn"}})
@@ -505,6 +549,22 @@ def peer(name):
                     "data": {"error": {"kind": "modelError", "retryable": False,
                                        "quota": {"limitKind": "tierLimit", "resetsAtMs": 1797884527000}}}})
                 continue
+            if p.get("idempotencyKey") in ("coalesced", "parked"):
+                # Wait for _release so multiple waiters and cancellations cross in flight.
+                seen_cancels = []
+                while True:
+                    extra = json.loads(sys.stdin.readline())
+                    if extra.get("method") == "$/cancel_request":
+                        seen_cancels.append(extra["params"]["requestId"])
+                        continue
+                    assert extra.get("method") == "_release", extra
+                    emit(id=extra["id"], result={"cancels": seen_cancels})
+                    break
+                mid = "u-" + p["idempotencyKey"]
+                emit(method="session/update", params={"sessionId": "s", "update": {
+                    "sessionUpdate": "state_update", "state": STOP_STATE, "stopReason": "end_turn"}})
+                emit(id=msg["id"], result={"messageId": mid})
+                continue
             assert p["idempotencyKey"] == "key"
             for u in ({"sessionUpdate": "user_message", "messageId": "u", "content": p["prompt"]},
                       {"sessionUpdate": "state_update", "state": "running"},
@@ -558,7 +618,7 @@ class Forward(unittest.TestCase):
     def recv(self):
         return json.loads(self.pipe.stdout.readline())
 
-    def setup_session(self, servers, method="session/new", sid="s", fail=False, listed=TOOL):
+    def setup_session(self, servers, method="session/new", sid="s", fail=False, listed=TOOL, progress=False):
         params = {"cwd": "/tmp", "mcpServers": servers, "_meta": {"sid": sid, "fail": fail}}
         if method != "session/new":
             params["sessionId"] = sid
@@ -576,6 +636,10 @@ class Forward(unittest.TestCase):
             result = {"tools": [{"name": tool, "inputSchema": {"type": "object"}}]}
             if not page:
                 result["nextCursor"] = "next"
+                if progress:
+                    for server in ("wrong", p["serverId"]):
+                        self.send(method="mcp/message", params={"method": "notifications/progress",
+                                  "serverId": server, "requestId": p["requestId"], "params": {"progress": 1}})
             self.send(id=msg["id"], result={"result": result})
 
     def reports(self, *frames):
@@ -763,7 +827,7 @@ class Forward(unittest.TestCase):
 
     def test_scope_invalidation(self):
         self.start("reports", 2)
-        self.setup_session([SERVER])
+        self.setup_session([SERVER], progress=True)
         # notifications/tools/list_changed is dropped before reaching the donor or resetting
         # Roger's attribution inventory, so both sides stay pinned to the initial listing.
         self.send(method="mcp/message", params={"method": "notifications/tools/list_changed",
@@ -772,7 +836,9 @@ class Forward(unittest.TestCase):
                                                "serverId": "one", "requestId": "r1", "params": {"progress": 1}})
         self.send(id=9, method="_notes", params={})
         seen = self.recv()["result"]["notes"]
-        self.assertEqual([n["params"]["method"] for n in seen], ["notifications/progress"])
+        # Only the live progress for this server reached the peer.
+        self.assertEqual([(n["params"]["serverId"], n["params"]["requestId"]) for n in seen],
+                         [("one", "inner:0")])
         pinned, = self.reports(report(toolCallId="a", title="a_b:c_d"))
         self.assertEqual(pinned["_meta"][CLAIM], ATTR)
         self.setup_session([SERVER], "session/resume")
@@ -793,14 +859,15 @@ class Forward(unittest.TestCase):
         # The same drop guards the v1 synthesized path (HTTP MCP polyfill), where the
         # client notification would otherwise be adapted and forwarded to the donor.
         self.start("reports1", 1)
-        self.setup_session([SERVER])
+        self.setup_session([SERVER], progress=True)
         self.send(method="mcp/message", params={"method": "notifications/tools/list_changed",
                                                "serverId": "one", "requestId": "refresh", "params": {}})
         self.send(method="mcp/message", params={"method": "notifications/progress",
                                                "serverId": "one", "requestId": "r1", "params": {"progress": 1}})
         self.send(id=9, method="_notes", params={})
         seen = self.recv()["result"]["notes"]
-        self.assertEqual([n["params"]["method"] for n in seen], ["notifications/progress"])
+        self.assertEqual([(n["params"]["serverId"], n["params"]["requestId"]) for n in seen],
+                         [("one", "inner:0")])
 
     def test_counts_only_and_context(self):
         self.start("reports", 2)
@@ -1083,6 +1150,18 @@ class Forward(unittest.TestCase):
                 meta = reply["result"]["_meta"]
                 self.assertEqual(meta["history"], ["foreign", "changed", "changed", "finished", failure, "resume", "continue"])
                 self.assertEqual(meta["settings"], {"mode": "plan", "effort": "high"})
+                # Retrying an already-settled key after reconnect returns its receipt without a second insertion.
+                self.assertEqual(prompt(77, "finished")["result"]["messageId"], "done")
+                # Private reinitialization and resume must keep public session ownership for cancel and live grants.
+                self.assertEqual(prompt(78, "grant")["result"]["messageId"], "grant-msg")
+                for _ in range(2):
+                    self.assertEqual(self.recv()["method"], "session/update")
+                self.send(id=79, method="tool_call/cancel", params={"sessionId": "bound", "toolCallId": "live-tool"})
+                self.assertEqual(self.recv(), {"jsonrpc": "2.0", "id": 79, "result": {}})
+                self.send(method="session/cancel", params={"sessionId": "bound"})
+                after = prompt(80, "after")["result"]["_meta"]["history"]
+                self.assertEqual(after, ["foreign", "changed", "changed", "finished", failure,
+                                         "resume", "continue", "grant", "cancel", "after"])
 
     def test_native_list_keeps_open_sessions(self):
         for name in ("tracked", "declared"):
@@ -1091,6 +1170,11 @@ class Forward(unittest.TestCase):
 
                 def call(method, **params):
                     self.send(id=method, method=method, params=params)
+                    if method == "session/resume":
+                        if "replayFrom" in params:
+                            for tag in ("user_message", "cursor_update", "replay_complete", "session_info_update"):
+                                self.assertEqual(self.recv()["params"]["update"]["sessionUpdate"], tag)
+                        self.assertEqual(self.recv()["params"]["update"]["state"], STOP_STATE)
                     reply = self.recv()
                     self.assertEqual(reply["id"], method)
                     return reply["result"]
@@ -1098,19 +1182,20 @@ class Forward(unittest.TestCase):
                 def listed(**params):
                     return call("session/list", **params)["sessions"]
 
-                fresh = {"sessionId": "fresh", "cwd": "/a"}
-                resumed = {"sessionId": "old", "cwd": "/b"}
-                loaded = {"sessionId": "loaded", "cwd": ""}
+                extra = {"archived": False} if name == "tracked" else {}
+                fresh = {"sessionId": "fresh", "cwd": "/a", **extra}
+                resumed = {"sessionId": "old", "cwd": "/b", **extra}
+                loaded = {"sessionId": "loaded", "cwd": "", **extra}
                 self.assertEqual(call("session/new", cwd="/a", mcpServers=[]), {"sessionId": "fresh"})
                 self.assertEqual(listed(), [fresh])
                 self.send(id=5, method="session/list")
                 self.assertEqual(self.recv()["result"]["sessions"], [fresh])
                 self.assertEqual(call("session/list", _meta={"page": {"sessions": None}}), {"sessions": None})
-                call("session/resume", **resumed)
+                call("session/resume", sessionId="old", cwd="/b")
                 self.assertEqual(listed(cwd="/a"), [fresh])
                 self.assertEqual(listed(cwd="/b"), [resumed])
                 self.assertEqual(listed(cwd="/other"), [])
-                page = {"sessions": [{"sessionId": "z", "cwd": "/z"}, {**fresh, "title": "keep"}],
+                page = {"sessions": [{"sessionId": "z", "cwd": "/z", **extra}, {**fresh, "title": "keep"}],
                         "nextCursor": "next", "_meta": {"kept": True}}
                 self.assertEqual(call("session/list", cursor="more", cwd="/b", _meta={"page": page}),
                                  {**page, "sessions": [*page["sessions"], resumed]})
@@ -1133,6 +1218,56 @@ class Forward(unittest.TestCase):
                     self.assertEqual(call("session/status", sessionId="fresh"), {"status": "saved"})
                     self.send(id=9, method="session/status", params={"sessionId": "old"})
                     self.assertEqual(self.recv()["error"]["code"], -32002)
+                    self.assertEqual(call("session/status", sessionId="z"), {"status": "saved"})
+
+                call("session/resume", sessionId="source", cwd="/a", replayFrom={"type": "start"})
+                source = {"sessionId": "source", "cwd": "/a", "title": "Source", **extra}
+                self.assertEqual(listed(), [source])
+                branch = call("session/fork", sessionId="source", cwd="/c", cursorId="cut")
+                self.assertEqual(branch, {"sessionId": "branch"})
+                row = {**branch, "cwd": "/c", **extra}
+                self.assertEqual(listed(cwd="/c"), [row])
+                self.assertEqual(call("session/set_title", **branch, title="  Stored  "), {"title": "Stored"})
+                row["title"] = "Stored"
+                for op in ("set_title", "archive", "delete"):
+                    if op == "archive" and not extra:
+                        continue
+                    params = {**branch, "_meta": {"reject": True}}
+                    if op == "set_title":
+                        params["title"] = "wrong"
+                    self.send(id=10, method="session/" + op, params=params)
+                    self.assertIn("error", self.recv())
+                    self.assertEqual(listed(cwd="/c"), [row])
+                if name == "tracked":
+                    self.assertEqual(call("session/status", **branch), {
+                        "status": "open", "state": {"state": STOP_STATE, "background": []}})
+                    self.assertEqual(listed(archived="only"), [])
+                    for _ in range(2):
+                        call("session/archive", **branch)
+                        self.assertEqual(listed(), [source])
+                        self.assertEqual(call("session/status", **branch), {"status": "saved"})
+                    archived = {**row, "archived": True}
+                    page = {"sessions": [archived], "nextCursor": "page"}
+                    self.assertEqual(call("session/list", archived="only", _meta={"page": page}), page)
+                    self.assertCountEqual(listed(archived="include", _meta={"page": page}), [archived, source])
+                    for _ in range(2):
+                        call("session/unarchive", **branch)
+                        self.assertEqual(call("session/status", **branch), {"status": "saved"})
+                    call("session/set_title", **branch, title="Inactive")
+                    call("session/resume", **branch, cwd="/c")
+                    self.assertEqual(listed(cwd="/c"), [{**row, "title": "Inactive"}])
+                    call("session/delete", **branch)
+                    self.assertEqual(listed(archived="include"), [source])
+                    self.send(id=11, method="session/status", params=branch)
+                    self.assertEqual(self.recv()["error"]["data"], branch)
+                else:
+                    # A read after process loss must not reattach the fork. Only work does.
+                    self.send(id=12, method="_disconnect", params={})
+                    self.assertIn("error", self.recv())
+                    self.assertEqual(call("session/status", **branch), {"status": "saved"})
+                    self.assertEqual(call("_resumes")["items"], [])
+                    call("session/set_config_option", **branch, configId="x", type="id", value="y")
+                    self.assertEqual(call("_resumes")["items"], [{**branch, "cwd": "/c"}])
 
     def test_native_cancel_request_acknowledges_without_peer_reply(self):
         self.start("declared", 2)
@@ -1159,6 +1294,70 @@ class Forward(unittest.TestCase):
         self.assertEqual(updates[1]["state"], "running")
         self.assertEqual(updates[2]["content"]["text"], "answer")
         self.assertEqual(updates[3], {"sessionUpdate": "state_update", "state": STOP_STATE, "stopReason": "end_turn"})
+
+        # This peer would insert again. A retry is a receipt, not another turn.
+        self.send(id="3", method="session/prompt", params={"sessionId": "s", "idempotencyKey": "key",
+                  "prompt": [{"type": "text", "text": "local"}]})
+        self.assertEqual(self.recv(), {"jsonrpc": "2.0", "id": "3", "result": {"messageId": "u"}})
+        # Close + resume must retain committed receipts so a retry does not insert again.
+        self.send(id="close-s", method="session/close", params={"sessionId": "s"})
+        self.assertEqual(self.recv()["id"], "close-s")
+        self.send(id="resume-s", method="session/resume", params={"sessionId": "s", "cwd": "/tmp", "mcpServers": []})
+        self.assertEqual(self.recv()["id"], "resume-s")
+        self.send(id="retry-after-resume", method="session/prompt", params={
+            "sessionId": "s", "idempotencyKey": "key", "prompt": [{"type": "text", "text": "local"}]})
+        self.assertEqual(self.recv(), {"jsonrpc": "2.0", "id": "retry-after-resume", "result": {"messageId": "u"}})
+        # Malformed frames must be answered locally with id: null without reaching the donor.
+        print("{nope", file=self.pipe.stdin, flush=True)
+        bad_json = self.recv()
+        self.assertIsNone(bad_json["id"])
+        self.assertEqual(bad_json["error"]["code"], -32700)
+        print('[{"jsonrpc":"2.0","id":1,"method":"session/list"}]', file=self.pipe.stdin, flush=True)
+        bad_batch = self.recv()
+        self.assertIsNone(bad_batch["id"])
+        self.assertEqual(bad_batch["error"]["code"], -32600)
+        for method, params, code in [
+                ("initialize", {"protocolVersion": 2, "info": INFO, "capabilities": {}}, -32600),
+                ("proxy/successor", {"method": "initialize"}, -32600),
+                ("session/new", {"cwd": "/tmp", "mcpServers": "bad"}, -32602),
+                ("session/resume", {"sessionId": 123, "cwd": "/tmp"}, -32602),
+                ("session/set_config_option", {"sessionId": "s", "configId": 123, "value": "m"}, -32602),
+                ("session/cancel", {"sessionId": 123}, -32602),
+                ("session/prompt", {"sessionId": "s", "idempotencyKey": "", "prompt": []}, -32602),
+                ("session/update", {"sessionId": "s"}, -32600)]:
+            self.send(id=30, method=method, params=params)
+            self.assertEqual(self.recv()["error"]["code"], code, (method, params))
+
+        # A cancelled waiter beside a live one must not cancel the live waiter's submission.
+        for rid in (40, 41):
+            self.send(id=rid, method="session/prompt", params={
+                "sessionId": "s", "idempotencyKey": "coalesced", "prompt": [{"type": "text", "text": "one"}]})
+        self.send(method="$/cancel_request", params={"requestId": 40})
+        self.send(id="rel-1", method="_release", params={})
+        seen_replies = {}
+        while len(seen_replies) < 3:
+            frame = self.recv()
+            if "id" in frame:
+                seen_replies[frame["id"]] = frame
+        self.assertEqual(seen_replies["rel-1"]["result"]["cancels"], [])
+        self.assertEqual(seen_replies[40]["result"]["messageId"], "u-coalesced")
+        self.assertEqual(seen_replies[41]["result"]["messageId"], "u-coalesced")
+
+        # A waiter arriving after cancellation of the first waiter must share an already-inserted receipt, not insert twice.
+        self.send(id=42, method="session/prompt", params={
+            "sessionId": "s", "idempotencyKey": "parked", "prompt": [{"type": "text", "text": "two"}]})
+        self.send(method="$/cancel_request", params={"requestId": 42})
+        self.send(id=43, method="session/prompt", params={
+            "sessionId": "s", "idempotencyKey": "parked", "prompt": [{"type": "text", "text": "two"}]})
+        self.send(id="rel-2", method="_release", params={})
+        seen_replies = {}
+        while len(seen_replies) < 3:
+            frame = self.recv()
+            if "id" in frame:
+                seen_replies[frame["id"]] = frame
+        self.assertEqual(seen_replies["rel-2"]["result"]["cancels"], [42])
+        self.assertEqual(seen_replies[42]["result"]["messageId"], "u-parked")
+        self.assertEqual(seen_replies[43]["result"]["messageId"], "u-parked")
 
         self.send(id=4, method="session/prompt", params={"sessionId": "s", "idempotencyKey": "limit",
                   "prompt": [{"type": "text", "text": "more"}]})

@@ -26,8 +26,7 @@ pub(super) fn plan(p: &Value) -> Option<Value> {
 }
 
 /// A native `subagent` item -> ACP `subagent_update` on its child session.
-pub(super) fn subagent(item: &Value) -> Option<Value> {
-    let child = item["childSessionId"].as_str()?;
+pub(super) fn subagent(item: &Value, child: &str) -> Value {
     let state = match item["status"].as_str() {
         Some("completed") => json!({"state":"idle","stopReason":"end_turn"}), // vocab-allow: ACP state_update wire value
         Some("cancelled") | Some("failed") => json!({"state":"idle","stopReason":"cancelled"}), // vocab-allow: ACP state_update wire value
@@ -43,7 +42,7 @@ pub(super) fn subagent(item: &Value) -> Option<Value> {
     if let Some(objective) = item["objective"].as_str() {
         body["description"] = json!(objective);
     }
-    Some(body)
+    body
 }
 
 /// The form for a native user-input prompt. One property per question, keyed

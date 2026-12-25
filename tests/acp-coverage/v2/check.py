@@ -63,6 +63,8 @@ def check(folder):
     terminal = update("terminal_update", terminalId="term", capabilities=allowed)
     cursor = update("cursor_update", cursorId="pt", capabilities=dict(rewind={}),
                     anchor=dict(type="user_message", messageId="msg", position="after"))
+    moved = update("cursor_update", cursorId="pt", capabilities=dict(rewind={}),
+                   anchor=dict(type="user_message", messageId="replayed", position="after"))
     # Opposite-direction requests share ID 1; the string "1" is independent.
     prompt = exchange("session/prompt", work, receipt,
         rpc("client", id="1", method="session/list"),
@@ -115,6 +117,9 @@ def check(folder):
         update("compaction_summary_chunk", compactionId="c", content=text),
         update("prompt_suggestions_update", suggestions=[]),
         cursor,
+        # A replay can place the same cursor by another message ID, and the last anchor holds.
+        *exchange("session/resume", dict(**s, cwd="/", replayFrom=dict(type="start")), {},
+                  moved, update("replay_complete"), quiet), moved,
         *exchange("session/rewind", dict(**s, cursorId="pt"), {}, update("session_rewound", cursorId="pt")),
         *exchange("session/close", s, {}),
         *exchange("session/resume", dict(**s, cwd="/", replayFrom=dict(type="start")), {},
@@ -130,6 +135,21 @@ def check(folder):
         rpc("conductor", method="proxy/successor", params=dict(method="session/update", params=quiet["frame"]["params"])),
         rpc("proxy", method="proxy/successor", params=dict(method="session/cancel", params=s)),
     ]
+    # A whole conductor link: plain frames are the predecessor's side of the chain.
+    def plain(method, params, result, sender="conductor"):
+        return [dict(msg, frame=dict(msg["frame"], id=7)) for msg in exchange(method, params, result, sender=sender)]
+
+    ask = dict(**s, title="Allow?", options=[dict(optionId="y", name="Allow", kind="allow_once")])
+    link = proxy[:4]
+    chain = [
+        *link,
+        *plain("session/new", dict(cwd="/", mcpServers=[]), s),
+        *plain("session/list", {}, dict(sessions=[])),
+        rpc("conductor", method="session/cancel", params=s),
+        rpc("proxy", method="session/update", params=quiet["frame"]["params"]),
+        *plain("session/request_permission", ask, dict(outcome=dict(outcome="cancelled")), sender="proxy"),
+    ]
+    run(folder, chain)
     report = run(folder, trace, proxy)
     assert len(report["observed"]) == 35 and not report["unobserved"]
     assert len(report["observed_forms"]) == 37 and not report["unobserved_forms"]
@@ -158,6 +178,11 @@ def check(folder):
         (exchange("initialize", client, dict(agent, capabilities={})) +
          [rpc("agent", method="quota/status_update", params=dict(pools=[]))], "quota not advertised"),
         (setup + [update("cursor_update", cursorId="pt")], "anchor"),
+        (setup + [cursor, moved], "anchor changed"),
+        (setup + [cursor] + exchange("session/resume", dict(**s, cwd="/"), {}, moved, quiet), "anchor changed"),
+        (setup + [cursor] + exchange("session/resume", dict(**s, cwd="/", replayFrom=dict(type="start")), {},
+                                     update("replay_complete"), quiet)
+         + exchange("session/rewind", dict(**s, cursorId="pt"), {}), "cursor grant"),
         (setup + exchange("session/rewind", dict(**s, cursorId="pt"), {}), "cursor grant"),
         (setup + prompt + [cursor] + exchange("session/rewind", dict(**s, cursorId="pt"), {}), "session_rewound"),
         (init + [rpc("client", id=1, method="auth/status"),
@@ -169,6 +194,17 @@ def check(folder):
          "elicitation scope"),
         (proxy + exchange("proxy/successor", dict(method="session/prompt", params=work), {}, sender="proxy"),
          "PromptResponse"),
+    ]
+    bare = [dict(msg) for msg in link]
+    for i in (2, 3):  # The successor, and so the chain, advertises no `session`.
+        bare[i] = dict(bare[i], frame=dict(bare[i]["frame"], result=dict(agent, capabilities={})))
+    errors += [
+        (link + [rpc("proxy", id=7, method="session/prompt", params=work)], "direction"),
+        (link + [rpc("conductor", method="session/update", params=quiet["frame"]["params"])], "direction"),
+        (link + [rpc("conductor", id=7, method="initialize", params=client)], "direction"),
+        (link + [rpc("conductor", id=7, method="session/new", params=dict(mcpServers=[]))], "NewSessionRequest"),
+        (link + plain("session/list", {}, {}), "ListSessionsResponse"),
+        (bare + [rpc("proxy", method="quota/status_update", params=dict(pools=[]))], "quota not advertised"),
     ]
     bad = run(folder, *(t for t, _ in errors), expected=1)
     assert not bad["connections"][0]["methods"]

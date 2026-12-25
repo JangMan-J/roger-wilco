@@ -25,6 +25,9 @@ class Rules:
                 if not isinstance(grants.get(method.split('/')[1]), dict):
                     yield 'missing cursor grant'
             if method == 'session/resume':
+                if params.get('replayFrom') is not None:
+                    # The replay announces the cursors anew, possibly by other message IDs.
+                    self.cursors = {key: v for key, v in self.cursors.items() if key[0] != sid}
                 r = self.replays.get(sid)
                 if params.get('replayFrom') is None:
                     self.silent[sid] += 1

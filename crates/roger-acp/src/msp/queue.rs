@@ -38,12 +38,9 @@ impl Submission {
         let mut out: Vec<_> = self
             .ids
             .into_iter()
-            .map(|id| result(id, json!({"messageId":key})))
+            .map(|id| result(id, crate::acp::receipt(key)))
             .collect();
-        out.push(update(
-            sid,
-            json!({"sessionUpdate":"user_message","messageId":key,"content":self.content}),
-        ));
+        out.push(update(sid, crate::acp::user(key, self.content)));
         out
     }
 }
@@ -69,7 +66,9 @@ impl Bridge {
         let s = self.sessions.get_mut(sid).expect("checked session");
         let retry = match p.get("idempotencyKey") {
             None | Some(Value::Null) => None,
-            Some(Value::String(k)) if (1..=255).contains(&k.chars().count()) => {
+            Some(Value::String(k))
+                if agent_client_protocol::v2::schema::IdempotencyKey::new(k.as_str()).is_ok() =>
+            {
                 let admitting = self.calls.values_mut().filter_map(|(_, step)| match step {
                     Pending::Prompt(owner, sub) | Pending::Steer(owner, sub, _) if owner == sid => {
                         Some(sub)
@@ -87,7 +86,7 @@ impl Bridge {
                     return vec![error(id, -32603, "Cannot open session receipts")];
                 }
                 match s.receipts.lookup(k) {
-                    Ok(Some(prior)) => return vec![result(id, json!({"messageId":prior}))],
+                    Ok(Some(prior)) => return vec![result(id, crate::acp::receipt(prior))],
                     Err(msg) => return vec![error(id, -32603, msg)],
                     Ok(None) => Some(k.clone()),
                 }

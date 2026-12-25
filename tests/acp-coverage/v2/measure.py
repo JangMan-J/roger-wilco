@@ -23,6 +23,15 @@ ANCHOR = {"client": "#clientToAgent", "agent": "#agentToClient",
           "conductor": "#proxyExchange", "proxy": "#proxyExchange"}
 DIRECTION = {"to-donor": "client", "from-donor": "agent"}
 INITIALIZE = {"initialize", "proxy/initialize"}
+# Proxy chains: a plain message on a conductor link is predecessor traffic. The
+# conductor speaks as the Client there, the proxy as the Agent.
+PREDECESSOR = {"conductor": "client", "proxy": "agent"}
+
+
+def role_of(sender, method):
+    if sender not in PREDECESSOR or method.startswith("proxy/") or method == "$/cancel_request":
+        return sender
+    return PREDECESSOR[sender]
 
 
 class Connection:
@@ -65,17 +74,20 @@ class Connection:
             kind = "request" if "id" in frame else "notification"
             name = frame["method"]
             method = "_*" if name.startswith("_") else name
-            if (sender, kind, method) not in self.routes:
+            role = role_of(sender, method)
+            # Only `proxy/initialize` initializes a conductor link.
+            if (role, kind, method) not in self.routes or (role != sender and method == "initialize"):
                 self.issue(f"schema: unknown ACPv2 method or wrong {sender} {kind} direction")
                 return
             body = params = frame.get("params", {})
-            if not self.payload(sender, kind, method, body):
+            if not self.payload(role, kind, method, body):
                 return
-            if not self.valid(ANCHOR[sender], frame):
-                self.issue(f"schema: {ANCHOR[sender]} {method}")
+            if not self.valid(ANCHOR[role], frame):
+                self.issue(f"schema: {ANCHOR[role]} {method}")
                 return
             if (method == "elicitation/create" and body.get("mode") in ("form", "url")
-                    and "requestId" in body and ("client", body["requestId"]) not in self.pending):
+                    and "requestId" in body
+                    and ("client" if role == sender else "conductor", body["requestId"]) not in self.pending):
                 self.issue("elicitation scope does not name a pending Client request")
             if method in INITIALIZE:
                 if self.used or any(m in INITIALIZE for m, _, _ in self.pending.values()):
@@ -100,9 +112,10 @@ class Connection:
                 self.issue("response without matching opposite-side request")
                 return
             method, params, origin = pending
+            role = role_of(sender, method)
             kind = "result" if "result" in frame else "error"
             body = frame[kind]
-            if not self.payload(sender, kind, method, body):
+            if not self.payload(role, kind, method, body):
                 return
             if method in INITIALIZE and kind == "result":
                 if method == "proxy/initialize" and not self.forwarded:
@@ -127,12 +140,17 @@ class Connection:
         if method == "session/update":
             name = body["update"]["sessionUpdate"]
             self.updates[name if name in self.index["updates"] else "*"] += 1
-        if sender in ("client", "agent"):
+        # Ordinary role rules also cover predecessor traffic, and learn the
+        # negotiated capabilities from `proxy/initialize`.
+        seen = "initialize" if method == "proxy/initialize" else method
+        if method == "proxy/initialize":
+            role = PREDECESSOR[sender]
+        if role in ("client", "agent"):
             for rule in self.rules:
                 # For replies use the request's line as the start of the observation window.
-                for finding in rule.observe(origin, sender, method, kind, body, params):
+                for finding in rule.observe(origin, role, seen, kind, body, params):
                     self.issue(finding)
-        elif method == "proxy/successor" and kind != "error":
+        if method == "proxy/successor" and kind != "error":
             # The outer schema deliberately leaves the wrapped payload open.
             role = "client" if sender == "proxy" else "agent"
             inner = params["method"]

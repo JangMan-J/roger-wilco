@@ -147,10 +147,7 @@ impl Ingress {
             };
             let mut replacement = None;
             let result = match request.method.as_ref() {
-                "session/request_permission" => match policy.option(params, self) {
-                    Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
-                    None => json!({"outcome":{"outcome":"cancelled"}}),
-                },
+                "session/request_permission" => crate::acp::permission(policy.option(params, self)),
                 "elicitation/create"
                     if !self.msp_adapter && !params.get("mode").is_some_and(|v| v == "url") =>
                 {
@@ -168,7 +165,7 @@ impl Ingress {
                         // Request-scoped setup questions have no conversation to write to.
                         eprintln!("{text}");
                     }
-                    json!({"action":"cancel"})
+                    crate::acp::cancelled()
                 }
                 _ => return Some(frame),
             };

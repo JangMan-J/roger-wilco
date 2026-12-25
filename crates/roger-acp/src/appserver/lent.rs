@@ -34,6 +34,10 @@ pub(super) struct Opening {
     pub cwd: String,
     /// The thread to resume, and whether the client asked for its history.
     pub resume: Option<(String, bool)>,
+    /// The thread to fork, and the turn before which to cut it.
+    pub fork: Option<(String, Option<String>)>,
+    /// Option values the client sent along.
+    pub choices: Vec<(String, String)>,
     /// What the client appends to the donor's instructions.
     pub instructions: Option<String>,
     servers: Vec<Server>,
@@ -47,8 +51,10 @@ fn meta() -> Value {
 }
 
 fn message(id: &str, server: &str, method: &str, params: Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"method":"mcp/message","params":{
-        "serverId":server,"requestId":id,"method":method,"params":params}})
+    use agent_client_protocol::v2::schema::{CLIENT_METHOD_NAMES, MessageMcpRequest};
+    let request = MessageMcpRequest::new(server.to_owned(), id.to_owned(), method)
+        .params(params.as_object().cloned());
+    crate::acp::request(json!(id), CLIENT_METHOD_NAMES.mcp_message, json!(request))
 }
 
 impl Opening {
@@ -78,6 +84,8 @@ impl Opening {
             client,
             cwd: cwd.into(),
             resume: None,
+            fork: None,
+            choices: Vec::new(),
             instructions: (!appended.is_empty()).then(|| appended.join("\n\n")),
             servers,
             cursor: None,

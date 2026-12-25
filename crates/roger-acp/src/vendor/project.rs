@@ -80,6 +80,82 @@ pub(super) fn commands(result: &Value) -> Value {
     json!({"availableCommands": list})
 }
 
+/// A donor model/options catalog -> ACP `SessionOptionsResponse` configOptions.
+/// Accepts either a nested `{"result": {...}}` wrapper or a flat object.
+pub(super) fn options(result: &Value) -> Value {
+    let body = result
+        .get("result")
+        .filter(|v| v.is_object())
+        .unwrap_or(result);
+    let Some(models) = body["availableModels"].as_array().filter(|a| !a.is_empty()) else {
+        return json!({"configOptions": []});
+    };
+    let select_items = |items: &[Value], id_key: &str, name_key: &str| -> Vec<Value> {
+        items
+            .iter()
+            .filter_map(|item| {
+                let value = item[id_key].as_str().or_else(|| item["value"].as_str())?;
+                let mut entry = json!({
+                    "value": value,
+                    "name": item[name_key].as_str().unwrap_or(value),
+                });
+                if let Some(desc) = item["description"].as_str() {
+                    entry["description"] = json!(desc);
+                }
+                Some(entry)
+            })
+            .collect()
+    };
+    let model_opts = select_items(models, "modelId", "name");
+    if model_opts.is_empty() {
+        return json!({"configOptions": []});
+    }
+    let current_model = body["currentModelId"]
+        .as_str()
+        .or_else(|| model_opts[0]["value"].as_str())
+        .unwrap_or_default();
+    let mut config_options = vec![json!({
+        "configId": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": current_model,
+        "options": model_opts,
+    })];
+    if let Some(selected) = models
+        .iter()
+        .find(|m| m["modelId"].as_str() == Some(current_model))
+        && let Some(efforts) = selected
+            .pointer("/_meta/reasoningEfforts")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+    {
+        let effort_opts = select_items(efforts, "id", "label");
+        if !effort_opts.is_empty() {
+            let current_effort = selected
+                .pointer("/_meta/reasoningEffort")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    efforts
+                        .iter()
+                        .find(|e| e["default"] == true)
+                        .and_then(|e| e["value"].as_str().or_else(|| e["id"].as_str()))
+                })
+                .or_else(|| effort_opts[0]["value"].as_str())
+                .unwrap_or_default();
+            config_options.push(json!({
+                "configId": "reasoning_effort",
+                "name": "Reasoning Effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": current_effort,
+                "options": effort_opts,
+            }));
+        }
+    }
+    json!({"configOptions": config_options})
+}
+
 /// A per-session usage block -> ACP work token counts.
 pub(super) fn usage(result: &Value) -> Value {
     let u = &result["usage"];
@@ -186,5 +262,42 @@ mod tests {
         assert_eq!(r["inputTokens"], json!(10));
         assert_eq!(r["cachedWriteTokens"], json!(1));
         assert_eq!(r["thoughtTokens"], json!(4));
+    }
+
+    #[test]
+    fn options_maps_nested_models_and_efforts() {
+        let r = options(&json!({
+            "result": {
+                "currentModelId": "model-a",
+                "availableModels": [
+                    {"modelId": "default", "name": "Auto", "description": "Balanced"},
+                    {
+                        "modelId": "model-a",
+                        "name": "Model A",
+                        "description": "Flagship",
+                        "_meta": {
+                            "reasoningEffort": "high",
+                            "reasoningEfforts": [
+                                {"id": "low", "value": "low", "label": "Low", "default": false},
+                                {"id": "high", "value": "high", "label": "High", "default": true}
+                            ]
+                        }
+                    }
+                ]
+            }
+        }));
+        let opts = r["configOptions"].as_array().unwrap();
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0]["configId"], json!("model"));
+        assert_eq!(opts[0]["category"], json!("model"));
+        assert_eq!(opts[0]["currentValue"], json!("model-a"));
+        assert_eq!(opts[0]["options"].as_array().unwrap().len(), 2);
+        assert_eq!(opts[0]["options"][0]["value"], json!("default"));
+        assert_eq!(opts[0]["options"][0]["name"], json!("Auto"));
+        assert_eq!(opts[1]["configId"], json!("reasoning_effort"));
+        assert_eq!(opts[1]["category"], json!("thought_level"));
+        assert_eq!(opts[1]["currentValue"], json!("high"));
+        assert_eq!(opts[1]["options"].as_array().unwrap().len(), 2);
+        assert_eq!(options(&json!({})), json!({"configOptions": []}));
     }
 }

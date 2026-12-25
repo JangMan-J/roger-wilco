@@ -210,13 +210,17 @@ fn local(s: &mut Synth, method: &str, params: Value) -> Value {
 fn options_follow_session_selectors_and_commands() {
     let mut s = synth();
     let init = init_with(&mut s, json!({}));
-    for key in ["options", "status", "list"] {
+    for key in ["status", "list"] {
         assert_eq!(init["capabilities"]["session"][key], json!({}));
     }
+    assert!(
+        init["capabilities"]["session"].get("options").is_none(),
+        "preview must not be advertised without a real read-only source"
+    );
     let method = "session/options";
     assert_eq!(
-        local(&mut s, method, json!({}))["result"],
-        json!({"configOptions":[]})
+        local(&mut s, method, json!({"cwd": "/w"}))["error"]["code"],
+        -32601
     );
     let params = json!({"sessionId":S});
     assert_eq!(
@@ -669,7 +673,7 @@ async fn native_ingress_answers_only_missing_status() {
                 }
                 1 => assert_eq!(
                     answer["result"]["state"],
-                    json!({"sessionUpdate":"state_update","state":"running","background":[]})
+                    json!({"state":"running","background":[]})
                 ),
                 2 => assert_eq!(answer["result"], json!({"status":"saved"})),
                 _ => {
@@ -701,7 +705,6 @@ fn missing_baseline_methods_are_synthesized_per_primitive() {
             "session/resume via session/load",
             "session/close",
             "session/list",
-            "session/options",
             "session/status"
         ])
     );
@@ -714,6 +717,29 @@ fn missing_baseline_methods_are_synthesized_per_primitive() {
         client(&out)[0]["result"]["sessions"],
         json!([{"sessionId": S, "cwd": "/w"}])
     );
+    assert_eq!(
+        local(&mut s, "session/list", json!({"cursor": "bogus"}))["error"]["code"],
+        -32602
+    );
+    // Deleting a session removes its local state so synthesized list/status agree with the donor.
+    let del = s.on_client(request(
+        json!(99),
+        "session/delete",
+        json!({"sessionId": S}),
+    ));
+    assert_eq!(agent(&del)[0]["method"], "session/delete");
+    assert_eq!(client(&s.on_agent(ok(json!(99), json!({}))))[0]["id"], 99);
+    assert_eq!(
+        local(&mut s, "session/list", json!({}))["result"]["sessions"],
+        json!([])
+    );
+    assert_eq!(
+        local(&mut s, "session/status", json!({"sessionId": S}))["error"]["code"],
+        -32002
+    );
+
+    s.on_client(request(json!(101), "session/new", json!({"cwd": "/w"})));
+    s.on_agent(ok(json!(101), json!({"sessionId": S})));
 
     // Resume without replay through load: the replayed history is dropped.
     let out = s.on_client(request(

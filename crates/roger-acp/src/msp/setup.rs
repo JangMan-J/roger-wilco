@@ -332,9 +332,7 @@ impl Bridge {
             if p["sessionId"] != sid {
                 return true;
             }
-            out.push(Out::Client(
-                json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}}),
-            ));
+            out.push(Out::Client(crate::acp::cancel(id.clone())));
             false
         });
         out

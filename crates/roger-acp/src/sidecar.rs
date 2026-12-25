@@ -617,6 +617,72 @@ impl SidecarClient {
         self.post_json(path, payload).await
     }
 
+    /// Unary POST preserving the HTTP status and decoded JSON body. A Connect
+    /// `404` carrying `{"code":"not_found"}` is a resource miss on the active
+    /// listener, so it does not evict `cached_port`.
+    pub(crate) async fn call_status(
+        &self,
+        path: &str,
+        payload: &Value,
+    ) -> Result<(u16, Value), String> {
+        let is_resource_miss = |status: u16, value: &Value| {
+            status == 404 && value.get("code").and_then(Value::as_str) == Some("not_found")
+        };
+        let cached = self.cached_port.lock().ok().and_then(|g| *g);
+        if let Some(port) = cached {
+            match self.post_to_port(port, path, payload).await {
+                Ok((status, value))
+                    if (200..300).contains(&status) || is_resource_miss(status, &value) =>
+                {
+                    return Ok((status, value));
+                }
+                Ok((404, _)) | Err(_) => {
+                    if let Ok(mut g) = self.cached_port.lock()
+                        && *g == Some(port)
+                    {
+                        *g = None;
+                    }
+                }
+                Ok((status, value)) => return Ok((status, value)),
+            }
+        }
+
+        let root_pid = self.pid.load(Ordering::Acquire);
+        if root_pid == 0 {
+            return Err("sidecar donor process is not running".into());
+        }
+        let candidates = discover_loopback_ports(root_pid);
+        if candidates.is_empty() {
+            return Err(format!(
+                "no loopback sidecar listener found for donor pid {root_pid}"
+            ));
+        }
+
+        let mut last_err = String::from("no sidecar candidate accepted request");
+        for port in candidates {
+            match self.post_to_port(port, path, payload).await {
+                Ok((status, value))
+                    if (200..300).contains(&status) || is_resource_miss(status, &value) =>
+                {
+                    if let Ok(mut g) = self.cached_port.lock() {
+                        *g = Some(port);
+                    }
+                    return Ok((status, value));
+                }
+                Ok((404, _)) => {
+                    last_err = format!("sidecar port {port} returned HTTP 404");
+                }
+                Ok((status, value)) => {
+                    return Ok((status, value));
+                }
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     /// Open a server-streaming Connect call and yield each frame's JSON message.
     /// Frames are the Connect envelope: 1 flag byte, 4-byte big-endian length,
     /// then a JSON message body.
@@ -1180,7 +1246,7 @@ mod tests {
             spec.apply_request(method, &mut params);
             params.remove("_meta")
         };
-        let lent = json!([{"type": "acp", "name": "pi", "serverId": "pi:1"}]);
+        let lent = json!([{"type": "acp", "name": "host", "serverId": "host:1"}]);
         let kept = Some(json!({"claudeCode": {"options": {"tools": ["Agent", "Skill"]}}}));
         for method in ["session/new", "session/resume", "session/fork"] {
             assert_eq!(setup(method, json!({"mcpServers": lent})), kept, "{method}");

@@ -7,13 +7,14 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
-/// One of the three translated item kinds, kept so a later delta with no
+/// The translated item kind, kept so a later delta with no
 /// `item/started` can still be classified.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Message,
     Thought,
     Tool,
+    Subagent,
     Compaction,
 }
 
@@ -21,6 +22,7 @@ impl Kind {
     fn of(item: &Value) -> Option<Self> {
         match item["kind"].as_str()? {
             "toolCall" => Some(Self::Tool),
+            "subagent" => Some(Self::Subagent),
             "agentMessage" => Some(Self::Message),
             "reasoning" => Some(Self::Thought),
             "compaction" => Some(Self::Compaction),
@@ -49,6 +51,10 @@ struct Item {
 #[derive(Default)]
 pub(super) struct Updates {
     items: HashMap<String, Item>,
+    /// Live child session -> durable owner-command target. Reset with the request.
+    pub(super) children: HashMap<String, String>,
+    /// Only anchor a completed request to an answer the client actually received.
+    pub(super) last_answer: Option<String>,
 }
 
 impl Updates {
@@ -93,11 +99,6 @@ impl Updates {
         let Some(id) = item["itemId"].as_str() else {
             return vec![];
         };
-        if item["kind"].as_str() == Some("subagent") {
-            return super::setup::subagent(item)
-                .map(|body| vec![send(session, body)])
-                .unwrap_or_default();
-        }
         let Some(kind) = Kind::of(item) else {
             return vec![];
         };
@@ -112,6 +113,29 @@ impl Updates {
             entry.revision = revision;
         }
         entry.kind = Some(kind);
+        if kind == Kind::Subagent {
+            entry.done = method == "item/completed";
+            let Some(child) =
+                super::session_info::nonblank(&item["childSessionId"]).filter(|c| *c != session)
+            else {
+                return vec![];
+            };
+            let mut body = super::setup::subagent(item, child);
+            if !entry.done
+                && item["depth"] == 1
+                && item["status"] == "inProgress"
+                && item["controlStatus"] == "running"
+                && let Some(target) = super::session_info::nonblank(&item["subagentId"])
+            {
+                self.children.insert(child.to_owned(), target.to_owned());
+                body["capabilities"] = json!({"cancel":{}});
+            } else {
+                self.children.remove(child);
+                body["capabilities"] = Value::Null;
+            }
+            return vec![send(session, body)];
+        }
+        self.last_answer = None;
         match kind {
             Kind::Tool => {
                 // Every accepted revision is emitted; the cancel book reads
@@ -161,6 +185,9 @@ impl Updates {
                 // was streamed or the completion carries more than was.
                 entry.done = true;
                 let whole = whole_text(item);
+                if kind == Kind::Message && (!whole.is_empty() || !entry.streamed.is_empty()) {
+                    self.last_answer = Some(id.to_owned());
+                }
                 if whole.is_empty() || whole == entry.streamed {
                     return vec![];
                 }
@@ -190,7 +217,10 @@ impl Updates {
         };
         // Tool output belongs on the item revisions, not on a text chunk.
         // A thought is its summary parts; any other field is not for the host.
-        if entry.done || kind == Kind::Tool || (kind == Kind::Thought && slot.is_none()) {
+        if entry.done
+            || matches!(kind, Kind::Tool | Kind::Subagent)
+            || (kind == Kind::Thought && slot.is_none())
+        {
             return vec![];
         }
         entry.kind = Some(kind);

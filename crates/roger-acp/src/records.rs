@@ -2,9 +2,7 @@
 //! before passing it on. Nothing is picked out: a frame nobody expected is the one that
 //! is wanted later. Setup requests can carry credentials, so the files are the owner's only.
 //! A delivery is intent, not confirmation that the other side acted.
-use crate::{
-    Channel, ConnectTo, Error, TransportFrame, acp_error, drive_endpoint, state, stdio,
-};
+use crate::{Channel, ConnectTo, Error, TransportFrame, acp_error, drive_endpoint, state, stdio};
 use agent_client_protocol::ConnectionDriver;
 use futures::StreamExt;
 use redb::{ReadableTable, TableDefinition};
@@ -28,6 +26,8 @@ pub(super) struct Records {
     client: Arc<LocalClient>,
     donor: Arc<str>,
     model: Arc<str>,
+    #[cfg(test)]
+    fail_append: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for Records {
@@ -59,12 +59,18 @@ impl Records {
             client: Arc::new(LocalClient::register(&dir)?),
             donor: donor.into(),
             model: model.into(),
+            #[cfg(test)]
+            fail_append: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
     fn append(&self, direction: Direction, frames: &[TransportFrame]) -> Result<(), Error> {
         if frames.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if self.fail_append.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(acp_error("injected record write failure"));
         }
         let txn = self.client.database().begin_write().map_err(acp_error)?;
         {
@@ -143,4 +149,59 @@ pub(super) async fn forward(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::{RawJsonRpcId, RawJsonRpcMessage};
+    use redb::ReadableDatabase;
+
+    fn test_records(dir: &std::path::Path, fail: bool) -> Records {
+        std::fs::create_dir_all(dir).unwrap();
+        let client = Arc::new(LocalClient::register(dir).unwrap());
+        Records {
+            client,
+            donor: "fixture".into(),
+            model: "m".into(),
+            #[cfg(test)]
+            fail_append: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(fail)),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_record_commit_blocks_delivery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let records = test_records(tmp.path(), true);
+        let (sender_end, pipe_in) = Channel::duplex();
+        let (pipe_out, mut receiver_end) = Channel::duplex();
+        let msg = RawJsonRpcMessage::request(
+            "session/list".into(),
+            serde_json::json!({}),
+            RawJsonRpcId::Number(1),
+        )
+        .unwrap();
+        pipe_in
+            .tx
+            .unbounded_send(TransportFrame::Single(msg))
+            .unwrap();
+        drop(pipe_in.tx);
+        let err = forward(
+            Channel::new(sender_end.rx, pipe_out.tx),
+            Some(&records),
+            Direction::ToDonor,
+        )
+        .await;
+        assert!(err.is_err(), "failed record commit must fail forward");
+        assert!(
+            receiver_end.rx.next().await.is_none(),
+            "unrecorded frame must never reach downstream receiver"
+        );
+        let txn = records.client.database().begin_read().unwrap();
+        assert!(
+            txn.open_table(EVENTS).is_err(),
+            "no record table row should commit on failure"
+        );
+        sender_end.tx.close_channel();
+    }
 }

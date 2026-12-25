@@ -37,6 +37,16 @@ pub(super) async fn run(
             open_policy.outcome_check.clone(),
             open_policy.diagnostic_rules.clone(),
         );
+        // A configured failure log is an event-only quota source. Serve
+        // only its last observed snapshot, and only in the absence of a
+        // native read. Do not infer remaining capacity from session tokens.
+        let quota_log = outcomes.enabled()
+            && open_policy
+                .diagnostic_rules
+                .iter()
+                .any(|rule| rule.class == "usage_limit");
+        let mut local_quota = false;
+        let mut last_quota = None;
         let setup_meta = open_policy.setup_meta.clone();
         let sidecar = open_policy.sidecar_client.clone();
         let detected_for_sidecar = detected_version.clone();
@@ -45,6 +55,7 @@ pub(super) async fn run(
                 .as_ref()
                 .is_some_and(|v| v.load(Ordering::Relaxed) == 1)
         };
+        let mut account_changes = HashSet::new();
         let mut init_ids: HashSet<Id> = HashSet::new();
         let mut setup_ids: HashSet<Id> = HashSet::new();
         let mut sidecar_tasks: FuturesUnordered<
@@ -68,11 +79,19 @@ pub(super) async fn run(
                     if let Single(Message::Request(request)) = &mut frame {
                         if request.method.as_ref() == "initialize" {
                             init_ids.insert(request.id.clone());
+                        } else if local_quota && matches!(request.method.as_ref(),"auth/login"|"auth/logout") {
+                            account_changes.insert(request.id.clone());
                         } else if matches!(
                             request.method.as_ref(),
                             "session/new" | "session/resume" | "session/load"
                         ) {
                             setup_ids.insert(request.id.clone());
+                        }
+                        if local_quota && request.method.as_ref() == "quota/status" {
+                            let snapshot = last_quota.clone().ok_or_else(||
+                                Error::internal_error().data("No quota snapshot observed"));
+                            host.tx.unbounded_send(Single(Message::response(request.id.clone(),snapshot))).map_err(acp_error)?;
+                            continue;
                         }
                         if let Some(meta_spec) = &setup_meta
                             && let Some(Object(params)) = &mut request.params
@@ -170,11 +189,23 @@ pub(super) async fn run(
                                 }));
                             }
                         }
+                        if was_init && quota_log && result["protocolVersion"] == 2 {
+                            local_quota = !result["capabilities"]["quota"].is_object();
+                            if local_quota {
+                                result["capabilities"]["quota"] = json!({});
+                            }
+                            last_quota = None;
+                        }
+                        if account_changes.remove(id) {
+                            last_quota = None;
+                        }
                     } else if let Single(Message::Response(Reply::Error { id, .. })) = &frame {
+                        account_changes.remove(id);
                         init_ids.remove(id);
                         setup_ids.remove(id);
                     } else if let Single(Message::Notification(note)) = &mut frame {
                         model.notification(note);
+                        if note.method.as_ref() == "auth/status_update" {last_quota = None;}
                         if note.method.as_ref() == "session/update"
                             && let Some(Object(params)) = &mut note.params
                         {
@@ -203,6 +234,9 @@ pub(super) async fn run(
                                     && let Some(sid) = &sid
                                     && let Some(quota_note) = outcomes.inspect_completion(sid, update).await
                                 {
+                                    if local_quota {
+                                        last_quota = quota_note.params.clone().map(|p|p.into_value());
+                                    }
                                     let _ = host.tx.unbounded_send(Single(Message::Notification(quota_note)));
                                 }
                             }

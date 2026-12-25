@@ -24,7 +24,8 @@ struct Binding {
     needs_resume: bool,
     // Last successful setter per option, in application order.
     settings: Vec<(String, Request)>,
-    active: Option<String>,
+    active: Option<(String, Value)>,
+    settled: HashMap<String, Value>,
     failed: HashSet<String>,
 }
 
@@ -33,6 +34,7 @@ enum Pending {
     Initialize(Request),
     Setup(Params),
     Close(String),
+    Rewind(String),
     Prompt {
         sid: String,
         key: String,
@@ -105,10 +107,25 @@ impl State {
             if method == "session/prompt" && binding.failed.contains(key) {
                 return reject(host, id, lost());
             }
+            if method == "session/prompt"
+                && !key.is_empty()
+                && let Some(receipt) = binding.settled.get(key)
+            {
+                return send(host, Message::response(id, Ok(receipt.clone())));
+            }
             if binding.needs_resume
                 && !matches!(
                     method,
-                    "session/resume" | "session/load" | "session/close" | "session/delete"
+                    "session/resume"
+                        | "session/load"
+                        | "session/close"
+                        | "session/delete"
+                        | "session/status"
+                        | "session/options"
+                        | "session/set_title"
+                        | "session/archive"
+                        | "session/unarchive"
+                        | "session/fork"
                 )
             {
                 if self.resuming(sid) {
@@ -126,10 +143,16 @@ impl State {
         }
         let pending = match method {
             "initialize" => Pending::Initialize(request.clone()),
-            "session/new" | "session/resume" | "session/load" | "session/fork" => {
-                Pending::Setup(p.clone())
+            "session/new" | "session/resume" | "session/load" => Pending::Setup(p.clone()),
+            "session/fork" => {
+                // A fork binds the returned identity, not the source or its cut.
+                let mut setup = p.clone();
+                setup.remove("sessionId");
+                setup.remove("cursorId");
+                Pending::Setup(setup)
             }
-            "session/close" | "session/delete" => Pending::Close(sid.into()),
+            "session/close" | "session/delete" | "session/archive" => Pending::Close(sid.into()),
+            "session/rewind" => Pending::Rewind(sid.into()),
             "session/set_config_option" | "session/set_mode" | "session/set_model" => {
                 let option = match method {
                     "session/set_mode" => "mode",
@@ -195,6 +218,11 @@ impl State {
                 (Pending::Close(sid), Reply::Result { .. }) => {
                     self.sessions.remove(&sid);
                 }
+                (Pending::Rewind(sid), Reply::Result { .. }) => {
+                    if let Some(binding) = self.sessions.get_mut(&sid) {
+                        binding.settled.clear();
+                    }
+                }
                 (Pending::Setting(sid, option, request), Reply::Result { .. }) => {
                     if let Some(binding) = self.sessions.get_mut(&sid) {
                         binding.settings.retain(|(key, _)| key != &option);
@@ -238,7 +266,15 @@ impl State {
                 ) => {
                     if let Some(binding) = self.sessions.get_mut(&sid) {
                         match reply {
-                            Reply::Result { .. } if !completed => binding.active = Some(key),
+                            Reply::Result { result, .. } => {
+                                if completed {
+                                    if !key.is_empty() {
+                                        binding.settled.insert(key, result.clone());
+                                    }
+                                } else {
+                                    binding.active = Some((key, result.clone()));
+                                }
+                            }
                             Reply::Error { error, .. }
                                 if let Some(rule) = target.worker_stopped.as_ref()
                                     && rule.code == error.code
@@ -282,6 +318,14 @@ impl State {
                     self.sessions.remove(sid);
                 }
                 "session/update"
+                    if p.get("update")
+                        .is_some_and(|u| u["sessionUpdate"] == "session_rewound") =>
+                {
+                    if let Some(binding) = self.sessions.get_mut(sid) {
+                        binding.settled.clear();
+                    }
+                }
+                "session/update"
                     if let Some(update) = p.get("update")
                         && update["sessionUpdate"] == "state_update"
                         // vocab-allow: ACP state_update wire value
@@ -291,8 +335,11 @@ impl State {
                     if self.resuming(sid) {
                         return Ok(());
                     }
-                    if let Some(binding) = self.sessions.get_mut(sid) {
-                        binding.active = None;
+                    if let Some(binding) = self.sessions.get_mut(sid)
+                        && let Some((key, receipt)) = binding.active.take()
+                        && !key.is_empty()
+                    {
+                        binding.settled.insert(key, receipt);
                     }
                     // The last update may precede the insertion receipt on the wire.
                     for pending in self.pending.values_mut() {
@@ -328,7 +375,7 @@ impl State {
         }
         for (sid, binding) in &mut self.sessions {
             binding.needs_resume = true;
-            if let Some(key) = binding.active.take() {
+            if let Some((key, _)) = binding.active.take() {
                 if !key.is_empty() {
                     binding.failed.insert(key);
                 }
@@ -376,8 +423,8 @@ pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
     records: &Records,
     start: impl Fn(Channel) -> F,
 ) -> Result<(), Error> {
-    let (mut host, driver) = records.stdio();
-    drive_endpoint(driver, async {
+    let (host, driver) = records.stdio();
+    drive_endpoint(driver, crate::acp::run(host, |mut host| async move {
         let mut state = State::default();
         let mut first = None;
         loop {
@@ -444,5 +491,5 @@ pub(super) async fn open<F: Future<Output = Result<(), Error>>>(
                 }
             }
         }
-    }).await
+    })).await
 }

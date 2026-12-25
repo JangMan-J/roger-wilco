@@ -70,6 +70,11 @@ def audit(case, folder, frames, terminals):
     require(methods.count('turn/start') == len(terminals) == (2 if case == 'work' else 1), methods, terminals)
     updates = [f['params']['update'] for f in frames if f.get('method') == 'session/update']
     if case == 'work':
+        calls = [u for u in updates if u['sessionUpdate'] == 'token_usage']
+        require([(u['usage']['inputTokens'], u['usage']['outputTokens'], u['usage']['totalTokens'])
+                 for u in calls] == [(100,17,117),(60,13,73),(9,3,12)], 'counted-once SDK calls', calls)
+        require(calls[0]['usage']['cachedReadTokens'] == 15 and calls[0]['usage']['thoughtTokens'] == 4,
+                'cache and reasoning should be subsets', calls)
         for terminal, expected in zip(terminals, [(160, 30, 190, 23, 5, 6), (9, 3, 12, 0, 0, 0)]):
             usage = terminal.get('usage') or {}
             keys = ('inputTokens', 'outputTokens', 'totalTokens', 'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens')
@@ -160,6 +165,10 @@ async def exercise(proc, case, log, frames, terminals):
                        **({'elicitation': {'form': {}}} if case == 'form' else {})})
     init = await receive(1)
     require(init['protocolVersion'] == 2, init)
+    if case == 'quota':
+        require(init['capabilities'].get('quota') == {}, 'quota not advertised', init)
+        send(19, 'quota/status')
+        await receive(19, reject=True)  # The seed contained no account snapshot.
     if case == 'resumed':
         stored = '01a29c19-baf7-7ac3-ba82-5b54507ebf23'
         send(2, 'session/resume', sessionId=stored, cwd=str(Path(log.name).parent), mcpServers=[])
@@ -291,6 +300,10 @@ async def exercise(proc, case, log, frames, terminals):
         require(any(u.get('messageId') == receipt and u['sessionUpdate'] in ('user_message', 'user_message_chunk')
                     for u in events), 'missing primary insertion', receipt)
         require(sum(u.get('state') == 'running' for u in events) >= n + 1, 'missing running state')
+        if case == 'quota':
+            send(20, 'quota/status')
+            latest = [f['params'] for f in frames if f.get('method') == 'quota/status_update'][-1]
+            require(await receive(20) == latest, 'query and latest meter update disagree')
 
 
 async def check(binary, root, case):

@@ -23,6 +23,7 @@ usage:
   roger acpx appserver [--config JSON] -- PROGRAM [ARG]...
                                         Translate an app-server stdio donor to ACPv2
   roger acpx cascade -- PROGRAM [ARG]... Translate a cascade loopback host to ACPv2
+  roger acpx proxy                      Forward ACPv2 as one proxy in a conductor's chain
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [--synthesize] [-- PROGRAM [ARG]...]
   roger acpx serve [--data-dir DIR] [--socket PATH] [--id CLIENT_ID]
@@ -722,7 +723,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
             );
             open_policy.records = Some(records.clone());
             crate::recovery::open(&plan.target, &records, |channel| {
-                serve_connection(
+                crate::ingest(
                     channel,
                     config.clone(),
                     mode,
@@ -875,6 +876,7 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "msp" => until_shutdown(crate::msp::run(rest)).await,
         "appserver" => until_shutdown(crate::appserver::run(rest)).await,
         "cascade" => until_shutdown(crate::cascade::run(rest)).await,
+        "proxy" => until_shutdown(crate::proxy::run(rest)).await,
         "serve" => run_serve(rest).await,
         "connect" => run_connect(rest).await,
         "hook" => run_hook(rest).await,
@@ -896,12 +898,12 @@ pub fn run(args: &[String]) -> i32 {
         });
     }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
-    if args
-        .first()
-        .is_some_and(|command| {
-            matches!(command.as_str(), "open" | "msp" | "cascade" | "lend" | "appserver")
-        })
-    {
+    if args.first().is_some_and(|command| {
+        matches!(
+            command.as_str(),
+            "open" | "msp" | "cascade" | "lend" | "appserver" | "proxy"
+        )
+    }) {
         // One process per connection: do not multiply host CPU count by N.
         runtime.worker_threads(2);
     }
@@ -915,7 +917,7 @@ pub fn run(args: &[String]) -> i32 {
     let connecting = args.first().is_some_and(|arg| {
         matches!(
             arg.as_str(),
-            "connect" | "open" | "agent" | "msp" | "cascade" | "lend" | "appserver"
+            "connect" | "open" | "agent" | "msp" | "cascade" | "lend" | "appserver" | "proxy"
         )
     });
     let result = rt.block_on(dispatch(args));

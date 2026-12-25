@@ -17,6 +17,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CASCADE = "11111111-2222-3333-4444-555555555555"
+MISSING = "0a00a000-00a0-4000-8000-000000000000"
 
 
 def envelope(flags, payload):
@@ -40,6 +41,13 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
             assert body["source"] == "CORTEX_TRAJECTORY_SOURCE_CLI", body
             assert body["workspaceUris"][0].startswith("file://"), body
+            self.server.trajectories[CASCADE] = {
+                "trajectoryId": "traj-1",
+                "status": "CASCADE_RUN_STATUS_IDLE",
+                "createdTime": "2026-12-25T15:00:00Z",
+                "workspaces": [{"workspaceFolderAbsoluteUri": body["workspaceUris"][0]}],
+                "trajectoryMetadata": {"workspaceUris": body["workspaceUris"]},
+            }
             self._json(200, {"cascadeId": CASCADE})
         elif method == "SubscribeToMcpServerStates":
             # Connect server stream: one PENDING frame, then READY after the
@@ -141,6 +149,42 @@ class Handler(BaseHTTPRequestHandler):
                 "displayName": "Plan",
                 "buckets": [{"bucketId": "weekly", "displayName": "Weekly", "remainingFraction": 0.5}],
             }]}})
+        elif method == "GetAuthStatus":
+            valid = os.environ.get("ACP_AUTH_VALID", "1") == "1"
+            self._json(200, {"authResult": {"hasValidAuth": valid}})
+        elif method == "GetAllCascadeTrajectories":
+            self._json(200, {"trajectorySummaries": dict(self.server.trajectories)})
+        elif method == "GetConversationMetadata":
+            body = json.loads(raw)
+            cid = body.get("conversationId")
+            if cid in self.server.trajectories:
+                self._json(200, {"metadata": self.server.trajectories[cid]["trajectoryMetadata"]})
+            else:
+                self._json(404, {"code": "not_found", "message": f"not_found: trajectory not found: {cid}"})
+        elif method == "UpdateConversationAnnotations":
+            body = json.loads(raw)
+            cid = body["cascadeId"]
+            assert body.get("mergeAnnotations") is True, body
+            if cid not in self.server.trajectories:
+                self._json(404, {"code": "not_found", "message": f"not_found: trajectory not found: {cid}"})
+                return
+            title = body["annotations"]["title"]
+            self.server.trajectories[cid].setdefault("annotations", {})["title"] = title
+            self.server.titles.append((cid, title))
+            self._json(200, {})
+        elif method == "DeleteCascadeTrajectory":
+            body = json.loads(raw)
+            cid = body["cascadeId"]
+            self.server.deleted.append(cid)
+            self.server.trajectories.pop(cid, None)
+            self._json(200, {})
+        elif method == "LoadTrajectory":
+            body = json.loads(raw)
+            cid = body["cascadeId"]
+            if cid in self.server.trajectories:
+                self._json(200, {})
+            else:
+                self._json(404, {"code": "not_found", "message": f"not_found: trajectory not found: {cid}"})
         else:
             self._json(404, {"code": "unimplemented"})
 
@@ -218,6 +262,9 @@ def serve():
     server.subscribed = False
     server.ready_at = None
     server.send_at = None
+    server.trajectories = {}
+    server.titles = []
+    server.deleted = []
     server.frames = FRAMES
     server.server_bind = lambda: None
     scenario = os.environ.get("ACP_SCENARIO", "")
@@ -246,6 +293,10 @@ def serve():
             record("donor_initialize", None)
             emit({"jsonrpc": "2.0", "id": frame["id"], "result": {"protocolVersion": 1}})
         elif frame.get("method") == "session/new":
+            if scenario == "bootstrap-unauth":
+                emit({"jsonrpc": "2.0", "id": frame["id"], "error": {
+                    "code": -32000, "message": "Authentication required"}})
+                return
             # The worker reads the registry once, here.
             registry = None
             if "--data-dir" in sys.argv:
@@ -333,7 +384,8 @@ def drive(binary):
     removal = {"promptSectionCustomizationConfig": {"removePromptSections": ["featured_plugins"]}}
     assert sends[0] == {"plannerConfig": removal}, sends
     assert sends[1] == {"plannerConfig": {**removal, "planModel": "session-model"}}, sends
-    print("ok")
+    drive_lifecycle(binary)
+    drive_auth_signed_out(binary)
     print("ok")
 
 
@@ -377,6 +429,7 @@ def drive_interactions(binary):
         if frame.get("method") == "elicitation/create":
             assert not text_mode, "text mode still forwarded a form"
             elicited = True
+            assert frame["params"]["mode"] == "form", frame
             assert frame["params"]["requestedSchema"]["properties"]["color"], frame
             assert frame["params"]["message"] == "A6 which color?", frame
             assert frame["params"]["sessionId"] == CASCADE, frame
@@ -397,7 +450,7 @@ def drive_interactions(binary):
         assert not elicited and not completed
         assert "A6 which color?" in text and "color" in text, text
     else:
-        assert elicited and completed == ["e1"], (elicited, completed)
+        assert elicited and not completed, "only URL interactions send completion"
     child.kill()
     print("ok")
 
@@ -545,6 +598,144 @@ def drive_declared(binary, scenario):
         assert read["web"] == {"url": "http://127.0.0.1:10/mcp"}, read
         assert "headed" not in read and "acpish" not in read and "late" not in read, read
     print("ok")
+
+
+def drive_lifecycle(binary):
+    """Capabilities and lifecycle: auth/status, session/status, session/set_title, session/delete."""
+    child = subprocess.Popen(
+        [binary, "acp", "cascade", "--", sys.executable, "-I", __file__, "--donor"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+
+    def call(i, method, **params):
+        child.stdin.write(json.dumps(
+            {"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+        child.stdin.flush()
+
+    def recv(i):
+        notes = []
+        while True:
+            line = child.stdout.readline()
+            assert line, "adapter closed early"
+            frame = json.loads(line)
+            if "method" not in frame and frame.get("id") == i:
+                return frame, notes
+            notes.append(frame)
+
+    try:
+        call(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"}, capabilities={})
+        init, _ = recv(1)
+        caps = init["result"]["capabilities"]
+        assert caps["auth"]["status"] == {}, caps
+        assert caps["session"]["delete"] == {}, caps
+        assert caps["session"]["status"] == {}, caps
+        assert caps["session"]["title"] == {}, caps
+
+        # Cold auth/status before session/new bootstraps cleanly.
+        call(2, "auth/status")
+        auth, _ = recv(2)
+        assert auth["result"] == {"state": "authenticated"}, auth
+
+        # Missing sessionId / unknown session checks before creation.
+        call(3, "session/status")
+        assert recv(3)[0]["error"]["code"] == -32602
+        call(4, "session/status", sessionId=MISSING)
+        miss, _ = recv(4)
+        assert miss["error"]["code"] == -32002 and miss["error"]["data"]["sessionId"] == MISSING, miss
+
+        call(5, "session/set_title", sessionId=MISSING, title="Valid")
+        miss_t, _ = recv(5)
+        assert miss_t["error"]["code"] == -32002 and miss_t["error"]["data"]["sessionId"] == MISSING, miss_t
+        call(6, "session/set_title", sessionId=CASCADE, title="   ")
+        assert recv(6)[0]["error"]["code"] == -32602
+        call(7, "session/set_title", sessionId=CASCADE, title="one\ntwo")
+        assert recv(7)[0]["error"]["code"] == -32602
+
+        call(8, "session/delete")
+        assert recv(8)[0]["error"]["code"] == -32602
+        call(9, "session/delete", sessionId=MISSING)
+        assert recv(9)[0]["result"] == {}
+
+        # Open session lifecycle.
+        call(10, "session/new", cwd="/work", mcpServers=[])
+        created, _ = recv(10)
+        assert created["result"]["sessionId"] == CASCADE, created
+
+        call(11, "session/status", sessionId=CASCADE)
+        st, _ = recv(11)
+        assert st["result"]["status"] == "open", st
+        assert st["result"]["state"]["state"] in ("idle", "running"), st
+
+        call(12, "session/set_title", sessionId=CASCADE, title="  Renamed Open  ")
+        titled, notes = recv(12)
+        assert titled["result"] == {"title": "Renamed Open"}, titled
+        assert any(
+            n.get("method") == "session/update"
+            and n["params"]["update"].get("sessionUpdate") == "session_info_update"
+            and n["params"]["update"].get("title") == "Renamed Open"
+            for n in notes
+        ), notes
+
+        call(13, "session/list", cwd="/work")
+        listed, _ = recv(13)
+        assert listed["result"]["sessions"][0]["title"] == "Renamed Open", listed
+
+        # Close -> status becomes saved; set_title still works on saved session.
+        call(14, "session/close", sessionId=CASCADE)
+        recv(14)
+        call(15, "session/status", sessionId=CASCADE)
+        st_saved, _ = recv(15)
+        assert st_saved["result"] == {"status": "saved"}, st_saved
+        call(16, "session/set_title", sessionId=CASCADE, title="Renamed Saved")
+        titled_saved, _ = recv(16)
+        assert titled_saved["result"] == {"title": "Renamed Saved"}, titled_saved
+
+        # Delete -> removed from list; status and resume fail with -32002 + data.sessionId.
+        call(17, "session/delete", sessionId=CASCADE)
+        deleted, _ = recv(17)
+        assert deleted["result"] == {}, deleted
+        call(18, "session/list", cwd="/work")
+        assert recv(18)[0]["result"]["sessions"] == []
+        call(19, "session/status", sessionId=CASCADE)
+        st_gone, _ = recv(19)
+        assert st_gone["error"]["code"] == -32002 and st_gone["error"]["data"]["sessionId"] == CASCADE, st_gone
+        call(20, "session/resume", sessionId=CASCADE, cwd="/work", mcpServers=[])
+        res_gone, _ = recv(20)
+        assert res_gone["error"]["code"] == -32002 and res_gone["error"]["data"]["sessionId"] == CASCADE, res_gone
+    finally:
+        child.kill()
+        child.wait(timeout=5)
+
+
+def drive_auth_signed_out(binary):
+    """auth/status must report unauthenticated instead of -32000 when bootstrap requires auth."""
+    env = {**os.environ, "ACP_SCENARIO": "bootstrap-unauth"}
+    child = subprocess.Popen(
+        [binary, "acp", "cascade", "--", sys.executable, "-I", __file__, "--donor"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        child.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 2, "info": {"name": "probe", "version": "1"}, "capabilities": {}},
+        }) + "\n")
+        child.stdin.flush()
+        while True:
+            frame = json.loads(child.stdout.readline())
+            if "method" not in frame and frame.get("id") == 1:
+                break
+        child.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "auth/status", "params": {},
+        }) + "\n")
+        child.stdin.flush()
+        while True:
+            frame = json.loads(child.stdout.readline())
+            if "method" not in frame and frame.get("id") == 2:
+                assert frame["result"] == {"state": "unauthenticated"}, frame
+                break
+    finally:
+        child.kill()
+        child.wait(timeout=5)
 
 
 if __name__ == "__main__":

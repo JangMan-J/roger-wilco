@@ -24,13 +24,19 @@ fn donor_stdio_lends_host_tools() {
 #[test]
 fn forward_and_bridge() {
     let state = tempfile::tempdir().unwrap();
-    let status = Command::new("python3")
-        .env("XDG_STATE_HOME", state.path())
-        .env("TMPDIR", state.path())
-        .args(["-I", "tests/acp_forward.py", env!("CARGO_BIN_EXE_roger")])
-        // vocab-allow: ACP state_update wire value
-        .env("ACP_STOP_STATE", "idle")
-        .status()
-        .unwrap();
-    assert!(status.success());
+    for script in ["acp_account", "acp_work", "acp_effects", "acp_forward"] {
+        let status = Command::new("python3")
+            .env("XDG_STATE_HOME", state.path())
+            .env("TMPDIR", state.path())
+            // vocab-allow: ACP state_update wire value
+            .env("ACP_STOP_STATE", "idle")
+            .args([
+                "-I",
+                &format!("tests/{script}.py"),
+                env!("CARGO_BIN_EXE_roger"),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script}: {status}");
+    }
 }

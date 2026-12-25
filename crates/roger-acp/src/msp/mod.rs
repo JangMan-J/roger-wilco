@@ -11,6 +11,7 @@ mod setup;
 mod updates;
 
 use crate::steering::{STEERING, STEERING_VERSION};
+use agent_client_protocol::v2::schema::{AuthStatusResponse, AuthStatusUpdateNotification};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io, process::Stdio, time::Duration};
 use tokio::{
@@ -29,23 +30,19 @@ fn command() -> String {
 }
 
 fn result(id: Value, body: Value) -> Out {
-    Out::Client(json!({"jsonrpc":"2.0","id":id,"result":body}))
+    Out::Client(crate::acp::result(id, body))
 }
 
 fn error(id: Value, code: i64, msg: &str) -> Out {
-    Out::Client(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}}))
+    Out::Client(crate::acp::error(id, code, msg))
 }
 
 fn missing(id: Value, sid: &str) -> Out {
-    Out::Client(json!({"jsonrpc":"2.0","id":id,"error":{
-        "code":-32002,"message":"Session not found","data":{"sessionId":sid}
-    }}))
+    Out::Client(crate::acp::missing(id, sid, "Session not found"))
 }
 
 fn update(sid: &str, body: Value) -> Out {
-    Out::Client(
-        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":body}}),
-    )
+    Out::Client(crate::acp::update(sid, body))
 }
 
 fn host(method: &str, params: Value) -> Out {
@@ -65,8 +62,21 @@ enum Pending {
     Steer(String, queue::Submission, String),
     Effort(String, String, String),
     Fit(String, String),
+    Auth,
+    QuotaSeed,
     Quota,
     List,
+    Status(String),
+    Preview(String),
+    EffortPage {
+        sid: String,
+        model: String,
+        cursor: Option<String>,
+    },
+    Options {
+        model: Option<String>,
+        standing: Option<String>,
+    },
     Resume(String, Option<Vec<Value>>),
     Fork,
     Compact(String),
@@ -152,6 +162,7 @@ struct Session {
     message_id: Option<String>,
     tokens: account::Tokens,
     updates: updates::Updates,
+    fork_points: std::collections::HashSet<String>,
     receipts: receipts::Receipts,
 }
 
@@ -196,7 +207,9 @@ struct Bridge {
     ready: bool,
     ephemeral: bool,
     mcp: bool,
+    experimental: bool,
     quota: Option<Value>,
+    quota_waiters: Vec<Value>,
     sessions: HashMap<String, Session>,
     calls: HashMap<String, (Value, Pending)>,
     approvals: HashMap<String, Value>,
@@ -232,6 +245,22 @@ impl Bridge {
                 session.asks.clear();
                 out.extend(session.drop_held());
                 out.extend(session.work.cancel(sid));
+            } else if let Some((parent, target)) =
+                self.sessions.iter_mut().find_map(|(parent, session)| {
+                    session
+                        .updates
+                        .children
+                        .remove(sid)
+                        .map(|target| (parent, target))
+                })
+            {
+                // Admission does not end the child; its parent item reports the outcome.
+                out.push(host(
+                    "subagent/stop",
+                    json!({
+                        "commandId":command(),"sessionId":parent,"subagentId":target
+                    }),
+                ));
             }
             if !id.is_null() {
                 out.push(result(id, json!({})))
@@ -252,7 +281,7 @@ impl Bridge {
                 "initialize",
                 json!({
                     "clientInfo":{"name":"roger","version":env!("CARGO_PKG_VERSION")},
-                    "capabilities":{"requestedCapabilities":["sessionMcp"]}
+                    "capabilities":{"experimentalApi":true,"requestedCapabilities":["sessionMcp"]}
                 }),
             );
         }
@@ -265,17 +294,60 @@ impl Bridge {
                 Err(msg) => vec![error(id, -32602, msg)],
             };
         }
+        if method == "auth/status" {
+            return if self.experimental {
+                self.send(id, Pending::Auth, "account/read", json!({}))
+            } else {
+                vec![error(id, -32601, "Method not found")]
+            };
+        }
         if method == "quota/status" {
-            return vec![result(
-                id,
-                self.quota.clone().unwrap_or_else(|| json!({"pools":[]})),
-            )];
+            if let Some(snapshot) = &self.quota {
+                return vec![result(id, snapshot.clone())];
+            }
+            // Join a pending seed or refresh. A warm seed needs no refresh.
+            self.quota_waiters.push(id);
+            if self
+                .calls
+                .values()
+                .any(|(_, step)| matches!(step, Pending::QuotaSeed | Pending::Quota))
+            {
+                return vec![];
+            }
+            return self.read_quota();
         }
         if method == "session/list" {
             return match session_info::list_params(p) {
                 Ok(params) => self.send(id, Pending::List, "session/list", params),
                 Err(msg) => vec![error(id, -32602, msg)],
             };
+        }
+        if matches!(method, "session/status" | "session/options") {
+            if method == "session/options" {
+                if !p["cwd"]
+                    .as_str()
+                    .is_some_and(|cwd| std::path::Path::new(cwd).is_absolute())
+                {
+                    return vec![error(id, -32602, "Expected absolute cwd")];
+                }
+                if p["sessionId"].is_null() {
+                    return self.preview(id, None, None, None);
+                }
+            }
+            if sid.is_empty() {
+                return vec![error(id, -32602, "Missing sessionId")];
+            }
+            let step = if method == "session/status" {
+                Pending::Status(sid.into())
+            } else {
+                Pending::Preview(sid.into())
+            };
+            return self.send(
+                id,
+                step,
+                "session/read",
+                json!({"sessionId":sid,"excludeItems":true}),
+            );
         }
         if method == "session/set_title" {
             if sid.is_empty() {
@@ -315,7 +387,7 @@ impl Bridge {
             };
         }
         if method == "session/fork" {
-            return match lifecycle::fork_params(p) {
+            return match lifecycle::fork_params(p, self.sessions.get(sid)) {
                 // vocab-allow: MSP method name
                 Ok(params) => self.send(id, Pending::Fork, "session/fork", params),
                 Err(msg) => vec![error(id, -32602, msg)],
@@ -412,6 +484,25 @@ impl Bridge {
         }
     }
 
+    fn read_quota(&mut self) -> Vec<Out> {
+        let method = if self.experimental {
+            "usage/refresh"
+        } else {
+            "usage/read"
+        };
+        self.send(Value::Null, Pending::Quota, method, json!({}))
+    }
+
+    fn settle_quota(&mut self) -> Vec<Out> {
+        self.quota_waiters
+            .drain(..)
+            .map(|id| match &self.quota {
+                Some(snapshot) => result(id, snapshot.clone()),
+                None => error(id, -32603, "No subscription snapshot"),
+            })
+            .collect()
+    }
+
     fn reply(&mut self, key: &str, f: &Value) -> Vec<Out> {
         if let Some(out) = self.cancels.reply(key, f) {
             return out;
@@ -424,7 +515,10 @@ impl Bridge {
         };
         let v = &f["result"];
         if let Some(e) = f.get("error")
-            && !matches!(step, Pending::Models(..) | Pending::Quota)
+            && !matches!(
+                step,
+                Pending::Models(..) | Pending::QuotaSeed | Pending::Quota | Pending::Auth
+            )
         {
             if let Pending::Prompt(sid, sub) | Pending::Steer(sid, sub, _) = &step
                 && let Some(k) = &sub.retry
@@ -450,10 +544,17 @@ impl Bridge {
                 }
                 return sub.refuse(&refusal);
             }
-            if let Pending::Resume(sid, _) | Pending::Rename(sid) = &step
+            if let Pending::Resume(sid, _)
+            | Pending::Rename(sid)
+            | Pending::Status(sid)
+            | Pending::Preview(sid)
+            | Pending::EffortPage { sid, .. } = &step
                 && (e["data"]["kind"] == "sessionNotFound" || e["code"] == -32020)
             {
                 return vec![missing(id, sid)];
+            }
+            if matches!(step, Pending::Fork) && e["data"]["kind"] == "forkBoundaryInvalid" {
+                return vec![error(id, -32602, "Invalid fork boundary")];
             }
             if let Pending::Rename(_) = &step {
                 let error = session_info::rename_error(e);
@@ -476,12 +577,15 @@ impl Bridge {
                     return vec![error(id, -32603, "Invalid MSP handshake")];
                 }
                 self.ready = true;
+                self.experimental = v["experimentalApi"] == true;
                 self.ephemeral = v["sessionDurability"] == "ephemeral";
                 self.mcp = v["grantedCapabilities"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|k| k == "sessionMcp"));
                 let mut caps = json!({"prompt":{"image":{}},"list":{},"fork":{},"additionalDirectories":{},"systemPrompt":{}});
+                caps["options"] = json!({});
                 if v["sessionDurability"] != "ephemeral" {
+                    caps["status"] = json!({});
                     caps["title"] = json!({});
                 }
                 caps["_meta"] = json!({
@@ -491,20 +595,19 @@ impl Bridge {
                 if self.mcp {
                     caps["mcp"] = json!({"http":{},"stdio":{}});
                 }
+                let mut capabilities = json!({"session":caps,"quota":{}});
+                if self.experimental {
+                    capabilities["auth"] = json!({"status":{}});
+                }
                 let mut out = vec![
                     Out::Host(json!({"jsonrpc":"2.0","method":"initialized"})),
                     result(
                         id,
-                        json!({"protocolVersion":2,"info":info,"capabilities":{"session":caps}}),
+                        json!({"protocolVersion":2,"info":info,"capabilities":capabilities}),
                     ),
                 ];
-                // Seed subscription quota from the host's last observation.
-                let quota_id = command();
-                self.calls
-                    .insert(quota_id.clone(), (Value::Null, Pending::Quota));
-                out.push(Out::Host(
-                    json!({"jsonrpc":"2.0","id":quota_id,"method":"usage/read","params":{}}),
-                ));
+                // Only an explicit cold quota/status may spend a refresh.
+                out.extend(self.send(Value::Null, Pending::QuotaSeed, "usage/read", json!({})));
                 out
             }
             Pending::New => {
@@ -662,15 +765,39 @@ impl Bridge {
                 s.standing = Some(tier);
                 vec![result(id, json!({"configOptions":s.options}))]
             }
-            Pending::Quota => {
-                let Some(usage) = v.get("usage").filter(|u| u.is_object()) else {
-                    return vec![];
-                };
-                let quota = account::quota(usage);
-                self.quota = Some(quota.clone());
-                vec![Out::Client(
-                    json!({"jsonrpc":"2.0","method":"quota/status_update","params":quota}),
-                )]
+            Pending::Auth => vec![result(
+                id,
+                json!(AuthStatusResponse::new(account::auth_state(v))),
+            )],
+            Pending::QuotaSeed | Pending::Quota => {
+                let mut out = vec![];
+                // A usage/changed event can arrive before the response.
+                if self.quota.is_none() && v["usage"].is_object() {
+                    let snapshot = account::quota(&v["usage"]);
+                    if matches!(step, Pending::QuotaSeed) {
+                        out.push(Out::Client(crate::acp::notification(
+                            "quota/status_update",
+                            snapshot.clone(),
+                        )));
+                    }
+                    self.quota = Some(snapshot);
+                }
+                if matches!(step, Pending::QuotaSeed)
+                    && self.quota.is_none()
+                    && !self.quota_waiters.is_empty()
+                {
+                    return self.read_quota();
+                }
+                out.extend(self.settle_quota());
+                out
+            }
+            Pending::Status(sid) => vec![session_info::status(id, &sid, &v["session"])],
+            Pending::Preview(sid) => self.preview_session(id, sid, &v["session"]),
+            Pending::EffortPage { sid, model, cursor } => {
+                self.preview_page(id, sid, model, cursor, v)
+            }
+            Pending::Options { model, standing } => {
+                vec![session_info::options(id, model, standing, v)]
             }
             Pending::List => vec![match session_info::list(v, &self.sessions) {
                 Some(body) => result(id, body),
@@ -742,7 +869,7 @@ impl Bridge {
         // A resume marks the replay boundary; a fork binds a new session without one.
         if !fork && replay {
             // vocab-allow: ACP replay_complete wire value
-            out.push(update(sid, json!({"sessionUpdate":"replay_complete"})));
+            out.push(update(sid, crate::acp::replay_complete()));
         }
         // Bind before asking for models: the next frame may complete the request
         // or the client may interrupt it while the catalog is in flight.
@@ -805,9 +932,7 @@ impl Bridge {
             if p["sessionId"] != sid {
                 return true;
             }
-            out.push(Out::Client(
-                json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}}),
-            ));
+            out.push(Out::Client(crate::acp::cancel(id.clone())));
             false
         });
         out
@@ -925,6 +1050,19 @@ impl Bridge {
             out.push(result(id, json!({})));
             return out;
         }
+        if method == "account/changed" && self.experimental {
+            // A late reply for the old account cannot populate this account's cache.
+            self.quota = None;
+            self.calls
+                .retain(|_, (_, step)| !matches!(step, Pending::QuotaSeed | Pending::Quota));
+            let status = AuthStatusUpdateNotification::new(account::auth_state(p));
+            let mut out = vec![Out::Client(crate::acp::notification(
+                "auth/status_update",
+                json!(status),
+            ))];
+            out.extend(self.settle_quota());
+            return out;
+        }
         // Subscription usage is host-level, not tied to a session.
         // vocab-allow: MSP method name
         if method == "usage/changed" {
@@ -985,8 +1123,10 @@ impl Bridge {
         }
         // vocab-allow: MSP method name
         if method == "session/tokenUsage" {
-            if s.work.active_id().is_some_and(|t| p["turnId"] == t) {
-                s.tokens.add(p);
+            if s.work.active_id().is_some_and(|t| p["turnId"] == t)
+                && let Some(usage) = s.tokens.add(p)
+            {
+                return vec![update(sid, json!(usage))];
             }
             return vec![];
         }
@@ -1001,12 +1141,28 @@ impl Bridge {
             if !s.work.active_id().is_some_and(|t| p["turnId"] == t) {
                 return vec![];
             }
+            let fork_point = if p["terminal"] == "completed"
+                && let Some(answer) = s.updates.last_answer.take()
+                && let Some(cut) = s.work.active_id()
+            {
+                s.fork_points.insert(cut.to_owned());
+                Some(update(
+                    sid,
+                    json!({
+                        "sessionUpdate":"cursor_update","cursorId":cut,"capabilities":{"fork":{}},
+                        "anchor":{"type":"agent_message","position":"after","messageId":answer}
+                    }),
+                ))
+            } else {
+                None
+            };
             s.work = Work::Ready;
             s.message_id = None;
             s.updates = updates::Updates::default();
             let work = s.tokens.work();
             let asks = std::mem::take(&mut s.asks);
             let mut out = self.clear(sid);
+            out.extend(fork_point);
             // vocab-allow: ACP state_update wire value
             let mut state = json!({"sessionUpdate":"state_update","state":"idle"});
             if let Some(work) = work {
@@ -1096,7 +1252,7 @@ async fn write(w: &mut (impl AsyncWrite + Unpin), value: Value) -> io::Result<()
     w.flush().await
 }
 
-async fn serve(program: &str, args: &[String]) -> io::Result<()> {
+async fn serve(mut acp: crate::acp::Adapter, program: &str, args: &[String]) -> io::Result<()> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -1105,15 +1261,13 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
         .spawn()?;
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut writer = child.stdin.take().unwrap();
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
     let mut bridge = Bridge::default();
     loop {
         let next = bridge.deadlines.values().min().copied();
         let frames = tokio::select! {
-            line=stdin.next_line()=> {
-                let Some(line)=line? else{break};
-                bridge.client(serde_json::from_str(&line)?)
+            line=acp.next()=> {
+                let Some(frame)=line? else{break};
+                bridge.client(frame)
             }
             line=reader.next_line()=> {
                 let Some(line)=line? else{break};
@@ -1137,7 +1291,7 @@ async fn serve(program: &str, args: &[String]) -> io::Result<()> {
                     if f.get("method").is_none() {
                         bridge.deadlines.remove(&f["id"]);
                     }
-                    write(&mut stdout, f).await?;
+                    acp.emit(f)?;
                 }
                 Out::Host(f) => write(&mut writer, f).await?,
             }
@@ -1155,7 +1309,7 @@ pub(super) async fn run(args: &[String]) -> Result<(), String> {
         [sep, program, rest @ ..] if sep == "--" && !program.is_empty() => (program, rest),
         _ => return Err("Expected msp -- PROGRAM [ARG]...".into()),
     };
-    serve(program, rest)
+    crate::acp::Adapter::serve(|acp| serve(acp, program, rest))
         .await
         .map_err(|e| format!("MSP transport: {e}"))
 }

@@ -14,6 +14,7 @@ READY_STATE = os.environ["ACP_STOP_STATE"]
 SESSION = "01a29c19-baf7-7ac3-ba82-5b54507ebf23"
 TARGET = "01a29c19-d324-7932-af33-72f76e3b7221"
 SIBLING = "01a29c19-c9f1-77e0-a405-8f096b3d0018"
+CHILD = "01a29c19-d325-73ae-b8de-62ba847b6c8f"
 
 
 def peer():
@@ -45,32 +46,78 @@ def peer():
 
     seq = 0
     commands = set()
-    expected = iter(["initialize", "initialized", "session/start", f"{WORK}/start", "task/background", "task/stop"])
+    expected = iter(["initialize", "initialized", "usage/read", *["account/read"] * 5,
+                     *["usage/refresh"] * 5, "session/start", f"{WORK}/start", "task/background",
+                     "task/stop", "session/fork", "session/leave"])
+    credentials = iter(["accountLogin", "loggedOut", "envKey", "apiKey", "futureLane"])
+    refreshes = iter([-32080, -32081, -32082, "empty", "success"])
+    pending_refresh = None
+    loaded = running = False
     for line in sys.stdin:
         frame = json.loads(line)
         method, p = frame["method"], frame.get("params", {})
         if method == "model/list":
+            assert p == {} or (loaded and p in ({"sessionId": SESSION}, {"sessionId": CHILD})), p
+            if pending_refresh is not None:
+                emit(id=pending_refresh, result=dict(usage=dict(window=dict(usedPercent=7), weekly=dict(usedPercent=23))))
+                pending_refresh = None
             model = dict(modelId="test-model", displayLabel="test-model", providerId="meta", profileId=None,
-                         isActive=True, isDefault=True, description=None, releaseDate=None,
-                         contextLimit=None, outputLimit=None, cost=None)
+                         isActive=bool(p), isDefault=True, variants=["medium", "high"], defaultReasoningEffort="high")
             emit(id=frame["id"], result=dict(models=[model], providerId="meta", profileId=None, source="fakeCatalog"))
             continue
-        if method == "usage/read":
-            emit(id=frame["id"], result={})
+        if method == "session/read":
+            assert p == dict(sessionId=p["sessionId"], excludeItems=True)
+            if p["sessionId"] != SESSION:
+                emit(id=frame["id"], error=dict(code=-32020, message="not found",
+                     data=dict(kind="sessionNotFound", sessionId=p["sessionId"], retryable=False)))
+            else:
+                state = ("running" if running else READY_STATE) if loaded else "notLoaded"
+                emit(id=frame["id"], result=dict(session=dict(sessionId=SESSION, status=state,
+                     modelId="test-model", activeTurnId=request if running else None)))
+            continue
+        if method == "view/page":
+            assert not loaded and p["sessionId"] == SESSION and p["direction"] == "backward"
+            if not p.get("cursor"):
+                emit(id=frame["id"], result=dict(events=[dict(method="session/nameChanged")], nextCursor="prior"))
+            else:
+                assert p["cursor"] == "prior"
+                emit(id=frame["id"], result=dict(events=[dict(method="session/reasoningEffortChanged",
+                     params=dict(sessionId=SESSION, reasoningEffort="medium"))], nextCursor=None))
             continue
         assert method == next(expected, None), frame
+        if method in ("usage/read", "account/read", "usage/refresh"):
+            assert p == {}, frame
+            rid = frame["id"]
+            if method == "usage/read":
+                emit(id=rid, result={})
+            elif method == "account/read":
+                account = dict(state=next(credentials), credentialRequired=True,
+                               label="private", avatarUrl="https://example.org/private")
+                emit(method="account/changed", params=account)
+                emit(id=rid, result=account)
+            else:
+                outcome = next(refreshes)
+                if isinstance(outcome, int):
+                    emit(id=rid, error=dict(code=outcome, message="unavailable"))
+                elif outcome == "empty":
+                    emit(id=rid, result={})
+                else:
+                    # Hold the refresh until the catalog request, behind both quota callers.
+                    pending_refresh = rid
+            continue
         if method == "initialized":
             continue
         rid = frame["id"]
         if method == "initialize":
             emit(id=rid, result=dict(serverInfo=dict(name="muse", version="1.5.1"), userAgent="test",
                 museHome="/tmp", platformFamily="unix", platformOs="linux", grantedCapabilities=[],
-                experimentalApi=True, schema=dict(version=1, compatibilityEpoch=2, fingerprint="sha256:" + "0" * 64)))
+                experimentalApi=p["capabilities"].get("experimentalApi") is True, schema=dict(version=1, compatibilityEpoch=2, fingerprint="sha256:" + "0" * 64)))
             continue
         cmd = p["commandId"]
         assert UUID(cmd).version == 7 and cmd not in commands, frame
         commands.add(cmd)
         if method == "session/start":
+            loaded = True
             work = Path(p["workspaceRoot"])
             session = dict(sessionId=SESSION, workspaceRoot=str(work), status=READY_STATE, activeTurnId=None,
                            path="", providerId="meta", modelId="test-model", turnCount=0, forkedFrom=None,
@@ -80,7 +127,15 @@ def peer():
             continue
         assert p["sessionId"] == SESSION, frame
         ack = dict(commandId=cmd, status="accepted")
-        if method == f"{WORK}/start":
+        if method == "session/leave":
+            loaded = False
+            emit(id=rid, result=ack)
+            event("session/leaveCompleted", commandId=cmd, outcome="released")
+        elif method == "session/fork":
+            assert p["cutPoint"] == {"lastTurnId": request}, p
+            emit(id=rid, result=dict(session=dict(sessionId=CHILD, modelId="test-model")))
+        elif method == f"{WORK}/start":
+            running = True
             assert any(part.get("text") == "go" for part in p["input"]), frame
             request = cmd
             emit(id=rid, result=dict(ack, turnId=request, startedNewTurn=True, disposition="started"))
@@ -101,6 +156,9 @@ def peer():
                     assert time.monotonic() < deadline, "cancel barrier timed out"
                     time.sleep(.01)
                 tool(TARGET, 4, "cancelled", background=True)
+                event("item/completed", item=dict(kind="agentMessage", itemId="answer", turnId=request,
+                                                  revision=1, text="done"))
+                running = False
                 event(f"{WORK}/completed", turnId=request, terminal="completed")
 
 
@@ -108,7 +166,8 @@ async def drive(binary, work):
     proc = await asyncio.create_subprocess_exec(binary, "acp", "msp", "--", sys.executable, "-I",
         str(Path(__file__).resolve()), "--peer", env=dict(os.environ, XDG_STATE_HOME=str(work)),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
-    replies, calls, finished = {}, {}, []
+    replies, calls, finished, updates = {}, {}, [], []
+    auth_updates = []
     release = work / "release"
 
     def send(rid, method, **params):
@@ -125,8 +184,11 @@ async def drive(binary, work):
                 assert rid not in replies and "method" not in f, f
                 assert rid != 5 or release.exists(), ("premature cancel response", f)
                 replies[rid] = f
+            elif f.get("method") == "auth/status_update":
+                auth_updates.append(f["params"])
             elif f.get("method") == "session/update":
                 u = f["params"]["update"]
+                updates.append(u)
                 if u["sessionUpdate"] in ("tool_call", "tool_call_update"):
                     assert f["params"]["sessionId"] == sid, f
                     key = u["toolCallId"]
@@ -142,13 +204,56 @@ async def drive(binary, work):
         send(1, "initialize", protocolVersion=2, info=dict(name="test", version="1"), capabilities={})
         await until(lambda: 1 in replies)
         assert replies[1]["result"]["protocolVersion"] == 2
+        async def inspect(rid, method, **params):
+            count = len(updates)
+            send(rid, method, **params)
+            await until(lambda: rid in replies)
+            assert len(updates) == count, updates[count:]
+            return replies[rid]
+
+        assert replies[1]["result"]["capabilities"].get("auth") == {"status": {}}, replies[1]
+        states = ["authenticated", "unauthenticated", "authenticated", "authenticated", "unknown"]
+        for rid, state in enumerate(states, 22):
+            status = await inspect(rid, "auth/status")
+            assert status["result"] == {"state": state}, status
+        assert auth_updates == [{"state": s} for s in states], auth_updates
+        for rid in range(27, 31):
+            assert (await inspect(rid, "quota/status"))["error"]["code"] == -32603
+        send(31, "quota/status")
+        send(32, "quota/status")
+        preview = await inspect(10, "session/options", cwd=str(work))
+        await until(lambda: 31 in replies and 32 in replies)
+        quota = replies[31]["result"]
+        assert [(p["poolId"], p["meters"][0]["usedPercent"]) for p in quota["pools"]] == [
+            ("window", 7), ("weekly", 23)]
+        assert replies[32]["result"] == quota
+        assert (await inspect(33, "quota/status"))["result"] == quota
+
+        assert "result" in preview, preview
+        caps = replies[1]["result"]["capabilities"]["session"]
+        assert caps.get("options") == caps.get("status") == {}, caps
+        options = preview["result"]["configOptions"]
+        assert [(o["configId"], o["currentValue"]) for o in options] == [
+            ("model", "test-model"), ("thought_level", "high")]
+        for i, method in enumerate(("session/status", "session/options"), 11):
+            args = {"cwd": str(work)} if i == 12 else {}
+            err = (await inspect(i, method, sessionId=TARGET, **args))["error"]
+            assert err["code"] == -32002 and err["data"] == {"sessionId": TARGET}, err
+
         send(2, "session/new", cwd=str(work), mcpServers=[])
         await until(lambda: 2 in replies)
         sid = replies[2]["result"]["sessionId"]
+        assert replies[2]["result"]["configOptions"] == options
+        assert (await inspect(13, "session/status", sessionId=sid))["result"] == {
+            "status": "open", "state": {"state": READY_STATE}}
+        bound = await inspect(14, "session/options", sessionId=sid, cwd=str(work))
+        assert bound["result"]["configOptions"] == options
         send(3, "session/prompt", sessionId=sid, idempotencyKey="first", prompt=[dict(type="text", text="go")])
         await until(lambda: 3 in replies and len(calls) == 2 and all(
             c.get("status") == "in_progress" and c.get("capabilities", {}).get("cancel") == {} for c in calls.values()))
         assert replies[3]["result"]["messageId"], replies[3]
+        assert (await inspect(15, "session/status", sessionId=sid))["result"] == {
+            "status": "open", "state": {"state": "running"}}
         sibling, target = calls
         assert (sibling, target) == (SIBLING, TARGET), calls
         send(8, "session/prompt", sessionId=sid, idempotencyKey="first", prompt=[dict(type="text", text="go")])
@@ -174,6 +279,24 @@ async def drive(binary, work):
         cancel(7)  # stale after terminal
         await until(lambda: 7 in replies)
         assert "error" in replies[7], replies[7]
+        cursors = [u for u in updates if u["sessionUpdate"] == "cursor_update"]
+        assert len(cursors) == 1, cursors
+        cursor = cursors[0]
+        assert cursor["anchor"] == dict(type="agent_message", messageId="answer", position="after")
+        assert cursor["capabilities"] == {"fork": {}}
+        send(16, "session/fork", sessionId=sid, cwd=str(work), cursorId="unknown")
+        await until(lambda: 16 in replies)
+        assert replies[16]["error"]["code"] == -32602
+        send(17, "session/fork", sessionId=sid, cwd=str(work), cursorId=cursor["cursorId"])
+        await until(lambda: 17 in replies)
+        assert replies[17]["result"]["sessionId"] == CHILD
+        send(18, "session/close", sessionId=sid)
+        await until(lambda: 18 in replies)
+        assert replies[18]["result"] == {}
+        assert (await inspect(19, "session/status", sessionId=sid))["result"] == {"status": "saved"}
+        saved = await inspect(20, "session/options", sessionId=sid, cwd=str(work))
+        assert saved["result"]["configOptions"][1]["currentValue"] == "medium"
+        assert (await inspect(21, "session/status", sessionId=sid))["result"] == {"status": "saved"}
     finally:
         release.touch()
         proc.stdin.close()

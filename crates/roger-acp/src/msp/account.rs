@@ -1,7 +1,18 @@
-//! Native usage facts translated to ACPv2 accounting and subscription quota.
+//! Native credential state, usage facts and subscription quota.
 //! Token counters are summed per active request from counted-once completions;
 //! context occupancy and subscription windows stay separate projections.
+use agent_client_protocol::v2::schema::{AuthState, SessionUpdate, TokenUsage, Usage};
 use serde_json::{Value, json};
+
+/// Both account/read and account/changed carry AccountState. The endpoint's
+/// credentialRequired flag is independent of which credential is present.
+pub(super) fn auth_state(account: &Value) -> AuthState {
+    match account["state"].as_str() {
+        Some("accountLogin" | "apiKey" | "envKey") => AuthState::Authenticated,
+        Some("loggedOut") => AuthState::Unauthenticated,
+        _ => AuthState::Unknown,
+    }
+}
 
 /// Only completions for the active request enter this counter. The session-wide
 /// `cumulative` also includes work done before resume or between prompts.
@@ -21,14 +32,17 @@ impl Tokens {
         *self = Self::default();
     }
 
-    pub(super) fn add(&mut self, p: &Value) {
+    /// MSP sends one event per completed model call. promptTokens already
+    /// includes cached input, outputTokens includes reasoning. Do not turn a
+    /// session total, replayed state or context gauge into another charge.
+    pub(super) fn add(&mut self, p: &Value) -> Option<SessionUpdate> {
         let usage = &p["usage"];
         let (Some(input), Some(output), Some(total)) = (
             p["promptTokens"].as_u64(),
             usage["outputTokens"].as_u64(),
             p["totalTokens"].as_u64(),
         ) else {
-            return;
+            return None;
         };
         self.seen = true;
         self.input = self.input.saturating_add(input);
@@ -43,6 +57,18 @@ impl Tokens {
         self.thought = self
             .thought
             .saturating_add(usage["reasoningTokens"].as_u64().unwrap_or(0));
+        let mut counts = Usage::new(total);
+        if input.checked_add(output) == Some(total) {
+            counts = counts
+                .input_tokens(input)
+                .output_tokens(output)
+                .cached_read_tokens(usage["cacheReadTokens"].as_u64())
+                .cached_write_tokens(usage["cacheWriteTokens"].as_u64())
+                .thought_tokens(usage["reasoningTokens"].as_u64().filter(|n| *n <= output));
+        }
+        Some(SessionUpdate::TokenUsage(
+            TokenUsage::new(counts).model(p["modelId"].as_str().map(str::to_owned)),
+        ))
     }
 
     pub(super) fn work(&self) -> Option<Value> {

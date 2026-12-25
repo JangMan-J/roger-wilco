@@ -89,14 +89,21 @@ pub(super) fn resume_params(p: &Value, mcp: bool) -> Result<(Value, bool), &'sta
 }
 
 /// `session/fork` client request -> native fork params, optional cut point.
-pub(super) fn fork_params(p: &Value) -> Result<Value, &'static str> {
+pub(super) fn fork_params(
+    p: &Value,
+    session: Option<&super::Session>,
+) -> Result<Value, &'static str> {
     let sid = p["sessionId"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("Missing sessionId")?;
     let mut params = json!({"sessionId":sid,"commandId":command()});
-    if let Some(cut) = p["cursorId"].as_str() {
-        params["cutPoint"] = json!(cut);
+    if !p["cursorId"].is_null() {
+        let cut = p["cursorId"]
+            .as_str()
+            .filter(|cut| session.is_some_and(|s| s.fork_points.contains(*cut)))
+            .ok_or("Unknown fork cursor")?;
+        params["cutPoint"] = json!({"lastTurnId":cut});
     }
     Ok(params)
 }

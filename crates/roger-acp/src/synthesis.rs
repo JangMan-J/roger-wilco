@@ -18,7 +18,10 @@
 //! baseline method the v1 agent lacks is synthesized here and listed in
 //! `capabilities._meta["roger.synthesis"].synthesized`.
 
-use agent_client_protocol::{Channel, Error, RawJsonRpcMessage, TransportFrame};
+use agent_client_protocol::{
+    Channel, Error, RawJsonRpcMessage, TransportFrame,
+    v2::schema::{IdempotencyKey, RequestId},
+};
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -33,7 +36,9 @@ const STEERING_REPLY_GRACE: Duration = Duration::from_secs(10);
 const STEERING_READY_FRAMES: usize = 32;
 
 use crate::steering;
+mod cancellation;
 mod setup;
+use cancellation::{CANCEL_REQUEST, NativePrompt};
 pub(crate) use setup::{lower_setup, restrict_subagents};
 
 use crate::hooks::{HookEvent as HookSignal, HookOutcome, HookRequest, SessionStager};
@@ -54,12 +59,15 @@ enum State {
 
 impl State {
     fn snapshot(self) -> Value {
-        json!({"sessionUpdate":"state_update","state":match self {
-            // vocab-allow: ACP state_update wire value
-            State::Stopped => "idle",
-            State::Running => "running",
-            State::RequiresAction => "requires_action",
-        }})
+        use agent_client_protocol::v2::schema::{
+            IdleStateUpdate, RequiresActionStateUpdate, RunningStateUpdate, SessionUpdate,
+            StateUpdate,
+        };
+        json!(SessionUpdate::StateUpdate(match self {
+            State::Stopped => StateUpdate::Idle(IdleStateUpdate::new()),
+            State::Running => StateUpdate::Running(RunningStateUpdate::new()),
+            State::RequiresAction => StateUpdate::RequiresAction(RequiresActionStateUpdate::new()),
+        }))
     }
 }
 
@@ -71,7 +79,7 @@ pub(super) fn initial_state() -> Value {
 #[derive(Debug)]
 struct Submission {
     steering_for: Option<String>,
-    client_ids: Vec<Value>,
+    client_ids: Vec<RequestId>,
     key: Option<String>,
     prompt: Value,
 }
@@ -79,6 +87,7 @@ struct Submission {
 #[derive(Debug)]
 struct Work {
     sub: Submission,
+    native: Option<NativePrompt>,
     message_id: Option<String>,
     quota_warning: Option<String>,
     stopping: bool,
@@ -91,11 +100,10 @@ struct Work {
 /// can settle it while the other request is still outstanding.
 #[derive(Debug)]
 struct Steering {
-    native_id: String,
+    native: NativePrompt,
     pending: Option<Submission>,
     primary_reply: Option<(Result<Value, Value>, Instant)>,
     usage: Option<Value>,
-    cancel_sent: bool,
 }
 
 /// Record insertion evidence, not prompt text, credentials, or raw keys.
@@ -327,10 +335,23 @@ enum Pending {
     Close {
         session: String,
     },
+    Delete {
+        session: String,
+    },
     /// In-flight donor calls started by a configured vendor RPC rule. They share
     /// this group because they bypass v1 method synthesis and are answered by the
     /// reply arm named after the variant, never by a forwarded response.
     Vendor(crate::vendor::Mapper),
+    /// Donor delete acknowledgement; confirmed deletion drops held work,
+    /// withdraws reverse requests, removes saved state, and forgets the session.
+    VendorDelete {
+        session: String,
+    },
+    /// The donor acknowledges the write but does not echo the stored title.
+    VendorTitle {
+        session: String,
+        title: String,
+    },
     /// Donor quota read; the reply becomes a full `quota/status_update` snapshot.
     VendorQuota,
     /// Donor usage read for one session, folded into the pending idle completion.
@@ -433,17 +454,7 @@ fn id_key(id: &Value) -> String {
     id.to_string()
 }
 
-fn request(id: Value, method: &str, params: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-}
-
-fn notification(method: &str, params: Value) -> Value {
-    json!({"jsonrpc": "2.0", "method": method, "params": params})
-}
-
-fn result(id: Value, result: Value) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "result": result})
-}
+use crate::acp::{error, notification, request, result, update};
 
 fn usage_update(used: Option<u64>, size: Option<u64>, counts: Option<Value>) -> Option<Value> {
     let size = size.filter(|n| *n > 0);
@@ -464,20 +475,7 @@ fn usage_update(used: Option<u64>, size: Option<u64>, counts: Option<Value>) -> 
 }
 
 pub(crate) fn missing(id: Value, sid: &str) -> Value {
-    let mut e = error(id, -32002, "Resource not found");
-    e["error"]["data"] = json!({"sessionId":sid});
-    e
-}
-
-fn error(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-}
-
-fn update(session: &str, update: Value) -> Value {
-    notification(
-        "session/update",
-        json!({"sessionId": session, "update": update}),
-    )
+    crate::acp::missing(id, sid, "Resource not found")
 }
 
 fn session_of(params: &Value) -> Option<String> {
@@ -845,10 +843,33 @@ impl Synth {
         // to answer the client once the donor replies.
         if let Some(vendor) = &self.vendor_rpc
             && let Some(rule) = vendor.lookup(method)
+            && !(method == "session/options" && !params["sessionId"].is_null())
         {
-            let donor_params = rule.donor_params(&params);
+            let mut donor_params = rule.donor_params(&params);
             let donor_method = rule.donor_method.clone();
-            let pending = if rule.mapper == crate::vendor::Mapper::Fork {
+            let pending = if rule.mapper == crate::vendor::Mapper::Delete {
+                let Some(session) = session_of(&params) else {
+                    return vec![Out::Client(error(id, -32602, "Missing sessionId"))];
+                };
+                Pending::VendorDelete { session }
+            } else if rule.mapper == crate::vendor::Mapper::Title {
+                let Some(session) = session_of(&params) else {
+                    return vec![Out::Client(error(id, -32602, "Missing sessionId"))];
+                };
+                let title = params["title"].as_str().unwrap_or_default().trim();
+                if title.is_empty() || title.contains(char::is_control) {
+                    return vec![Out::Client(error(
+                        id,
+                        -32602,
+                        "Expected a nonblank, single-line title",
+                    ))];
+                }
+                donor_params["title"] = json!(title);
+                Pending::VendorTitle {
+                    session,
+                    title: title.to_owned(),
+                }
+            } else if rule.mapper == crate::vendor::Mapper::Fork {
                 Pending::VendorFork {
                     cwd: params.get("cwd").cloned(),
                     session_pointer: rule
@@ -1014,15 +1035,33 @@ impl Synth {
                 }
                 out
             }
+            "session/delete" => {
+                let Some(session) = session_of(&params) else {
+                    return vec![Out::Client(error(id, -32602, "Invalid params"))];
+                };
+                forward(self, Pending::Delete { session }, method, params)
+            }
             "session/list" => {
                 let filter_cwd = params["cwd"].as_str().map(str::to_owned);
                 if self.native.list {
                     forward(self, Pending::List { filter_cwd }, method, params)
+                } else if params.get("cursor").is_some_and(|c| !c.is_null()) {
+                    vec![Out::Client(error(id, -32602, "Invalid cursor"))]
                 } else {
-                    vec![Out::Client(result(
-                        id,
-                        self.list(json!({}), filter_cwd.as_deref()),
-                    ))]
+                    match params.get("archived") {
+                        None | Some(Value::Null) => vec![Out::Client(result(
+                            id,
+                            self.list(json!({}), filter_cwd.as_deref()),
+                        ))],
+                        Some(v) if v == "exclude" || v == "include" => vec![Out::Client(result(
+                            id,
+                            self.list(json!({}), filter_cwd.as_deref()),
+                        ))],
+                        Some(v) if v == "only" => {
+                            vec![Out::Client(result(id, json!({"sessions": []})))]
+                        }
+                        Some(_) => vec![Out::Client(error(id, -32602, "Invalid params"))],
+                    }
                 }
             }
             "session/options" if self.native.options => {
@@ -1030,7 +1069,7 @@ impl Synth {
             }
             "session/options" => {
                 if params["sessionId"].is_null() {
-                    return vec![Out::Client(result(id, json!({"configOptions":[]})))];
+                    return vec![Out::Client(error(id, -32601, "Method not found"))];
                 }
                 let Some(sid) = params["sessionId"].as_str() else {
                     return vec![Out::Client(error(id, -32602, "Invalid params"))];
@@ -1098,42 +1137,7 @@ impl Synth {
                 out.extend(self.withdraw(&session, false));
                 out
             }
-            "$/cancel_request" => {
-                let Some(target) = params.get("requestId") else {
-                    return vec![Out::Agent(message)];
-                };
-                // Dispatched steering remains pending until the actual native reply.
-                for session in self.sessions.values_mut() {
-                    if let Some(steer) = session.work.as_mut().and_then(|w| w.steering.as_mut())
-                        && steer
-                            .pending
-                            .as_ref()
-                            .is_some_and(|p| p.client_ids.contains(target))
-                    {
-                        if std::mem::replace(&mut steer.cancel_sent, true) {
-                            return Vec::new();
-                        }
-                        return vec![Out::Agent(notification(
-                            method,
-                            json!({"requestId":steer.native_id}),
-                        ))];
-                    }
-                    // A held prompt is withdrawn here; it never reached the agent.
-                    if let Some(at) = session
-                        .held
-                        .iter()
-                        .position(|h| h.client_ids.iter().any(|c| c == target))
-                    {
-                        let sub = session.held.remove(at).expect("position is in range");
-                        return sub
-                            .client_ids
-                            .into_iter()
-                            .map(|c| Out::Client(error(c, -32800, "Request cancelled")))
-                            .collect();
-                    }
-                }
-                vec![Out::Agent(message)]
-            }
+            CANCEL_REQUEST => self.cancel_request(params, message),
             _ => vec![Out::Agent(message)],
         }
     }
@@ -1178,14 +1182,13 @@ impl Synth {
             if target != session || !(*foreground || closing) {
                 return true;
             }
-            out.push(Out::Client(notification(
-                "$/cancel_request",
-                json!({"requestId": id}),
-            )));
+            if let Ok(request) = serde_json::from_value::<RequestId>(id.clone()) {
+                out.push(Out::Client(crate::acp::cancel(request)));
+            }
             let answer = if *permission {
-                json!({"outcome":{"outcome":"cancelled"}})
+                crate::acp::permission(None)
             } else {
-                json!({"action":"cancel"})
+                crate::acp::cancelled()
             };
             out.push(Out::Agent(result(id.clone(), answer)));
             false
@@ -1201,13 +1204,20 @@ impl Synth {
         let mut out = Vec::new();
         for sub in s.held.drain(..) {
             for c in sub.client_ids {
-                out.push(Out::Client(error(c, -32800, "Request cancelled")));
+                out.push(Out::Client(error(json!(c), -32800, "Request cancelled")));
             }
         }
         out
     }
 
     fn prompt(&mut self, id: Value, mut params: Value) -> Vec<Out> {
+        let Ok(request_id) = serde_json::from_value::<RequestId>(id.clone()) else {
+            return vec![Out::Client(error(
+                Value::Null,
+                -32600,
+                "Invalid request ID",
+            ))];
+        };
         let steering_for = match steering::steering_request(&params) {
             Ok(primary) => primary.map(str::to_owned),
             Err(why) => return vec![Out::Client(error(id, -32602, why))],
@@ -1224,14 +1234,13 @@ impl Synth {
         let Some(session) = session_of(&params) else {
             return vec![Out::Client(error(id, -32602, "Invalid params"))];
         };
-        let key = match params.get("idempotencyKey") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(k))
-                if (1..=255).contains(&k.chars().count()) && (!marked || !k.trim().is_empty()) =>
-            {
-                Some(self.message_id(&session, Some(k)))
+        let key = match serde_json::from_value::<Option<IdempotencyKey>>(
+            params["idempotencyKey"].clone(),
+        ) {
+            Ok(key) if !marked || key.as_ref().is_none_or(|k| !k.as_str().trim().is_empty()) => {
+                key.map(|k| self.message_id(&session, Some(k.as_str())))
             }
-            Some(_) => return vec![Out::Client(error(id, -32602, "Invalid idempotencyKey"))],
+            _ => return vec![Out::Client(error(id, -32602, "Invalid idempotencyKey"))],
         };
         let s = self.sessions.entry(session.clone()).or_default();
         if self.state_dir.is_some() && !s.active {
@@ -1259,7 +1268,7 @@ impl Synth {
                         "Submission retry changed steering or prompt",
                     ))];
                 }
-                return vec![Out::Client(result(id, json!({"messageId": receipt.id})))];
+                return vec![Out::Client(result(id, crate::acp::receipt(&receipt.id)))];
             }
             if let Some(sub) = s
                 .work
@@ -1275,7 +1284,7 @@ impl Synth {
                         "Steering retry changed prompt",
                     ))];
                 }
-                sub.client_ids.push(id);
+                sub.client_ids.push(request_id);
                 return Vec::new();
             }
             if let Some(sub) = s
@@ -1292,7 +1301,7 @@ impl Synth {
                         "Steering reused an ordinary submission key",
                     ))];
                 }
-                sub.client_ids.push(id);
+                sub.client_ids.push(request_id);
                 return Vec::new();
             }
         }
@@ -1321,7 +1330,7 @@ impl Synth {
         }
         let sub = Submission {
             steering_for,
-            client_ids: vec![id],
+            client_ids: vec![request_id],
             key,
             prompt: Value::Object(v1),
         };
@@ -1345,11 +1354,10 @@ impl Synth {
             .and_then(|s| s.work.as_mut())
             .expect("steering requires an active primary");
         work.steering = Some(Steering {
-            native_id,
+            native: NativePrompt::new(native_id),
             pending: Some(sub),
             primary_reply: None,
             usage: None,
-            cancel_sent: false,
         });
         vec![Out::Agent(frame)]
     }
@@ -1365,11 +1373,23 @@ impl Synth {
         self.compact(crate::compaction::Command::Unwatch(session.to_owned()));
     }
 
+    fn delete_saved(&self, session: &str) {
+        if let Some(dir) = &self.state_dir {
+            let _ = std::fs::remove_file(
+                dir.join("sessions")
+                    .join(format!("{}.json", session_key(session))),
+            );
+            let receipt_file = digest(&json!([&self.agent_name, session]));
+            let _ = std::fs::remove_file(dir.join("receipts").join(receipt_file));
+        }
+    }
+
     /// `/compact` alone, for a target whose server compacts: asked there, not of the donor.
     fn dispatch_compaction(&mut self, session: &str, sub: Submission) -> Vec<Out> {
         let s = self.sessions.entry(session.to_owned()).or_default();
         s.work = Some(Work {
             sub,
+            native: None,
             message_id: None,
             quota_warning: None,
             stopping: false,
@@ -1385,7 +1405,7 @@ impl Synth {
                 let work = self.sessions.get_mut(session).and_then(|s| s.work.take());
                 work.into_iter()
                     .flat_map(|w| w.sub.client_ids)
-                    .map(|id| Out::Client(error(id, -32603, &failed.to_string())))
+                    .map(|id| Out::Client(error(json!(id), -32603, &failed.to_string())))
                     .collect()
             }
         }
@@ -1447,6 +1467,7 @@ impl Synth {
         let s = self.sessions.entry(session.to_owned()).or_default();
         s.work = Some(Work {
             sub,
+            native: Some(NativePrompt::new(v1_id.clone())),
             message_id: None,
             quota_warning: None,
             stopping: false,
@@ -1495,11 +1516,14 @@ impl Synth {
         let receipts = std::mem::take(&mut work.sub.client_ids);
         let mut out = vec![Out::Client(update(
             session,
-            json!({"sessionUpdate": "user_message", "messageId": message_id, "content": content}),
+            crate::acp::user(&message_id, content),
         ))];
         out.extend(self.set_state(session, State::Running, None));
         for c in receipts {
-            out.push(Out::Client(result(c, json!({"messageId": message_id}))));
+            out.push(Out::Client(result(
+                json!(c),
+                crate::acp::receipt(&message_id),
+            )));
         }
         Ok(out)
     }
@@ -1518,7 +1542,7 @@ impl Synth {
         else {
             return self.finish_work(session, reply);
         };
-        if id != &steering.native_id {
+        if id != &steering.native.id {
             if steering.pending.is_none() {
                 return self.finish_work(session, reply);
             }
@@ -1616,14 +1640,12 @@ impl Synth {
             })?;
         let mut out = vec![Out::Client(update(
             session,
-            json!({
-                "sessionUpdate":"user_message", "messageId":message_id, "content":content
-            }),
+            crate::acp::user(&message_id, content),
         ))];
         out.extend(
             sub.client_ids
                 .into_iter()
-                .map(|id| Out::Client(result(id, json!({"messageId":message_id})))),
+                .map(|id| Out::Client(result(json!(id), crate::acp::receipt(&message_id)))),
         );
         Ok(out)
     }
@@ -1738,11 +1760,12 @@ impl Synth {
                 self.quota_refresh(&mut out);
             }
             Err(err) if inserted => {
-                out.extend(self.set_state(
-                    session,
-                    State::Stopped,
-                    Some(json!({"stopReason": "error", "error": err})),
-                ));
+                let stop = if err["code"] == -32800 {
+                    json!({"stopReason":"cancelled"})
+                } else {
+                    json!({"stopReason":"error","error":err})
+                };
+                out.extend(self.set_state(session, State::Stopped, Some(stop)));
             }
             Err(err) => {
                 let s = self.sessions.get_mut(session).expect("session exists");
@@ -1987,7 +2010,7 @@ impl Synth {
                 }
                 if !work.stopping
                     && let Some(steer) = &mut work.steering
-                    && !steer.cancel_sent
+                    && !steer.native.cancel_sent
                     && let Some((Ok(reply), deadline)) = &mut steer.primary_reply
                     && reply["stopReason"] == "end_turn"
                 {
@@ -2164,6 +2187,24 @@ impl Synth {
             return Ok(vec![Out::Client(message)]);
         };
         let Some(res) = message.get("result").cloned() else {
+            if let Pending::VendorDelete { session } = &pending
+                && message["error"]["code"] == -32600
+                && let Some(reason) = message["error"]["data"].as_str()
+                && reason.strip_prefix("session not found: ") == Some(session.as_str())
+            {
+                return Ok(vec![Out::Client(missing(id, session))]);
+            }
+            if let Pending::VendorTitle { session, .. } = &pending
+                && message["error"]["code"] == -32600
+                && let Some(reason) = message["error"]["data"].as_str()
+            {
+                if reason.strip_prefix("session not found: ") == Some(session.as_str()) {
+                    return Ok(vec![Out::Client(missing(id, session))]);
+                }
+                if reason.starts_with("title too long") {
+                    return Ok(vec![Out::Client(error(id, -32602, reason))]);
+                }
+            }
             if let Pending::Resume { session, .. } = pending
                 && let Some(s) = self.sessions.get_mut(&session)
             {
@@ -2225,6 +2266,29 @@ impl Synth {
                 }) {
                     v2["capabilities"]["session"]["fork"] = json!({});
                 }
+                if self
+                    .vendor_rpc
+                    .as_ref()
+                    .and_then(|v| v.lookup("session/delete"))
+                    .is_some_and(|r| r.mapper == crate::vendor::Mapper::Delete)
+                {
+                    v2["capabilities"]["session"]["delete"] = json!({});
+                }
+                if self
+                    .vendor_rpc
+                    .as_ref()
+                    .is_some_and(|v| v.lookup("session/options").is_some())
+                {
+                    v2["capabilities"]["session"]["options"] = json!({});
+                }
+                if self
+                    .vendor_rpc
+                    .as_ref()
+                    .and_then(|v| v.lookup("session/set_title"))
+                    .is_some_and(|r| r.mapper == crate::vendor::Mapper::Title)
+                {
+                    v2["capabilities"]["session"]["title"] = json!({});
+                }
                 vec![Out::Client(result(id, v2))]
             }
             Pending::List { filter_cwd } => vec![Out::Client(result(
@@ -2283,10 +2347,7 @@ impl Synth {
                     }
                 }
                 if replay {
-                    out.push(Out::Client(update(
-                        &session,
-                        json!({"sessionUpdate": "replay_complete"}),
-                    )));
+                    out.push(Out::Client(update(&session, crate::acp::replay_complete())));
                 }
                 let state = s.state.take().unwrap_or(State::Stopped);
                 out.extend(self.set_state(&session, state, None));
@@ -2336,8 +2397,38 @@ impl Synth {
                 out.push(Out::Client(result(id, res)));
                 out
             }
+            Pending::Delete { session } => {
+                let mut out = self.drop_held(&session);
+                out.extend(self.withdraw(&session, true));
+                self.delete_saved(&session);
+                self.forget(&session);
+                out.push(Out::Client(result(id, res)));
+                out
+            }
             // Vendor rule without session bookkeeping: map the donor reply as-is.
             Pending::Vendor(mapper) => vec![Out::Client(result(id, mapper.map(&res)))],
+            // Delete: require positive acknowledgement before removing local state.
+            Pending::VendorDelete { session } => {
+                if res["success"] == true {
+                    let mut out = self.drop_held(&session);
+                    out.extend(self.withdraw(&session, true));
+                    self.delete_saved(&session);
+                    self.forget(&session);
+                    out.push(Out::Client(result(id, json!({}))));
+                    out
+                } else {
+                    vec![Out::Client(error(
+                        id,
+                        -32603,
+                        "Session delete was not confirmed",
+                    ))]
+                }
+            }
+            Pending::VendorTitle { title, .. } => vec![Out::Client(if res["success"] == true {
+                result(id, json!({"title":title}))
+            } else {
+                error(id, -32603, "Title write was not confirmed")
+            })],
             // Quota read: publish a full pool snapshot to the client, with no reply.
             Pending::VendorQuota => vec![Out::Client(json!({
                 "jsonrpc":"2.0","method":"quota/status_update",
@@ -2540,10 +2631,6 @@ fn initialize_result(v1: &Value) -> (Value, Native) {
     session.insert("list".into(), json!({}));
     if !native.list {
         synthesized.push("session/list");
-    }
-    if !native.options {
-        session.insert("options".into(), json!({}));
-        synthesized.push("session/options");
     }
     if !native.status {
         session.insert("status".into(), json!({}));
@@ -3106,6 +3193,162 @@ async fn pump(
         }
     }
     Ok(())
+}
+
+#[test]
+fn vendor_title_requires_a_positive_acknowledgement() {
+    let mut s = Synth::with_nonce("test");
+    let init = |s: &mut Synth| {
+        s.on_client(request(
+            json!(1),
+            "initialize",
+            json!({"protocolVersion":2}),
+        ));
+        let out = s.on_agent(result(json!(1), json!({"protocolVersion":1})));
+        let Out::Client(reply) = &out[0] else {
+            panic!()
+        };
+        reply["result"]["capabilities"]["session"]["title"].clone()
+    };
+    assert_eq!(init(&mut s), Value::Null);
+    s.vendor_rpc = Some(
+        serde_json::from_value(json!({"rules":[{
+            "method":"session/set_title","donor_method":"_v/rename","mapper":"title",
+            "params":{"sessionId":"/sessionId","title":"/title"}
+        }]}))
+        .unwrap(),
+    );
+    assert_eq!(init(&mut s), json!({}));
+    s.vendor_rpc.as_ref().unwrap().validate().unwrap();
+    let rename = |s: &mut Synth, id: i64, title: &str| {
+        let params = json!({"sessionId":"s","title":title});
+        let out = s.on_client(request(json!(id), "session/set_title", params));
+        let sent = json!({"sessionId":"s","title":title.trim()});
+        assert!(matches!(&out[..], [Out::Agent(v)] if v == &request(json!(id), "_v/rename", sent)));
+    };
+    rename(&mut s, 2, "First");
+    rename(&mut s, 3, "  Second  ");
+    let out = s.on_agent(result(json!(3), json!({"success":true})));
+    assert!(
+        matches!(&out[..], [Out::Client(v)] if v == &result(json!(3), json!({"title":"Second"})))
+    );
+    let out = s.on_agent(result(json!(2), json!({"success":false})));
+    assert!(matches!(&out[..], [Out::Client(v)] if v["error"]["code"] == -32603));
+    rename(&mut s, 4, "Third");
+    let out = s.on_agent(result(json!(4), json!({})));
+    assert!(matches!(&out[..], [Out::Client(v)] if v["error"]["code"] == -32603));
+    rename(&mut s, 5, "Fourth");
+    let mut err = error(json!(5), -32600, "Invalid request");
+    err["error"]["data"] = json!("session not found: s");
+    let out = s.on_agent(err);
+    assert!(matches!(&out[..], [Out::Client(v)] if v == &missing(json!(5), "s")));
+    let out = s.on_client(request(
+        json!(6),
+        "session/set_title",
+        json!({"sessionId":"s","title":"  "}),
+    ));
+    assert!(matches!(&out[..], [Out::Client(v)] if v["error"]["code"] == -32602));
+}
+
+#[test]
+fn vendor_delete_and_options_contract() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Synth::with_nonce("test");
+    s.state_dir = Some(dir.path().to_path_buf());
+    s.agent_name = "Vendor".into();
+    let init = |s: &mut Synth| {
+        s.on_client(request(
+            json!(1),
+            "initialize",
+            json!({"protocolVersion":2}),
+        ));
+        let out = s.on_agent(result(
+            json!(1),
+            json!({"protocolVersion":1,"agentInfo":{"name":"Vendor","version":"2.0.25"}}),
+        ));
+        let Out::Client(reply) = &out[0] else {
+            panic!()
+        };
+        reply["result"]["capabilities"]["session"].clone()
+    };
+    let before = init(&mut s);
+    assert!(before.get("delete").is_none());
+
+    s.vendor_rpc = Some(
+        serde_json::from_value(json!({"rules":[
+            {"method":"session/delete","donor_method":"_v/delete","mapper":"delete","params":{"sessionId":"/sessionId"}},
+            {"method":"session/options","donor_method":"_v/models","mapper":"options"}
+        ]}))
+        .unwrap(),
+    );
+    s.vendor_rpc.as_ref().unwrap().validate().unwrap();
+    let caps = init(&mut s);
+    assert_eq!(caps["delete"], json!({}));
+    assert_eq!(caps["options"], json!({}));
+
+    s.on_client(request(json!(2), "session/new", json!({"cwd":"/w"})));
+    let _ = s.on_agent(result(json!(2), json!({"sessionId":"s1"})));
+    let saved_index = dir
+        .path()
+        .join("sessions")
+        .join(format!("{}.json", session_key("s1")));
+    let receipt = dir
+        .path()
+        .join("receipts")
+        .join(digest(&json!(["Vendor", "s1"])));
+    assert!(saved_index.exists());
+    assert!(receipt.exists());
+
+    let out = s.on_client(request(json!(3), "session/delete", json!({})));
+    assert!(matches!(&out[..], [Out::Client(v)] if v["error"]["code"] == -32602));
+
+    let out = s.on_client(request(
+        json!(4),
+        "session/delete",
+        json!({"sessionId":"s1"}),
+    ));
+    assert!(
+        matches!(&out[..], [Out::Agent(v)] if v == &request(json!(4), "_v/delete", json!({"sessionId":"s1"})))
+    );
+    let out = s.on_agent(result(json!(4), json!({"success":false})));
+    assert!(matches!(&out[..], [Out::Client(v)] if v["error"]["code"] == -32603));
+    assert!(s.sessions.contains_key("s1"));
+    assert!(saved_index.exists());
+
+    let out = s.on_client(request(
+        json!(5),
+        "session/delete",
+        json!({"sessionId":"s1"}),
+    ));
+    assert!(
+        matches!(&out[..], [Out::Agent(v)] if v == &request(json!(5), "_v/delete", json!({"sessionId":"s1"})))
+    );
+    let out = s.on_agent(result(json!(5), json!({"success":true})));
+    assert!(matches!(&out[..], [Out::Client(v)] if v == &result(json!(5), json!({}))));
+    assert!(!s.sessions.contains_key("s1"));
+    assert!(!saved_index.exists());
+    assert!(!receipt.exists());
+
+    let _ = s.on_client(request(
+        json!(6),
+        "session/delete",
+        json!({"sessionId":"missing"}),
+    ));
+    let mut err = error(json!(6), -32600, "Invalid request");
+    err["error"]["data"] = json!("session not found: missing");
+    let out = s.on_agent(err);
+    assert!(matches!(&out[..], [Out::Client(v)] if v == &missing(json!(6), "missing")));
+
+    let out = s.on_client(request(json!(7), "session/options", json!({})));
+    assert!(matches!(&out[..], [Out::Agent(v)] if v == &request(json!(7), "_v/models", json!({}))));
+    let out = s.on_agent(result(
+        json!(7),
+        json!({"result":{"currentModelId":"m1","availableModels":[{"modelId":"m1","name":"M1"}]}}),
+    ));
+    assert!(
+        matches!(&out[..], [Out::Client(v)] if v["result"]["configOptions"][0]["currentValue"] == "m1")
+    );
+    assert!(s.sessions.is_empty());
 }
 
 #[cfg(test)]

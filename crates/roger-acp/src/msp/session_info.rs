@@ -1,7 +1,126 @@
 //! ACP session history metadata backed by the MSP index and live name fold.
-use super::{Out, Session, update};
+use super::{Bridge, Out, Pending, Session, error, result, setup, update};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path};
+
+pub(super) fn status(id: Value, sid: &str, session: &Value) -> Out {
+    if session["sessionId"] != sid {
+        return error(id, -32603, "Session read returned another session");
+    }
+    let state = match session["status"].as_str() {
+        Some("notLoaded") => return result(id, json!({"status":"saved"})),
+        Some("needsInput") => "requires_action",
+        Some("running") => "running",
+        // vocab-allow: MSP session status and ACP foreground state
+        Some("idle") => "idle",
+        _ => return error(id, -32603, "Unknown MSP session status"),
+    };
+    result(id, json!({"status":"open","state":{"state":state}}))
+}
+
+impl Bridge {
+    // Preview is deliberately separate from Pending::Models, which binds a session.
+    pub(super) fn preview(
+        &mut self,
+        id: Value,
+        sid: Option<&str>,
+        model: Option<String>,
+        standing: Option<String>,
+    ) -> Vec<Out> {
+        let params = sid.map_or_else(|| json!({}), |s| json!({"sessionId":s}));
+        self.send(
+            id,
+            Pending::Options { model, standing },
+            "model/list",
+            params,
+        )
+    }
+
+    pub(super) fn preview_session(&mut self, id: Value, sid: String, session: &Value) -> Vec<Out> {
+        if session["sessionId"] != sid {
+            return vec![error(id, -32603, "Session read returned another session")];
+        }
+        let Some(model) = nonblank(&session["modelId"]) else {
+            return vec![error(id, -32603, "Missing MSP session model")];
+        };
+        if let Some(bound) = self.sessions.get(&sid).filter(|s| s.bound) {
+            return self.preview(id, Some(&sid), Some(model.into()), bound.standing.clone());
+        }
+        // A stored session has no active catalog row. session/read gives the model
+        // but omits the standing tier, including when item history is requested.
+        self.effort_page(id, sid, model.into(), None)
+    }
+
+    fn effort_page(
+        &mut self,
+        id: Value,
+        sid: String,
+        model: String,
+        cursor: Option<String>,
+    ) -> Vec<Out> {
+        let mut params = json!({"sessionId":sid,"direction":"backward","limit":100});
+        if let Some(c) = &cursor {
+            params["cursor"] = json!(c);
+        }
+        self.send(
+            id,
+            Pending::EffortPage { sid, model, cursor },
+            "view/page",
+            params,
+        )
+    }
+
+    pub(super) fn preview_page(
+        &mut self,
+        id: Value,
+        sid: String,
+        model: String,
+        cursor: Option<String>,
+        page: &Value,
+    ) -> Vec<Out> {
+        let Some(events) = page["events"].as_array() else {
+            return vec![error(id, -32603, "Invalid MSP view page")];
+        };
+        // Even backward pages contain events in ascending order. An explicit
+        // reset also ends the search: the older tier no longer applies.
+        let latest = events.iter().rev().find(|e| {
+            e["method"] == "session/reasoningEffortChanged" && e["params"]["sessionId"] == sid
+        });
+        if latest.is_none()
+            && let Some(next) = page["nextCursor"].as_str()
+        {
+            if cursor.as_deref() == Some(next) {
+                return vec![error(id, -32603, "MSP view cursor did not advance")];
+            }
+            return self.effort_page(id, sid, model, Some(next.into()));
+        }
+        let standing = latest
+            .and_then(|e| e["params"]["reasoningEffort"].as_str())
+            .map(str::to_owned);
+        self.preview(id, None, Some(model), standing)
+    }
+}
+
+pub(super) fn options(
+    id: Value,
+    model: Option<String>,
+    standing: Option<String>,
+    list: &Value,
+) -> Out {
+    let Some(rows) = list["models"].as_array() else {
+        return error(id, -32603, "Missing MSP model catalog");
+    };
+    let selected = match model {
+        Some(model) => json!({"modelId":model}),
+        None => rows
+            .iter()
+            .find(|m| m["isDefault"] == true)
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let options = setup::models(&selected, list, standing.as_deref());
+    result(id, json!({"configOptions":options}))
+}
 
 pub(super) fn list_params(p: &Value) -> Result<Value, &'static str> {
     let mut params = json!({"limit":50});

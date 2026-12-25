@@ -618,6 +618,24 @@ for line in sys.stdin:
         }
         assert!(saw_chunk);
 
+        // In synthesized v2 the reply acknowledges admission, not completion.
+        // Closing the reader at the first chunk races the final state write.
+        if proto == "1" && init_reply["result"]["protocolVersion"] == 2 {
+            let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let line = lines.next_line().await.unwrap().expect("final state");
+                    let frame: Value = serde_json::from_str(&line).unwrap();
+                    let update = &frame["params"]["update"];
+                    if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+                        break update.clone();
+                    }
+                }
+            })
+            .await
+            .expect("missing completion");
+            assert_eq!(end["stopReason"], "end_turn");
+        }
+
         drop(lines);
         drop(cli_write);
         tokio::time::timeout(std::time::Duration::from_secs(5), server)

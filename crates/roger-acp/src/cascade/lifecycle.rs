@@ -171,6 +171,42 @@ pub(super) fn quota() -> Value {
     json!({})
 }
 
+/// `auth/status` -> GetAuthStatus (empty body).
+pub(super) fn auth_status() -> Value {
+    json!({})
+}
+
+/// `session/delete` -> DeleteCascadeTrajectory.
+pub(super) fn delete(sid: &str) -> Value {
+    json!({"cascadeId": sid})
+}
+
+/// `session/status` / existence probe -> GetConversationMetadata.
+pub(super) fn metadata(sid: &str) -> Value {
+    json!({"conversationId": sid})
+}
+
+/// `session/set_title` -> UpdateConversationAnnotations with merge enabled.
+pub(super) fn set_title(sid: &str, title: &str) -> Value {
+    json!({
+        "cascadeId": sid,
+        "annotations": {"title": title},
+        "mergeAnnotations": true,
+    })
+}
+
+/// Validate and normalize a client-supplied single-line session title.
+pub(super) fn validate_title(raw: &str) -> Result<String, &'static str> {
+    if raw.contains(['\n', '\r']) {
+        return Err("Title must be a single line");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Title must not be empty");
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Reactive updates stream subscription (working on this build).
 pub(super) fn stream(sid: &str) -> Value {
     json!({"conversationId": sid, "subscriberId": uuid::Uuid::now_v7().to_string()})
@@ -255,8 +291,7 @@ mod tests {
         let config = prompt(Some(" MODEL "));
         assert_eq!(config["plannerConfig"]["planModel"], " MODEL ");
         assert_eq!(
-            config["plannerConfig"]["promptSectionCustomizationConfig"]
-                ["removePromptSections"],
+            config["plannerConfig"]["promptSectionCustomizationConfig"]["removePromptSections"],
             json!(["featured_plugins"])
         );
         let session_override = planner_config(Some("other"));
@@ -266,11 +301,13 @@ mod tests {
     #[test]
     fn cascade_config_is_byte_stable_across_prompts() {
         let first = serde_json::to_string(&prompt(None)).unwrap();
-        let second = serde_json::to_string(&super::prompt(
-            "cas-1",
-            &json!({"prompt": [{"type": "text", "text": "hello"}], "idempotencyKey": "k2"}),
+        let second = serde_json::to_string(
+            &super::prompt(
+                "cas-1",
+                &json!({"prompt": [{"type": "text", "text": "hello"}], "idempotencyKey": "k2"}),
+            )
+            .unwrap()["cascadeConfig"],
         )
-        .unwrap()["cascadeConfig"])
         .unwrap();
         assert_eq!(first, second);
         assert!(first.contains("featured_plugins"));
@@ -291,5 +328,25 @@ mod tests {
             serde_json::to_string(&prompt(Some("m"))).unwrap(),
             serde_json::to_string(&planner_config(Some("m"))).unwrap()
         );
+    }
+
+    #[test]
+    fn validate_title_trims_and_rejects_blank_or_multiline() {
+        assert_eq!(validate_title("  My Title  ").unwrap(), "My Title");
+        assert!(validate_title("").is_err());
+        assert!(validate_title("   \t ").is_err());
+        assert!(validate_title("line1\nline2").is_err());
+        assert!(validate_title("line1\rline2").is_err());
+    }
+
+    #[test]
+    fn lifecycle_builders_match_connect_shapes() {
+        assert_eq!(delete("s1"), json!({"cascadeId": "s1"}));
+        assert_eq!(metadata("s1"), json!({"conversationId": "s1"}));
+        assert_eq!(
+            set_title("s1", "Renamed"),
+            json!({"cascadeId": "s1", "annotations": {"title": "Renamed"}, "mergeAnnotations": true})
+        );
+        assert_eq!(auth_status(), json!({}));
     }
 }

@@ -1423,17 +1423,45 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
     )
     .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    let prompt = json!({"sessionId":"s1","prompt":[{"type":"text","text":"Compute the total."}]});
+    let prompt = json!({"sessionId":"s1","idempotencyKey":"k-signed","prompt":[{"type":"text","text":"Compute the total."}]});
     let (chunks, answer) =
         exchange(&mut stdin, &mut stdout, 3, "session/prompt", prompt.clone()).await;
     assert_eq!(chunks.len(), 138);
+    // Cached receipt and local refusal have no donor leg due, yet still record signed from_host -> to_host.
+    let (cached_notes, cached_reply) = exchange(
+        &mut stdin,
+        &mut stdout,
+        30,
+        "session/prompt",
+        prompt.clone(),
+    )
+    .await;
+    assert!(cached_notes.is_empty());
+    assert_eq!(cached_reply["result"], answer["result"]);
+    let (refused_notes, refused_reply) = exchange(
+        &mut stdin,
+        &mut stdout,
+        31,
+        "session/prompt",
+        json!({"sessionId":"s1","prompt":"invalid"}),
+    )
+    .await;
+    assert!(refused_notes.is_empty());
+    assert_eq!(refused_reply["error"]["code"], -32602);
     let cancel = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}});
     stdin
         .write_all(format!("{cancel}\n").as_bytes())
         .await
         .unwrap();
-    let (stopped, error) =
-        exchange(&mut stdin, &mut stdout, 4, "session/prompt", prompt.clone()).await;
+    let prompt2 = json!({"sessionId":"s1","idempotencyKey":"k-quota","prompt":[{"type":"text","text":"Compute the total."}]});
+    let (stopped, error) = exchange(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "session/prompt",
+        prompt2.clone(),
+    )
+    .await;
     assert_eq!(stopped[0]["params"]["update"]["stopReason"], "cancelled");
     assert_eq!(error["error"]["code"], -32003);
     assert_eq!(
@@ -1459,21 +1487,60 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
             .collect();
         assert_eq!(&sent[..2], ["initialize", "session/new"], "{direction}");
     }
-    assert!(events.iter().any(|(d, v)| d == "from_donor" && v["result"]["sessionId"] == "s1"));
+    assert!(
+        events
+            .iter()
+            .any(|(d, v)| d == "from_donor" && v["result"]["sessionId"] == "s1")
+    );
     assert_eq!(events[start + 1].0, "to_donor");
     assert_eq!(events[start + 1].1["params"]["prompt"], prompt["prompt"]);
     let original = json!({"jsonrpc":"2.0","id":4,"error":{
         "code":-32603,"message":"Subscription quota exhausted."
     }});
-    for (direction, last) in [("from_donor", &original), ("to_host", &error)] {
-        let stream = events[start + 2..]
+    let from_donor: Vec<_> = events[start + 2..]
+        .iter()
+        .filter(|(d, _)| d == "from_donor")
+        .map(|(_, v)| v)
+        .collect();
+    assert!(
+        from_donor.into_iter().eq(chunks
             .iter()
-            .filter(|(d, _)| d == direction)
-            .map(|(_, v)| v);
+            .chain([&answer])
+            .chain(&stopped)
+            .chain([&original])),
+        "from_donor"
+    );
+    let to_host: Vec<_> = events[start + 2..]
+        .iter()
+        .filter(|(d, _)| d == "to_host")
+        .map(|(_, v)| v)
+        .collect();
+    assert!(
+        to_host.into_iter().eq(chunks
+            .iter()
+            .chain([&answer, &cached_reply, &refused_reply])
+            .chain(&stopped)
+            .chain([&error])),
+        "to_host"
+    );
+    // Neither id=30 (cached receipt) nor id=31 (local refusal) may appear in to_donor/from_donor,
+    // and each records from_host immediately before to_host.
+    for local_id in [30, 31] {
         assert!(
-            stream.eq(chunks.iter().chain([&answer]).chain(&stopped).chain([last])),
-            "{direction}"
+            !events.iter().any(
+                |(d, v)| matches!(d.as_str(), "to_donor" | "from_donor") && v["id"] == local_id
+            ),
+            "unexpected donor frame for local id {local_id}"
         );
+        let fh = events
+            .iter()
+            .position(|(d, v)| d == "from_host" && v["id"] == local_id)
+            .expect("recorded from_host");
+        let th = events
+            .iter()
+            .position(|(d, v)| d == "to_host" && v["id"] == local_id)
+            .expect("recorded to_host");
+        assert!(fh < th, "from_host ({fh}) must precede to_host ({th})");
     }
 }
 
@@ -2078,4 +2145,223 @@ async fn signed_offer_publishes_capabilities_not_setup_metadata_or_credentials()
         "capability payload missing"
     );
     let _ = serve.kill().await;
+}
+
+/// The conductor's end of `roger acpx proxy`: raw JSON lines, no donor.
+struct Conductor {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Conductor {
+    fn start() -> Self {
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+            .args(["acp", "proxy"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            stdin: child.stdin.take(),
+            child,
+            lines,
+        }
+    }
+
+    fn line(&mut self, line: &str) {
+        use std::io::Write;
+        writeln!(self.stdin.as_mut().unwrap(), "{line}").expect("proxy stopped reading");
+    }
+
+    fn send(&mut self, mut message: serde_json::Value) {
+        message["jsonrpc"] = json!("2.0");
+        self.line(&message.to_string());
+    }
+
+    fn recv(&mut self) -> serde_json::Value {
+        let line = self
+            .lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("proxy sent nothing");
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// A request the proxy must pass on, wrapped for the successor or plain.
+    fn forwarded(
+        &mut self,
+        method: &str,
+        params: &serde_json::Value,
+        wrapped: bool,
+    ) -> serde_json::Value {
+        let message = self.recv();
+        if wrapped {
+            assert_eq!(message["method"], "proxy/successor", "{message}");
+            assert_eq!(message["params"]["method"], method, "{message}");
+            assert_eq!(&message["params"]["params"], params, "{message}");
+        } else {
+            assert_eq!(message["method"], method, "{message}");
+            assert_eq!(&message["params"], params, "{message}");
+        }
+        message["id"].clone()
+    }
+
+    fn expect_error(&mut self, id: serde_json::Value, code: i64) {
+        let reply = self.recv();
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["error"]["code"], code, "{reply}");
+    }
+}
+
+impl Drop for Conductor {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn standalone_proxy_forwards_both_ways_with_hop_local_ids() {
+    let mut c = Conductor::start();
+    let offer =
+        json!({"protocolVersion":2,"info":{"name":"c","version":"1"},"capabilities":{},"_x":1});
+    let successor = |method: &str, params: serde_json::Value| json!({"method": "proxy/successor", "params": {"method": method, "params": params}});
+
+    // Only a v2 `proxy/initialize` opens the connection.
+    c.send(json!({"id":"early","method":"session/list","params":{}}));
+    c.expect_error(json!("early"), -32600);
+    c.send(json!({"id":1,"method":"initialize","params":offer}));
+    c.expect_error(json!(1), -32600);
+    let mut old = offer.clone();
+    old["protocolVersion"] = json!(1);
+    c.send(json!({"id":2,"method":"proxy/initialize","params":old}));
+    c.expect_error(json!(2), -32022);
+    c.line("{nope");
+    c.expect_error(json!(null), -32700);
+    c.line(r#"[{"jsonrpc":"2.0","id":3,"method":"x"}]"#);
+    c.expect_error(json!(null), -32600);
+
+    c.send(json!({"id":"i","method":"proxy/initialize","params":offer}));
+    let hop = c.forwarded("initialize", &offer, true);
+    // Pipelined work or a concurrent `proxy/initialize` before the successor replies is refused.
+    c.send(json!({"id":"pipelined","method":"session/list","params":{}}));
+    c.expect_error(json!("pipelined"), -32600);
+    c.send(json!({"id":"concurrent-init","method":"proxy/initialize","params":offer}));
+    c.expect_error(json!("concurrent-init"), -32600);
+    let agent = json!({"protocolVersion":2,"info":{"name":"a","version":"1"},"capabilities":{"session":{}},"_u":2});
+    c.send(json!({"id":hop,"result":agent}));
+    assert_eq!(c.recv(), json!({"jsonrpc":"2.0","id":"i","result":agent}));
+
+    // Immediate renegotiation before any other request may repeat v2, while v1 is refused.
+    c.send(json!({"id":"downgrade","method":"proxy/initialize","params":old}));
+    c.expect_error(json!("downgrade"), -32022);
+    c.send(json!({"id":"i2","method":"proxy/initialize","params":offer}));
+    let hop2 = c.forwarded("initialize", &offer, true);
+    c.send(json!({"id":hop2,"result":agent}));
+    assert_eq!(c.recv(), json!({"jsonrpc":"2.0","id":"i2","result":agent}));
+
+    // Toward the successor. `7` and `"7"` are different requests.
+    let setup = json!({"cwd":"/","mcpServers":[]});
+    c.send(json!({"id":7,"method":"session/new","params":setup}));
+    let number = c.forwarded("session/new", &setup, true);
+    // Once predecessor traffic has started, late `proxy/initialize` renegotiation is refused.
+    c.send(json!({"id":"late-init","method":"proxy/initialize","params":offer}));
+    c.expect_error(json!("late-init"), -32600);
+    c.send(json!({"id":"7","method":"_v/ext","params":{"a":1}}));
+    let string = c.forwarded("_v/ext", &json!({"a":1}), true);
+    assert_ne!(number, string);
+    c.send(json!({"method":"$/cancel_request","params":{"requestId":"7"}}));
+    assert_eq!(
+        c.recv(),
+        json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":string}})
+    );
+
+    // A request-scoped elicitation names this hop's ID, and leaves with the caller's.
+    let mut form = json!({"requestId":number,"mode":"form","message":"m",
+        "requestedSchema":{"type":"object","properties":{}}});
+    let mut ask = successor("elicitation/create", form.clone());
+    ask["id"] = json!("e");
+    c.send(ask);
+    form["requestId"] = json!(7);
+    let elicit = c.forwarded("elicitation/create", &form, false);
+    c.send(json!({"id":elicit,"result":{"action":"cancel"}}));
+    assert_eq!(
+        c.recv(),
+        json!({"jsonrpc":"2.0","id":"e","result":{"action":"cancel"}})
+    );
+
+    let failure = json!({"code":-32800,"message":"Request cancelled","data":{"k":[1,null]}});
+    c.send(json!({"id":string,"error":failure}));
+    assert_eq!(c.recv(), json!({"jsonrpc":"2.0","id":"7","error":failure}));
+    c.send(json!({"id":number,"result":{"sessionId":"s","_u":true}}));
+    assert_eq!(
+        c.recv(),
+        json!({"jsonrpc":"2.0","id":7,"result":{"sessionId":"s","_u":true}})
+    );
+
+    // Toward the predecessor, with cancellation staying on its hop.
+    let permission = json!({"sessionId":"s","title":"t","options":[]});
+    let mut ask = successor("session/request_permission", permission.clone());
+    ask["id"] = json!("a");
+    c.send(ask);
+    let hop = c.forwarded("session/request_permission", &permission, false);
+    c.send(json!({"method":"$/cancel_request","params":{"requestId":"a"}}));
+    assert_eq!(
+        c.recv(),
+        json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":hop}})
+    );
+    let outcome = json!({"outcome":{"outcome":"cancelled"}});
+    c.send(json!({"id":hop,"result":outcome}));
+    assert_eq!(c.recv(), json!({"jsonrpc":"2.0","id":"a","result":outcome}));
+
+    // Notifications in both directions, and `mcp/message` in both its forms.
+    let stop = json!({"sessionId":"s"});
+    c.send(json!({"method":"session/cancel","params":stop}));
+    let mut wrapped = successor("session/cancel", stop);
+    wrapped["jsonrpc"] = json!("2.0");
+    assert_eq!(c.recv(), wrapped);
+    let update = json!({"sessionId":"s","update":{"sessionUpdate":"_x"}});
+    c.send(successor("session/update", update.clone()));
+    assert_eq!(
+        c.recv(),
+        json!({"jsonrpc":"2.0","method":"session/update","params":update})
+    );
+    let tools = json!({"serverId":"v","requestId":"r","method":"tools/list"});
+    let mut ask = successor("mcp/message", tools.clone());
+    ask["id"] = json!("m");
+    c.send(ask);
+    let hop = c.forwarded("mcp/message", &tools, false);
+    c.send(json!({"id":hop,"result":{"result":{}}}));
+    assert_eq!(
+        c.recv(),
+        json!({"jsonrpc":"2.0","id":"m","result":{"result":{}}})
+    );
+    c.send(json!({"method":"mcp/message","params":tools}));
+    assert_eq!(c.recv()["params"]["method"], "mcp/message");
+
+    // A broken envelope or an unknown scope is refused here.
+    c.send(json!({"id":"b","method":"proxy/successor","params":{"params":{}}}));
+    c.expect_error(json!("b"), -32602);
+    form["requestId"] = json!("nobody");
+    let mut ask = successor("elicitation/create", form);
+    ask["id"] = json!("u");
+    c.send(ask);
+    c.expect_error(json!("u"), -32602);
+
+    // A closing conductor gets an answer for what is still open.
+    c.send(json!({"id":8,"method":"session/list","params":{}}));
+    c.forwarded("session/list", &json!({}), true);
+    drop(c.stdin.take());
+    c.expect_error(json!(8), -32603);
+    assert!(c.child.wait().unwrap().success());
 }

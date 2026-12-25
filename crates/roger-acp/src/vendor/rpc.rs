@@ -3,7 +3,7 @@
 //! A rule names the client method to claim, the donor method to call, how to
 //! build the donor params, and how to project the reply back into ACPv2.
 
-use super::project::{commands, quota, usage};
+use super::project::{commands, options, quota, usage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -22,6 +22,12 @@ pub enum Mapper {
     Usage,
     /// A fork result -> a new ACP session id (the session is bound separately).
     Fork,
+    /// A delete acknowledgement (boolean `success` field; handled in synthesis).
+    Delete,
+    /// A read-only model/config catalog -> ACP `configOptions`.
+    Options,
+    /// A title write acknowledged by a boolean success field.
+    Title,
     /// A rewind acknowledgement.
     Rewind,
 }
@@ -29,10 +35,12 @@ pub enum Mapper {
 impl Mapper {
     pub fn map(self, result: &Value) -> Value {
         match self {
-            Mapper::Raw => result.clone(),
+            // Title and Delete need the matching request; synthesis handles acknowledgement.
+            Mapper::Raw | Mapper::Title | Mapper::Delete => result.clone(),
             Mapper::Quota => quota(result),
             Mapper::Commands => commands(result),
             Mapper::Usage => usage(result),
+            Mapper::Options => options(result),
             Mapper::Fork => json!({"sessionId": result["newSessionId"]}),
             Mapper::Rewind => json!({}),
         }
@@ -108,6 +116,28 @@ impl VendorRpcSpec {
             if rule.method.is_empty() || rule.donor_method.is_empty() {
                 return Err("vendor_rpc rule needs method and donor_method".into());
             }
+            if rule.mapper == Mapper::Title
+                && (rule.method != "session/set_title"
+                    || rule.params.as_ref().map_or(rule.inject_session, |p| {
+                        p.get("sessionId").map(String::as_str) != Some("/sessionId")
+                            || p.get("title").map(String::as_str) != Some("/title")
+                    }))
+            {
+                return Err(
+                    "vendor_rpc title needs session/set_title with sessionId and title".into(),
+                );
+            }
+            if rule.mapper == Mapper::Delete
+                && (rule.method != "session/delete"
+                    || rule.params.as_ref().is_some_and(|p| {
+                        p.get("sessionId").map(String::as_str) != Some("/sessionId")
+                    }))
+            {
+                return Err("vendor_rpc delete needs session/delete with sessionId".into());
+            }
+            if rule.mapper == Mapper::Options && rule.method != "session/options" {
+                return Err("vendor_rpc options requires method session/options".into());
+            }
             if !seen.insert(rule.method.clone()) {
                 return Err(format!("duplicate vendor_rpc method {:?}", rule.method));
             }
@@ -169,6 +199,13 @@ mod tests {
             ],
         };
         assert!(dup.validate().is_err());
+        let mut title: VendorRpcSpec = serde_json::from_value(json!({"rules":[{
+            "method":"session/set_title","donor_method":"_v/rename","mapper":"title"
+        }]}))
+        .unwrap();
+        assert!(title.validate().is_ok());
+        title.rules[0].inject_session = true;
+        assert!(title.validate().is_err());
         let bad = WireEventsSpec {
             rules: vec![WireRule {
                 method: "_v/x".into(),
@@ -179,5 +216,26 @@ mod tests {
             }],
         };
         assert!(bad.validate().is_err());
+        let del: VendorRpcSpec = serde_json::from_value(json!({"rules":[{
+            "method":"session/delete","donor_method":"_v/delete","mapper":"delete",
+            "params":{"sessionId":"/sessionId"}
+        }]}))
+        .unwrap();
+        assert!(del.validate().is_ok());
+        let bad_del: VendorRpcSpec = serde_json::from_value(json!({"rules":[{
+            "method":"session/list","donor_method":"_v/delete","mapper":"delete"
+        }]}))
+        .unwrap();
+        assert!(bad_del.validate().is_err());
+        let opts: VendorRpcSpec = serde_json::from_value(json!({"rules":[{
+            "method":"session/options","donor_method":"_v/models","mapper":"options"
+        }]}))
+        .unwrap();
+        assert!(opts.validate().is_ok());
+        let bad_opts: VendorRpcSpec = serde_json::from_value(json!({"rules":[{
+            "method":"session/list","donor_method":"_v/models","mapper":"options"
+        }]}))
+        .unwrap();
+        assert!(bad_opts.validate().is_err());
     }
 }

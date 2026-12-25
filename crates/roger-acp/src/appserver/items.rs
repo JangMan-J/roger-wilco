@@ -47,25 +47,51 @@ pub(super) fn ended(sid: &str, turn: &Value, usage: Value) -> Value {
     state
 }
 
-/// Replay retained messages and observations, without executing a tool again.
-pub(super) fn history(thread: &Value) -> Vec<Value> {
+/// A cursor before the user message that began a turn. It has the turn's id, which the
+/// donor keeps for good; a replay restores the client's message id when one was saved.
+pub(super) fn cursor(turn: &str, message: &str, rewind: bool) -> Value {
+    let mut capabilities = json!({"fork":{}});
+    if rewind {
+        capabilities["rewind"] = json!({});
+    }
+    json!({"sessionUpdate":"cursor_update","cursorId":turn,"capabilities":capabilities,
+        "anchor":{"type":"user_message","messageId":message,"position":"before"}})
+}
+
+/// Replay retained messages and observations, without executing a tool again. The
+/// message that began a turn is followed by its cursor.
+pub(super) fn history(thread: &Value, rewind: bool) -> Vec<Value> {
     let streamed = HashSet::new();
-    thread["turns"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
-        .flat_map(|entry| {
-            if entry["type"] == "userMessage" {
-                let content: Vec<_> = entry["content"].as_array().into_iter().flatten()
-                    .filter(|block| block["type"] == "text")
-                    .map(|block| json!({"type":"text","text":block["text"]}))
-                    .collect();
-                return vec![json!({"sessionUpdate":"user_message","messageId":entry["id"],"content":content})];
+    let mut updates = Vec::new();
+    for turn in thread["turns"].as_array().into_iter().flatten() {
+        let entries = turn["items"].as_array().into_iter().flatten();
+        for (position, entry) in entries.enumerate() {
+            if entry["type"] != "userMessage" {
+                updates.extend(item(entry, entry["status"] != "inProgress", &streamed));
+                continue;
             }
-            item(entry, entry["status"] != "inProgress", &streamed)
-        })
-        .collect()
+            let message = entry["clientId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| entry["id"].as_str());
+            let Some(message) = message else {
+                continue;
+            };
+            let content: Vec<_> = entry["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "text")
+                .map(|block| json!({"type":"text","text":block["text"]}))
+                .collect();
+            updates.push(json!({"sessionUpdate":"user_message","messageId":message,
+                "content":content}));
+            if let (0, Some(cut)) = (position, turn["id"].as_str()) {
+                updates.push(cursor(cut, message, rewind));
+            }
+        }
+    }
+    updates
 }
 
 pub(super) fn questions(questions: &Value) -> String {

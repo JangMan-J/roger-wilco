@@ -7,9 +7,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-agent-client-protocol = { version = "5.9.0", features = ["process", "stdio", "unstable_protocol_v2"] }
-agent-client-protocol-conductor = { version = "5.9.0", features = ["unstable_protocol_v2"] }
-agent-client-protocol-polyfill = { version = "5.9.0", features = ["unstable_protocol_v2"] }
+agent-client-protocol = { version = "=5.10.0", features = ["process", "stdio", "unstable", "unstable_protocol_v2"] }
+agent-client-protocol-conductor = { version = "=5.10.0", features = ["unstable_protocol_v2"] }
+agent-client-protocol-polyfill = { version = "=5.10.0", features = ["unstable_protocol_v2"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 blocking = "1.7"
 futures = { version = "0.3", default-features = false, features = ["std"] }
