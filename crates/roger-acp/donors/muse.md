@@ -1,7 +1,7 @@
 ---
-test_host: "Pi-ACP 584b79c9c and 0392db22d"
-companion: https://github.com/JangKLabs/pi-acp/commit/0392db22df1aa0213c2367d16c28d1791fbf0005
-coverage: https://github.com/JangKLabs/pi-acp/blob/0392db22df1aa0213c2367d16c28d1791fbf0005/docs/acp-coverage.md#v2-messages
+test_host: "Pi-ACP 584b79c9c, 0392db22d and 1d15d677d"
+companion: https://github.com/JangKLabs/pi-acp/commit/1d15d677d76f1d7163e6a8847cfe0f26c56bfdc4
+coverage: https://github.com/JangKLabs/pi-acp/blob/1d15d677d76f1d7163e6a8847cfe0f26c56bfdc4/docs/acp-coverage.md#v2-messages
 ---
 
 # Muse
@@ -10,7 +10,27 @@ coverage: https://github.com/JangKLabs/pi-acp/blob/0392db22df1aa0213c2367d16c28d
 
 ## Native MSP · Muse Code 1.5.5 R11585.1
 
-25 December 2026 UTC. [Roger 90dfa74df](https://github.com/JangMan-J/roger-wilco/commit/90dfa74df5658489ad2e8e9cf253540a985961c4) ran as a scratch release with `muse serve --provider meta --preset empty --trust-workspace`. The host used private workspaces, session files and target definitions. The [caller map](muse-msp-callers.md) separates registration, execution and output. The companion commit above links a callback to its later report when their IDs differ. Neither installation changed.
+25 December 2026 UTC. [Roger 90dfa74df](https://github.com/JangMan-J/roger-wilco/commit/90dfa74df5658489ad2e8e9cf253540a985961c4) ran as a scratch release with `muse serve --provider meta --preset empty --trust-workspace`. The host used private workspaces, session files and target definitions. The [caller map](muse-msp-callers.md) separates registration, execution and output. [Pi-ACP 0392db22d](https://github.com/JangKLabs/pi-acp/commit/0392db22df1aa0213c2367d16c28d1791fbf0005) links a callback to its later report when their IDs differ. Neither installation changed.
+
+### Submission and replay · 25 December 2026 UTC
+
+[Scratch Roger a200cca63](https://github.com/JangMan-J/roger-wilco/commit/a200cca63d6d260439cdf2b2fb1ec7e8bb5bb5d7) and [Pi-ACP 1d15d677d](https://github.com/JangKLabs/pi-acp/commit/1d15d677d76f1d7163e6a8847cfe0f26c56bfdc4) used the registered ACPv2 route with Wonder. The tests kept the installed targets and programs unchanged.
+
+**Restart and retry.** Pi read a file once and returned `SOUND-ea63e11c0a`. A fresh Roger process resumed the session first with replay and then without it. Replay used the original receipt, `01a2ac57-0859-7139-950e-cc7b168fffe4`, for the user message. Retrying the same key after each resume returned that receipt with no new message. The native start count stayed at one.
+
+The session appeared on the workspace list. Bad list and replay cursors returned `-32602`. Muse refused to rename the unloaded session (`-32024`); Roger did not reopen it. While loaded, `Lighthouse M7` became `lighthouse m7` in the reply, title update, next list and silent resume.
+
+**Concurrent requests.** A separate ACP client sent four prompts with two keys before reading the replies. Two receipts, two starts and two completions arrived in order. The first answer was the name of a resource link, `LARK-2dfe1a30`. The next answer was `LARK-2dfe1a30 OAR-09587a6e`. The adapter passed a text reference without opening the URI. A separate fixture checks that the link’s private `_meta` stays out of model input. Replay uses the text retained by Muse, not the original ACP block types.
+
+**Recovery limits.** [Receipt records](../src/msp/receipts.rs) associate key digests with native command IDs. A native rejection frees the key. If the connection was lost before acknowledgment, a matching active request, last request or retained user message can confirm insertion. Missing evidence does not prove absence: Roger refuses to repeat an uncertain submission. Explicitly ephemeral hosts use memory only.
+
+**Fixture checks.** The [lifecycle trace](../../../tests/acp_msp_lifecycle.py) confirms a lost acknowledgment in a second process and recovers the same receipt in a third process without history. It also covers release overtaking admission, cancellation during a silent rebind, an item arriving both live and in the replay snapshot, and a live rename arriving before replay. Requested but unavailable history fails; a genuine empty array yields one delimiter. Snapshot plans, public summaries and compactions depend on the history Muse retains.
+
+### Steering and questions · 25 December 2026 UTC
+
+**Steering during a tool call.** The catalog route had stripped the steering capability. After restoring it, a live instruction reached Muse, but Pi treated the next tool result as a fresh empty prompt. Pi now excludes confirmed insertions when deciding whether to start a new request. It keeps the steering handler across tool calls. In the final run Wonder read a file, then ran `sleep 5` through Pi. During the second call, Pi asked for a new marker instead of `READY`. Muse returned `SOUND-f8643a2bef`. The trace contained one primary start, one steer targeting its receipt, two distinct receipts, one completion and one release.
+
+**Question and answer.** The empty preset rejected `request_user_input` as an unknown tool. With `--preset native-basic --disable-write --disable-shell`, Muse asked “Which tree?” Roger acknowledged the request, sent `userInput/interrupt` and waited for the cancelled native work to end. ACP reported `end_turn` before `elicitation/create`. Pi RPC selected Juniper and submitted the form. Roger sent “You asked: Which tree? My answer: Juniper” as a new ordinary prompt. Muse answered “Juniper” and Pi recorded it as `acp.background-answer`. This demonstrated RPC selection and answer text, not a second interactive foreground lifecycle. The [form fixture](../../../tests/acp_msp_features.py) also covers dismissal, invalid answers and withdrawal on close.
 
 ### What the live session retained
 
