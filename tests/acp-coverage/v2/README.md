@@ -83,32 +83,37 @@ reference syntax and documentation. The published schema bounds numeric
 ## Rust SDK 5.10.0 v2 client notes
 
 A host built with Rust SDK 5.10.0 and its `Client.v2()` API (`unstable_protocol_v2`)
-can use Roger's ACPv2 face. The current consumer-visible gaps are:
+can use Roger's ACPv2 face. The current consumer-visible notes are:
 
 - **Negotiation depends on the Roger path.** `roger acpx open` answers v2 for
-  both `acp_version: 1` targets (AdaptiveV2 synthesis) and `acp_version: 2` targets
-  (pinned v2); `roger acpx agent --synthesize` also answers v2. Plain
-  `roger acpx agent` without `--synthesize` passes the donor's reply through: a
-  v1-only donor answers `protocolVersion: 1`, which SDK 5.10.0's
+  both `acp_version: 1` targets (AdaptiveV2 ingestion) and `acp_version: 2` targets
+  (pinned v2); `roger acpx agent --synthesize` and the native v2 bridges
+  (`roger acp msp`, `roger acp appserver`, `roger acp cascade`, `roger acp proxy`)
+  also speak v2. Plain `roger acpx agent` without `--synthesize` passes the donor's
+  reply through: a v1-only donor answers `protocolVersion: 1`, which SDK 5.10.0's
   `send_initialize` reports as `LowerVersion` rather than an initialized v2
   connection. Use a v2-capable donor or one of the v2-serving paths when the host
   needs v2.
-- **Token usage still uses the schema 1.25 wire shape.** Roger emits `usage` on
-  the idle `state_update` and `usage` inside `_meta` on `usage_update`. Schema
-  1.26.1 / SDK 5.10.0 moved per-call token counts to the `token_usage`
-  `session/update` variant and added `usage_update.cumulativeUsage`. A typed SDK
-  5.10.0 client with `unstable_token_usage` enabled ignores the legacy fields,
-  so those counts are not visible through `SessionUpdate`.
-- **Roger links SDK 5.9.0 (schema 1.25.0), not SDK 5.10.0 (schema 1.26.1).**
-  Normal typed v2 traffic is raw-forwarded and works, but the four
-  SDK/schema constraint deltas under [Reference inputs](#reference-inputs)
-  remain: SDK 5.10.0 accepts numeric `RequestId` values outside
+- **Token usage emission differs by route.** Native MSP (`roger acp msp`) emits
+  schema 1.26.1 `token_usage` (`SessionUpdate::TokenUsage`) per model completion
+  alongside compatibility `usage` on the final `state_update`. Other routes still
+  attach per-request counts to `state_update.usage` and context occupancy to
+  `usage_update` (without `usage_update.cumulativeUsage`). A typed SDK 5.10.0
+  client reading only `SessionUpdate::TokenUsage` receives per-completion counts
+  on MSP, whereas clients reading `state_update.usage` receive final per-request
+  counts across routes.
+- **Roger pins Rust SDK, conductor, and polyfill 5.10.0 (schema 1.26.1).**
+  Method-directed v2 envelopes, correlation, and `roger acp proxy` run on SDK
+  5.10.0, while preserving raw compatibility fields for mixed initialization and
+  vendor extensions. The four SDK/schema constraint deltas under
+  [Reference inputs](#reference-inputs) remain inherent to upstream SDK 5.10.0 vs
+  the published schema: SDK 5.10.0 accepts numeric `RequestId` values outside
   `±9007199254740991`, `-32022` errors without structured `data`, unknown
   `McpServer` entries without `name`, and unknown `SessionConfigOption` entries
   without `currentValue`, while the published schema requires the bounds and
-  structured fields. Consumers validating against the published schema must
-  account for that difference between the SDK types and the schema.
+  structured fields. Consumers validating against the published schema must still
+  check the published shape and SDK decoding separately, as `measure.py` does.
 
-A typed `Client.v2()` smoke test (initialize, `session/new`, `session/prompt`,
-updates and `session/close`) passed against AdaptiveV2 synthesis and a native v2
-donor. That is a transport check, not a full conformance result for every method.
+A typed `Client.v2()` check (initialize, `session/new`, `session/prompt`,
+updates and `session/close`) passed against AdaptiveV2 ingestion and native v2
+routes. That is a transport check, not a full conformance result for every method.

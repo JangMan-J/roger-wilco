@@ -8,6 +8,8 @@ You have not been here before, and whoever comes next has not either. Take one e
 
 **Search it.** What you know about these donors and about the protocol is older than they are. They change every few days. Read today's documents and ask the installed program before you act on memory.
 
+[Routes tried for six donors](equivalence.md) records native requests, alternate interfaces, refusals, effect checks and the next untested approach. See also [Codex](codex.md) and [Muse](muse.md).
+
 ## One step
 
 1. Read the entry. What it says was tried, do not try again on the same version.
