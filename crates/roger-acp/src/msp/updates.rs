@@ -100,7 +100,8 @@ impl Updates {
             Kind::Compaction => {
                 if method == "item/completed" {
                     entry.done = true;
-                    let status = match item["status"].as_str() {
+                    let status = match item["outcome"].as_str().or_else(|| item["status"].as_str())
+                    {
                         Some("failed") | Some("rejected") => "failed",
                         Some("cancelled") => "cancelled",
                         _ => "completed",
@@ -113,22 +114,33 @@ impl Updates {
                     vec![]
                 }
             }
+            Kind::Thought if method == "item/started" || method == "item/completed" => {
+                entry.done = method == "item/completed";
+                let phase = if entry.done { "completed" } else { "started" };
+                let mut thought = json!({"sessionUpdate":"agent_thought","messageId":id,
+                    "_meta":{"roger/thought":phase}});
+                // Only summary[] is public. Neither text nor a fallback is a summary.
+                if entry.done
+                    && let Some(summary) = summary_text(item)
+                    && summary != entry.streamed
+                {
+                    thought["content"] = json!([{"type":"text","text":summary}]);
+                }
+                vec![send(session, thought)]
+            }
             _ if method != "item/completed" => vec![],
             _ => {
                 // Text is delivered once, whole, at completion: either nothing
                 // was streamed or the completion carries more than was.
                 entry.done = true;
                 let whole = whole_text(item);
-                let thought = kind == Kind::Thought;
                 if whole.is_empty() || whole == entry.streamed {
                     return vec![];
                 }
-                let name = if thought {
-                    "agent_thought"
-                } else {
-                    "agent_message"
-                };
-                vec![send(session, text_update(name, id, &whole, true))]
+                vec![send(
+                    session,
+                    text_update("agent_message", id, &whole, true),
+                )]
             }
         }
     }
@@ -137,23 +149,26 @@ impl Updates {
         let (Some(id), Some(text)) = (p["itemId"].as_str(), p["delta"].as_str()) else {
             return vec![];
         };
-        // A delta before `item/started` is classified by its field name.
+        // A bare text delta can be private reasoning. Until the item kind is
+        // known, only an explicit summary is safe; completed messages carry text.
         let field = p["field"].as_str().unwrap_or("text");
+        let slot = field
+            .strip_prefix("summary.")
+            .and_then(|i| i.parse::<usize>().ok());
         let entry = self.items.entry(id.to_owned()).or_default();
         let kind = match entry.kind {
             Some(kind) => kind,
-            None if field.starts_with("summary") => Kind::Thought,
-            None if field == "text" => Kind::Message,
+            None if slot.is_some() => Kind::Thought,
             None => return vec![],
         };
         // Tool output belongs on the item revisions, not on a text chunk.
-        if entry.done || kind == Kind::Tool {
+        // A thought is its summary parts; any other field is not for the host.
+        if entry.done || kind == Kind::Tool || (kind == Kind::Thought && slot.is_none()) {
             return vec![];
         }
         entry.kind = Some(kind);
         let mut piece = text.to_owned();
-        if field.starts_with("summary") {
-            let slot: Option<usize> = field.strip_prefix("summary.").and_then(|i| i.parse().ok());
+        if slot.is_some() {
             if !entry.streamed.is_empty() && entry.line.is_some() && entry.line != slot {
                 piece.insert(0, '\n');
             }
@@ -197,12 +212,7 @@ fn decode(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()))
 }
 
-/// The whole text of a message or thought item: `text`, else the summary
-/// lines joined, else `fallbackText`.
-fn whole_text(item: &Value) -> String {
-    if let Some(text) = field(item, "text") {
-        return text.to_owned();
-    }
+fn summary_text(item: &Value) -> Option<String> {
     item["summary"]
         .as_array()
         .map(|lines| {
@@ -213,6 +223,12 @@ fn whole_text(item: &Value) -> String {
                 .join("\n")
         })
         .filter(|joined| !joined.is_empty())
+}
+
+fn whole_text(item: &Value) -> String {
+    field(item, "text")
+        .map(str::to_owned)
+        .or_else(|| summary_text(item))
         .or_else(|| field(item, "fallbackText").map(str::to_owned))
         .unwrap_or_default()
 }
@@ -256,16 +272,20 @@ fn raw_output(item: &Value) -> Option<Value> {
 }
 
 /// One `tool_call_update` for a tool item revision.
-fn tool_update(id: &str, item: &Value) -> Value {
+pub(super) fn tool_update(id: &str, item: &Value) -> Value {
     let mut update = Map::new();
     update.insert("sessionUpdate".into(), json!("tool_call_update"));
-    // The exact item id is the tool call id; never derive or rewrite it.
+    // Cancellation targets the task. The provider id can independently link
+    // a reverse MCP request to this report, in either arrival order.
     update.insert("toolCallId".into(), json!(id));
+    if let Some(call) = field(item, "callId") {
+        update.insert("_meta".into(), json!({"providerToolCallId":call}));
+    }
     let title = ["bashTitle", "commandText", "label"]
         .iter()
         .find_map(|key| field(item, key))
         .or_else(|| field(item, "tool"));
-    if let Some(name) = field(item, "tool") {
+    if let Some(name) = field(item, "tool").or_else(|| field(item, "displayLabel")) {
         update.insert("name".into(), json!(name));
     }
     if let Some(title) = title {
@@ -411,7 +431,9 @@ mod tests {
         assert_eq!(body(&chunks[1])["content"]["text"], "\ntwo");
         let mut done = note(&item("t1", "reasoning", "completed", 2));
         done["item"]["summary"] = json!(["one", "two"]);
-        assert!(feed(&mut u, &[("item/completed", done)]).is_empty());
+        let ended = feed(&mut u, &[("item/completed", done)]);
+        assert_eq!(body(&ended[0])["_meta"]["roger/thought"], "completed");
+        assert!(body(&ended[0]).get("content").is_none());
     }
 
     #[test]

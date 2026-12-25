@@ -3,78 +3,59 @@
 //! context occupancy and subscription windows stay separate projections.
 use serde_json::{Value, json};
 
-/// One reading of the native session running total.
-#[derive(Default, Clone)]
-struct Cum {
-    input: i64,
-    output: i64,
-    total: i64,
-    cache_read: i64,
-    cache_write: i64,
-}
-
-impl Cum {
-    /// Read a native `cumulative` object; missing fields count as zero.
-    fn from(v: &Value) -> Self {
-        let n = |k: &str| v[k].as_i64().unwrap_or(0);
-        Self {
-            input: n("promptTokens"),
-            output: n("outputTokens"),
-            total: n("totalTokens"),
-            cache_read: n("cacheReadTokens"),
-            cache_write: n("cacheWriteTokens"),
-        }
-    }
-}
-
-/// Per-request work counters.
-///
-/// Native `cumulative` is a session running total, so the charge for one
-/// request is the delta from the baseline captured at admission. Reasoning
-/// tokens are absent from `cumulative` and are summed across completions.
+/// Only completions for the active request enter this counter. The session-wide
+/// `cumulative` also includes work done before resume or between prompts.
 #[derive(Default)]
 pub(super) struct Tokens {
-    /// Running total when the request was admitted.
-    baseline: Cum,
-    /// Most recent running total reported by the host.
-    latest: Cum,
-    /// Reasoning tokens summed over the request's completions.
-    thought: i64,
-    /// Whether the request has produced any usage notification.
+    input: u64,
+    output: u64,
+    total: u64,
+    cache_read: u64,
+    cache_write: u64,
+    thought: u64,
     seen: bool,
 }
 
 impl Tokens {
-    /// Capture the running total at admission as this request's baseline.
     pub(super) fn start(&mut self) {
-        self.baseline = self.latest.clone();
-        self.thought = 0;
-        self.seen = false;
+        *self = Self::default();
     }
 
-    /// Fold one native usage notification into the request's counters.
     pub(super) fn add(&mut self, p: &Value) {
-        if p["cumulative"].is_object() {
-            self.latest = Cum::from(&p["cumulative"]);
-        }
-        self.thought += p["usage"]["reasoningTokens"].as_i64().unwrap_or(0);
+        let usage = &p["usage"];
+        let (Some(input), Some(output), Some(total)) = (
+            p["promptTokens"].as_u64(),
+            usage["outputTokens"].as_u64(),
+            p["totalTokens"].as_u64(),
+        ) else {
+            return;
+        };
         self.seen = true;
+        self.input = self.input.saturating_add(input);
+        self.output = self.output.saturating_add(output);
+        self.total = self.total.saturating_add(total);
+        self.cache_read = self
+            .cache_read
+            .saturating_add(usage["cacheReadTokens"].as_u64().unwrap_or(0));
+        self.cache_write = self
+            .cache_write
+            .saturating_add(usage["cacheWriteTokens"].as_u64().unwrap_or(0));
+        self.thought = self
+            .thought
+            .saturating_add(usage["reasoningTokens"].as_u64().unwrap_or(0));
     }
 
-    /// The terminal `state_update.usage` work record the client charges once per receipt.
     pub(super) fn work(&self) -> Option<Value> {
-        if !self.seen {
-            return None;
-        }
-        let (b, l) = (&self.baseline, &self.latest);
-        Some(json!({
-            "inputTokens": l.input - b.input,
-            "outputTokens": l.output - b.output,
-            "totalTokens": l.total - b.total,
-            "cachedReadTokens": l.cache_read - b.cache_read,
-            "cachedWriteTokens": l.cache_write - b.cache_write,
-            "thoughtTokens": self.thought,
-        }))
+        self.seen.then(|| {
+            json!({
+                "inputTokens": self.input,
+                "outputTokens": self.output,
+                "totalTokens": self.total,
+                "cachedReadTokens": self.cache_read,
+                "cachedWriteTokens": self.cache_write,
+                "thoughtTokens": self.thought,
+            })
+        })
     }
 }
 
@@ -183,31 +164,6 @@ mod tests {
         assert_eq!(level_to_tier("off"), Some("none"));
         assert_eq!(level_to_tier("max"), Some("max"));
         assert_eq!(level_to_tier("ultra"), None);
-    }
-
-    #[test]
-    fn turn_charge_is_the_cumulative_delta() {
-        let mut t = Tokens::default();
-        assert!(t.work().is_none());
-        t.start();
-        t.add(&json!({"cumulative":{"promptTokens":100,"outputTokens":17,"totalTokens":117,"cacheReadTokens":15,"cacheWriteTokens":5},"usage":{"reasoningTokens":4}}));
-        t.add(&json!({"cumulative":{"promptTokens":160,"outputTokens":30,"totalTokens":190,"cacheReadTokens":23,"cacheWriteTokens":5},"usage":{"reasoningTokens":2}}));
-        let w = t.work().unwrap();
-        assert_eq!(w["inputTokens"], json!(160));
-        assert_eq!(w["outputTokens"], json!(30));
-        assert_eq!(w["totalTokens"], json!(190));
-        assert_eq!(w["cachedReadTokens"], json!(23));
-        assert_eq!(w["thoughtTokens"], json!(6));
-        // The next request charges only its own delta from the running total.
-        t.start();
-        assert!(t.work().is_none());
-        t.add(&json!({"cumulative":{"promptTokens":169,"outputTokens":33,"totalTokens":202,"cacheReadTokens":23,"cacheWriteTokens":5},"usage":{"reasoningTokens":0}}));
-        let w = t.work().unwrap();
-        assert_eq!(w["inputTokens"], json!(9));
-        assert_eq!(w["outputTokens"], json!(3));
-        assert_eq!(w["totalTokens"], json!(12));
-        assert_eq!(w["cachedReadTokens"], json!(0));
-        assert_eq!(w["thoughtTokens"], json!(0));
     }
 
     #[test]

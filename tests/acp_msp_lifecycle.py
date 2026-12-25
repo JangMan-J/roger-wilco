@@ -14,7 +14,9 @@ FORK = '01a29c19-bb87-7135-9040-b1cd1205d377'
 CHILD = '01a29c19-c9f1-77e0-a405-8f096b3d0018'
 TOOL = '01a29c19-d324-7932-af33-000000000002'
 PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
-CASES = ('resume', 'silent', 'fork', 'child', 'plan', 'subagent', 'roots', 'developer', 'stdio', 'image', 'combined')
+ACTIVE = '01a29c19-d324-7932-af33-00000000000b'
+CASES = ('resume', 'snapshot', 'silent', 'rebind', 'denied', 'active', 'during', 'early', 'overlap', 'released', 'withdraw',
+         'fork', 'child', 'plan', 'subagent', 'roots', 'developer', 'stdio', 'image', 'combined')
 
 
 def check(ok, *detail):
@@ -33,7 +35,7 @@ def replay(rows, mode):
                'user_message_chunk', 'agent_message_chunk', 'tool_call_content_chunk')]
     check(types.count('state_update') == 1, 'need one pre-response state snapshot', types)
     state = rows[types.index('state_update')]
-    check(state['state'] == 'idle' and not state.get('stopReason'), 'not an idle snapshot', state)
+    check(state['state'] == 'idle' and not state.get('stopReason'), 'not a ready session', state)
     if mode == 'silent':
         check(not history and 'replay_complete' not in types, 'unsolicited history', types)
         return
@@ -75,7 +77,18 @@ def native(folder, case, caps):
         found = [f['params'] for f in frames if f.get('method') == method]
         check(len(found)==1, 'expected one', method, found)
         return found[0]
-    if case in ('resume','silent','child'):
+    if case == 'denied':
+        check(not any(f.get('method')=='session/resume' for f in frames), 'sent without sessionMcp')
+    if case == 'rebind':
+        requests = [f['params'] for f in frames if f.get('method')=='session/resume']
+        http = dict(transport='streamableHttp', url='http://127.0.0.1:1/mcp', headers={'X-Test':'fixture'})
+        local = dict(transport='stdio', command=str(folder/'never-executed'), args=['read'], env={'A':'b'})
+        rosters = [p.get('config', {}).get('mcpServers', {}) for p in requests]
+        check(rosters == [{'sample':http}, {'sample':local}, {}], 'resume MCP rosters', rosters)
+    if case in ('active','during','early','overlap'):
+        interrupts = [f['params']['turnId'] for f in frames if f.get('method')=='turn/interrupt']
+        check(interrupts == ([] if case=='during' else [ACTIVE]), 'wrong request interrupted', interrupts)
+    if case in ('resume','snapshot','silent','child'):
         req = params('session/resume')
         check(req['sessionId'] == (FORK if case=='child' else SRC), req)
         check(req.get('history', 'auto') in ('auto','inline','snapshot','anchored'), 'invalid MSP history preference', req)
@@ -113,12 +126,21 @@ def native(folder, case, caps):
 
 async def exercise(proc, folder, case, log):
     serial = 0
-    async def call(method, params, scope=SRC):
+    def cancel():
+        req = dict(jsonrpc='2.0', method='session/cancel', params=dict(sessionId=SRC))
+        print(json.dumps(['client', req]), file=log)
+        proc.stdin.write((json.dumps(req)+'\n').encode())
+
+    def request(method, params):
         nonlocal serial
         serial += 1
         req = dict(jsonrpc='2.0', id=serial, method=method, params=params)
         print(json.dumps(['client', req]), file=log)
         proc.stdin.write((json.dumps(req)+'\n').encode())
+        return serial
+
+    async def call(method, params, scope=SRC):
+        pending = {request(method, params)}
         rows, result = [], None
         while True:
             line = await proc.stdout.readline()
@@ -126,7 +148,13 @@ async def exercise(proc, folder, case, log):
             f = json.loads(line)
             print(json.dumps(['roger', f]), file=log)
             if 'id' in f:
-                check(f['id']==serial and 'method' not in f and result is None and 'result' in f, method, f)
+                if case=='denied' and method=='session/resume':
+                    check(f['id']==serial and f.get('error',{}).get('code')==-32602, 'ungranted MCP', f)
+                    return None, rows
+                check(f['id'] in pending and 'method' not in f and result is None and 'result' in f, method, f)
+                pending.remove(f['id'])
+                if pending:
+                    continue
                 result = f['result']
                 if method != 'session/prompt':
                     return result, rows  # No post-reply updates can satisfy pre-reply history assertions.
@@ -135,6 +163,12 @@ async def exercise(proc, folder, case, log):
                 check(f['params']['sessionId']==scope, 'wrong update session', f)
                 u = f['params']['update']
                 rows.append(u)
+                if case=='overlap' and method=='session/resume' and len(rows)==1:
+                    # A second silent rebind while the first catalog response is held.
+                    pending.add(request(method, params))
+                if case=='early' and method=='session/resume' and u['sessionUpdate']=='state_update' and not u.get('stopReason'):
+                    check(u['state']=='running', 'not running during model/list', u)
+                    cancel()
                 if method=='session/prompt' and u['sessionUpdate']=='state_update' and u.get('stopReason'):
                     check(result and u['state']=='idle' and u['stopReason']=='end_turn', f)
                     return result, rows
@@ -143,9 +177,51 @@ async def exercise(proc, folder, case, log):
     check(init['protocolVersion']==2, init)
     caps = init['capabilities']['session']
     setup = dict(cwd=str(folder/'project'), mcpServers=[])
-    if case in ('resume','silent'):
+    if case in ('rebind','denied'):
+        http = dict(type='http', name='sample', url='http://127.0.0.1:1/mcp',
+                    headers=[dict(name='X-Test',value='fixture')])
+        local = dict(type='stdio', name='sample', command=str(folder/'never-executed'),
+                     args=['read'], env=[dict(name='A',value='b')])
+        for servers in ([[http]] if case=='denied' else [[http], [local], []]):
+            _, rows = await call('session/resume', dict(setup, sessionId=SRC, mcpServers=servers))
+            if case=='rebind':
+                replay(rows, 'silent')
+    elif case == 'released':
+        bind = request('session/resume', dict(setup, sessionId=SRC))
+        state = json.loads(await proc.stdout.readline())
+        check(state['params']['update']['sessionUpdate']=='state_update', state)
+        leave = request('session/close', dict(sessionId=SRC))
+        replies = [json.loads(await proc.stdout.readline()) for _ in range(2)]
+        by_id = {f['id']:f for f in replies}
+        check(by_id[leave].get('result')=={} and by_id[bind].get('error',{}).get('code')==-32002,
+              'late catalog revived released session', replies)
+    elif case == 'withdraw':
+        await call('session/resume', dict(setup, sessionId=SRC))
+        ask = json.loads(await proc.stdout.readline())
+        check(ask['method']=='session/request_permission', ask)
+        cancel()
+        withdrawn = json.loads(await proc.stdout.readline())
+        check(withdrawn.get('method')=='$/cancel_request' and withdrawn['params']['requestId']==ask['id'],
+              'approval left open', withdrawn)
+        _, tail = await call('session/list', dict(cwd=setup['cwd']))
+        check(tail[-1].get('stopReason')=='cancelled', tail)
+    elif case in ('active','during','early','overlap'):
+        _, rows = await call('session/resume', dict(setup, sessionId=SRC))
+        if case in ('active','overlap'):
+            cancel()
+        # A list reply orders earlier interrupts and completions without sleeps.
+        _, tail = await call('session/list', dict(cwd=setup['cwd']))
+        states = [(u['state'], u.get('stopReason')) for u in rows+tail if u['sessionUpdate']=='state_update']
+        reason = 'end_turn' if case=='during' else 'cancelled'
+        prior = [('idle', None)] if case=='overlap' else []
+        check(states == prior + [('running', None), ('idle', reason)], 'resumed request lifecycle', states)
+        if case=='during':
+            check([u['content'] for u in rows if u['sessionUpdate']=='agent_message']==[[text('Late result')]], rows)
+            cancel()  # A late model/list reply must not revive completed work.
+            await call('session/list', dict(cwd=setup['cwd']))
+    elif case in ('resume','snapshot','silent'):
         params = dict(setup, sessionId=SRC)
-        if case == 'resume':
+        if case != 'silent':
             params['replayFrom'] = dict(type='start')
         _, rows = await call('session/resume', params)
         replay(rows, case)

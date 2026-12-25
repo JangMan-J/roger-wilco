@@ -5,17 +5,22 @@ from pathlib import Path
 from uuid import UUID
 
 SID = '01a29c19-baf7-7ac3-ba82-5b54507ebf23'
-TURN = '01a29c19-bb87-7135-9040-b1cd1205d377'
+FIRST_ID = '01a29c19-bb87-7135-9040-b1cd1205d377'
 NEXT = '01a29c19-d324-7932-af33-72f76e3b7221'
 QUESTION = '01a29c19-c9f1-77e0-a405-8f096b3d0018'
 MODEL = 'test-model'
 STAMP = '2026-01-01T00:00:00Z'
 
 
+def stored(root, model, count):
+    return dict(sessionId=SID, workspaceRoot=root, status='idle', activeTurnId=None, path='', providerId='local',
+                modelId=model, turnCount=count, forkedFrom=None, createdAt=STAMP, updatedAt=STAMP)
+
+
 def run(case, folder):
     seq = starts = 0
     commands = set()
-    turn = None
+    turn_id = None
     wire = (folder / 'msp.jsonl').open('w', buffering=1)
 
     def emit(**frame):
@@ -33,12 +38,12 @@ def run(case, folder):
         return p
 
     def finish():
-        event('turn/completed', turnId=turn, terminal='completed')
+        event('turn/completed', turnId=turn_id, terminal='completed')
 
     def tokens(raw, prompt, output, read, write, thought, cumulative):
         usage = dict(inputTokens=raw, outputTokens=output, cachedTokens=read, cacheReadTokens=read,
                      cacheWriteTokens=write, reasoningTokens=thought)
-        event('session/tokenUsage', turnId=turn, modelId=MODEL, usage=usage,
+        event('session/tokenUsage', turnId=turn_id, modelId=MODEL, usage=usage,
               promptTokens=prompt, totalTokens=prompt + output, cumulative=cumulative)
 
     def begin():
@@ -52,6 +57,38 @@ def run(case, folder):
             else:
                 tokens(9, 9, 3, 0, 0, 0, dict(promptTokens=169, outputTokens=33, totalTokens=202,
                                               cacheReadTokens=23, cacheWriteTokens=5))
+        elif case == 'prior':
+            # A session with earlier work behind it (resume): the running total does not start at zero.
+            tokens(80, 100, 17, 15, 5, 4, dict(promptTokens=1100, outputTokens=217, totalTokens=1317,
+                                              cacheReadTokens=1015, cacheWriteTokens=205))
+            tokens(60, 60, 13, 8, 0, 2, dict(promptTokens=1160, outputTokens=230, totalTokens=1390,
+                                             cacheReadTokens=1023, cacheWriteTokens=205))
+        elif case == 'thought':
+            def item(revision, status, **more):
+                return dict(itemId='r1', turnId=turn_id, kind='reasoning', revision=revision, status=status, **more)
+            # On reattach a delta may be the first surviving frame of a reasoning item.
+            emit(method='item/delta', params=dict(sessionId=SID, viewCursor=f'v15:{SID}:d', itemId='r1',
+                                                  field='text', delta='RAW-REASONING before start'))
+            event('item/started', item=item(1, 'inProgress'))
+            for field, delta in (('summary.0', 'First part'), ('summary.1', 'Second part'),
+                                 ('text', 'RAW-REASONING delta')):
+                emit(method='item/delta', params=dict(sessionId=SID, viewCursor=f'v15:{SID}:d', itemId='r1',
+                                                      field=field, delta=delta))
+            event('item/completed', item=item(2, 'completed', summary=['First part', 'Second part'],
+                                              text='RAW-REASONING whole'))
+            event('item/started', item=dict(itemId='r2', turnId=turn_id, kind='reasoning', revision=1,
+                                            status='inProgress'))
+            event('item/completed', item=dict(itemId='r2', turnId=turn_id, kind='reasoning', revision=2,
+                                              status='completed', summary=[], text='RAW-REASONING only',
+                                              fallbackText='RAW-REASONING fallback'))
+            event('item/completed', item=dict(itemId='r3', turnId=turn_id, kind='reasoning', revision=1,
+                                              status='completed', summary=['Public summary']))
+        elif case in ('length', 'content_filter'):
+            event('turn/completed', turnId=turn_id, terminal='completed', finishReason=case)
+            return
+        elif case == 'notice':
+            event('session/modelChanged', modelId='shallow', providerId='local', source='policy')
+            event('session/reasoningEffortChanged', reasoningEffort='medium', source='policy')
         elif case == 'context':
             event('session/contextUsage', pressure='normal', usedTokens=731, windowTokens=8192)
         elif case == 'quota':
@@ -60,19 +97,19 @@ def run(case, folder):
                  window=dict(usedPercent=27, resetsAtMs=1893474000000, windowDurationMins=300),
                  weekly=dict(usedPercent=100, resetsAtMs=1894060800000)))
         elif case == 'exhausted':
-            event('turn/completed', turnId=turn, terminal='failed',
+            event('turn/completed', turnId=turn_id, terminal='failed',
                   error=dict(kind='modelError', message='Subscription quota exhausted.', retryable=False,
                              quota=dict(limitKind='tierLimit', resetsAtMs=1797884527000)))
             return
         elif case == 'question':
             q = dict(id='color', header='Color', question='Which paint color?', selection=dict(mode='single'),
                      options=[dict(label='Blue'), dict(label='Red')])
-            request = event('userInput/requested', turnId=turn, itemId=NEXT, toolCallId='call_native',
+            request = event('userInput/requested', turnId=turn_id, itemId=NEXT, toolCallId='call_native',
                             userInputId=QUESTION, toolName='ask_user', questions=[q])
             emit(id='presentation-34', method='userInput/request', params=request)
             return
         elif case == 'steer':
-            return  # Only an actual turn/steer can release this turn.
+            return  # Wait for a steering request.
         finish()
 
     for line in sys.stdin:
@@ -96,7 +133,25 @@ def run(case, folder):
                          isActive=True, isDefault=True, description=None, releaseDate=None, cost=None,
                          contextLimit=8192, outputLimit=1024, defaultReasoningEffort='high', variants=['high', 'xhigh'],
                          reasoningEffortVariants=[dict(tier='high'), dict(tier='xhigh')])
-            emit(id=rid, result=dict(models=[model], providerId='local', profileId=None, source='fakeCatalog'))
+            if case in ('switch', 'notice', 'resumed'):
+                efforts = ['minimal', 'low', 'medium', 'high', 'xhigh']
+                rows = [('deep', efforts + ['max']), ('shallow', efforts), ('plain', []), ('top', ['high', 'ultra'])]
+                models = [dict(model, modelId=name, variants=tiers, defaultReasoningEffort='high' if tiers else None)
+                          for name, tiers in rows]
+                emit(id=rid, result=dict(models=models, providerId='local', profileId=None, source='fakeCatalog'))
+                continue
+            emit(id=rid, result=dict(models=[] if case == 'empty-list' else [model], providerId='local', profileId=None, source='fakeCatalog'))
+            continue
+        if method == 'session/resume':
+            assert case == 'resumed' and p['sessionId'] == SID, f
+            session = stored(str(folder), 'shallow', 1)
+            # As the schema says: excluded items serve no folded state; a snapshot carries the standing effort.
+            history = dict(mode='none', items=None, snapshot=None, noneReason='excluded')
+            if not p.get('excludeItems') and p.get('history') == 'snapshot':
+                state = dict(reasoningEffort=dict(reasoningEffort='xhigh', source='user'))
+                history = dict(mode='snapshot', items=None, snapshot=dict(state=state))
+            emit(id=rid, result=dict(session=session, viewCursor=f'v15:{SID}:5', history=history,
+                                     pendingRequests=[]))
             continue
         if method == 'usage/read':
             emit(id=rid, result={})
@@ -106,29 +161,29 @@ def run(case, folder):
         commands.add(cmd)
         ack = dict(commandId=cmd, status='accepted')
         if method == 'session/start':
-            session = dict(sessionId=SID, workspaceRoot=p['workspaceRoot'], status='idle', activeTurnId=None,
-                           path='', providerId='local', modelId=MODEL, turnCount=0, forkedFrom=None,
-                           createdAt=STAMP, updatedAt=STAMP)
+            session = stored(p['workspaceRoot'], 'deep' if case in ('switch', 'notice') else MODEL, 0)
             emit(method='session/started', params=dict(session=session))
             emit(id=rid, result=dict(session=session, viewCursor='pending:seam-c-session-view-fold'))
             continue
         assert p['sessionId'] == SID, f
         if method == 'session/setReasoningEffort':
-            assert case == 'effort' and p['reasoningEffort'] == 'xhigh', f
+            assert case == 'switch' or (case == 'effort' and p['reasoningEffort'] == 'xhigh'), f
             emit(id=rid, result=ack)
-            event('session/reasoningEffortChanged', reasoningEffort='xhigh', source='user')
+            event('session/reasoningEffortChanged', reasoningEffort=p['reasoningEffort'], source='user')
+        elif method == 'session/setModel' and case in ('switch', 'empty-list'):
+            emit(id=rid, result=ack)
         elif method == 'turn/start':
             starts += 1
             assert starts == 1 or (case == 'work' and starts == 2), f
-            turn = TURN if starts == 1 else NEXT
-            assert turn != cmd and p['input'] == [dict(type='text', text='go')], f
-            emit(id=rid, result=dict(ack, turnId=turn, startedNewTurn=True, disposition='started'))
-            event('turn/started', turnId=turn, commandId=cmd)
+            turn_id = FIRST_ID if starts == 1 else NEXT
+            assert turn_id != cmd and p['input'] == [dict(type='text', text='go')], f
+            emit(id=rid, result=dict(ack, turnId=turn_id, startedNewTurn=True, disposition='started'))
+            event('turn/started', turnId=turn_id, commandId=cmd)
             begin()
         elif method == 'turn/steer':
-            assert case == 'steer' and p['expectedTurnId'] == turn, f
+            assert case == 'steer' and p['expectedTurnId'] == turn_id, f
             assert p['input'] == [dict(type='text', text='adjust')], f
-            emit(id=rid, result=dict(ack, turnId=turn))
+            emit(id=rid, result=dict(ack, turnId=turn_id))
             finish()
         elif method == 'userInput/cancel':
             assert case == 'question' and p['userInputId'] == QUESTION, f

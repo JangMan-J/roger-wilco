@@ -12,8 +12,15 @@ pub(super) fn start(p: &Value, mcp: bool) -> Result<Value, &'static str> {
         .filter(|v| !v.is_empty())
         .ok_or("Missing cwd")?;
     let mut request = json!({"workspaceRoot":cwd,"commandId":command(),"approvalMode":"onRequest"});
-    if let Some(model) = p["model"].as_str() {
-        request["modelId"] = model.into()
+    let model = p["model"].as_str().or_else(|| {
+        p["configOptions"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["configId"] == "model" && entry["type"] == "id")?["value"]
+            .as_str()
+    });
+    if let Some(model) = model {
+        request["modelId"] = model.into();
     }
     let developer = match p.get("systemPrompt") {
         None | Some(Value::Null) => None,
@@ -42,6 +49,24 @@ pub(super) fn start(p: &Value, mcp: bool) -> Result<Value, &'static str> {
     if roots.len() > 1 {
         request["workspaceRoots"] = Value::Array(roots);
     }
+    let mut config = serde_json::Map::new();
+    let servers = mcp_servers(p, mcp)?;
+    if !servers.is_empty() {
+        config.insert("mcpServers".into(), Value::Object(servers));
+    }
+    if let Some(text) = developer {
+        config.insert("developerPrompt".into(), json!(text));
+    }
+    if !config.is_empty() {
+        request["config"] = Value::Object(config);
+    }
+    Ok(request)
+}
+
+pub(super) fn mcp_servers(
+    p: &Value,
+    mcp: bool,
+) -> Result<serde_json::Map<String, Value>, &'static str> {
     let mut servers = serde_json::Map::new();
     for server in p["mcpServers"].as_array().into_iter().flatten() {
         let name = server["name"]
@@ -84,17 +109,7 @@ pub(super) fn start(p: &Value, mcp: bool) -> Result<Value, &'static str> {
             return Err("Duplicate MCP server name");
         }
     }
-    let mut config = serde_json::Map::new();
-    if !servers.is_empty() {
-        config.insert("mcpServers".into(), Value::Object(servers));
-    }
-    if let Some(text) = developer {
-        config.insert("developerPrompt".into(), json!(text));
-    }
-    if !config.is_empty() {
-        request["config"] = Value::Object(config);
-    }
-    Ok(request)
+    Ok(servers)
 }
 
 pub(super) fn input(prompt: &Value) -> Option<Vec<Value>> {
@@ -113,7 +128,9 @@ pub(super) fn input(prompt: &Value) -> Option<Vec<Value>> {
         .collect()
 }
 
-pub(super) fn models(session: &Value, list: &Value) -> Value {
+/// The model and reasoning selectors. `standing` is the host's session-default
+/// tier where Roger knows it.
+pub(super) fn models(session: &Value, list: &Value, standing: Option<&str>) -> Value {
     let Some(model) = session["modelId"].as_str() else {
         return json!([]);
     };
@@ -132,21 +149,47 @@ pub(super) fn models(session: &Value, list: &Value) -> Value {
     let mut selectors = vec![
         json!({"type":"select","configId":"model","category":"model","name":"Model","currentValue":model,"options":options}),
     ];
-    if let Some(effort) = effort_selector(list, model) {
+    if let Some(effort) = effort_selector(list, model, standing) {
         selectors.push(effort);
     }
     Value::Array(selectors)
 }
 
-/// The selected model's ordered reasoning tiers, projected to client thinking levels.
-fn effort_selector(list: &Value, model: &str) -> Option<Value> {
-    let entry = list["models"]
-        .as_array()?
-        .iter()
-        .find(|m| m["modelId"].as_str() == Some(model))?;
-    let variants = entry["variants"].as_array()?;
+/// The native tiers a model offers; none when it has no effort or does not say.
+fn variants<'a>(list: &'a Value, model: &str) -> impl Iterator<Item = &'a str> {
+    list["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(move |m| m["modelId"].as_str() == Some(model))
+        .flat_map(|m| m["variants"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+}
+
+/// The tier this model offers for a client level: `max` may only be `ultra`.
+pub(super) fn tier<'a>(list: &'a Value, model: &str, level: &str) -> Option<&'a str> {
+    let mut offered = variants(list, model).filter(|t| account::tier_to_level(t) == Some(level));
+    let first = offered.next()?;
+    let exact = account::level_to_tier(level);
+    Some(if Some(first) == exact {
+        first
+    } else {
+        offered.find(|t| Some(*t) == exact).unwrap_or(first)
+    })
+}
+
+/// Whether the host may keep `standing` for this model: the model offers it,
+/// or has no effort to choose.
+pub(super) fn keeps(list: &Value, model: &str, standing: &str) -> bool {
+    let mut offered = variants(list, model).peekable();
+    offered.peek().is_none() || offered.any(|t| t == standing)
+}
+
+/// The selected model's ordered reasoning tiers, projected to client thinking
+/// levels. Current is the standing tier if offered, else the model's default.
+fn effort_selector(list: &Value, model: &str, standing: Option<&str>) -> Option<Value> {
     let mut options = Vec::new();
-    for tier in variants.iter().filter_map(Value::as_str) {
+    for tier in variants(list, model) {
         let Some(level) = account::tier_to_level(tier) else {
             continue;
         };
@@ -157,10 +200,16 @@ fn effort_selector(list: &Value, model: &str) -> Option<Value> {
     if options.is_empty() {
         return None;
     }
-    let current = entry["defaultReasoningEffort"]
-        .as_str()
-        .and_then(account::tier_to_level)
-        .filter(|c| options.iter().any(|o| o["value"] == *c))
+    let default = list["models"]
+        .as_array()?
+        .iter()
+        .find(|m| m["modelId"].as_str() == Some(model))?["defaultReasoningEffort"]
+        .as_str();
+    let current = [standing, default]
+        .into_iter()
+        .flatten()
+        .filter_map(account::tier_to_level)
+        .find(|c| options.iter().any(|o| o["value"] == *c))
         .unwrap_or(options[0]["value"].as_str().unwrap_or("medium"));
     Some(
         json!({"type":"select","configId":"thought_level","category":"thought_level","name":"Reasoning","currentValue":current,"options":options}),

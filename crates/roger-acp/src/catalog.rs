@@ -458,9 +458,13 @@ impl TargetSpec {
                 let envs = env.iter().map(|(k, v)| (k.clone(), v.clone()));
                 #[cfg(unix)]
                 let envs = envs.chain(
-                    matches!(self.id.as_str(), "agy" | "grok" | "kimi")
-                        .then(|| (crate::lend::PROFILE.to_owned(), self.id.clone()))
-                        .filter(|(key, _)| !env.contains_key(key)),
+                    match self.id.as_str() {
+                        "agy" | "grok" | "kimi" => Some(self.id.as_str()),
+                        "muse" if self.acp_version == 2 => Some("1"),
+                        _ => None,
+                    }
+                    .map(|profile| (crate::lend::PROFILE.to_owned(), profile.to_owned()))
+                    .filter(|(key, _)| !env.contains_key(key)),
                 );
                 Some((*adapter, AcpAgentConfig::new(program).args(args).envs(envs)))
             }

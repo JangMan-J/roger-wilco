@@ -53,6 +53,19 @@ fn native_controls() {
     // rewind have no ACPv2 client consumer, so they are not asserted here.
     run_cases(
         "tests/acp_msp_controls.py",
-        &["auto", "compact", "noop", "unavailable", "list"],
+        &[
+            "auto",
+            "compact",
+            "noop",
+            "unavailable",
+            "list",
+            "slash",
+            "slash-early",
+            "slash-cancel",
+            "slash-late-noop",
+            "slash-noop",
+            "slash-failed",
+            "slash-rejected",
+        ],
     );
 }

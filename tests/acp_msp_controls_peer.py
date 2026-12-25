@@ -41,7 +41,7 @@ def points(p):
 def host(case, folder):
     log = (folder/'msp.jsonl').open('w', buffering=1)
     commands = set()
-    seq, turn, count, experimental = 0, None, 0, False
+    seq, turn_id, count, experimental = 0, None, 0, False
     attempt = None
 
     def emit(**fields):
@@ -58,22 +58,24 @@ def host(case, folder):
                                         sourceRange=source, **fields))
 
     def finish():
-        event('item/completed', item=dict(kind='agentMessage', itemId=uid(20+count), turnId=turn,
+        event('item/completed', item=dict(kind='agentMessage', itemId=uid(20+count), turnId=turn_id,
               revision=1, status='completed', text='Parent continued'))
-        event('turn/completed', turnId=turn, terminal='completed')
+        event('turn/completed', turnId=turn_id, terminal='completed')
 
     def compact(trigger, outcome, n):
-        item = dict(kind='compaction', turnId=turn, itemId=uid(n), trigger=trigger, tokensBefore=8192)
+        item = dict(kind='compaction', turnId=turn_id, itemId=uid(n), trigger=trigger, tokensBefore=8192)
         event('item/started', item=dict(item, revision=1, status='inProgress'))
         if outcome == 'compacted':
             item.update(status='completed', tokensAfter=1024, strategyId='summary', summarizedThrough='anchor:38')
+        elif outcome == 'noop':
+            item.update(status='completed', reason='no_compactable_history')
         else:
             item.update(status=outcome, reason='summarizer_failed' if outcome == 'failed' else 'cancelled')
         event('item/completed', item=dict(item, revision=2, outcome=outcome))
 
     def child(done=False):
         row = roster()[1]
-        item = dict(kind='subagent', turnId=turn, itemId=uid(8), agentPath=row['agentPath'], depth=1,
+        item = dict(kind='subagent', turnId=turn_id, itemId=uid(8), agentPath=row['agentPath'], depth=1,
                     subagentId=TARGET, childSessionId=CHILD, role='reviewer', objective='Review changes')
         if not done:
             event('item/started', item=dict(item, revision=1, status='inProgress', controlStatus='running'))
@@ -115,10 +117,10 @@ def host(case, folder):
         elif method == 'turn/start':
             assert p['sessionId'] == PARENT and cmd, frame
             count += 1
-            turn = cmd
-            emit(id=rid, result=dict(status='accepted', commandId=cmd, turnId=turn,
+            turn_id = cmd
+            emit(id=rid, result=dict(status='accepted', commandId=cmd, turnId=turn_id,
                                      startedNewTurn=True, disposition='started'))
-            event('turn/started', turnId=turn, commandId=cmd)
+            event('turn/started', turnId=turn_id, commandId=cmd)
             if case in ('list','interrupt','stop','message','cancel'):
                 child()  # Keep the parent live until a targeted command arrives.
                 continue
@@ -127,18 +129,26 @@ def host(case, folder):
                     compact('auto', outcome, n)
             finish()
         elif method == 'session/compact':
-            assert turn and cmd and p.get('turnId', turn) == turn and p['sessionId'] == PARENT, frame
+            assert turn_id and cmd and p.get('turnId', turn_id) == turn_id and p['sessionId'] == PARENT, frame
             assert set(p) <= {'sessionId','commandId','turnId'}, frame
-            if case == 'unavailable':
+            if case in ('unavailable', 'slash-rejected'):
                 emit(id=rid, error=dict(code=-32030, message='Compaction unavailable',
                      data=dict(kind='commandRejected', commandId=cmd, retryable=False, reason='compaction_unavailable')))
             elif case == 'mismatch':
                 emit(id=rid, result=dict(commandId=uid(77), status='accepted'))
-            elif case == 'noop':
+            elif case in ('noop', 'slash-noop'):
                 emit(id=rid, result=dict(commandId=cmd, status='noop', reason='no_compactable_history'))
             else:
+                if case == 'slash-early':
+                    compact('manual', 'compacted', 50)
                 emit(id=rid, result=dict(commandId=cmd, status='accepted'))
-                compact('manual', 'compacted', 50)  # Latest turn already ended.
+                if case not in ('slash-early', 'slash-cancel'):
+                    outcome = {'slash-failed':'failed', 'slash-late-noop':'noop'}.get(case, 'compacted')
+                    compact('manual', outcome, 50)
+        elif method == 'turn/interrupt' and case == 'slash-cancel':
+            assert 'turnId' not in p and p['sessionId'] == PARENT, frame
+            emit(id=rid, result=dict(commandId=cmd, status='accepted'))
+            compact('manual', 'cancelled', 50)
         elif method == 'subagent/list':
             assert p == dict(sessionId=PARENT), frame
             emit(id=rid, result=dict(subagents=roster()))

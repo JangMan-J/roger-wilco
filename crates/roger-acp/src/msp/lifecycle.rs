@@ -9,9 +9,13 @@ fn item_text(item: &Value) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
-/// Replay a served inline history envelope as ACP session updates, in order.
+/// MSP can downgrade an inline request to a folded snapshot to fit its budget.
 pub(super) fn history(sid: &str, history: &Value) -> Vec<Out> {
-    let Some(items) = history["items"].as_array() else {
+    let rows = match history["mode"].as_str() {
+        Some("snapshot" | "anchoredSnapshot") => &history["snapshot"]["state"]["items"],
+        _ => &history["items"],
+    };
+    let Some(items) = rows.as_array() else {
         return vec![];
     };
     let mut out = vec![];
@@ -27,22 +31,9 @@ pub(super) fn history(sid: &str, history: &Value) -> Vec<Out> {
                 json!({"sessionUpdate":"agent_message","messageId":id,"content":[{"type":"text","text":t}]})
             }),
             Some("toolCall") => {
-                let status = match item["status"].as_str() {
-                    Some("completed") => "completed",
-                    Some("cancelled") | Some("failed") | Some("rejected") => "failed",
-                    _ => "in_progress",
-                };
-                let mut body = json!({
-                    "sessionUpdate":"tool_call_update","toolCallId":id,
-                    "name":item["tool"].as_str().or_else(|| item["displayLabel"].as_str()).unwrap_or("tool"),
-                    "status":status,
-                });
-                if let Some(args) = item["args"].as_str().and_then(|a| serde_json::from_str::<Value>(a).ok()) {
-                    body["rawInput"] = args;
-                }
-                if let Some(output) = item["visibleOutput"].as_str().or_else(|| item["result"].as_str()) {
-                    body["rawOutput"] = json!(output);
-                }
+                let mut body = super::updates::tool_update(id, item);
+                // Replayed history alone doesn't establish live cancel eligibility.
+                body["capabilities"]["cancel"] = Value::Null;
                 Some(body)
             }
             _ => None,
@@ -54,20 +45,20 @@ pub(super) fn history(sid: &str, history: &Value) -> Vec<Out> {
     out
 }
 
-/// `session/resume` client request -> native resume params. Replay only when the
-/// client asks for it (`replayFrom`); otherwise exclude history entirely.
-pub(super) fn resume_params(p: &Value) -> Result<Value, &'static str> {
+/// Silent resume still needs the snapshot's standing effort, not its messages.
+pub(super) fn resume_params(p: &Value, mcp: bool) -> Result<(Value, bool), &'static str> {
     let sid = p["sessionId"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("Missing sessionId")?;
     let mut params = json!({"sessionId":sid,"commandId":command()});
-    if p.get("replayFrom").is_some_and(|v| !v.is_null()) {
-        params["history"] = json!("inline");
-    } else {
-        params["excludeItems"] = json!(true);
+    let servers = super::setup::mcp_servers(p, mcp)?;
+    if !servers.is_empty() {
+        params["config"]["mcpServers"] = Value::Object(servers);
     }
-    Ok(params)
+    let replay = p.get("replayFrom").is_some_and(|v| !v.is_null());
+    params["history"] = json!(if replay { "inline" } else { "snapshot" });
+    Ok((params, replay))
 }
 
 /// `session/fork` client request -> native fork params, optional cut point.

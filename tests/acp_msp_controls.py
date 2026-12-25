@@ -16,7 +16,8 @@ CHILD = '01a29c19-c9f1-77e0-a405-8f096b3d0018'
 TARGET = 'worker:review/7'
 NOTE = 'Check résumé ✓'
 CONTROLS = {'interrupt':'subagent/interrupt', 'stop':'subagent/stop', 'message':'subagent/sendMessage'}
-COMPACTIONS = ('auto', 'compact', 'noop', 'unavailable', 'mismatch')
+SLASH = ('slash', 'slash-early', 'slash-cancel', 'slash-late-noop', 'slash-noop', 'slash-failed', 'slash-rejected')
+COMPACTIONS = ('auto', 'compact', 'noop', 'unavailable', 'mismatch', *SLASH)
 CASES = (*COMPACTIONS, 'list', *CONTROLS, 'cancel', 'points', 'rewind', 'stale', 'stable')
 # Private requests, not SDK verbs. Keep the provisional ACP names in one place.
 PREFIX = '_msp/'
@@ -40,7 +41,8 @@ def audit(folder, case):
     methods = [f['method'] for f in wire]
     check(methods.count('session/start') == 1 and methods.count('turn/start') == (2 if case in
           ('points','rewind','stale','stable') else 1), 'duplicate or missing native work', methods)
-    check(not set(methods).intersection({'turn/interrupt','turn/steer','session/close','session/fork',
+    check(methods.count('turn/interrupt') == int(case == 'slash-cancel'), methods)
+    check(not set(methods).intersection({'turn/steer','session/close','session/fork',
           'session/resume','task/stop','task/stopAll'}), 'unexpected broad action', methods)
     commands = [f['params']['commandId'] for f in wire if 'commandId' in f.get('params', {})]
     check(len(commands) == len(set(commands)) and all(UUID(c).version == 7 for c in commands), commands)
@@ -49,6 +51,8 @@ def audit(folder, case):
 
     if case in COMPACTIONS:
         check(len(params('session/compact')) == int(case != 'auto'), 'compact count', methods)
+        if case in SLASH:
+            check(params('turn/start')[0]['input'][0]['text'] == 'KEEP', 'compact reached the model', wire)
     if case == 'list':
         check(params('subagent/list') == [dict(sessionId=PARENT)], methods)
     targets = [m for m in methods if m.startswith('subagent/') and m != 'subagent/list']
@@ -126,13 +130,13 @@ async def exercise(proc, folder, case, log):
                          prompt=[dict(type='text', text=text)]))
         check(ack.get('messageId'), ack)
         if not hold:
-            await idle()
+            await check_finished()
         else:
             await wait(lambda u: u['sessionUpdate']=='subagent_update' and u['sessionId']==CHILD,
                        'live child association')
         check(any(u['sessionUpdate']=='user_message' and u['messageId']==ack['messageId'] for u in rows), rows)
 
-    async def idle():
+    async def check_finished():
         await wait(lambda u: u['sessionUpdate']=='state_update' and u.get('stopReason'), 'parent end_turn')
         check([u.get('stopReason') for u in rows if u['sessionUpdate']=='state_update' and
                u['state']=='idle' and u.get('stopReason')] == ['end_turn'], rows)
@@ -149,7 +153,37 @@ async def exercise(proc, folder, case, log):
 
     if case in COMPACTIONS:
         await prompt('KEEP')
-        if case == 'auto':
+        if case in SLASH:
+            check(any(c.get('name') == 'compact' and c.get('type') == 'command' and not c.get('input')
+                      for c in session.get('availableCommands', [])), 'compact command not offered', session)
+            rows.clear()
+            request = dict(scope, idempotencyKey='compact-once', prompt=[dict(type='text', text='/compact')])
+            if case == 'slash-rejected':
+                error = await call('session/prompt', request, reject=True)
+                check(error.get('message') == 'Compaction unavailable' and not rows, error, rows)
+                return
+            ack = await call('session/prompt', request)
+            check(not rows, 'native outcome overtook receipt', rows)
+            if case == 'slash-cancel':
+                await call('session/cancel', scope, notify=True)
+            await wait(lambda u: u.get('stopReason'), 'end of compact command')
+            reason = {'slash-cancel':'cancelled', 'slash-failed':'error'}.get(case, 'end_turn')
+            check([(u.get('state'), u.get('stopReason')) for u in rows if u['sessionUpdate']=='state_update']
+                  == [('running', None), ('idle', reason)], rows)
+            echo, = [u for u in rows if u['sessionUpdate']=='user_message']
+            check(echo['messageId'] == ack['messageId'] and echo['content'] == request['prompt'], rows)
+            check(rows[-1].get('state') == 'idle', 'ended before the native outcome', rows)
+            if case == 'slash-noop':
+                phases(rows, [])
+                check('no_compactable_history' in json.dumps(rows), 'no noop explanation', rows)
+            else:
+                phases(rows, [{'slash-failed':'failed','slash-cancel':'cancelled'}.get(case, 'completed')])
+                if case == 'slash-late-noop':
+                    check('no_compactable_history' in json.dumps(rows), 'no deferred noop explanation', rows)
+                if case == 'slash-failed':
+                    check('summarizer_failed' in rows[-1]['error']['message'], rows)
+            check(await call('session/prompt', request) == ack, 'retried compact lost its receipt')
+        elif case == 'auto':
             phases(rows, ['completed', 'failed', 'cancelled'])
         else:
             rows.clear()
@@ -169,7 +203,7 @@ async def exercise(proc, folder, case, log):
             else:
                 check(result.get('status')=='accepted', 'missing compact admission', result)
                 await wait(lambda u: u['sessionUpdate']=='compaction_update' and u.get('status')=='completed',
-                           'manual terminal compaction after turn end')
+                           'manual terminal compaction after the request ended')
                 phases(rows, ['completed'])
     elif case in CONTROLS or case in ('list','cancel'):
         await prompt('KEEP', hold=True)
@@ -188,7 +222,7 @@ async def exercise(proc, folder, case, log):
         else:
             data = dict(body=NOTE) if case=='message' else dict(reason='only this worker')
             await call(PREFIX+CONTROLS[case], dict(scope, subagentId=TARGET, **data))
-        await idle()
+        await check_finished()
         states = [u['state'] for u in rows if u['sessionUpdate']=='subagent_update' and u['sessionId']==CHILD]
         check([s['state'] for s in states]==['running','idle'], states)
         if case in ('stop','cancel'):

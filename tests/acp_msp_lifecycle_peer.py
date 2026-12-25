@@ -14,9 +14,9 @@ def uid(n):
     return f'01a29c19-d324-7932-af33-{n:012x}'
 
 
-def transcript(turn):
-    base = dict(turnId=turn, revision=1, status='completed', recordedAt=STAMP)
-    return [dict(base, kind='userMessage', itemId=uid(1), commandId=turn, text='Read sample'),
+def transcript(turn_id):
+    base = dict(turnId=turn_id, revision=1, status='completed', recordedAt=STAMP)
+    return [dict(base, kind='userMessage', itemId=uid(1), commandId=turn_id, text='Read sample'),
             dict(base, kind='toolCall', itemId=uid(2), callId='call_provider_only', tool='read',
                  args='{"path":"sample"}', visibleOutput='old evidence'),
             dict(base, kind='agentMessage', itemId=uid(3), text='Found sample')]
@@ -29,6 +29,7 @@ def host(case, folder):
     root = str(folder/'project')
     history = transcript(uid(10))
     origin = None
+    held_models = None
 
     def emit(**body):
         frame = dict(jsonrpc='2.0', **body)
@@ -42,16 +43,16 @@ def host(case, folder):
         source = dict(stream=dict(kind='session', id=SOURCE), first=pos, last=pos)
         emit(method=method, params=dict(sessionId=SOURCE, viewCursor=f'v15:{SOURCE}:{seq}', sourceRange=source, **fields))
 
-    def session(sid, turns):
+    def session(sid, count):
         return dict(sessionId=sid, workspaceRoot=root, status='idle', activeTurnId=None,
-                    modelId='model35', providerId='fixture', path='', turnCount=turns,
+                    modelId='model35', providerId='fixture', path='', turnCount=count,
                     forkedFrom=origin if sid == FORK else None, createdAt=STAMP, updatedAt=STAMP)
 
-    def live(turn):
+    def live(turn_id):
         nonlocal history
-        event('turn/started', turnId=turn, commandId=turn)
+        event('turn/started', turnId=turn_id, commandId=turn_id)
         if case in ('fork', 'child'):
-            history = transcript(turn)
+            history = transcript(turn_id)
             for row in history:
                 event('item/completed', item=row)
         elif case == 'plan':
@@ -60,22 +61,24 @@ def host(case, folder):
                 rows = [dict(text=t, status=s) for t, s in zip(('Inspect', 'Change', 'Check'), states)]
                 event('session/todoListChanged', items=rows, revision=revision, sourceTool='todo_write')
         elif case == 'subagent':
-            sub = dict(kind='subagent', itemId=uid(4), turnId=turn, subagentId=uid(5), childSessionId=SUB,
+            sub = dict(kind='subagent', itemId=uid(4), turnId=turn_id, subagentId=uid(5), childSessionId=SUB,
                        agentPath='reviewer', depth=1, role='reviewer', objective='Review sample')
             event('item/started', item=dict(sub, revision=1, status='inProgress', controlStatus='running'))
             event('item/completed', item=dict(sub, revision=2, status='completed', controlStatus='resultReady',
                   resultStatus='completed', result=dict(summary='Checked', artifactRefs=[], evidenceRefs=[])))
         else:
-            event('item/completed', item=dict(kind='agentMessage', turnId=turn, itemId=uid(6),
+            event('item/completed', item=dict(kind='agentMessage', turnId=turn_id, itemId=uid(6),
                                              status='completed', revision=1, text='Setup accepted'))
-        event('turn/completed', turnId=turn, terminal='completed')
+        event('turn/completed', turnId=turn_id, terminal='completed')
 
     for line in sys.stdin:
         f = json.loads(line)
         print(json.dumps(['roger', f]), file=log)
-        method, rid, p = f['method'], f.get('id'), f.get('params', {})
+        method, rid, p = f.get('method'), f.get('id'), f.get('params', {})
         if method == 'initialize':
             grants = [v for v in p['capabilities'].get('requestedCapabilities', []) if v == 'sessionMcp']
+            if case == 'denied':
+                grants = []
             emit(id=rid, result=dict(serverInfo=dict(name='fixture', version='1'), userAgent='fixture',
                  museHome=str(folder), platformFamily='unix', platformOs='linux', grantedCapabilities=grants,
                  experimentalApi=False, schema=dict(version=1, compatibilityEpoch=2, fingerprint='sha256:'+'0'*64)))
@@ -87,7 +90,38 @@ def host(case, folder):
             row = dict(modelId='model35', displayLabel='Test', providerId='fixture', profileId=None,
                        isActive=True, isDefault=True, description=None, releaseDate=None, cost=None,
                        contextLimit=None, outputLimit=None, variants=[])
-            emit(id=rid, result=dict(models=[row], providerId='fixture', profileId=None, source='fakeCatalog'))
+            models = dict(models=[row], providerId='fixture', profileId=None, source='fakeCatalog')
+            if case == 'during':
+                event('item/completed', item=dict(kind='agentMessage', turnId=uid(11), itemId=uid(12),
+                                                  status='completed', revision=1, text='Late result'))
+                event('turn/completed', turnId=uid(11), terminal='completed')
+            if case in ('early','released') or (case == 'overlap' and not held_models):
+                held_models = rid, models
+            else:
+                emit(id=rid, result=models)
+                if held_models:
+                    emit(id=held_models[0], result=held_models[1])
+                    held_models = None
+            if case == 'withdraw':
+                emit(id='pending', method='approval/request', params=dict(sessionId=SOURCE, turnId=uid(11),
+                     approvalId=uid(14), taskId=uid(13), toolName='read', availableChoices=[
+                         dict(choiceId='yes', scope='once', decision='approved', label='Yes')]))
+        elif not method and f.get('id')=='pending':
+            assert f['result']=={}, f
+        elif method == 'session/leave' and case == 'released':
+            emit(id=rid, result=dict(commandId=p['commandId'], status='accepted'))
+            emit(method='session/leaveCompleted', params=dict(sessionId=SOURCE, commandId=p['commandId'],
+                                                            outcome='released'))
+            emit(id=held_models[0], result=held_models[1])
+        elif method == 'turn/interrupt':
+            assert p['sessionId'] == SOURCE and p['turnId'] == uid(11), f
+            emit(id=rid, result=dict(commandId=p['commandId'], status='accepted'))
+            event('turn/completed', turnId=uid(11), terminal='cancelled')
+            if held_models:
+                emit(id=held_models[0], result=held_models[1])
+                held_models = None
+        elif method == 'session/list':
+            emit(id=rid, result=dict(sessions=[session(SOURCE, 1)]))
         elif method in ('session/start', 'session/resume', 'session/fork', 'turn/start'):
             cmd = p['commandId']
             assert UUID(cmd).version == 7 and cmd not in commands, f
@@ -109,9 +143,16 @@ def host(case, folder):
                     sid = FORK
                 assert sid == (FORK if origin else SOURCE), f
                 envelope = dict(mode='inline', items=history, snapshot=None)
+                if case == 'snapshot':
+                    # Reduced MSP snapshot: inline is a preference, not a guarantee.
+                    snapshot = dict(schemaVersion=15, viewCursor=f'v15:{sid}:5', state=dict(items=history))
+                    envelope = dict(mode='snapshot', items=None, snapshot=snapshot)
                 if p.get('excludeItems'):
                     envelope = dict(mode='none', items=None, snapshot=None, noneReason='excluded')
-                emit(id=rid, result=dict(session=session(sid, 1), viewCursor=f'v15:{sid}:5',
+                bound = session(sid, 1)
+                if case in ('active','during','early','withdraw') or (case=='overlap' and held_models):
+                    bound.update(status='running', activeTurnId=uid(11))
+                emit(id=rid, result=dict(session=bound, viewCursor=f'v15:{sid}:5',
                                         history=envelope, pendingRequests=[]))
         else:
             raise AssertionError(f)

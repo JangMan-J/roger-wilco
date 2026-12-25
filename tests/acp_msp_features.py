@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 MARK = 'pi.sameTurnSteering'
-CASES = ('work', 'context', 'quota', 'effort', 'steer', 'question', 'exhausted')
+CASES = ('work', 'prior', 'thought', 'length', 'content_filter', 'context', 'quota', 'effort', 'switch', 'empty-list', 'notice', 'resumed', 'steer', 'question', 'exhausted')
 
 
 def require(ok, *detail):
@@ -27,6 +27,18 @@ def selector(result, value):
     return row['configId']
 
 
+SHALLOW = ['minimal', 'low', 'medium', 'high', 'xhigh']
+DEEP = SHALLOW + ['max']
+
+
+def choices(result):
+    rows = {r['configId']: r for r in result.get('configOptions', [])}
+    effort = rows.get('thought_level')
+    return (rows['model']['currentValue'],
+            [x['value'] for x in effort['options']] if effort else None,
+            effort['currentValue'] if effort else None)
+
+
 def audit(case, folder, frames, terminals):
     wire = [json.loads(line) for line in (folder/'msp.jsonl').read_text().splitlines()]
     sent = [f for who, f in wire if who == 'roger']
@@ -34,6 +46,19 @@ def audit(case, folder, frames, terminals):
     require(not set(methods).intersection({'turn/cancel', 'turn/interrupt', 'userInput/answer'}), methods)
     if case == 'effort':
         require(methods.count('session/setReasoningEffort') == 1, methods)
+        return
+    if case == 'empty-list':
+        require(methods.count('session/setModel') == 1, methods)
+        return
+    if case == 'switch':
+        tiers = [f['params']['reasoningEffort'] for f in sent if f.get('method') == 'session/setReasoningEffort']
+        require(tiers == ['max', 'high', 'low', 'high', 'ultra'], 'tiers sent to the host', tiers)
+        chosen = [f['params']['model']['modelId'] for f in sent if f.get('method') == 'session/setModel']
+        require(chosen == ['shallow', 'deep', 'plain', 'shallow', 'top'], 'models sent to the host', chosen)
+        return
+    if case == 'resumed':
+        kinds = [f['params']['update']['sessionUpdate'] for f in frames if f.get('method') == 'session/update']
+        require(kinds == ['state_update'], 'resume without replay', kinds)
         return
     require(methods.count('turn/start') == len(terminals) == (2 if case == 'work' else 1), methods, terminals)
     updates = [f['params']['update'] for f in frames if f.get('method') == 'session/update']
@@ -44,8 +69,22 @@ def audit(case, folder, frames, terminals):
             require(tuple(usage.get(k, 0) for k in keys) == expected, 'work expected', expected, 'got', usage)
         require(not any('used' in u or 'size' in u for u in updates if u['sessionUpdate']=='usage_update'),
                 'work reported as occupancy')
-    else:
+    elif case != 'prior':
         require(terminals[0].get('usage') is None, 'invented token counts', terminals)
+    if case == 'prior':
+        usage = terminals[0].get('usage') or {}
+        got = tuple(usage.get(k, 0) for k in ('inputTokens', 'outputTokens', 'totalTokens',
+                                              'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens'))
+        require(got == (160, 30, 190, 23, 5, 6), 'earlier work charged again', got)
+    if case == 'thought':
+        require('RAW-REASONING' not in json.dumps(frames), 'raw reasoning reached the host', updates)
+        shown = [u['content']['text'] for u in updates if u['sessionUpdate'] == 'agent_thought_chunk']
+        require(shown == ['First part', '\nSecond part'], 'summary stream', shown)
+        phases = [(u['messageId'], u['_meta']['roger/thought'], u.get('content'))
+                  for u in updates if u['sessionUpdate'] == 'agent_thought']
+        require(phases == [('r1','started',None), ('r1','completed',None),
+                           ('r2','started',None), ('r2','completed',None),
+                           ('r3','completed',[dict(type='text', text='Public summary')])], phases)
     if case == 'context':
         gauges = [(u.get('used'), u.get('size')) for u in updates if u['sessionUpdate'] == 'usage_update']
         require(gauges == [(731, 8192)], 'context', gauges)
@@ -98,7 +137,8 @@ async def exercise(proc, case, log, frames, terminals):
                 require(sid is None or f['params']['sessionId'] == sid, f)
                 u = f['params']['update']
                 if u['sessionUpdate'] == 'state_update' and u.get('stopReason'):
-                    expected = 'error' if case == 'exhausted' else 'end_turn'
+                    expected = {'length':'max_tokens', 'content_filter':'refusal',
+                                'exhausted':'error'}.get(case, 'end_turn')
                     require(u['state'] == 'idle' and u['stopReason'] == expected, u)
                     if case == 'exhausted':
                         require(u['error']['code'] == -32003, u)
@@ -111,15 +151,64 @@ async def exercise(proc, case, log, frames, terminals):
          capabilities={'_meta': {MARK: 'messageId/1'}})
     init = await receive(1)
     require(init['protocolVersion'] == 2, init)
+    if case == 'resumed':
+        stored = '01a29c19-baf7-7ac3-ba82-5b54507ebf23'
+        send(2, 'session/resume', sessionId=stored, cwd=str(Path(log.name).parent), mcpServers=[])
+        setup = await receive(2)
+        require(choices(setup) == ('shallow', SHALLOW, 'xhigh'), 'resumed selectors', choices(setup))
+        return
     send(2, 'session/new', cwd=str(Path(log.name).parent), mcpServers=[])
     setup = await receive(2)
     sid = setup['sessionId']
+    if case == 'empty-list':
+        send(3, 'session/set_config_option', sessionId=sid, configId='model', value='alternate')
+        require(choices(await receive(3)) == ('alternate', None, None), 'empty catalog switch failed')
+        return
+    if case == 'switch':
+        require(choices(setup) == ('deep', DEEP, 'high'), 'first selectors', choices(setup))
+        steps = [  # (selector, value, expected selectors, or None for a refusal)
+            ('thought_level', 'max', ('deep', DEEP, 'max')),
+            ('model', 'shallow', ('shallow', SHALLOW, 'high')),
+            ('thought_level', 'max', None),
+            ('thought_level', 'low', ('shallow', SHALLOW, 'low')),
+            ('model', 'deep', ('deep', DEEP, 'low')),
+            ('model', 'plain', ('plain', None, None)),
+            ('thought_level', 'high', None),
+            ('model', 'shallow', ('shallow', SHALLOW, 'low')),
+            ('model', 'nope', None),
+            ('model', 'top', ('top', ['high', 'max'], 'high')),
+            ('thought_level', 'max', ('top', ['high', 'max'], 'max')),
+        ]
+        wrong = []
+        for rid, (key, value, expected) in enumerate(steps, 3):
+            send(rid, 'session/set_config_option', sessionId=sid, configId=key, value=value)
+            while True:
+                line = await proc.stdout.readline()
+                require(line, 'unexpected EOF')
+                f = json.loads(line)
+                print(json.dumps(['roger', f]), file=log)
+                if f.get('id') == rid:
+                    break
+            got = None if 'error' in f else choices(f['result'])
+            if got != expected or (expected is None and f['error']['code'] != -32602):
+                wrong.append((rid - 2, key, value, got))
+        require(not wrong, 'selector steps (number, selector, value, got)', wrong)
+        return
     if case == 'effort':
         key = next((r['configId'] for r in setup.get('configOptions', [])
                     if r.get('category') == 'thought_level'), 'thought_level')
         send(3, 'session/set_config_option', sessionId=sid, configId=key, value='xhigh')
         reply = await receive(3)
         require(selector(setup, 'high') == selector(reply, 'xhigh'), 'selector identity changed')
+        return
+    if case == 'notice':
+        send(3, 'session/prompt', sessionId=sid, idempotencyKey='go', prompt=[dict(type='text', text='go')])
+        await receive(3)
+        if not terminals:
+            await receive()
+        seen = [choices(u) for u in (f['params']['update'] for f in frames if f.get('method') == 'session/update')
+                if u['sessionUpdate'] == 'config_option_update']
+        require(seen and seen[-1] == ('shallow', SHALLOW, 'medium'), 'host changes not shown', seen)
         return
     for n in range(2 if case == 'work' else 1):
         send(3+n, 'session/prompt', sessionId=sid, idempotencyKey=f'go-{n}', prompt=[dict(type='text', text='go')])

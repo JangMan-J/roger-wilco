@@ -14,6 +14,9 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
+/// Adapter opt-in: this model option is applied during session/new, before bind.
+pub(super) const INITIAL_MODEL_OPTION: &str = "roger/initialModelOption";
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OpenPolicy {
     pub records: Option<crate::records::Records>,
@@ -132,6 +135,22 @@ impl OpenModel {
                         skip_select = true;
                     }
                     options = params.get("configOptions").cloned().unwrap_or_default();
+                    if !skip_select
+                        && let Some(key) = self.init_result["capabilities"]["session"]["_meta"]
+                            [INITIAL_MODEL_OPTION]
+                            .as_str()
+                        && !explicit(&options, key)
+                        && let Some(model) = &self.default_model
+                        && let Some(entries) = params
+                            .entry("configOptions")
+                            .or_insert_with(|| json!([]))
+                            .as_array_mut()
+                    {
+                        entries.insert(0, json!({
+                            "configId": key, "type": "id", "value": self.configured_to_wire(model),
+                        }));
+                        skip_select = true;
+                    }
                 }
                 self.pending.insert(
                     request.id.clone(),
