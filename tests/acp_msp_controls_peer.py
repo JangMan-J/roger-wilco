@@ -11,6 +11,9 @@ INSTANCE = 'actor:current/38'
 SELECTION = 'selection:38+opaque/== '
 NOTE = 'Check résumé ✓'
 STAMP = '2026-01-01T00:00:00Z'
+SAVED = '01a29c19-d324-7932-af33-000000000031'
+PAGE = 'p:test cursor/+=='
+
 
 
 def uid(n):
@@ -43,6 +46,7 @@ def host(case, folder):
     commands = set()
     seq, turn_id, count, experimental = 0, None, 0, False
     attempt = None
+    loaded, name = False, 'initial name'
 
     def emit(**fields):
         frame = dict(jsonrpc='2.0', **fields)
@@ -103,17 +107,64 @@ def host(case, folder):
             continue
         elif method == 'usage/read':
             emit(id=rid, result={})
+        elif method == 'session/list':
+            cwd = p.get('workspaceRoot')
+            here = str(folder/'project')
+            cursor = p.get('cursor')
+            parent = dict(sessionId=PARENT, workspaceRoot=here, title='generated preview', updatedAt=STAMP)
+            saved = dict(sessionId=SAVED, workspaceRoot=str(folder/'other'), title='stale preview',
+                         name='stored name', updatedAt=STAMP)
+            child_row = dict(sessionId=CHILD, workspaceRoot=here, name='child', kind='subagent')
+            if case == 'titles':
+                if not loaded:
+                    parent['name'] = name
+                saved['workspaceRoot'] = here
+                emit(id=rid, result=dict(sessions=[parent,saved], nextCursor=None))
+            elif cwd == here and cursor is None:
+                emit(id=rid, result=dict(sessions=[parent,child_row], nextCursor=None))
+            elif cwd is not None or cursor not in (None, PAGE, ''):
+                emit(id=rid, error=dict(code=-32602, message='invalid session/list cursor',
+                                        data=dict(kind='invalidParams')))
+            else:
+                sessions, more = {None:([parent,child_row],PAGE), PAGE:([saved],''), '':([],None)}[cursor]
+                emit(id=rid, result=dict(sessions=sessions, nextCursor=more))
+        elif method == 'session/rename':
+            assert case == 'titles' and cmd, frame
+            sid = p['sessionId']
+            if sid not in (PARENT, SAVED):
+                emit(id=rid, error=dict(code=-32020, message='not found',
+                                       data=dict(kind='sessionNotFound', sessionId=sid)))
+            elif sid == SAVED or not loaded:
+                emit(id=rid, error=dict(code=-32024, message='session is not loaded on this host',
+                                       data=dict(kind='sessionNotLoaded', sessionId=sid)))
+            elif '\x00' in p['name']:
+                emit(id=rid, error=dict(code=-32030, message='session/rename rejected: name_invalid',
+                                       data=dict(kind='commandRejected', reason='name_invalid', commandId=cmd)))
+            elif p['name'] == 'Pending':
+                emit(id=rid, result=dict(commandId=cmd, status='accepted'))
+            else:
+                name = p['name'].lower()
+                emit(id=rid, result=dict(commandId=cmd, status='accepted', name=name))
+                event('session/nameChanged', name=name, generatedName='automatic title')
+        elif method == 'session/leave':
+            assert case == 'titles' and loaded and p['sessionId'] == PARENT, frame
+            loaded = False
+            emit(id=rid, result=dict(commandId=cmd, status='accepted'))
+            emit(method='session/leaveCompleted', params=dict(sessionId=PARENT, commandId=cmd, outcome='released'))
         elif method == 'model/list':
             row = dict(modelId='test-model', displayLabel='Test', providerId='fixture', profileId=None,
                        isActive=True, isDefault=True, description=None, releaseDate=None, cost=None,
                        contextLimit=None, outputLimit=None, variants=[])
             emit(id=rid, result=dict(models=[row], providerId='fixture', profileId=None, source='fakeCatalog'))
         elif method == 'session/start':
+            loaded = True
             s = dict(sessionId=PARENT, workspaceRoot=str(folder/'project'), status='idle', activeTurnId=None,
                      modelId='test-model', providerId='fixture', path='', turnCount=0, forkedFrom=None,
                      createdAt=STAMP, updatedAt=STAMP)
             emit(method='session/started', params=dict(session=s))
             emit(id=rid, result=dict(session=s, viewCursor='pending:seam-c-session-view-fold'))
+            if case == 'titles':
+                event('session/nameChanged', name=name, generatedName='automatic title')
         elif method == 'turn/start':
             assert p['sessionId'] == PARENT and cmd, frame
             count += 1

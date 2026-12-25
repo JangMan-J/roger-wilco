@@ -18,7 +18,11 @@ NOTE = 'Check résumé ✓'
 CONTROLS = {'interrupt':'subagent/interrupt', 'stop':'subagent/stop', 'message':'subagent/sendMessage'}
 SLASH = ('slash', 'slash-early', 'slash-cancel', 'slash-late-noop', 'slash-noop', 'slash-failed', 'slash-rejected')
 COMPACTIONS = ('auto', 'compact', 'noop', 'unavailable', 'mismatch', *SLASH)
-CASES = (*COMPACTIONS, 'list', *CONTROLS, 'cancel', 'points', 'rewind', 'stale', 'stable')
+HISTORY = ('session-list', 'titles')
+SAVED = '01a29c19-d324-7932-af33-000000000031'
+MISSING = '01a29c19-d324-7932-af33-000000000032'
+PAGE = 'p:test cursor/+=='
+CASES = (*COMPACTIONS, 'list', *CONTROLS, 'cancel', 'points', 'rewind', 'stale', 'stable', *HISTORY)
 # Private requests, not SDK verbs. Keep the provisional ACP names in one place.
 PREFIX = '_msp/'
 
@@ -39,6 +43,19 @@ def phases(rows, expected):
 def audit(folder, case):
     wire = [f for side, f in map(json.loads, (folder/'msp.jsonl').read_text().splitlines()) if side == 'roger']
     methods = [f['method'] for f in wire]
+    if case in HISTORY:
+        check(not set(methods).intersection({'turn/start', 'session/resume', 'session/read'}), methods)
+        check(methods.count('session/start') == int(case == 'titles'), methods)
+        if case == 'session-list':
+            params = [f['params'] for f in wire if f['method'] == 'session/list']
+            check([p.get('cursor') for p in params] == [None, PAGE, '', 'bad', PAGE, None, None], params)
+            check(all('workspaceRoot' not in p for p in params[:4]+params[-1:]), params)
+        else:
+            renames = [f['params'] for f in wire if f['method'] == 'session/rename']
+            check([(p['sessionId'], p['name']) for p in renames] == [
+                (PARENT, 'Bad\x00Title'), (PARENT, 'Mirror Label'), (PARENT, 'Pending'), (SAVED, 'Cannot Write'),
+                (MISSING, 'Unknown'), (PARENT, 'After Close')], renames)
+        return
     check(methods.count('session/start') == 1 and methods.count('turn/start') == (2 if case in
           ('points','rewind','stale','stable') else 1), 'duplicate or missing native work', methods)
     check(methods.count('turn/interrupt') == int(case == 'slash-cancel'), methods)
@@ -147,10 +164,56 @@ async def exercise(proc, folder, case, log):
     hello = await call('initialize', dict(protocolVersion=2, info=dict(name='fixture',version='1'),
                        capabilities=dict(session=dict(rewind={}))))
     check(hello['protocolVersion'] == 2, hello)
-    session = await call('session/new', dict(cwd=str(folder/'project'), mcpServers=[]))
+    cwd = str(folder/'project')
+    if case == 'session-list':
+        first = await call('session/list', {})
+        check([s['sessionId'] for s in first['sessions']] == [PARENT], 'global first page', first)
+        check(first['nextCursor'] == PAGE, first)
+        second = await call('session/list', dict(cursor=first['nextCursor']))
+        check([s['sessionId'] for s in second['sessions']] == [SAVED], 'opaque cursor lost', second)
+        check(second['nextCursor'] == '', second)
+        last = await call('session/list', dict(cursor=second['nextCursor']))
+        check(last['sessions'] == [] and last.get('nextCursor') is None, last)
+        for params in (dict(cursor='bad'), dict(cursor=PAGE, cwd=cwd),
+                       dict(cursor=42), dict(cwd='project'), dict(cwd=42), dict(cwd='')):
+            failure = await call('session/list', params, reject=True)
+            check(failure['code'] == -32602, params, failure)
+        scoped = await call('session/list', dict(cwd=cwd))
+        check([s['sessionId'] for s in scoped['sessions']] == [PARENT], scoped)
+        unfiltered = await call('session/list', dict(cwd=None, cursor=None))
+        check(unfiltered == first, first, unfiltered)
+        return
+    if case == 'titles':
+        check(hello['capabilities']['session']['title'] == {}, hello)
+    session = await call('session/new', dict(cwd=cwd, mcpServers=[]))
     check(session['sessionId'] == PARENT, session)
     scope = dict(sessionId=PARENT)
 
+    if case == 'titles':
+        check((await call('session/set_title', dict(scope, title='  \t '), reject=True))['code'] == -32602)
+        check((await call('session/set_title', dict(scope, title=None), reject=True))['code'] == -32602)
+        invalid = await call('session/set_title', dict(scope, title='Bad\x00Title'), reject=True)
+        check(invalid['code'] == -32602 and 'title' in invalid['message'].lower(), invalid)
+        renamed = await call('session/set_title', dict(scope, title=' Mirror Label '))
+        check(renamed == {'title':'mirror label'}, renamed)
+        metadata = lambda: [u['title'] for u in rows if u['sessionUpdate'] == 'session_info_update']
+        check(metadata() == ['initial name', 'mirror label'], 'title update must precede the response', rows)
+        listed = await call('session/list', dict(cwd=cwd))
+        check([s['title'] for s in listed['sessions']] == ['mirror label', 'stored name'], listed)
+        check(metadata() == ['initial name', 'mirror label'], 'missing or duplicate title update', rows)
+        pending = await call('session/set_title', dict(scope, title='Pending'), reject=True)
+        check(pending['code'] == -32603 and metadata() == ['initial name', 'mirror label'], pending, rows)
+        saved = await call('session/set_title', dict(sessionId=SAVED, title='Cannot Write'), reject=True)
+        check(saved['code'] == -32024 and 'not loaded' in saved['message'], saved)
+        unknown = await call('session/set_title', dict(sessionId=MISSING, title='Unknown'), reject=True)
+        check(unknown['code'] == -32002 and unknown['data']['sessionId'] == MISSING, unknown)
+        await call('session/close', scope)
+        closed = await call('session/set_title', dict(scope, title='After Close'), reject=True)
+        check(closed['code'] == -32024, closed)
+        listed = await call('session/list', {})
+        check([s['title'] for s in listed['sessions']] == ['mirror label', 'stored name'], listed)
+        check(metadata() == ['initial name', 'mirror label'], 'inactive update', rows)
+        return
     if case in COMPACTIONS:
         await prompt('KEEP')
         if case in SLASH:

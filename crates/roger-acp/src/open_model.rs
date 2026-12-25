@@ -22,6 +22,7 @@ pub(crate) struct OpenPolicy {
     pub records: Option<crate::records::Records>,
     pub v1_steering: bool,
     pub local_interactions: bool,
+    pub msp_adapter: bool,
     pub default_model: Option<String>,
     pub model_prefix: Option<String>,
     pub model_aliases: BTreeMap<String, String>,

@@ -5,6 +5,7 @@
 //! agent process and bridges it over `roger::Client`
 //! ACP streams, or bridges a local stdio ACP client to a local or remote agent.
 
+mod appserver;
 mod cascade;
 pub mod catalog;
 mod cli;
@@ -16,7 +17,6 @@ mod http_mcp;
 mod interaction;
 #[cfg(unix)]
 mod lend;
-mod appserver;
 mod model_error;
 mod msp;
 mod observation;
@@ -288,6 +288,7 @@ pub(crate) async fn serve_connection(
 ) -> Result<(), Error> {
     let mut open_policy = open_policy.into();
     let mut state = Ingress::native(allow_subagents);
+    state.msp_adapter = open_policy.msp_adapter;
     state.policy = open_policy
         .local_interactions
         .then(interaction::Policy::default);
@@ -708,6 +709,7 @@ impl Subagents {
 struct Ingress {
     policy: Option<interaction::Policy>,
     question_serial: u64,
+    msp_adapter: bool,
     subagents: Subagents,
     version: Option<u64>,
     started: bool,
@@ -955,8 +957,11 @@ impl Ingress {
         }
         match (pending, reply) {
             (Pending::Initialize(offer), RawJsonRpcResponse::Result { result, .. }) => {
-                // A native peer's metadata is not evidence of Roger's private contract.
-                if let Some(session) = result.pointer_mut("/capabilities/session") {
+                // Only our own MSP adapter addresses steering to the ACP receipt.
+                // Other native peers cannot opt into this contract via metadata.
+                if !self.msp_adapter
+                    && let Some(session) = result.pointer_mut("/capabilities/session")
+                {
                     steering::strip_steering_marker(session);
                 }
                 if let Some(init) = &mut self.setup_init {

@@ -66,6 +66,8 @@ fn native_controls() {
             "slash-noop",
             "slash-failed",
             "slash-rejected",
+            "session-list",
+            "titles",
         ],
     );
 }

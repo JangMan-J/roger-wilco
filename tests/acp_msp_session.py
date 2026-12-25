@@ -130,6 +130,46 @@ def peer():
             terminal = "cancelled"
         event(f"{WORK}/completed", turnId=turn_id, terminal=terminal)
 
+    def start_request(text):
+        request = read(f"{WORK}/start")
+        assert request["params"]["input"] == [dict(type="text", text=text)], request
+        return request, request["params"]["commandId"]
+
+    def admit(request, key):
+        reply(request, commandId=key, status="accepted", turnId=key, startedNewTurn=True)
+
+    # List acts as an ordering fence: retries and queued prompts reached
+    # Roger, but no second start may reach the donor before completion.
+    first, active = start_request("anchor")
+    reply(read("session/list"), sessions=[])
+    admit(first, active)
+    steer = read(f"{WORK}/steer")
+    assert steer["params"]["expectedTurnId"] == active, steer
+    reply(steer, commandId=steer["params"]["commandId"], status="accepted", turnId=active)
+    event(f"{WORK}/completed", turnId=active, terminal="completed")
+    refused, _ = start_request("refuse")
+    emit(id=refused["id"], error=dict(code=-32602, message="fixture rejection"))
+    early, key = start_request("early")
+    event(f"{WORK}/completed", turnId=key, terminal="completed")
+    admit(early, key)
+    compact = read("session/compact")
+    reply(compact, status="noop", commandId=compact["params"]["commandId"], reason="no_compactable_history")
+    compact = read("session/compact")
+    reply(compact, status="accepted", commandId=compact["params"]["commandId"])
+    item = dict(kind="compaction", turnId=key, itemId=str(uuid.uuid4()), trigger="manual", tokensBefore=8192)
+    event("item/started", item=dict(item, revision=1, status="inProgress"))
+    reply(read("session/list"), sessions=[])
+    event("item/completed", item=dict(item, revision=2, outcome="compacted", status="completed", tokensAfter=1024))
+    running, key = start_request("running")
+    admit(running, key)
+    interrupt = read(f"{WORK}/interrupt")
+    assert interrupt["params"]["turnId"] == key, interrupt
+    reply(interrupt, commandId=interrupt["params"]["commandId"], status="accepted", turnId=key)
+    reply(read("session/list"), sessions=[])
+    event(f"{WORK}/completed", turnId=key, terminal="cancelled")
+    last, active = start_request("after cancel")
+    admit(last, active)
+
     # Admission of a leave request is not release. A failed leave can be retried.
     for outcome in ("failed", "released"):
         leave = read("session/leave")
@@ -138,11 +178,13 @@ def peer():
         reply(leave, commandId=key, status="accepted")
         note("session/leaveCompleted", commandId=str(uuid.uuid4()), sessionId=sid, outcome="released")
         note("session/leaveCompleted", commandId=key, sessionId=str(uuid.uuid4()), outcome="released")
+        if outcome == "released":
+            event(f"{WORK}/completed", turnId=active, terminal="cancelled")
         note("session/leaveCompleted", commandId=key, sessionId=sid, outcome=outcome,
              **({"reason":"persistenceFailed"} if outcome == "failed" else {}))
 
     # Stdio EOF tears down the fixture. Any extra native request is unexpected.
-    assert not sys.stdin.readline(), "unexpected request after the two prompts"
+    assert not sys.stdin.readline(), "unexpected request after close"
 
 
 async def exercise(binary, directory):
@@ -233,6 +275,62 @@ async def exercise(binary, directory):
         assert expected in received, (rid, received)
         assert cancel or READY not in received, f"previous request leaked text: {received!r}"
 
+    async def submit(rid, text, *, keyed=True, **extra):
+        if keyed:
+            extra["idempotencyKey"] = text
+        await send(id=rid, method="session/prompt", params=dict(
+            sessionId=sid, prompt=[dict(type="text", text=text)], **extra))
+
+    async def collect(*ids):
+        replies, updates = {}, []
+        while len(replies) < len(ids):
+            msg = json.loads(await proc.stdout.readline())
+            if msg.get("method") == "session/update":
+                updates.append(msg["params"]["update"])
+                continue
+            assert msg["id"] in ids and msg["id"] not in replies, (ids, msg)
+            replies[msg["id"]] = msg
+        return replies, updates
+
+    async def concurrent():
+        for i, text in enumerate(("anchor", "anchor", "refuse", "early", "refuse", "early"), 10):
+            await submit(i, text)
+        await submit(16, "/compact", keyed=False)
+        await submit(17, "/compact", keyed=False)
+        await submit(27, "running")
+        await send(id=18, method="session/list", params={})
+        _, before = await collect(18)
+        assert not before, before
+        pair, _ = await collect(10, 11)
+        marker = pair[10]["result"]["messageId"]
+        assert pair[11]["result"]["messageId"] == marker
+        offers = init["capabilities"]["session"]["_meta"]
+        [steering] = [name for name, version in offers.items() if version == "messageId/1"]
+        await submit(19, "steer", _meta={steering: marker})
+        replies, updates = await collect(12, 13, 14, 15, 16, 17, 19)
+        assert replies[12]["error"] == replies[14]["error"] and replies[12]["error"]["code"] == -32602
+        assert replies[13]["result"] == replies[15]["result"]
+        assert [r for r in replies if r in (19, 12, 13, 16, 17)] == [19, 12, 13, 16, 17]
+        messages = [u["content"][0]["text"] for u in updates if u["sessionUpdate"] == "user_message"]
+        assert messages == ["anchor", "steer", "early", "/compact"], messages
+        assert [u["state"] for u in updates if u["sessionUpdate"] == "state_update"] == [
+            "running", READY_STATE, "running", READY_STATE, "running", READY_STATE]
+        assert replies[16]["result"]["messageId"] != replies[17]["result"]["messageId"]
+        await send(id=28, method="session/list", params={})
+        await collect(28)
+        running, updates = await collect(27)
+        assert running[27]["result"]["messageId"] and updates[-1]["stopReason"] == "end_turn", updates
+        await submit(20, "after cancel")
+        await submit(21, "after cancel")
+        await submit(22, "drop too")
+        await send(method="session/cancel", params=dict(sessionId=sid))
+        await submit(23, "after cancel")
+        await send(id=24, method="session/list", params={})
+        dropped, _ = await collect(20, 21, 22, 24)
+        assert all(dropped[i]["error"]["code"] == -32800 for i in (20, 21, 22)), dropped
+        after, updates = await collect(23)
+        assert after[23]["result"]["messageId"] and updates[-1]["stopReason"] == "cancelled", updates
+
     try:
         async with asyncio.timeout(12):
             init = await request(1, "initialize", protocolVersion=2, capabilities={},
@@ -246,10 +344,17 @@ async def exercise(binary, directory):
             assert isinstance(sid, str) and sid
             await prompt(3, FIRST, READY, "cancelled", cancel=True)
             await prompt(4, SECOND, ANSWER, "end_turn")
+            await concurrent()
+            await submit(25, "drop on close")
             await send(id=5, method="session/close", params=dict(sessionId=sid))
-            failed = json.loads(await proc.stdout.readline())
-            assert failed["id"] == 5 and "persistenceFailed" in failed.get("error", {}).get("message", ""), failed
-            assert await request(6, "session/close", sessionId=sid) == {}
+            failed, _ = await collect(5, 25)
+            assert "persistenceFailed" in failed[5]["error"]["message"], failed
+            assert failed[25]["error"]["code"] == -32800, failed
+            await submit(26, "drop on retry")
+            await send(id=6, method="session/close", params=dict(sessionId=sid))
+            closed, updates = await collect(6, 26)
+            assert closed[6]["result"] == {} and closed[26]["error"]["code"] == -32800, closed
+            assert updates[-1]["stopReason"] == "cancelled", updates
             proc.stdin.close()
             assert await proc.wait() == 0, proc.returncode
     finally:

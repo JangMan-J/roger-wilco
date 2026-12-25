@@ -16,7 +16,8 @@ TOOL = '01a29c19-d324-7932-af33-000000000002'
 PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
 ACTIVE = '01a29c19-d324-7932-af33-00000000000b'
 CASES = ('resume', 'snapshot', 'silent', 'rebind', 'denied', 'active', 'during', 'early', 'overlap', 'released', 'withdraw',
-         'fork', 'child', 'plan', 'subagent', 'roots', 'developer', 'stdio', 'image', 'combined')
+         'fork', 'child', 'plan', 'subagent', 'roots', 'developer', 'stdio', 'image', 'combined',
+         'resource', 'cursor', 'retained', 'receipt', 'lost-ack', 'resume-starting', 'replay-overlap', 'replay-early', 'missing-history', 'close-starting', 'replay-cut')
 
 
 def check(ok, *detail):
@@ -26,6 +27,10 @@ def check(ok, *detail):
 
 def text(value):
     return dict(type='text', text=value)
+
+
+def uid(n):
+    return f'01a29c19-d324-7932-af33-{n:012x}'
 
 
 def replay(rows, mode):
@@ -99,7 +104,18 @@ def native(folder, case, caps):
     if case in ('fork','child'):
         check(isinstance(caps.get('fork'), dict), 'fork not advertised', caps)
         check(params('session/fork')['sessionId']==SRC, 'wrong fork source')
-    if case not in ('roots','developer','stdio','image','combined'):
+    if case == 'cursor':
+        check(not any(f.get('method') == 'session/resume' for f in frames), 'invalid cursor reached donor')
+    if case == 'retained':
+        check(params('session/resume')['history'] == 'anchored', 'plan-bearing snapshot not requested')
+    if case == 'replay-early':
+        requests = [f for f in frames if f.get('method')=='session/resume']
+        check(len(requests)==2, 'early overlapping request reached donor', requests)
+    if case == 'replay-overlap':
+        requests = [f['params'] for f in frames if f.get('method')=='session/resume']
+        check(len(requests)==3 and [r['history'] for r in requests]==['anchored','snapshot','anchored'],
+              'overlap reached donor or silent blocked', requests)
+    if case not in ('roots','developer','stdio','image','combined','resource'):
         return
     start = params('session/start')
     config = start.get('config', {})
@@ -121,6 +137,12 @@ def native(folder, case, caps):
     if case in ('image','combined'):
         check(isinstance(caps.get('prompt',{}).get('image'), dict), 'image not advertised', caps)
         expected.extend([dict(type='image', base64Data=PNG, mediaType='image/png'), text('after')])
+    if case == 'resource':
+        link = parts.pop(1)
+        check(link['type']=='text' and '@' not in link['text'], 'link became a mention', link)
+        check(json.loads(link['text'].removeprefix('Resource link: ')) == dict(
+            type='resource_link', uri='file:///not-read', name='@notes', description='See document'), link)
+        expected.extend([dict(type='image', base64Data=PNG, mediaType='image/png'), text('after')])
     check(parts == expected, 'native input changed', parts)
 
 
@@ -139,7 +161,7 @@ async def exercise(proc, folder, case, log):
         proc.stdin.write((json.dumps(req)+'\n').encode())
         return serial
 
-    async def call(method, params, scope=SRC):
+    async def call(method, params, scope=SRC, expect_error=None):
         pending = {request(method, params)}
         rows, result = [], None
         while True:
@@ -148,8 +170,11 @@ async def exercise(proc, folder, case, log):
             f = json.loads(line)
             print(json.dumps(['roger', f]), file=log)
             if 'id' in f:
-                if case=='denied' and method=='session/resume':
-                    check(f['id']==serial and f.get('error',{}).get('code')==-32602, 'ungranted MCP', f)
+                wanted = expect_error if expect_error is not None else (
+                    -32602 if case in ('denied','cursor') and method=='session/resume' else None)
+                if wanted is not None:
+                    check(f['id']==serial and f.get('error',{}).get('code')==wanted, 'resume error', f)
+                    check(not rows, 'failed resume emitted updates', rows)
                     return None, rows
                 check(f['id'] in pending and 'method' not in f and result is None and 'result' in f, method, f)
                 pending.remove(f['id'])
@@ -177,7 +202,165 @@ async def exercise(proc, folder, case, log):
     check(init['protocolVersion']==2, init)
     caps = init['capabilities']['session']
     setup = dict(cwd=str(folder/'project'), mcpServers=[])
-    if case in ('rebind','denied'):
+    if case == 'replay-cut':
+        _, rows = await call('session/resume', dict(setup, sessionId=SRC, replayFrom=dict(type='start')))
+        answers = [u['content'][0]['text'] for u in rows if u['sessionUpdate']=='agent_message']
+        check(answers == ['Found sample', 'Updated sample'], 'repeated or dropped answer at replay cut', answers)
+        kinds = [u['sessionUpdate'] for u in rows]
+        check(kinds.index('replay_complete') < kinds.index('state_update') < len(rows)-1, kinds)
+        return
+    if case == 'close-starting':
+        await call('session/new', setup)
+        submit = dict(sessionId=SRC, idempotencyKey='pending', prompt=[text('Read sample')])
+        a = request('session/prompt', submit)
+        close = request('session/close', dict(sessionId=SRC))
+        replies, updates = {}, []
+        while len(replies) < 2:
+            f = json.loads(await proc.stdout.readline())
+            if 'id' in f:
+                check('result' in f, 'lost committed prompt on close', f)
+                replies[f['id']] = f['result']
+            else:
+                updates.append(f['params']['update'])
+        check(list(replies)==[a,close] and updates[-1].get('stopReason')=='cancelled', replies, updates)
+        await call('session/resume', dict(setup, sessionId=SRC))
+        again = request('session/prompt', submit)
+        f = json.loads(await proc.stdout.readline())
+        check(f.get('id')==again and f.get('result')==replies[a], f)
+        return
+    if case == 'resume-starting':
+        await call('session/new', setup)
+        submit = dict(sessionId=SRC, idempotencyKey='pending', prompt=[text('Read sample')])
+        a = request('session/prompt', submit)
+        b = request('session/prompt', submit)
+        cancel()
+        resume = request('session/resume', dict(setup, sessionId=SRC))
+        seen = {}
+        while len(seen) < 4:
+            f = json.loads(await proc.stdout.readline())
+            if 'id' in f:
+                check('result' in f, 'admission lost during resume', f)
+                seen[f['id']] = f['result']
+            elif f['params']['update'].get('stopReason'):
+                seen['stopped'] = f['params']['update']['stopReason']
+        check(seen[a] == seen[b] and seen[resume]['sessionId']==SRC and seen['stopped']=='cancelled', seen)
+        return
+    if case in ('receipt','lost-ack'):
+        submit = dict(sessionId=SRC, idempotencyKey='logical-attempt', prompt=[text('Read sample')])
+        inserted = folder/'inserted'
+        if not inserted.exists():
+            await call('session/new', setup)
+            if case == 'lost-ack':
+                request('session/prompt', submit)
+                check(not await proc.stdout.readline() and inserted.exists(), 'expected lost admission')
+            else:
+                result,_ = await call('session/prompt', submit)
+                check(result['messageId'] == inserted.read_text(), 'wrong insertion ID')
+            return
+        original = inserted.read_text()
+        budget = (folder/'budget').exists()
+        for cursor in ([None] if budget else [None, dict(type='start')]):
+            _, rows = await call('session/resume', dict(setup, sessionId=SRC, replayFrom=cursor))
+            replay(rows, 'resume' if cursor else 'silent')
+            if cursor:
+                check(rows[0]['messageId'] == original, 'receipt changed on replay', rows[0])
+            rid = request('session/prompt', submit)
+            line = await proc.stdout.readline()
+            check(line, 'lost retry reply')
+            reply = json.loads(line)
+            check(reply.get('id') == rid and reply.get('result') == dict(messageId=original),
+                  'retry after reconnect must return original receipt', reply, original)
+            check(inserted.read_text()==original, 'retry caused a second insertion')
+        return
+    if case == 'replay-early':
+        params = dict(setup, sessionId=SRC, replayFrom=dict(type='start'))
+        first = request('session/resume', params)
+        second = request('session/resume', params)
+        f = json.loads(await proc.stdout.readline())
+        check(f.get('id')==second and f.get('error',{}).get('code')==-32600,
+              'overlap before native response not rejected', f)
+        release = request('session/list', dict(cwd=setup['cwd']))
+        pending, rows = {first, release}, []
+        while pending:
+            f = json.loads(await proc.stdout.readline())
+            if f.get('method')=='session/update':
+                rows.append(f['params']['update'])
+                continue
+            check(f.get('id') in pending and 'result' in f, 'first replay did not finish', f)
+            pending.remove(f['id'])
+        replay(rows, 'resume')
+        _, rows = await call('session/resume', params)
+        replay(rows, 'resume')
+        kinds = [u['sessionUpdate'] for u in rows]
+        check(kinds.index('replay_complete') < kinds.index('session_info_update'),
+              'live title leaked into replay', kinds)
+        check([u['title'] for u in rows if 'title' in u and u['sessionUpdate']=='session_info_update']
+              == ['new label'], 'lost live rename', rows)
+    elif case == 'replay-overlap':
+        params = dict(setup, sessionId=SRC, replayFrom=dict(type='start'))
+        first = request('session/resume', params)
+        rows = []
+        while not any(u['sessionUpdate']=='state_update' for u in rows):
+            f = json.loads(await proc.stdout.readline())
+            check(f.get('method')=='session/update', 'first resume replied too early', f)
+            rows.append(f['params']['update'])
+        second = request('session/resume', params)
+        silent = request('session/resume', dict(setup, sessionId=SRC))
+        pending = {second, silent}
+        while pending:
+            f = json.loads(await proc.stdout.readline())
+            if 'id' not in f:
+                continue
+            check(f['id'] in pending, 'first replay finished before release', f)
+            pending.remove(f['id'])
+            if f['id']==second:
+                check(f.get('error',{}).get('code')==-32600, 'overlapping replay not rejected', f)
+            else:
+                check('result' in f, 'silent resume blocked', f)
+        release = request('session/list', dict(cwd=setup['cwd']))
+        pending = {first, release}
+        while pending:
+            f = json.loads(await proc.stdout.readline())
+            check(f.get('id') in pending and 'result' in f, 'first replay did not finish', f)
+            pending.remove(f['id'])
+        replay(rows, 'resume')
+        _, rows = await call('session/resume', params)
+        replay(rows, 'resume')
+    elif case == 'missing-history':
+        params = dict(setup, sessionId=SRC, replayFrom=dict(type='start'))
+        for _ in range(3):
+            await call('session/resume', params, expect_error=-32603)
+        _, rows = await call('session/resume', params)
+        check([u['sessionUpdate'] for u in rows].count('replay_complete')==1, 'empty replay lacked marker', rows)
+    elif case == 'cursor':
+        for cursor in (dict(type='unknown'), dict(type='message', messageId='missing'), {}, 'start', 42):
+            await call('session/resume', dict(setup, sessionId=SRC, replayFrom=cursor))
+    elif case == 'retained':
+        _, rows = await call('session/resume', dict(setup, sessionId=SRC, replayFrom=dict(type='start')))
+        replay(rows, 'snapshot')
+        check('PRIVATE reasoning' not in json.dumps(rows), 'private reasoning leaked')
+        thoughts = [u for u in rows if u['sessionUpdate']=='agent_thought']
+        compact = [u for u in rows if u['sessionUpdate']=='compaction_update']
+        plans = [u['plan'] for u in rows if u['sessionUpdate']=='plan_update']
+        missing = []
+        if not (len(thoughts)==2 and thoughts[0]['messageId']==uid(20)
+                and thoughts[0]['content']==[text('public\nsummary')]
+                and thoughts[1]['messageId']==uid(22) and thoughts[1]['content']==[]):
+            missing.append('public thought')
+        if not (len(compact)==4 and compact[0]['compactionId']==uid(21)
+                and compact[0]['status']=='completed' and compact[0]['summary']==[text('condensed')]
+                and compact[1]['compactionId']==uid(23) and compact[1]['summary']==[]
+                and compact[2]['compactionId']==uid(24) and compact[2]['status']=='in_progress'
+                and compact[3]['compactionId']==uid(25) and compact[3]['status']=='failed'):
+            missing.append('compaction')
+        if not (len(plans)==1 and plans[0]['planId']==SRC and plans[0]['entries']==[
+                dict(content='Inspect', status='completed', priority='medium')]):
+            missing.append('plan')
+        check(not missing, 'missing retained entities:', missing)
+        check(all(rows.index(u) < next(i for i,x in enumerate(rows) if x['sessionUpdate']=='replay_complete')
+                  for u in rows if u['sessionUpdate'] in ('agent_thought','compaction_update','plan_update')),
+              'retained entities after replay boundary', rows)
+    elif case in ('rebind','denied'):
         http = dict(type='http', name='sample', url='http://127.0.0.1:1/mcp',
                     headers=[dict(name='X-Test',value='fixture')])
         local = dict(type='stdio', name='sample', command=str(folder/'never-executed'),
@@ -238,6 +421,10 @@ async def exercise(proc, folder, case, log):
         prompt = [text('Read sample' if case in ('fork','child') else 'go')]
         if case in ('image','combined'):
             prompt.extend([dict(type='image', data=PNG, mimeType='image/png'),text('after')])
+        if case == 'resource':
+            prompt.extend([dict(type='resource_link', uri='file:///not-read', name='@notes', description='See document',
+                                _meta={'internal':'client-only'}),
+                           dict(type='image', data=PNG, mimeType='image/png'), text('after')])
         _, rows = await call('session/prompt', dict(sessionId=SRC, idempotencyKey='seed', prompt=prompt))
         live(rows, case)
         if case in ('fork','child'):
@@ -249,14 +436,15 @@ async def exercise(proc, folder, case, log):
     native(folder,case,caps)
 
 
-async def run(binary, root, case):
+async def run(binary, root, case, restart=False):
     folder = root/case
     for name in ('project','extra-a','extra-b'):
-        (folder/name).mkdir(parents=True)
+        (folder/name).mkdir(parents=True, exist_ok=restart)
     env = dict(PATH=os.environ['PATH'], HOME=str(folder), TMPDIR=str(folder), PI_ACP_OFFLINE='1',
                XDG_CACHE_HOME=str(folder), XDG_CONFIG_HOME=str(folder), XDG_STATE_HOME=str(folder), TOKIO_WORKER_THREADS='2')
     try:
-        with (folder/'acp.jsonl').open('w', buffering=1) as log, (folder/'stderr').open('w') as err:
+        mode = 'a' if restart else 'w'
+        with (folder/'acp.jsonl').open(mode, buffering=1) as log, (folder/'stderr').open(mode) as err:
             proc = await asyncio.create_subprocess_exec(binary, 'acp', 'msp', '--', sys.executable, '-I',
                 str(HERE/'acp_msp_lifecycle_peer.py'), case, str(folder), cwd=folder, env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=err)
@@ -270,6 +458,11 @@ async def run(binary, root, case):
                     proc.kill()
                     await proc.wait()
             check(proc.returncode==0, 'exit', proc.returncode)
+        if case in ('receipt','lost-ack') and not restart:
+            return await run(binary, root, case, restart=True)
+        if case == 'lost-ack' and not (folder/'budget').exists():
+            (folder/'budget').touch()  # A third process gets no history, only the session state.
+            return await run(binary, root, case, restart=True)
         return 'PASS'
     except Exception as exc:
         return f'RED {type(exc).__name__}: {exc}'

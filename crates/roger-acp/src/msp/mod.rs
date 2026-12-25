@@ -4,6 +4,9 @@ mod account;
 mod cancel;
 mod lifecycle;
 mod project;
+mod queue;
+mod receipts;
+mod session_info;
 mod setup;
 mod updates;
 
@@ -33,6 +36,12 @@ fn error(id: Value, code: i64, msg: &str) -> Out {
     Out::Client(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":msg}}))
 }
 
+fn missing(id: Value, sid: &str) -> Out {
+    Out::Client(json!({"jsonrpc":"2.0","id":id,"error":{
+        "code":-32002,"message":"Session not found","data":{"sessionId":sid}
+    }}))
+}
+
 fn update(sid: &str, body: Value) -> Out {
     Out::Client(
         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":body}}),
@@ -50,19 +59,19 @@ fn host(method: &str, params: Value) -> Out {
 enum Pending {
     Init,
     New,
-    Models(Value, Option<String>),
+    Models(Value, Option<String>, bool),
     Select(String, String),
-    Prompt(String, Value, Option<String>),
-    Steer(String, String, Value, String),
+    Prompt(String, queue::Submission),
+    Steer(String, queue::Submission, String),
     Effort(String, String, String),
     Fit(String, String),
     Quota,
     List,
-    Resume(bool),
+    Resume(String, Option<Vec<Value>>),
     Fork,
     Compact(String),
     Roster(String),
-    Rename(String, String),
+    Rename(String),
     Close(String),
 }
 
@@ -130,15 +139,20 @@ fn compact_command(content: &Value) -> bool {
 
 #[derive(Default)]
 struct Session {
+    bound: bool,
+    asks: Vec<Value>,
+    deferred_release: Option<Value>,
     options: Value,
+    title: Option<String>,
     /// The host's `model/list` for this session, and its standing effort tier.
     catalog: Value,
     standing: Option<String>,
     work: Work,
+    held: std::collections::VecDeque<(queue::Submission, Vec<Value>)>,
     message_id: Option<String>,
     tokens: account::Tokens,
     updates: updates::Updates,
-    receipts: HashMap<String, String>,
+    receipts: receipts::Receipts,
 }
 
 impl Session {
@@ -180,11 +194,14 @@ fn config_update(sid: &str, options: &Value) -> Out {
 #[derive(Default)]
 struct Bridge {
     ready: bool,
+    ephemeral: bool,
     mcp: bool,
     quota: Option<Value>,
     sessions: HashMap<String, Session>,
     calls: HashMap<String, (Value, Pending)>,
     approvals: HashMap<String, Value>,
+    form: bool,
+    questions: HashMap<String, Value>,
     cancels: cancel::Cancels,
     deadlines: HashMap<Value, Instant>,
 }
@@ -204,11 +221,16 @@ impl Bridge {
         let p = &f["params"];
         let sid = p["sessionId"].as_str().unwrap_or_default();
         let Some(method) = f["method"].as_str() else {
-            return self.permission_reply(&f);
+            return match id.as_str().and_then(|k| self.questions.remove(k)) {
+                Some(prompt) => self.question_reply(&prompt, &f),
+                None => self.permission_reply(&f),
+            };
         };
         if method == "session/cancel" {
             let mut out = vec![];
             if let Some(session) = self.sessions.get_mut(sid) {
+                session.asks.clear();
+                out.extend(session.drop_held());
                 out.extend(session.work.cancel(sid));
             }
             if !id.is_null() {
@@ -223,6 +245,7 @@ impl Bridge {
             if p["protocolVersion"] != 2 || self.ready || !self.calls.is_empty() {
                 return vec![error(id, -32602, "Expected one ACPv2 initialization")];
             }
+            self.form = p["capabilities"]["elicitation"]["form"].is_object();
             return self.send(
                 id,
                 Pending::Init,
@@ -249,19 +272,44 @@ impl Bridge {
             )];
         }
         if method == "session/list" {
-            let cwd = p["cwd"].as_str().unwrap_or_default();
+            return match session_info::list_params(p) {
+                Ok(params) => self.send(id, Pending::List, "session/list", params),
+                Err(msg) => vec![error(id, -32602, msg)],
+            };
+        }
+        if method == "session/set_title" {
+            if sid.is_empty() {
+                return vec![error(id, -32602, "Missing sessionId")];
+            }
+            let Some(title) = session_info::nonblank(&p["title"]) else {
+                return vec![error(id, -32602, "Title must be a nonblank string")];
+            };
             return self.send(
                 id,
-                Pending::List,
+                Pending::Rename(sid.into()),
                 // vocab-allow: MSP method name
-                "session/list",
-                json!({"workspaceRoot":cwd,"commandId":command(),"limit":50}),
+                "session/rename",
+                json!({"sessionId":sid,"commandId":command(),"name":title.trim()}),
             );
         }
         if method == "session/resume" {
             return match lifecycle::resume_params(p, self.mcp) {
                 Ok((params, replay)) => {
-                    self.send(id, Pending::Resume(replay), "session/resume", params)
+                    let overlapping = replay
+                        && self.calls.values().any(|(_, step)| match step {
+                            Pending::Resume(owner, Some(_)) => owner == sid,
+                            Pending::Models(session, _, true) => session["sessionId"] == sid,
+                            _ => false,
+                        });
+                    if overlapping {
+                        return vec![error(id, -32600, "Replay already pending")];
+                    }
+                    self.send(
+                        id,
+                        Pending::Resume(sid.into(), replay.then(Vec::new)),
+                        "session/resume",
+                        params,
+                    )
                 }
                 Err(msg) => vec![error(id, -32602, msg)],
             };
@@ -274,66 +322,11 @@ impl Bridge {
             };
         }
         let Some(session) = self.sessions.get_mut(sid) else {
-            return vec![error(id, -32002, "Session not found")];
+            return vec![missing(id, sid)];
         };
         match method {
-            "session/prompt" => {
-                let Some(input) = setup::input(&p["prompt"]) else {
-                    return vec![error(id, -32602, "Expected a nonempty text prompt")];
-                };
-                // A steering insertion targets the running request, not a new one.
-                if let Some(marker) = p["_meta"][STEERING].as_str() {
-                    let Some(active) = session.work.active_id().map(str::to_owned) else {
-                        return vec![error(id, -32000, "No active request to steer")];
-                    };
-                    if session.message_id.as_deref() != Some(marker) {
-                        return vec![error(
-                            id,
-                            -32000,
-                            "Steering target does not match the running request",
-                        )];
-                    }
-                    let key = command();
-                    return self.send(
-                        id,
-                        Pending::Steer(sid.into(), key.clone(), p["prompt"].clone(), active.clone()),
-                        // vocab-allow: MSP method name
-                        "turn/steer",
-                        json!({"sessionId":sid,"commandId":key,"expectedTurnId":active,"input":input}),
-                    );
-                }
-                let retry = match p.get("idempotencyKey") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(k)) if (1..=255).contains(&k.chars().count()) => {
-                        if let Some(receipt) = session.receipts.get(k) {
-                            return vec![result(id, json!({"messageId": receipt}))];
-                        }
-                        Some(k.clone())
-                    }
-                    _ => return vec![error(id, -32602, "Invalid idempotencyKey")],
-                };
-                if !matches!(session.work, Work::Ready) {
-                    return vec![error(id, -32000, "Session already running")];
-                }
-                session.work = Work::Starting {
-                    cancel: false,
-                    early: vec![],
-                };
-                let mut params = json!({"sessionId":sid,"commandId":command()});
-                let method = if compact_command(&p["prompt"]) {
-                    "session/compact"
-                } else {
-                    params["input"] = Value::Array(input);
-                    // vocab-allow: MSP method name
-                    "turn/start"
-                };
-                self.send(
-                    id,
-                    Pending::Prompt(sid.into(), p["prompt"].clone(), retry),
-                    method,
-                    params,
-                )
-            }
+            "session/prompt" if !session.bound => vec![missing(id, sid)],
+            "session/prompt" => self.prompt(sid, id, p),
             "tool_call/cancel" => {
                 self.deadlines
                     .insert(id.clone(), Instant::now() + Duration::from_secs(10));
@@ -382,24 +375,16 @@ impl Bridge {
                     json!({"sessionId":sid,"commandId":command(),"reasoningEffort":tier}),
                 )
             }
-            "session/set_title" => {
-                let Some(title) = p["title"].as_str() else {
-                    return vec![error(id, -32602, "Missing title")];
-                };
-                self.send(
+            "session/close" => {
+                let mut out = session.drop_held();
+                out.extend(self.send(
                     id,
-                    Pending::Rename(sid.into(), title.into()),
-                    // vocab-allow: MSP method name
-                    "session/rename",
-                    json!({"sessionId":sid,"commandId":command(),"name":title}),
-                )
+                    Pending::Close(sid.into()),
+                    "session/leave",
+                    json!({"sessionId":sid,"commandId":command(),"stop":true}),
+                ));
+                out
             }
-            "session/close" => self.send(
-                id,
-                Pending::Close(sid.into()),
-                "session/leave",
-                json!({"sessionId":sid,"commandId":command(),"stop":true}),
-            ),
             "session/compact" | "_msp/session/compact" => {
                 if !matches!(session.work, Work::Ready) {
                     return vec![error(
@@ -441,15 +426,38 @@ impl Bridge {
         if let Some(e) = f.get("error")
             && !matches!(step, Pending::Models(..) | Pending::Quota)
         {
-            if let Pending::Prompt(sid, ..) = &step
+            if let Pending::Prompt(sid, sub) | Pending::Steer(sid, sub, _) = &step
+                && let Some(k) = &sub.retry
                 && let Some(session) = self.sessions.get_mut(sid)
             {
-                session.work = Work::Ready;
+                session.receipts.settle(k, None);
+            }
+            if let Pending::Steer(_, sub, _) = step {
+                return sub.refuse(e);
+            }
+            if let Pending::Prompt(sid, sub) = step {
+                if let Some(session) = self.sessions.get_mut(&sid) {
+                    session.work = Work::Ready;
+                }
                 let mut refusal = e.clone();
                 crate::model_error::project("", &mut refusal, &Value::Null);
-                return vec![Out::Client(
-                    json!({"jsonrpc":"2.0","id":id,"error":refusal}),
-                )];
+                if sub.internal() {
+                    return vec![update(
+                        &sid,
+                        json!({"sessionUpdate":"notice","severity":"error",
+                        "title":"Could not submit the form answer","description":refusal["message"]}),
+                    )];
+                }
+                return sub.refuse(&refusal);
+            }
+            if let Pending::Resume(sid, _) | Pending::Rename(sid) = &step
+                && (e["data"]["kind"] == "sessionNotFound" || e["code"] == -32020)
+            {
+                return vec![missing(id, sid)];
+            }
+            if let Pending::Rename(_) = &step {
+                let error = session_info::rename_error(e);
+                return vec![Out::Client(json!({"jsonrpc":"2.0","id":id,"error":error}))];
             }
             let mut out = vec![];
             // The model did change; only fitting the effort to it failed.
@@ -468,10 +476,14 @@ impl Bridge {
                     return vec![error(id, -32603, "Invalid MSP handshake")];
                 }
                 self.ready = true;
+                self.ephemeral = v["sessionDurability"] == "ephemeral";
                 self.mcp = v["grantedCapabilities"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|k| k == "sessionMcp"));
-                let mut caps = json!({"prompt":{"image":{}},"title":{},"list":{},"fork":{},"additionalDirectories":{},"systemPrompt":{}});
+                let mut caps = json!({"prompt":{"image":{}},"list":{},"fork":{},"additionalDirectories":{},"systemPrompt":{}});
+                if v["sessionDurability"] != "ephemeral" {
+                    caps["title"] = json!({});
+                }
                 caps["_meta"] = json!({
                     STEERING: STEERING_VERSION,
                     (crate::open_model::INITIAL_MODEL_OPTION): "model",
@@ -500,17 +512,24 @@ impl Bridge {
                 let Some(sid) = s["sessionId"].as_str().filter(|s| !s.is_empty()) else {
                     return vec![error(id, -32603, "No MSP session id")];
                 };
-                self.send(
+                let session = self.sessions.entry(sid.into()).or_default();
+                let mut out = session_info::nonblank(&s["name"])
+                    .and_then(|name| session_info::set(sid, session, name))
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                out.extend(self.send(
                     id,
-                    Pending::Models(s.clone(), None),
+                    Pending::Models(s.clone(), None, false),
                     "model/list",
                     json!({"sessionId":sid}),
-                )
+                ));
+                out
             }
-            Pending::Models(s, standing) => {
+            Pending::Models(s, standing, _) => {
                 let sid = s["sessionId"].as_str().unwrap();
                 // Resume already bound the request. It may even have ended during model/list.
                 let session = self.sessions.entry(sid.into()).or_default();
+                session.bound = true;
                 if standing.is_some() {
                     session.standing = standing;
                 }
@@ -568,18 +587,18 @@ impl Bridge {
                 s.reselect(&model);
                 vec![result(id, json!({"configOptions":s.options}))]
             }
-            Pending::Prompt(sid, content, retry) => {
+            Pending::Prompt(sid, sub) => {
                 let Some(s) = self.sessions.get_mut(&sid) else {
-                    return vec![error(id, -32002, "Session closed")];
+                    return sub.reject(-32800, "Session closed");
                 };
                 let Work::Starting { cancel, early } = &mut s.work else {
-                    return vec![error(id, -32603, "Prompt admission no longer pending")];
+                    return sub.reject(-32603, "Prompt admission no longer pending");
                 };
                 let (cancel, early) = (*cancel, std::mem::take(early));
                 let active_id = v["turnId"].as_str().filter(|t| !t.is_empty());
                 s.work = match (
                     v["commandId"] == key,
-                    compact_command(&content),
+                    compact_command(&sub.content),
                     v["status"].as_str(),
                     active_id,
                 ) {
@@ -591,29 +610,20 @@ impl Bridge {
                     }
                     _ => {
                         s.work = Work::Ready;
-                        return vec![error(id, -32603, "Prompt admission did not match request")];
+                        return sub.reject(-32603, "Prompt admission did not match request");
                     }
                 };
                 s.message_id = s.work.active_id().map(|_| key.to_owned());
-                if let Some(k) = retry {
-                    s.receipts.insert(k, key.to_owned());
-                }
-                let mut out = vec![
-                    result(id, json!({"messageId":key})),
-                    update(
-                        &sid,
-                        json!({"sessionUpdate":"user_message","messageId":key,"content":content}),
-                    ),
-                    update(
-                        &sid,
-                        json!({"sessionUpdate":"state_update","state":"running"}),
-                    ),
-                ];
+                let mut out = sub.inserted(&sid, s, key);
+                out.push(update(
+                    &sid,
+                    json!({"sessionUpdate":"state_update","state":"running"}),
+                ));
                 if matches!(s.work, Work::Ready) {
                     out.extend(compact_noop(&sid, v));
                 } else {
                     for frame in early {
-                        out.extend(self.agent(frame));
+                        out.extend(self.receive(frame));
                     }
                     if cancel && let Some(s) = self.sessions.get_mut(&sid) {
                         out.extend(s.work.cancel(&sid));
@@ -621,20 +631,17 @@ impl Bridge {
                 }
                 out
             }
-            Pending::Steer(sid, key, content, expected) => {
+            Pending::Steer(sid, sub, expected) => {
                 if v["status"] != "accepted"
                     || v["commandId"] != key
                     || v["turnId"].as_str() != Some(expected.as_str())
                 {
-                    return vec![error(id, -32603, "Steering was not accepted")];
+                    return sub.reject(-32603, "Steering was not accepted");
                 }
-                vec![
-                    result(id, json!({"messageId":key})),
-                    update(
-                        &sid,
-                        json!({"sessionUpdate":"user_message","messageId":key,"content":content}),
-                    ),
-                ]
+                let Some(session) = self.sessions.get_mut(&sid) else {
+                    return sub.reject(-32800, "Session closed");
+                };
+                sub.inserted(&sid, session, key)
             }
             Pending::Effort(sid, level, tier) => {
                 let Some(s) = self.sessions.get_mut(&sid) else {
@@ -665,36 +672,30 @@ impl Bridge {
                     json!({"jsonrpc":"2.0","method":"quota/status_update","params":quota}),
                 )]
             }
-            Pending::List => {
-                let sessions: Vec<_> = v["sessions"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|s| {
-                        let sid = s["sessionId"].as_str()?;
-                        Some(json!({
-                            "sessionId": sid,
-                            "title": s["title"].as_str().or_else(|| s["name"].as_str()),
-                            "cwd": s["workspaceRoot"],
-                            "updatedAt": s["updatedAt"],
-                        }))
-                    })
-                    .collect();
-                let mut body = json!({"sessions":sessions});
-                if let Some(cursor) = v["nextCursor"].as_str() {
-                    body["nextCursor"] = json!(cursor);
-                }
-                vec![result(id, body)]
-            }
-            Pending::Rename(sid, title) => {
+            Pending::List => vec![match session_info::list(v, &self.sessions) {
+                Some(body) => result(id, body),
+                None => error(id, -32603, "Invalid MSP session list"),
+            }],
+            Pending::Rename(sid) => {
                 if v["status"] != "accepted" || v["commandId"] != key {
                     return vec![error(id, -32603, "Rename was not accepted")];
                 }
-                let name = v["name"].as_str().unwrap_or(&title);
-                let _ = sid;
-                vec![result(id, json!({"title":name}))]
+                let Some(name) = session_info::nonblank(&v["name"]) else {
+                    return vec![error(id, -32603, "Host did not confirm the stored title")];
+                };
+                let mut out = vec![];
+                if let Some(session) = self.sessions.get_mut(&sid) {
+                    out.extend(session_info::set(&sid, session, name));
+                }
+                out.push(result(id, json!({"title":name})));
+                out
             }
-            Pending::Resume(replay) => self.bind(id, v, false, replay),
+            Pending::Resume(sid, replay) => {
+                if v["session"]["sessionId"] != sid {
+                    return vec![error(id, -32603, "Resume returned another session")];
+                }
+                self.bind(id, v, false, replay.is_some())
+            }
             Pending::Fork => self.bind(id, v, true, true),
             Pending::Compact(sid) => {
                 if v["commandId"] != key {
@@ -731,12 +732,15 @@ impl Bridge {
             return vec![error(id, -32603, "No MSP session id")];
         };
         let history = if replay { &v["history"] } else { &Value::Null };
+        if replay && !fork && !lifecycle::has_history(history) {
+            return vec![error(id, -32603, "MSP did not provide replay history")];
+        }
         let standing = v["history"]["snapshot"]["state"]["reasoningEffort"]["reasoningEffort"]
             .as_str()
             .map(str::to_owned);
         let mut out = lifecycle::history(sid, history);
         // A resume marks the replay boundary; a fork binds a new session without one.
-        if !fork && replay && history["mode"].as_str() != Some("none") {
+        if !fork && replay {
             // vocab-allow: ACP replay_complete wire value
             out.push(update(sid, json!({"sessionUpdate":"replay_complete"})));
         }
@@ -747,12 +751,31 @@ impl Bridge {
             "idle"
         } else {
             let session = self.sessions.entry(sid.into()).or_default();
+            if session.receipts.open(sid, !self.ephemeral).is_err() {
+                return vec![error(id, -32603, "Cannot open session receipts")];
+            }
+            session.receipts.recover(v);
+            if let Some(name) = session_info::nonblank(&s["name"]) {
+                out.extend(session_info::set(sid, session, name));
+            }
             let active_id = s["activeTurnId"].as_str().filter(|id| !id.is_empty());
-            if session.work.active_id() != active_id {
-                session.message_id = None;
+            // A silent rebind can report the work before its admission reply.
+            // That reply still owns the waiters, early events and deferred stop.
+            if !matches!(session.work, Work::Starting { .. })
+                && session.work.active_id() != active_id
+            {
+                session.message_id = active_id.map(str::to_owned);
                 session.updates = updates::Updates::default();
                 session.tokens.start();
                 session.work = active_id.map_or(Work::Ready, |id| Work::Running(id.to_owned()));
+            }
+            if let Some(active) = active_id {
+                for item in lifecycle::items(history)
+                    .iter()
+                    .filter(|i| i["turnId"] == active)
+                {
+                    session.updates.restore(item);
+                }
             }
             match s["status"].as_str() {
                 Some("needsInput") => "requires_action",
@@ -766,9 +789,10 @@ impl Bridge {
             sid,
             json!({"sessionUpdate":"state_update","state":state}), // vocab-allow: ACP state_update wire value
         ));
+        out.extend(self.next_prompt(sid));
         out.extend(self.send(
             id,
-            Pending::Models(s.clone(), standing),
+            Pending::Models(s.clone(), standing, replay && !fork),
             "model/list",
             json!({"sessionId":sid}),
         ));
@@ -789,7 +813,71 @@ impl Bridge {
         out
     }
 
+    // Release the next prompt only after the complete frame has been handled,
+    // including any events that overtook admission and a deferred interrupt.
     fn agent(&mut self, f: Value) -> Vec<Out> {
+        // On replay, the first live event can precede the history response,
+        // even before a new binding exists. Fold those events after the
+        // snapshot and marker (or after the error on an existing binding).
+        if f.get("id").is_none()
+            && f["method"] != "session/leaveCompleted"
+            && let Some(sid) = f["params"]["sessionId"].as_str()
+            && let Some(held) = self.calls.values_mut().find_map(|(_, step)| match step {
+                Pending::Resume(owner, Some(held)) if owner == sid => Some(held),
+                _ => None,
+            })
+        {
+            held.push(f);
+            return vec![];
+        }
+        if f.get("method").is_none()
+            && let Some((_, Pending::Resume(_, Some(held)))) =
+                f["id"].as_str().and_then(|key| self.calls.get_mut(key))
+        {
+            let held = std::mem::take(held);
+            let mut out = self.receive(f);
+            for frame in held {
+                out.extend(self.agent(frame));
+            }
+            return out;
+        }
+        let owner = match f["method"].as_str() {
+            // vocab-allow: MSP method name
+            Some("turn/completed" | "item/completed" | "session/leaveCompleted") => {
+                f["params"]["sessionId"].as_str()
+            }
+            None => match f["id"].as_str().and_then(|key| self.calls.get(key)) {
+                Some((
+                    _,
+                    Pending::Prompt(sid, _) | Pending::Steer(sid, _, _) | Pending::Close(sid),
+                )) => Some(sid.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+        .map(str::to_owned);
+        let mut out = self.receive(f);
+        if let Some(sid) = owner {
+            if !self.admitting(&sid)
+                && let Some(release) = self
+                    .sessions
+                    .get_mut(&sid)
+                    .and_then(|s| s.deferred_release.take())
+            {
+                out.extend(self.receive(release));
+            }
+            out.extend(self.next_prompt(&sid));
+        }
+        out
+    }
+
+    fn admitting(&self, sid: &str) -> bool {
+        self.calls.values().any(|(_, step)| {
+            matches!(step, Pending::Prompt(owner, _) | Pending::Steer(owner, _, _) if owner == sid)
+        })
+    }
+
+    fn receive(&mut self, f: Value) -> Vec<Out> {
         let Some(method) = f["method"].as_str() else {
             return f["id"]
                 .as_str()
@@ -804,6 +892,15 @@ impl Bridge {
             if !matches!(self.calls.get(key), Some((_, Pending::Close(owner))) if owner == sid) {
                 return vec![];
             }
+            // Release can overtake the receipt and the terminal buffered
+            // behind it. A stopped request can still have been inserted.
+            if p["outcome"] == "released"
+                && self.admitting(sid)
+                && let Some(s) = self.sessions.get_mut(sid)
+            {
+                s.deferred_release = Some(f);
+                return vec![];
+            }
             let (id, _) = self.calls.remove(key).unwrap();
             if p["outcome"] != "released" {
                 return vec![error(
@@ -812,12 +909,15 @@ impl Bridge {
                     p["reason"].as_str().unwrap_or("Session release failed"),
                 )];
             }
-            self.sessions.remove(sid);
             let mut out = self.clear(sid);
+            if let Some(mut session) = self.sessions.remove(sid) {
+                out.extend(session.drop_held());
+            }
+            out.extend(self.withdraw_questions(sid));
             // A catalog reply from this binding cannot reopen a released session.
             self.calls.retain(|_, (request, step)| {
-                if matches!(step, Pending::Models(s, _) if s["sessionId"] == sid) {
-                    out.push(error(request.clone(), -32002, "Session closed"));
+                if matches!(step, Pending::Models(s, _, _) if s["sessionId"] == sid) {
+                    out.push(missing(request.clone(), sid));
                     return false;
                 }
                 true
@@ -849,6 +949,13 @@ impl Bridge {
         let Some(s) = self.sessions.get_mut(sid) else {
             return vec![];
         };
+        // vocab-allow: MSP method name
+        if method == "session/nameChanged" {
+            return session_info::nonblank(&p["name"])
+                .and_then(|name| session_info::set(sid, s, name))
+                .into_iter()
+                .collect();
+        }
         // Native events can overtake the start reply. Project them after
         // admission so they have an owner and cannot precede the ACP receipt.
         if let Work::Starting { early, .. } = &mut s.work
@@ -898,6 +1005,7 @@ impl Bridge {
             s.message_id = None;
             s.updates = updates::Updates::default();
             let work = s.tokens.work();
+            let asks = std::mem::take(&mut s.asks);
             let mut out = self.clear(sid);
             // vocab-allow: ACP state_update wire value
             let mut state = json!({"sessionUpdate":"state_update","state":"idle"});
@@ -913,6 +1021,8 @@ impl Bridge {
                     }
                     .into();
                 }
+                // An interrupt to present a question is not a user cancellation.
+                Some("cancelled") if !asks.is_empty() => state["stopReason"] = "end_turn".into(),
                 Some("cancelled") => state["stopReason"] = "cancelled".into(),
                 _ => {
                     state["stopReason"] = "error".into();
@@ -926,6 +1036,9 @@ impl Bridge {
                 }
             }
             out.push(update(sid, state));
+            if self.form {
+                out.extend(asks.into_iter().map(|p| self.ask(p)));
+            }
             return out;
         }
         let owner = p["item"]["turnId"]

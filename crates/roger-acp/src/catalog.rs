@@ -522,6 +522,12 @@ impl TargetSpec {
             records: None,
             v1_steering: self.v1_steering,
             local_interactions: matches!(self.route, TargetRoute::Local { .. }),
+            // This adapter detaches forms and owns the steering receipts.
+            msp_adapter: self.acp_version == 2
+                && matches!(&self.route, TargetRoute::Local { command, .. }
+                    if matches!(command.as_slice(), [program, cli, adapter, sep, ..]
+                        if matches!(cli.as_str(), "acp" | "acpx") && adapter == "msp" && sep == "--"
+                        && (program == "roger" || std::env::current_exe().is_ok_and(|exe| exe == Path::new(program))))),
             default_model,
             model_prefix: self.model_prefix.clone(),
             model_aliases: self.model_aliases.clone(),

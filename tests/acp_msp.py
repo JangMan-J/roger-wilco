@@ -106,7 +106,8 @@ def peer():
 
 async def drive(binary, work):
     proc = await asyncio.create_subprocess_exec(binary, "acp", "msp", "--", sys.executable, "-I",
-        str(Path(__file__).resolve()), "--peer", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+        str(Path(__file__).resolve()), "--peer", env=dict(os.environ, XDG_STATE_HOME=str(work)),
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
     replies, calls, finished = {}, {}, []
     release = work / "release"
 
@@ -159,7 +160,8 @@ async def drive(binary, work):
 
         cancel(4, "wrong-session")
         await until(lambda: 4 in replies)
-        assert "error" in replies[4], replies[4]
+        missing = replies[4]["error"]
+        assert missing["code"] == -32002 and missing.get("data") == {"sessionId": "wrong-session"}, missing
         cancel(5)
         await until(lambda: calls[sibling]["status"] == "completed")
         cancel(6)  # duplicate while the native stop is admitted but not terminal

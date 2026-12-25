@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 MARK = 'pi.sameTurnSteering'
-CASES = ('work', 'prior', 'thought', 'length', 'content_filter', 'context', 'quota', 'effort', 'switch', 'empty-list', 'notice', 'resumed', 'steer', 'question', 'exhausted')
+CASES = ('work', 'prior', 'thought', 'length', 'content_filter', 'context', 'quota', 'effort', 'switch', 'empty-list', 'notice', 'resumed', 'steer', 'question', 'form', 'exhausted')
 
 
 def require(ok, *detail):
@@ -43,6 +43,13 @@ def audit(case, folder, frames, terminals):
     wire = [json.loads(line) for line in (folder/'msp.jsonl').read_text().splitlines()]
     sent = [f for who, f in wire if who == 'roger']
     methods = [f.get('method') for f in sent]
+    if case == 'form':
+        natives = [f['method'] for f in sent if f.get('method', '').startswith(('userInput/', 'turn/interrupt'))]
+        require(natives == ['userInput/interrupt'] * 5, 'host settlements', natives)
+        inputs = [f['params']['input'][0]['text'] for f in sent if f.get('method') == 'turn/start']
+        asked = 'You asked:\nWhich sizes?\nMy answer: S, L\nWhich paint color?\nMy answer: Red\n'
+        require(inputs == ['go', asked, 'go', 'go', 'go', 'go'], 'prompts sent to the host', inputs)
+        return
     require(not set(methods).intersection({'turn/cancel', 'turn/interrupt', 'userInput/answer'}), methods)
     if case == 'effort':
         require(methods.count('session/setReasoningEffort') == 1, methods)
@@ -104,7 +111,8 @@ def audit(case, folder, frames, terminals):
         receipts = [f for f in sent if f.get('id') == 'presentation-34' and 'method' not in f]
         require(len(receipts) == 1 and receipts[0].get('result') == {} and 'error' not in receipts[0],
                 'presentation receipt', receipts)
-        require(methods.count('userInput/cancel') == 1, 'missing/duplicate userInput/cancel', methods)
+        require(methods.count('userInput/interrupt') == 1 and 'userInput/cancel' not in methods,
+                'missing/duplicate userInput/interrupt', methods)
         chunks = []
         for u in updates:
             if u['sessionUpdate'] in ('agent_message_chunk', 'agent_message'):
@@ -148,7 +156,8 @@ async def exercise(proc, case, log, frames, terminals):
                         return u
 
     send(1, 'initialize', protocolVersion=2, info=dict(name='test', version='1'),
-         capabilities={'_meta': {MARK: 'messageId/1'}})
+         capabilities={'_meta': {MARK: 'messageId/1'},
+                       **({'elicitation': {'form': {}}} if case == 'form' else {})})
     init = await receive(1)
     require(init['protocolVersion'] == 2, init)
     if case == 'resumed':
@@ -160,6 +169,58 @@ async def exercise(proc, case, log, frames, terminals):
     send(2, 'session/new', cwd=str(Path(log.name).parent), mcpServers=[])
     setup = await receive(2)
     sid = setup['sessionId']
+    if case == 'form':
+        async def until(found):
+            while True:
+                line = await proc.stdout.readline()
+                require(line, 'unexpected EOF')
+                f = json.loads(line)
+                print(json.dumps(['roger', f]), file=log)
+                frames.append(f)
+                require('error' not in f, f)
+                if found(f):
+                    return f
+
+        def state(f):
+            u = f.get('params', {}).get('update', {})
+            return u.get('state') if u.get('sessionUpdate') == 'state_update' else None
+
+        def reply(rid, **result):
+            proc.stdin.write((json.dumps(dict(jsonrpc='2.0', id=rid, result=result))+'\n').encode())
+
+        good = dict(action='accept', content=dict(color='Red', size=['S', 'L']))
+        def prompt(rid, text='go'):
+            send(rid, 'session/prompt', sessionId=sid, idempotencyKey=f'go-{rid}', prompt=[dict(type='text', text=text)])
+
+        answers = [good, dict(action='decline'), dict(action='cancel'),
+                   dict(action='accept', content=dict(color='Green', size=['S'])), 'close']
+        for n, answer in enumerate(answers):
+            prompt(3+n)
+            end = await until(lambda f: state(f) == 'idle')
+            require(end['params']['update']['stopReason'] == 'end_turn', n, end)
+            form = await until(lambda f: f.get('method') == 'elicitation/create')
+            params = form['params']
+            require(params['sessionId'] == sid and params['mode'] == 'form' and params['toolCallId'], params)
+            require('Which paint color?' in params['message'], params)
+            schema = params['requestedSchema']
+            require(list(schema['properties']) == schema['required'] == ['size', 'color'], 'order', schema)
+            size, color = schema['properties']['size'], schema['properties']['color']
+            require(size['type'] == 'array' and size['minItems'] == 1 and size['maxItems'] == 2
+                    and [o['const'] for o in size['items']['anyOf']] == ['S', 'M', 'L'], size)
+            require(color['type'] == 'string' and [o['const'] for o in color['oneOf']] == ['Blue', 'Red'], color)
+            if answer == 'close':
+                send(20, 'session/close', sessionId=sid)
+                await until(lambda f: f.get('method') == '$/cancel_request' and f['params']['requestId'] == form['id'])
+                await until(lambda f: f.get('id') == 20)
+                reply(form['id'], **good)  # Too late; must not reach the host.
+                break
+            reply(form['id'], **answer)
+            if answer is good:  # The answer is a new prompt that Roger sends itself.
+                message = await until(lambda f: f.get('params', {}).get('update', {}).get('sessionUpdate') == 'user_message')
+                require('My answer: Red' in message['params']['update']['content'][0]['text'], message)
+                await until(lambda f: state(f) == 'idle')
+        require(sum(f.get('method') == 'elicitation/create' for f in frames) == 5, 'one form per question')
+        return
     if case == 'empty-list':
         send(3, 'session/set_config_option', sessionId=sid, configId='model', value='alternate')
         require(choices(await receive(3)) == ('alternate', None, None), 'empty catalog switch failed')
@@ -221,6 +282,8 @@ async def exercise(proc, case, log, frames, terminals):
             send(5, 'session/prompt', **steer, idempotencyKey='insert', _meta={MARK: receipt})
             inserted = (await receive(5))['messageId']
             require(isinstance(inserted, str) and inserted and inserted != receipt, 'steer receipt', inserted)
+            send(6, 'session/prompt', **steer, idempotencyKey='insert', _meta={MARK: receipt})
+            require((await receive(6))['messageId'] == inserted, 'retry inserted steering twice')
             require(init['capabilities']['session'].get('_meta', {}).get(MARK) == 'messageId/1', 'missing grant')
         if len(terminals) <= n:
             await receive()
@@ -238,8 +301,16 @@ async def check(binary, root, case):
     frames, terminals = [], []
     try:
         with (folder/'acp.jsonl').open('w', buffering=1) as log, (folder/'stderr').open('w') as err:
-            proc = await asyncio.create_subprocess_exec(binary, 'acp', 'msp', '--', sys.executable, '-I',
-                str(ROOT/'acp_msp_features_peer.py'), case, str(folder), cwd=folder, env=env, stdin=asyncio.subprocess.PIPE,
+            args = ['acp', 'msp', '--', sys.executable, '-I',
+                    str(ROOT/'acp_msp_features_peer.py'), case, str(folder)]
+            if case == 'form':
+                target = dict(id='local', harness_label='test', transport='local', acp_version=2,
+                              command=[binary, *args])
+                config = folder/'targets.json'
+                config.write_text(json.dumps(dict(include_defaults=False, targets=[target])))
+                args = ['acp', 'open', '--config', str(config), '--agent-default', 'local/default']
+            proc = await asyncio.create_subprocess_exec(binary, *args, cwd=folder, env=env,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=err)
             try:
                 await asyncio.wait_for(exercise(proc, case, log, frames, terminals), 6)

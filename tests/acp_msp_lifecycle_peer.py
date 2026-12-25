@@ -27,9 +27,14 @@ def host(case, folder):
     commands = set()
     seq = 0
     root = str(folder/'project')
-    history = transcript(uid(10))
+    inserted = folder/'inserted'
+    history = transcript(inserted.read_text() if inserted.exists() else uid(10))
     origin = None
     held_models = None
+    admission = None
+    held_once = False
+    held_resume = None
+    resumes = 0
 
     def emit(**body):
         frame = dict(jsonrpc='2.0', **body)
@@ -91,15 +96,18 @@ def host(case, folder):
                        isActive=True, isDefault=True, description=None, releaseDate=None, cost=None,
                        contextLimit=None, outputLimit=None, variants=[])
             models = dict(models=[row], providerId='fixture', profileId=None, source='fakeCatalog')
+            if case == 'resume-starting' and admission:
+                emit(id=admission, result=dict(status='accepted', commandId=admission, turnId=admission))
             if case == 'during':
                 event('item/completed', item=dict(kind='agentMessage', turnId=uid(11), itemId=uid(12),
                                                   status='completed', revision=1, text='Late result'))
                 event('turn/completed', turnId=uid(11), terminal='completed')
-            if case in ('early','released') or (case == 'overlap' and not held_models):
+            if case in ('early','released') or (case == 'overlap' and not held_models) or (case == 'replay-overlap' and not held_once):
                 held_models = rid, models
+                held_once = True
             else:
                 emit(id=rid, result=models)
-                if held_models:
+                if held_models and case != 'replay-overlap':
                     emit(id=held_models[0], result=held_models[1])
                     held_models = None
             if case == 'withdraw':
@@ -108,12 +116,22 @@ def host(case, folder):
                          dict(choiceId='yes', scope='once', decision='approved', label='Yes')]))
         elif not method and f.get('id')=='pending':
             assert f['result']=={}, f
+        elif method == 'session/leave' and case == 'close-starting':
+            emit(id=rid, result=dict(commandId=p['commandId'], status='accepted'))
+            event('turn/completed', turnId=admission, terminal='cancelled')
+            event('session/leaveCompleted', commandId=p['commandId'], outcome='released')
+            emit(id=admission, result=dict(status='accepted', commandId=admission, turnId=admission))
         elif method == 'session/leave' and case == 'released':
             emit(id=rid, result=dict(commandId=p['commandId'], status='accepted'))
             emit(method='session/leaveCompleted', params=dict(sessionId=SOURCE, commandId=p['commandId'],
                                                             outcome='released'))
             emit(id=held_models[0], result=held_models[1])
         elif method == 'turn/interrupt':
+            if case == 'resume-starting':
+                assert admission and p['turnId'] == admission, f
+                emit(id=rid, result=dict(commandId=p['commandId'], status='accepted'))
+                event('turn/completed', turnId=admission, terminal='cancelled')
+                continue
             assert p['sessionId'] == SOURCE and p['turnId'] == uid(11), f
             emit(id=rid, result=dict(commandId=p['commandId'], status='accepted'))
             event('turn/completed', turnId=uid(11), terminal='cancelled')
@@ -122,6 +140,12 @@ def host(case, folder):
                 held_models = None
         elif method == 'session/list':
             emit(id=rid, result=dict(sessions=[session(SOURCE, 1)]))
+            if case == 'replay-overlap' and held_models:
+                emit(id=held_models[0], result=held_models[1])
+                held_models = None
+            if case == 'replay-early' and held_resume:
+                emit(id=held_resume[0], result=held_resume[1])
+                held_resume = None
         elif method in ('session/start', 'session/resume', 'session/fork', 'turn/start'):
             cmd = p['commandId']
             assert UUID(cmd).version == 7 and cmd not in commands, f
@@ -132,6 +156,15 @@ def host(case, folder):
                 emit(id=rid, result=dict(session=s, viewCursor='pending:seam-c-session-view-fold'))
             elif method == 'turn/start':
                 assert p['sessionId'] == SOURCE, f
+                if case in ('resume-starting','close-starting'):
+                    assert not admission
+                    admission = cmd
+                    continue
+                if case in ('receipt','lost-ack'):
+                    inserted.write_text(cmd)
+                    if case == 'lost-ack':
+                        # A durable insertion but the connection died before admission arrived.
+                        return
                 emit(id=rid, result=dict(status='accepted', commandId=cmd, turnId=cmd,
                                         startedNewTurn=True, disposition='started'))
                 live(cmd)
@@ -143,17 +176,50 @@ def host(case, folder):
                     sid = FORK
                 assert sid == (FORK if origin else SOURCE), f
                 envelope = dict(mode='inline', items=history, snapshot=None)
-                if case == 'snapshot':
+                if case == 'missing-history':
+                    resumes += 1
+                    envelope = [None, dict(mode='none', items=None, snapshot=None),
+                                dict(mode='inline', items=None, snapshot=None),
+                                dict(mode='inline', items=[], snapshot=None)][min(resumes-1, 3)]
+                if case in ('snapshot', 'retained') or p.get('history') == 'snapshot':
                     # Reduced MSP snapshot: inline is a preference, not a guarantee.
-                    snapshot = dict(schemaVersion=15, viewCursor=f'v15:{sid}:5', state=dict(items=history))
+                    items = list(history)
+                    state = dict(items=items)
+                    if case == 'retained':
+                        items.extend([dict(itemId=uid(20), kind='reasoning', status='completed',
+                                           summary=['public', 'summary'], text='PRIVATE reasoning'),
+                                      dict(itemId=uid(21), kind='compaction', status='completed',
+                                           text='condensed'),
+                                      dict(itemId=uid(22), kind='reasoning', status='completed',
+                                           text='PRIVATE reasoning'),
+                                      dict(itemId=uid(23), kind='compaction', status='completed'),
+                                      dict(itemId=uid(24), kind='compaction', status='inProgress'),
+                                      dict(itemId=uid(25), kind='compaction', status='timedOut')])
+                        state['todoList'] = dict(items=[dict(text='Inspect', status='completed')],
+                                                 revision=1, sourceTool='todo_write')
+                    snapshot = dict(schemaVersion=15, viewCursor=f'v15:{sid}:5', state=state)
                     envelope = dict(mode='snapshot', items=None, snapshot=snapshot)
                 if p.get('excludeItems'):
                     envelope = dict(mode='none', items=None, snapshot=None, noneReason='excluded')
+                if (folder/'budget').exists():
+                    envelope = dict(mode='none', noneReason='historyBudget')
                 bound = session(sid, 1)
+                if case == 'replay-cut':
+                    bound.update(status='running', activeTurnId=uid(10))
+                    event('item/completed', item=history[-1])
+                    event('item/completed', item=dict(history[-1], itemId=uid(55), text='Updated sample'))
+                if case == 'resume-starting':
+                    bound.update(status='running', activeTurnId=admission)
                 if case in ('active','during','early','withdraw') or (case=='overlap' and held_models):
                     bound.update(status='running', activeTurnId=uid(11))
-                emit(id=rid, result=dict(session=bound, viewCursor=f'v15:{sid}:5',
-                                        history=envelope, pendingRequests=[]))
+                result = dict(session=bound, viewCursor=f'v15:{sid}:5', history=envelope, pendingRequests=[])
+                if case == 'replay-early' and not held_once:
+                    held_resume = rid, result
+                    held_once = True
+                else:
+                    if case == 'replay-early':
+                        event('session/nameChanged', name='new label')
+                    emit(id=rid, result=result)
         else:
             raise AssertionError(f)
 

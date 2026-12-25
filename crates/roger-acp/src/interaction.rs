@@ -19,13 +19,18 @@ pub(crate) struct Policy {
 
 impl Policy {
     /// Consume private metadata before creating either version's donor offer.
-    pub(crate) fn take(params: &mut Map<String, Value>) -> Result<Option<Self>, &'static str> {
+    fn take(
+        params: &mut Map<String, Value>,
+        detached_forms: bool,
+    ) -> Result<Option<Self>, &'static str> {
         let mut policy = None;
         for key in ["capabilities", "clientCapabilities"] {
             let Some(caps) = params.get_mut(key).and_then(Value::as_object_mut) else {
                 continue;
             };
-            if let Some(form) = caps.get_mut("elicitation").and_then(Value::as_object_mut) {
+            if !detached_forms
+                && let Some(form) = caps.get_mut("elicitation").and_then(Value::as_object_mut)
+            {
                 form.remove("form");
                 if form.is_empty() {
                     caps.remove("elicitation");
@@ -54,7 +59,7 @@ impl Policy {
     pub(crate) fn from_offer(request: &RawJsonRpcRequest) -> Result<Option<Self>, Error> {
         match request.params.clone() {
             Some(Object(mut params)) => {
-                Self::take(&mut params).map_err(|why| Error::invalid_params().data(why))
+                Self::take(&mut params, false).map_err(|why| Error::invalid_params().data(why))
             }
             _ => Ok(None),
         }
@@ -111,8 +116,8 @@ impl Ingress {
             return Ok(());
         }
         if let Some(Object(params)) = &mut request.params
-            && let Some(next) =
-                Policy::take(params).map_err(|why| Error::invalid_params().data(why))?
+            && let Some(next) = Policy::take(params, self.msp_adapter)
+                .map_err(|why| Error::invalid_params().data(why))?
             && self.policy.as_ref() != Some(&next)
         {
             return Err(Error::invalid_params().data(if self.version.is_none() {
@@ -125,7 +130,7 @@ impl Ingress {
     }
 
     /// Read at the native boundary, including during negotiation and headless login.
-    /// Return only normal traffic or a replacement text event, never a pending form.
+    /// Only an adapter that has ended the work behind a question may forward a form.
     pub(super) async fn next_agent(&mut self, agent: &mut Channel) -> Option<TransportFrame> {
         let Some(policy) = &self.policy else {
             return agent.rx.next().await;
@@ -146,7 +151,9 @@ impl Ingress {
                     Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
                     None => json!({"outcome":{"outcome":"cancelled"}}),
                 },
-                "elicitation/create" if !params.get("mode").is_some_and(|v| v == "url") => {
+                "elicitation/create"
+                    if !self.msp_adapter && !params.get("mode").is_some_and(|v| v == "url") =>
+                {
                     let text = question(params);
                     if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
                         self.question_serial += 1;

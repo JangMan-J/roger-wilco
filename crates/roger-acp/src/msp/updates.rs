@@ -17,6 +17,18 @@ enum Kind {
     Compaction,
 }
 
+impl Kind {
+    fn of(item: &Value) -> Option<Self> {
+        match item["kind"].as_str()? {
+            "toolCall" => Some(Self::Tool),
+            "agentMessage" => Some(Self::Message),
+            "reasoning" => Some(Self::Thought),
+            "compaction" => Some(Self::Compaction),
+            _ => None,
+        }
+    }
+}
+
 /// Per-item translation state.
 #[derive(Default)]
 struct Item {
@@ -57,6 +69,25 @@ impl Updates {
         }
     }
 
+    /// On active resume, a notification can describe the very revision
+    /// already rendered from history. Seed the live revision check first.
+    pub(super) fn restore(&mut self, item: &Value) {
+        let (Some(id), Some(revision)) = (item["itemId"].as_str(), item["revision"].as_u64())
+        else {
+            return;
+        };
+        let Some(kind) = Kind::of(item) else { return };
+        let entry = self.items.entry(id.to_owned()).or_default();
+        if entry.done || entry.revision.is_some_and(|r| r >= revision) {
+            return;
+        }
+        entry.kind = Some(kind);
+        entry.revision = Some(revision);
+        entry.done = item["status"]
+            .as_str()
+            .is_some_and(|status| status != "inProgress");
+    }
+
     fn item(&mut self, session: &str, method: &str, p: &Value) -> Vec<Value> {
         let item = &p["item"];
         let Some(id) = item["itemId"].as_str() else {
@@ -67,12 +98,8 @@ impl Updates {
                 .map(|body| vec![send(session, body)])
                 .unwrap_or_default();
         }
-        let kind = match item["kind"].as_str() {
-            Some("toolCall") => Kind::Tool,
-            Some("agentMessage") => Kind::Message,
-            Some("reasoning") => Kind::Thought,
-            Some("compaction") => Kind::Compaction,
-            _ => return vec![],
+        let Some(kind) = Kind::of(item) else {
+            return vec![];
         };
         // Revision order: a terminal item, a repeated revision or a rewind is
         // dropped, so the bridge never shows an item going backwards.
@@ -187,6 +214,46 @@ impl Updates {
             "agent_message_chunk"
         };
         vec![send(session, text_update(name, id, &piece, false))]
+    }
+}
+
+/// A retained item is a whole snapshot, so replay replaces prior content.
+/// Reasoning exposes only provider summary parts, never raw committed text.
+pub(super) fn retained(id: &str, item: &Value) -> Option<Value> {
+    match item["kind"].as_str()? {
+        "reasoning" => {
+            let content = summary_text(item)
+                .map(|text| vec![json!({"type":"text","text":text})])
+                .unwrap_or_default();
+            let phase = if item["status"] == "inProgress" {
+                "started"
+            } else {
+                "completed"
+            };
+            Some(
+                json!({"sessionUpdate":"agent_thought","messageId":id,"content":content,
+                "_meta":{"roger/thought":phase}}),
+            )
+        }
+        "compaction" => {
+            let status = match item["status"].as_str()? {
+                "inProgress" => "in_progress",
+                "failed" | "rejected" | "timedOut" => "failed",
+                "cancelled" => "cancelled",
+                "completed" => match item["outcome"].as_str() {
+                    Some("failed") => "failed",
+                    Some("cancelled") => "cancelled",
+                    _ => "completed",
+                },
+                other => other,
+            };
+            let mut result = compaction_update(id, status, &whole_text(item));
+            if result.get("summary").is_none() {
+                result["summary"] = json!([]);
+            }
+            Some(result)
+        }
+        _ => None,
     }
 }
 

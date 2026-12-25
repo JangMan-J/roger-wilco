@@ -1,6 +1,6 @@
 //! Translate the negotiated session surface; keep approvals on Roger's
 //! existing permission path rather than silently elevating the host's mode.
-use super::{Bridge, Out, account, command, host, project, update};
+use super::{Bridge, Out, Work, account, command, host, project, update};
 use serde_json::{Value, json};
 
 // Keep the existing path used by updates.rs.
@@ -118,6 +118,16 @@ pub(super) fn input(prompt: &Value) -> Option<Vec<Value>> {
         .iter()
         .map(|b| match b["type"].as_str()? {
             "text" => Some(json!({"type":"text","text":b["text"].as_str()?})),
+            "resource_link" => {
+                b["uri"].as_str().filter(|s| !s.is_empty())?;
+                b["name"].as_str()?;
+                // MSP has no link block. Keep client metadata out of model
+                // input and escape @ so names cannot become file mentions.
+                let mut link = b.as_object()?.clone();
+                link.remove("_meta");
+                let reference = serde_json::to_string(&link).ok()?.replace('@', "\\u0040");
+                Some(json!({"type":"text","text":format!("Resource link: {reference}")}))
+            }
             "image" => Some(json!({
                 "type":"image",
                 "base64Data":b["data"].as_str()?,
@@ -216,6 +226,13 @@ fn effort_selector(list: &Value, model: &str, standing: Option<&str>) -> Option<
     )
 }
 
+fn as_text(p: &Value) -> Out {
+    update(
+        p["sessionId"].as_str().unwrap_or_default(),
+        json!({"sessionUpdate":"agent_message_chunk","messageId":command(),"content":{"type":"text","text":project::question_text(p)}}),
+    )
+}
+
 impl Bridge {
     pub(super) fn permission(&mut self, id: &Value, p: &Value) -> Vec<Out> {
         let key = command();
@@ -249,23 +266,78 @@ impl Bridge {
         ]
     }
 
-    /// Present a native user-input prompt as conversational text, acknowledge
-    /// presentation, then decline the form so the request continues without a modal.
+    /// End the native work waiting on a user-input prompt and put the question
+    /// to the person. A client without forms reads it as text and replies with
+    /// its next prompt.
     pub(super) fn question(&mut self, id: &Value, p: &Value) -> Vec<Out> {
         let sid = p["sessionId"].as_str().unwrap_or_default();
-        let text = project::question_text(p);
-        vec![
-            Out::Host(json!({"jsonrpc":"2.0","id":id,"result":{}})),
-            update(
-                sid,
-                json!({"sessionUpdate":"agent_message_chunk","messageId":command(),"content":{"type":"text","text":text}}),
-            ),
-            host(
-                // vocab-allow: MSP method name
-                "userInput/cancel",
-                json!({"sessionId":sid,"commandId":command(),"userInputId":p["userInputId"],"reason":"Presented as text"}),
-            ),
-        ]
+        let mut out = vec![Out::Host(json!({"jsonrpc":"2.0","id":id,"result":{}}))];
+        let same = |q: &Value| q["sessionId"] == sid && q["userInputId"] == p["userInputId"];
+        let Some(session) = self.sessions.get_mut(sid) else {
+            return out;
+        };
+        // The host re-issues pending prompts on subscribe; ask each one once.
+        if self.questions.values().any(same) || session.asks.iter().any(same) {
+            return out;
+        }
+        let working = !matches!(session.work, Work::Ready);
+        if !self.form {
+            out.push(as_text(p));
+        }
+        out.push(host(
+            // vocab-allow: MSP method name
+            "userInput/interrupt",
+            json!({"sessionId":sid,"commandId":command(),"userInputId":p["userInputId"]}),
+        ));
+        if working {
+            session.asks.push(p.clone());
+        } else if self.form {
+            out.push(self.ask(p.clone()));
+        }
+        out
+    }
+
+    pub(super) fn ask(&mut self, p: Value) -> Out {
+        let key = command();
+        let request = json!({"jsonrpc":"2.0","id":key,"method":"elicitation/create","params":project::question_form(&p)});
+        self.questions.insert(key, p);
+        Out::Client(request)
+    }
+
+    /// Declined and dismissed forms send nothing: the next prompt is theirs.
+    pub(super) fn question_reply(&mut self, p: &Value, frame: &Value) -> Vec<Out> {
+        // A client that cannot render the form answers with an error.
+        if frame.get("error").is_some() {
+            return vec![as_text(p)];
+        }
+        let result = &frame["result"];
+        let sid = p["sessionId"].as_str().unwrap_or_default();
+        match project::answer_text(p, &result["content"]) {
+            Some(text) if result["action"] == "accept" && self.sessions.contains_key(sid) => {
+                // Join the ordinary FIFO. There is no client prompt RPC to acknowledge.
+                self.prompt(
+                    sid,
+                    Value::Null,
+                    &json!({"prompt":[{"type":"text","text":text}]}),
+                )
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Cancel the forms of a session that is closing.
+    pub(super) fn withdraw_questions(&mut self, sid: &str) -> Vec<Out> {
+        let mut out = vec![];
+        self.questions.retain(|id, p| {
+            if p["sessionId"] != sid {
+                return true;
+            }
+            out.push(Out::Client(
+                json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id}}),
+            ));
+            false
+        });
+        out
     }
 
     pub(super) fn permission_reply(&mut self, frame: &Value) -> Vec<Out> {

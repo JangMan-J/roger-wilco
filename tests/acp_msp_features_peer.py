@@ -46,7 +46,7 @@ def run(case, folder):
         event('session/tokenUsage', turnId=turn_id, modelId=MODEL, usage=usage,
               promptTokens=prompt, totalTokens=prompt + output, cumulative=cumulative)
 
-    def begin():
+    def begin(p):
         if case == 'work':
             if starts == 1:
                 # Cache can be beside or inside raw input. The counted-once field is promptTokens.
@@ -108,6 +108,20 @@ def run(case, folder):
                             userInputId=QUESTION, toolName='ask_user', questions=[q])
             emit(id='presentation-34', method='userInput/request', params=request)
             return
+        elif case == 'form':
+            options = lambda *labels: [dict(label=x, description=x + ' one') for x in labels]
+            questions = [dict(id='size', header='Size', question='Which sizes?', options=options('S', 'M', 'L'),
+                              selection=dict(mode='multiple', maxSelections=2)),
+                         dict(id='color', header='Color', question='Which paint color?', options=options('Blue', 'Red'),
+                              selection=dict(mode='single'))]
+            if p['input'][0]['text'] != 'go':
+                return finish()
+            request = event('userInput/requested', turnId=turn_id, itemId=NEXT, toolCallId='call_native',
+                            userInputId=f'ask-{starts}', toolName='ask_user', questions=questions)
+            emit(id=f'form-{starts}', method='userInput/request', params=request)
+            if starts == 1:  # The host re-issues a pending prompt on subscribe.
+                emit(id='form-again', method='userInput/request', params=request)
+            return
         elif case == 'steer':
             return  # Wait for a steering request.
         finish()
@@ -116,6 +130,9 @@ def run(case, folder):
         f = json.loads(line)
         print(json.dumps(['roger', f]), file=wire)
         method, rid, p = f.get('method'), f.get('id'), f.get('params', {})
+        if method is None and case == 'form':
+            assert f.get('result') == {}, f
+            continue
         if method is None:
             assert rid == 'presentation-34', f
             if 'error' in f:
@@ -174,23 +191,26 @@ def run(case, folder):
             emit(id=rid, result=ack)
         elif method == 'turn/start':
             starts += 1
-            assert starts == 1 or (case == 'work' and starts == 2), f
-            turn_id = FIRST_ID if starts == 1 else NEXT
-            assert turn_id != cmd and p['input'] == [dict(type='text', text='go')], f
+            assert starts == 1 or case == 'form' or (case == 'work' and starts == 2), f
+            turn_id = FIRST_ID if starts == 1 else NEXT if case != 'form' else f'turn-{starts}'
+            assert turn_id != cmd and (case == 'form' or p['input'] == [dict(type='text', text='go')]), f
             emit(id=rid, result=dict(ack, turnId=turn_id, startedNewTurn=True, disposition='started'))
             event('turn/started', turnId=turn_id, commandId=cmd)
-            begin()
+            begin(p)
         elif method == 'turn/steer':
             assert case == 'steer' and p['expectedTurnId'] == turn_id, f
             assert p['input'] == [dict(type='text', text='adjust')], f
             emit(id=rid, result=dict(ack, turnId=turn_id))
             finish()
-        elif method == 'userInput/cancel':
-            assert case == 'question' and p['userInputId'] == QUESTION, f
-            emit(id=rid, result=dict(ack, userInputId=QUESTION))
-            event('userInput/settled', userInputId=QUESTION, outcome='cancelled', answers=[], clarification=None,
-                  decidedAt=STAMP, decidedByCommandId=cmd, reason=None)
-            finish()
+        elif case in ('form', 'question') and method in ('userInput/interrupt', 'userInput/cancel'):
+            assert p['userInputId'] == (f'ask-{starts}' if case == 'form' else QUESTION), f
+            emit(id=rid, result=dict(ack, userInputId=p['userInputId']))
+            event('userInput/settled', userInputId=p['userInputId'], outcome='interrupted', answers=[],
+                  clarification=None, decidedAt=STAMP, decidedByCommandId=cmd, reason=None)
+            event('turn/completed', turnId=turn_id, terminal='cancelled' if method == 'userInput/interrupt' else 'completed')
+        elif case == 'form' and method == 'session/leave':
+            emit(id=rid, result=ack)
+            emit(method='session/leaveCompleted', params=dict(sessionId=SID, commandId=cmd, outcome='released'))
         else:
             raise AssertionError(f)
 
