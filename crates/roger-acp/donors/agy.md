@@ -2,7 +2,7 @@
 
 [How to use these pages](README.md) · [Words](../design/glossary.md) · [Settled](../design/defense-ledger.md)
 
-**Settled by the operator, 25 December 2026.** `agy` 1.6.4 runs as a native ACPv2 target via `roger acp cascade --home-overlay --agent-name bridge -- agy server run` (with `agy acp --process-per-session` + `sidecar_rpc` retained as an alternate v1-adaptive route). Each connection isolates `daemon/cli-server.json`, `log/`, `plugins/`, and `mcp_config.json` inside a `HOME` overlay that preserves cached Google sign-in and stored trajectories/summaries, denies built-in workspace tools through `GetAgentScripts` (`agentScriptItem: bridge`), lends Pi-ACP tools over stdio MCP (`lend.rs` + `RefreshMcpServers`), and speaks Connect-RPC directly over `daemon/cli-server.json`.
+**Settled by the operator, 25 December 2026.** `agy` 1.6.4 runs as a native ACPv2 target via `roger acp cascade --home-overlay --agent-name bridge -- agy server run` (with `agy acp --process-per-session` + `sidecar_rpc` retained as an alternate v1-adaptive route; companion Pi-ACP coverage table commit [`b695d115b`](https://github.com/JangKLabs/pi-acp/commit/b695d115ba3dcf6fc3dda413c7ede0caefeaef01)). Each connection isolates `daemon/cli-server.json`, `log/`, `plugins/`, and `mcp_config.json` inside a `HOME` overlay that preserves cached Google sign-in and stored trajectories/summaries, denies built-in workspace tools through `GetAgentScripts` (`agentScriptItem: bridge`), lends Pi-ACP tools over stdio MCP (`lend.rs` + `RefreshMcpServers`), and speaks Connect-RPC directly over `daemon/cli-server.json`.
 
 ## How it is started (`agy server run` via `roger acp cascade`)
 
