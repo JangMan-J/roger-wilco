@@ -79,3 +79,36 @@ reference syntax and documentation. The published schema bounds numeric
 `RequestId`, requires structured data for `Error` code `-32022`, and requires
 `name` on an unknown `McpServer` type and `currentValue` on an unknown
 `SessionConfigOption` type. Check the published shape and SDK decoding separately.
+
+## Rust SDK 5.10.0 v2 client notes
+
+A host built with Rust SDK 5.10.0 and its `Client.v2()` API (`unstable_protocol_v2`)
+can use Roger's ACPv2 face. The current consumer-visible gaps are:
+
+- **Negotiation depends on the Roger path.** `roger acpx open` answers v2 for
+  both `acp_version: 1` targets (AdaptiveV2 synthesis) and `acp_version: 2` targets
+  (pinned v2); `roger acpx agent --synthesize` also answers v2. Plain
+  `roger acpx agent` without `--synthesize` passes the donor's reply through: a
+  v1-only donor answers `protocolVersion: 1`, which SDK 5.10.0's
+  `send_initialize` reports as `LowerVersion` rather than an initialized v2
+  connection. Use a v2-capable donor or one of the v2-serving paths when the host
+  needs v2.
+- **Token usage still uses the schema 1.25 wire shape.** Roger emits `usage` on
+  the idle `state_update` and `usage` inside `_meta` on `usage_update`. Schema
+  1.26.1 / SDK 5.10.0 moved per-call token counts to the `token_usage`
+  `session/update` variant and added `usage_update.cumulativeUsage`. A typed SDK
+  5.10.0 client with `unstable_token_usage` enabled ignores the legacy fields,
+  so those counts are not visible through `SessionUpdate`.
+- **Roger links SDK 5.9.0 (schema 1.25.0), not SDK 5.10.0 (schema 1.26.1).**
+  Normal typed v2 traffic is raw-forwarded and works, but the four
+  SDK/schema constraint deltas under [Reference inputs](#reference-inputs)
+  remain: SDK 5.10.0 accepts numeric `RequestId` values outside
+  `±9007199254740991`, `-32022` errors without structured `data`, unknown
+  `McpServer` entries without `name`, and unknown `SessionConfigOption` entries
+  without `currentValue`, while the published schema requires the bounds and
+  structured fields. Consumers validating against the published schema must
+  account for that difference between the SDK types and the schema.
+
+A typed `Client.v2()` smoke test (initialize, `session/new`, `session/prompt`,
+updates and `session/close`) passed against AdaptiveV2 synthesis and a native v2
+donor. That is a transport check, not a full conformance result for every method.
