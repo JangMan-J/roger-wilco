@@ -41,6 +41,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw)
             assert body["source"] == "CORTEX_TRAJECTORY_SOURCE_CLI", body
             assert body["workspaceUris"][0].startswith("file://"), body
+            self.server.started_bodies.append(body)
             self.server.trajectories[CASCADE] = {
                 "trajectoryId": "traj-1",
                 "status": "CASCADE_RUN_STATUS_IDLE",
@@ -48,6 +49,7 @@ class Handler(BaseHTTPRequestHandler):
                 "workspaces": [{"workspaceFolderAbsoluteUri": body["workspaceUris"][0]}],
                 "trajectoryMetadata": {"workspaceUris": body["workspaceUris"]},
             }
+            self._record_server()
             self._json(200, {"cascadeId": CASCADE})
         elif method == "SubscribeToMcpServerStates":
             # Connect server stream: one PENDING frame, then READY after the
@@ -89,6 +91,8 @@ class Handler(BaseHTTPRequestHandler):
             config = body["cascadeConfig"]["plannerConfig"]
             assert config["promptSectionCustomizationConfig"]["removePromptSections"] == [
                 "featured_plugins"], body
+            self.server.send_bodies.append(body)
+            self._record_server()
             if os.environ.get("ACP_SENDS_FILE"):
                 with open(os.environ["ACP_SENDS_FILE"], "a") as out:
                     out.write(json.dumps(body["cascadeConfig"]) + "\n")
@@ -138,6 +142,9 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get("ACP_SCENARIO") == "interactions":
                 self._stream_interactions()
                 return
+            if os.environ.get("ACP_SCENARIO") == "server-mode":
+                self._stream_server_mode()
+                return
             for flags, payload in self.server.frames:
                 chunk = envelope(flags, payload)
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
@@ -168,15 +175,21 @@ class Handler(BaseHTTPRequestHandler):
             if cid not in self.server.trajectories:
                 self._json(404, {"code": "not_found", "message": f"not_found: trajectory not found: {cid}"})
                 return
-            title = body["annotations"]["title"]
-            self.server.trajectories[cid].setdefault("annotations", {})["title"] = title
-            self.server.titles.append((cid, title))
+            ann = self.server.trajectories[cid].setdefault("annotations", {})
+            if "title" in body.get("annotations", {}):
+                title = body["annotations"]["title"]
+                ann["title"] = title
+                self.server.titles.append((cid, title))
+            if "archived" in body.get("annotations", {}):
+                ann["archived"] = bool(body["annotations"]["archived"])
+            self._record_server()
             self._json(200, {})
         elif method == "DeleteCascadeTrajectory":
             body = json.loads(raw)
             cid = body["cascadeId"]
             self.server.deleted.append(cid)
             self.server.trajectories.pop(cid, None)
+            self._record_server()
             self._json(200, {})
         elif method == "LoadTrajectory":
             body = json.loads(raw)
@@ -185,6 +198,76 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {})
             else:
                 self._json(404, {"code": "not_found", "message": f"not_found: trajectory not found: {cid}"})
+        elif method == "JetboxDeleteSummary":
+            body = json.loads(raw)
+            self.server.summary_deleted.append(body["cascadeId"])
+            self._record_server()
+            self._json(200, {})
+        elif method == "RefreshMcpServers":
+            self.server.refreshes += 1
+            self._record_server()
+            self._json(200, {})
+        elif method == "GetAgentScripts":
+            scripts = []
+            agents_dir = os.path.join(os.environ.get("HOME", ""), ".gemini", "config", "agents")
+            if os.path.isfile(os.path.join(agents_dir, "bridge.md")):
+                scripts.append({"name": "bridge", "mainAgent": True, "excludeDefaultComponents": True})
+            self._json(200, {"agentScripts": scripts})
+        elif method == "GetCascadeModelConfigData":
+            if os.environ.get("ACP_SCENARIO") != "server-mode":
+                self._json(404, {"code": "unimplemented"})
+                return
+            self._json(200, {
+                "clientModelConfigs": [
+                    {
+                        "label": "Gemini Neon (High)",
+                        "modelId": "gemini-4-neon-high",
+                        "modelOrAlias": {"model": "M_NEON_HIGH"},
+                    },
+                    {
+                        "label": "Gemini Helium (Low)",
+                        "modelId": "gemini-helium-low",
+                        "modelOrAlias": {"model": "M_HELIUM_LOW"},
+                    },
+                    {
+                        "label": "Gemini Helium (High)",
+                        "modelId": "gemini-helium-high",
+                        "modelOrAlias": {"model": "M_HELIUM_HIGH"},
+                    },
+                ],
+                "defaultOverrideModelConfig": {"modelOrAlias": {"model": "M_NEON_HIGH"}},
+            })
+        elif method == "GetCascadeTrajectorySteps":
+            body = json.loads(raw)
+            cid = body["cascadeId"]
+            self._json(200, {"steps": self.server.steps.get(cid, [])})
+        elif method == "CancelCascadeSteps":
+            body = json.loads(raw)
+            self.server.cancelled_steps.append((body["cascadeId"], body["stepIndices"]))
+            self.server.step_cancel_event.set()
+            self._record_server()
+            self._json(200, {})
+        elif method == "CloseTerminal":
+            body = json.loads(raw)
+            self.server.closed_terminals.append((body["terminalId"], body.get("force")))
+            self._record_server()
+            self._json(200, {})
+        elif method == "ForkConversation":
+            body = json.loads(raw)
+            src = body["sourceCascadeId"]
+            if src not in self.server.trajectories:
+                self._json(404, {"code": "not_found"})
+                return
+            child_id = "22222222-3333-4444-5555-666666666666"
+            self.server.forked.append(body)
+            self.server.trajectories[child_id] = dict(self.server.trajectories[src])
+            self._record_server()
+            self._json(200, {"newCascadeId": child_id})
+        elif method == "RevertToCascadeStep":
+            body = json.loads(raw)
+            self.server.reverted.append(body)
+            self._record_server()
+            self._json(200, {})
         else:
             self._json(404, {"code": "unimplemented"})
 
@@ -220,6 +303,100 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"0\r\n\r\n")
         self.server.finished.set()
 
+    def _record_server(self):
+        out_path = os.environ.get("ACP_SERVER_RECORD")
+        if not out_path:
+            return
+        mcp_cfg = os.path.join(os.environ.get("HOME", ""), ".gemini", "config", "mcp_config.json")
+        mcp_servers = json.load(open(mcp_cfg)).get("mcpServers", {}) if os.path.isfile(mcp_cfg) else {}
+        with open(out_path, "w") as out:
+            json.dump({
+                "started": self.server.started_bodies,
+                "sends": self.server.send_bodies,
+                "refreshes": self.server.refreshes,
+                "mcp_servers": mcp_servers,
+                "deleted": self.server.deleted,
+                "summary_deleted": self.server.summary_deleted,
+                "cancelled_steps": self.server.cancelled_steps,
+                "forked": self.server.forked,
+                "reverted": self.server.reverted,
+            }, out)
+
+    def _stream_server_mode(self):
+        def emit(payload):
+            chunk = envelope(0, payload)
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+            self.wfile.flush()
+
+        while True:
+            assert self.server.sent.wait(5), "no message arrived on server-mode stream"
+            self.server.sent.clear()
+            last = self.server.send_bodies[-1]
+            is_compact = any(
+                item.get("item", {}).get("slashCommand", {}).get("info", {}).get("name") == "compact"
+                for item in last.get("items", [])
+            )
+            if is_compact:
+                emit({"update": {
+                    "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
+                    "activeHook": {"hookName": "context_summary"},
+                    "contextWindowUsage": {"estimatedTokensUsed": 1800, "estimatedAfterCompaction": True},
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [4], "steps": [{
+                        "type": "CORTEX_STEP_TYPE_CHECKPOINT",
+                        "status": "CORTEX_STEP_STATUS_RUNNING",
+                    }]}},
+                }})
+                emit({"update": {
+                    "status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True,
+                    "contextWindowUsage": {"estimatedTokensUsed": 1800, "estimatedAfterCompaction": True},
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [4], "steps": [{
+                        "type": "CORTEX_STEP_TYPE_CHECKPOINT",
+                        "status": "CORTEX_STEP_STATUS_DONE",
+                        "checkpoint": {
+                            "sessionSummary": "Compacted summary witness",
+                            "includedStepIndexStart": 0,
+                            "includedStepIndexEnd": 3,
+                        },
+                        "metadata": {"modelUsage": {"inputTokens": 4200, "cacheReadTokens": 800, "responseOutputTokens": 220}},
+                    }]}},
+                }})
+                break
+            cid = last["clientMessageId"]
+            user_step = {"type": "CORTEX_STEP_TYPE_USER_INPUT",
+                         "userInput": {"clientMessageId": cid, "items": [{"text": "go"}]}}
+            tool_running = {
+                "type": "CORTEX_STEP_TYPE_MCP_TOOL",
+                "status": "CORTEX_STEP_STATUS_RUNNING",
+                "metadata": {"toolCall": {"id": "call_live", "name": "call_mcp_tool",
+                                          "argumentsJson": "{\"ServerName\":\"pi\",\"ToolName\":\"read\"}"}},
+                "mcpTool": {"serverName": "pi"},
+            }
+            emit({"update": {
+                "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
+                "contextWindowUsage": {"estimatedTokensUsed": 5000},
+                "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [0, 1], "steps": [user_step, tool_running]}},
+            }})
+            assert self.server.step_cancel_event.wait(5), "tool_call/cancel never reached donor"
+            tool_done = dict(tool_running)
+            tool_done["status"] = "CORTEX_STEP_STATUS_CANCELED"
+            planner = {
+                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+                "status": "CORTEX_STEP_STATUS_DONE",
+                "plannerResponse": {"thinking": "pondering...", "response": "SERVER_MODE_OK"},
+                "metadata": {"modelUsage": {"inputTokens": 4000, "cacheReadTokens": 1000, "outputTokens": 50}},
+            }
+            self.server.steps[CASCADE] = [user_step, tool_done, planner]
+            emit({"update": {
+                "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
+                "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [1, 2], "steps": [tool_done, planner]}},
+            }})
+            emit({"update": {
+                "status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True,
+                "mainTrajectoryUpdate": {"stepsUpdate": {"steps": []}},
+            }})
+        self.wfile.write(b"0\r\n\r\n")
+        self.server.finished.set()
+
     def _json(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -245,8 +422,9 @@ FRAMES = [
 
 
 def serve():
-    """Donor entry: answer the adapter's ACP bootstrap, then serve Connect."""
-    token = os.environ["ANTIGRAVITY_SERVER_CSRF_TOKEN"]
+    """Donor entry: answer the adapter's ACP bootstrap (or daemon file in server-mode), then serve Connect."""
+    scenario = os.environ.get("ACP_SCENARIO", "")
+    token = "daemon-token-4242" if scenario == "server-mode" else os.environ["ANTIGRAVITY_SERVER_CSRF_TOKEN"]
     os.environ["CASCADE_TOKEN"] = token
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
@@ -255,6 +433,7 @@ def serve():
     server.socket = sock
     server.sent = threading.Event()
     server.finished = threading.Event()
+    server.step_cancel_event = threading.Event()
     server.answers = []
     server.answered_elicit = threading.Event()
     server.answered_question = threading.Event()
@@ -265,15 +444,37 @@ def serve():
     server.trajectories = {}
     server.titles = []
     server.deleted = []
+    server.summary_deleted = []
+    server.refreshes = 0
+    server.started_bodies = []
+    server.send_bodies = []
+    server.steps = {}
+    server.cancelled_steps = []
+    server.closed_terminals = []
+    server.forked = []
+    server.reverted = []
     server.frames = FRAMES
     server.server_bind = lambda: None
-    scenario = os.environ.get("ACP_SCENARIO", "")
     # A late listener simulates a session worker that binds its Connect port
     # a moment after it answers the bootstrap session.
     listener_delay = int(os.environ.get("ACP_LISTENER_DELAY_MS", "0"))
     if not listener_delay:
         server.server_activate()
     threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    if scenario == "server-mode":
+        daemon_dir = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli", "daemon")
+        assert os.path.isdir(daemon_dir), daemon_dir
+        tmp_info = os.path.join(daemon_dir, "cli-server.json.tmp")
+        final_info = os.path.join(daemon_dir, "cli-server.json")
+        with open(tmp_info, "w") as out:
+            json.dump({"schemaVersion": 1, "protocolVersion": 1, "pid": os.getpid(),
+                       "port": port, "csrfToken": token, "version": "1.6.4", "mode": "local"}, out)
+        os.replace(tmp_info, final_info)
+        for line in sys.stdin:
+            raise AssertionError(f"server-mode donor must never receive ACP bootstrap on stdin: {line}")
+        server.shutdown()
+        return
 
     def emit(frame):
         sys.stdout.write(json.dumps(frame) + "\n")
@@ -741,6 +942,210 @@ def drive_auth_signed_out(binary):
 if __name__ == "__main__":
     if "--donor" in sys.argv[1:]:
         serve()
+    elif os.environ.get("ACP_SCENARIO") == "server-mode":
+        root = tempfile.mkdtemp(prefix="acp-cascade-server-")
+        record_file = os.path.join(root, "server-record.json")
+        agents = os.path.join(root, ".gemini", "config", "agents")
+        antigrav = os.path.join(root, ".gemini", "antigravity-cli", "daemon")
+        os.makedirs(agents, exist_ok=True)
+        os.makedirs(antigrav, exist_ok=True)
+        with open(os.path.join(agents, "bridge.md"), "w") as out:
+            out.write("---\nname: bridge\nexcludeDefaultComponents: true\n---\n")
+        # Seed a pre-existing lock in incoming HOME to prove the overlay isolates daemon/.
+        with open(os.path.join(antigrav, "cli-server.json"), "w") as out:
+            json.dump({"port": 1, "csrfToken": "stale-host-daemon"}, out)
+        env = {**os.environ, "HOME": root, "ACP_SERVER_RECORD": record_file}
+        child = subprocess.Popen(
+            [sys.argv[1], "acp", "cascade", "--home-overlay", "--agent-name", "bridge",
+             "--mcp-ready-wait-ms", "0", "--", sys.executable, "-I", __file__, "--donor"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+        )
+
+        def call(i, method, **params):
+            child.stdin.write(json.dumps(
+                {"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+            child.stdin.flush()
+
+        def recv(i):
+            notes = []
+            while True:
+                line = child.stdout.readline()
+                assert line, "adapter closed early"
+                frame = json.loads(line)
+                if "method" not in frame and frame.get("id") == i:
+                    return frame, notes
+                notes.append(frame)
+
+        try:
+            call(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"},
+                 capabilities={"session": {"rewind": {}}})
+            init, _ = recv(1)
+            caps = init["result"]["capabilities"]
+            assert caps["session"]["options"] == {}, caps
+            assert caps["session"]["archive"] == {}, caps
+            assert caps["session"]["rewind"] == {}, caps
+            assert caps["_meta"]["roger"]["nativeMcpProfile"] is True, caps
+
+            call(2, "session/options", cwd="/work")
+            opts, _ = recv(2)
+            model_opt = [o for o in opts["result"]["configOptions"] if o["configId"] == "model"][0]
+            assert [m["value"] for m in model_opt["options"]] == ["gemini-4-neon", "gemini-helium"], model_opt
+
+            call(3, "session/new", cwd="/work",
+                 mcpServers=[{"type": "stdio", "name": "pi", "command": "/bin/true", "args": []}],
+                 systemPrompt={"mode": "append", "content": [{"type": "text", "text": "Keep concise"}]})
+            created, _ = recv(3)
+            assert created["result"]["sessionId"] == CASCADE, created
+            assert created["result"]["availableCommands"] == [
+                {"type": "command", "name": "compact", "description": "Summarize conversation context"}
+            ], created
+
+            # Select gemini-helium + low thinking -> M_HELIUM_LOW on wire.
+            call(4, "session/set_config_option", sessionId=CASCADE, configId="model",
+                 type="select", value="gemini-helium")
+            set_m, _ = recv(4)
+            thought_opt = [o for o in set_m["result"]["configOptions"] if o["configId"] == "thought_level"][0]
+            assert [t["value"] for t in thought_opt["options"]] == ["low", "high"], thought_opt
+            call(5, "session/set_config_option", sessionId=CASCADE, configId="thought_level",
+                 type="select", value="low")
+            set_t, _ = recv(5)
+            assert [o for o in set_t["result"]["configOptions"]
+                    if o["configId"] == "thought_level"][0]["currentValue"] == "low", set_t
+
+            # Second session/new with updated mcpServers succeeds dynamically via RefreshMcpServers.
+            call(6, "session/new", cwd="/work",
+                 mcpServers=[{"type": "stdio", "name": "pi", "command": "/bin/echo", "args": ["v2"]}])
+            created2, _ = recv(6)
+            assert created2["result"]["sessionId"] == CASCADE, created2
+            # Re-apply model selection on the fresh session state.
+            call(61, "session/set_config_option", sessionId=CASCADE, configId="model",
+                 type="select", value="gemini-helium")
+            recv(61)
+            call(62, "session/set_config_option", sessionId=CASCADE, configId="thought_level",
+                 type="select", value="low")
+            recv(62)
+
+            # Prompt streams tool_call_update(cancel) -> tool_call/cancel -> thought + text + usage + cursor.
+            call(7, "session/prompt", sessionId=CASCADE, idempotencyKey="sm-1",
+                 prompt=[{"type": "text", "text": "go"}])
+            receipt, pre_notes = recv(7)
+            assert receipt["result"]["messageId"], receipt
+            thoughts, answer, usage_seen, cursor_id, cancel_sent = "", "", False, None, False
+            all_notes = list(pre_notes)
+            settled = None
+            while settled is None:
+                for frame in all_notes:
+                    u = frame.get("params", {}).get("update", {})
+                    kind = u.get("sessionUpdate")
+                    if kind == "tool_call_update" and u.get("toolCallId") == "call_live" and not cancel_sent:
+                        assert u.get("capabilities", {}).get("cancel") == {}, u
+                        call(8, "tool_call/cancel", sessionId=CASCADE, toolCallId="call_live")
+                        cancel_sent = True
+                    elif kind == "agent_thought_chunk":
+                        thoughts += u["content"]["text"]
+                    elif kind == "agent_message_chunk":
+                        answer += u["content"]["text"]
+                    elif kind == "usage_update":
+                        usage_seen = u.get("used", 0) > 0
+                    elif kind == "cursor_update":
+                        if u.get("capabilities", {}).get("rewind") == {}:
+                            cursor_id = u["cursorId"]
+                    elif kind == "state_update" and u.get("stopReason"):
+                        settled = u
+                all_notes.clear()
+                if settled is None:
+                    line = child.stdout.readline()
+                    assert line, "closed before prompt settled"
+                    frame = json.loads(line)
+                    if "method" in frame:
+                        all_notes.append(frame)
+            assert thoughts == "pondering...", thoughts
+            assert answer == "SERVER_MODE_OK", answer
+            assert usage_seen, "expected usage_update"
+            assert cursor_id is not None, "expected rewindable cursor_update"
+            assert settled["state"] == os.environ["ACP_STOP_STATE"], settled
+
+            # Rewind and Fork at step cursor.
+            call(9, "session/fork", sessionId=CASCADE, cwd="/work", mcpServers=[], cursorId=cursor_id)
+            forked, _ = recv(9)
+            assert forked["result"]["sessionId"] == "22222222-3333-4444-5555-666666666666", forked
+            assert "availableCommands" not in forked["result"], forked
+
+            call(10, "session/rewind", sessionId=CASCADE, cursorId=cursor_id)
+            rewound, r_notes = recv(10)
+            assert rewound["result"] == {}, rewound
+            assert any(
+                n.get("params", {}).get("update", {}).get("sessionUpdate") == "available_commands_update"
+                and n["params"]["update"]["availableCommands"] == [
+                    {"type": "command", "name": "compact", "description": "Summarize conversation context"}
+                ]
+                for n in r_notes
+            ), r_notes
+            assert any(n.get("params", {}).get("update", {}).get("sessionUpdate") == "session_rewound"
+                       for n in r_notes), r_notes
+
+            # /compact slash command -> compaction_update(in_progress -> completed + summary).
+            call(11, "session/prompt", sessionId=CASCADE, idempotencyKey="sm-compact",
+                 prompt=[{"type": "text", "text": "/compact"}])
+            _, c_pre = recv(11)
+            compactions = []
+            c_settled = None
+            buf = list(c_pre)
+            while c_settled is None:
+                for frame in buf:
+                    u = frame.get("params", {}).get("update", {})
+                    if u.get("sessionUpdate") == "compaction_update":
+                        compactions.append(u)
+                    elif u.get("sessionUpdate") == "state_update" and u.get("stopReason"):
+                        c_settled = u
+                buf.clear()
+                if c_settled is None:
+                    line = child.stdout.readline()
+                    assert line, "closed before compaction settled"
+                    frame = json.loads(line)
+                    if "method" in frame:
+                        buf.append(frame)
+            assert any(c.get("status") == "completed" and c.get("summary") for c in compactions), compactions
+
+            # Archive / list filters / pagination / unarchive / replay / delete.
+            call(12, "session/archive", sessionId=CASCADE)
+            assert recv(12)[0]["result"] == {}
+            call(13, "session/list", cwd="/work")
+            assert CASCADE not in [s["sessionId"] for s in recv(13)[0]["result"]["sessions"]]
+            call(14, "session/list", cwd="/work", archived="only")
+            only_rows = recv(14)[0]["result"]["sessions"]
+            assert [s["sessionId"] for s in only_rows] == [CASCADE] and only_rows[0]["archived"] is True, only_rows
+            call(15, "session/list", cwd="/work", cursor="bogus-cursor")
+            assert recv(15)[0]["error"]["code"] == -32602
+            call(16, "session/unarchive", sessionId=CASCADE)
+            assert recv(16)[0]["result"] == {}
+            call(17, "session/list", cwd="/work")
+            assert CASCADE in [s["sessionId"] for s in recv(17)[0]["result"]["sessions"]]
+
+            call(18, "session/resume", sessionId=CASCADE, cwd="/work", mcpServers=[],
+                 replayFrom={"type": "start"})
+            resumed, replay_notes = recv(18)
+            assert resumed["result"]["sessionId"] == CASCADE, resumed
+            assert any(n.get("params", {}).get("update", {}).get("sessionUpdate") == "replay_complete"
+                       for n in replay_notes), replay_notes
+
+            call(19, "session/delete", sessionId=CASCADE)
+            assert recv(19)[0]["result"] == {}
+
+            with open(record_file) as rec_in:
+                recorded = json.load(rec_in)
+            assert recorded["started"][0]["agentScriptItem"]["name"] == "bridge", recorded["started"]
+            assert recorded["sends"][0]["cascadeConfig"]["plannerConfig"]["planModel"] == "M_HELIUM_LOW", recorded["sends"]
+            assert recorded["mcp_servers"] == {"pi": {"command": "/bin/echo", "args": ["v2"]}}, recorded
+            assert recorded["refreshes"] >= 1, recorded
+            assert recorded["cancelled_steps"] == [[CASCADE, [1]]], recorded
+            assert recorded["deleted"] == [CASCADE], recorded
+            assert recorded["summary_deleted"] == [CASCADE], recorded
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+            shutil.rmtree(root, ignore_errors=True)
+        print("ok")
     elif os.environ.get("ACP_SCENARIO", "").startswith("readiness"):
         drive_readiness(sys.argv[1], os.environ["ACP_SCENARIO"])
     elif os.environ.get("ACP_SCENARIO", "").startswith("declared"):

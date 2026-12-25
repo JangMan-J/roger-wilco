@@ -22,14 +22,22 @@ struct ToolState {
 #[derive(Default)]
 pub(super) struct Seen {
     text: HashMap<i64, String>,
+    thinking: HashMap<i64, String>,
     planner_ids: HashMap<i64, String>,
+    thought_ids: HashMap<i64, String>,
     tools: HashMap<String, ToolState>,
+    pub(super) tool_indices: HashMap<String, i64>,
     pending_user: VecDeque<(String, String)>,
     active: bool,
     saw_turn: bool,
     settled: bool,
     cancel_requested: bool,
     terminal_error: Option<String>,
+    pub(super) cursors: bool,
+    last_anchor: Option<(i64, String, bool)>,
+    last_usage: Option<u64>,
+    compaction_id: Option<String>,
+    compaction_done: HashSet<i64>,
     children_seen: HashSet<String>,
     /// Display names for child conversations, from the dispatch step.
     child_names: HashMap<String, String>,
@@ -69,8 +77,11 @@ impl Seen {
     /// One admitted prompt. The id is the receipt and the later `user_message`.
     pub(super) fn admit(&mut self, id: String, text: String) {
         self.text.clear();
+        self.thinking.clear();
         self.planner_ids.clear();
+        self.thought_ids.clear();
         self.tools.clear();
+        self.tool_indices.clear();
         self.pending_user.clear();
         self.pending_user.push_back((id, text));
         self.active = true;
@@ -78,6 +89,8 @@ impl Seen {
         self.settled = false;
         self.cancel_requested = false;
         self.terminal_error = None;
+        self.last_anchor = None;
+        self.compaction_id = None;
         self.interactions.clear();
         self.blocked = false;
         self.waiting.clear();
@@ -172,8 +185,67 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
         if step["type"].as_str() == Some("CORTEX_STEP_TYPE_USER_INPUT")
             && let Some(message) = take_user(seen, step)
         {
+            // vocab-allow: existing Seen field name
             seen.saw_turn = true;
+            if let Some(mid) = message["messageId"].as_str()
+                && seen.last_anchor.is_none()
+            {
+                seen.last_anchor = Some((index, mid.to_owned(), false));
+            }
             out.push(update(sid, message));
+        }
+        if step["type"].as_str() == Some("CORTEX_STEP_TYPE_CHECKPOINT")
+            || frame_update["activeHook"]["hookName"].as_str() == Some("context_summary")
+        {
+            // vocab-allow: existing Seen field name
+            seen.saw_turn = true;
+            if seen.compaction_id.is_none() && !seen.compaction_done.contains(&index) {
+                let cid = format!("compact-{index}");
+                seen.compaction_id = Some(cid.clone());
+                out.push(update(
+                    sid,
+                    json!({
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": cid,
+                        "status": "in_progress",
+                    }),
+                ));
+            }
+            if step["type"].as_str() == Some("CORTEX_STEP_TYPE_CHECKPOINT")
+                && step["status"].as_str() == Some("CORTEX_STEP_STATUS_DONE")
+                && seen.compaction_done.insert(index)
+            {
+                let cid = seen
+                    .compaction_id
+                    .take()
+                    .unwrap_or_else(|| format!("compact-{index}"));
+                let mut body = json!({
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": cid,
+                    "status": "completed",
+                });
+                if let Some(summary) = step
+                    .pointer("/checkpoint/sessionSummary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    body["summary"] = json!([text_block(summary)]);
+                }
+                out.push(update(sid, body));
+            }
+        }
+        if let Some(used) = extract_step_usage(step)
+            && seen.last_usage != Some(used)
+        {
+            seen.last_usage = Some(used);
+            out.push(update(
+                sid,
+                json!({
+                    "sessionUpdate": "usage_update",
+                    "used": used,
+                    "size": CONTEXT_WINDOW_SIZE,
+                }),
+            ));
         }
         if let Some(message) = terminal_error(step) {
             seen.saw_turn = true;
@@ -205,6 +277,34 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
                 json!({"sessionUpdate": "state_update", "state": "running", "background": background(seen)}),
             ));
         }
+        if let Some(thought) = step["plannerResponse"]["thinking"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+        {
+            let prior = seen.thinking.get(&index).map(String::as_str).unwrap_or("");
+            let delta = thought.strip_prefix(prior).unwrap_or(thought);
+            if !delta.is_empty() {
+                seen.thinking.insert(index, thought.to_owned());
+                let thought_id = step["plannerResponse"]["messageId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        seen.thought_ids
+                            .entry(index)
+                            .or_insert_with(|| format!("th{index}"))
+                            .clone()
+                    });
+                out.push(update(
+                    sid,
+                    json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": thought_id,
+                        "content": text_block(delta),
+                    }),
+                ));
+            }
+        }
         let Some(text) = step["plannerResponse"]["response"]
             .as_str()
             .filter(|t| !t.is_empty())
@@ -227,6 +327,7 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
                     .or_insert_with(|| format!("a{index}"))
                     .clone()
             });
+        seen.last_anchor = Some((index, message_id.clone(), true));
         out.push(update(
             sid,
             json!({
@@ -236,13 +337,29 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             }),
         ));
     }
+    if let Some(used) =
+        json_u64(frame_update.pointer("/contextWindowUsage/estimatedTokensUsed")).filter(|u| *u > 0)
+        && seen.last_usage != Some(used)
+    {
+        seen.last_usage = Some(used);
+        out.push(update(
+            sid,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": used,
+                "size": CONTEXT_WINDOW_SIZE,
+            }),
+        ));
+    }
     let running = frame_update["status"].as_str() == Some("CASCADE_RUN_STATUS_RUNNING");
     if running {
+        // vocab-allow: existing Seen field name
         seen.saw_turn = true;
     }
     let quiet = !running
         && (frame_update["fullyIdle"].as_bool() == Some(true)
             || frame_update["status"].as_str() == Some("CASCADE_RUN_STATUS_IDLE"));
+    // vocab-allow: existing Seen field name
     if quiet && seen.active && !seen.settled && (seen.saw_turn || seen.cancel_requested) {
         seen.settled = true;
         seen.active = false;
@@ -251,9 +368,35 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
         } else if seen.terminal_error.is_some() {
             "error"
         } else {
+            // vocab-allow: ACP stopReason literal
             "end_turn"
         };
         seen.cancel_requested = false;
+        // vocab-allow: ACP stopReason literal
+        if seen.cursors
+            && reason == "end_turn"
+            && let Some((anchor_idx, anchor_mid, is_agent)) = seen.last_anchor.take()
+        {
+            let anchor_kind = if is_agent {
+                "agent_message"
+            } else {
+                "user_message"
+            };
+            let position = if is_agent { "after" } else { "before" };
+            out.push(update(
+                sid,
+                json!({
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": anchor_idx.to_string(),
+                    "capabilities": {"fork": {}, "rewind": {}},
+                    "anchor": {
+                        "type": anchor_kind,
+                        "messageId": anchor_mid,
+                        "position": position,
+                    },
+                }),
+            ));
+        }
         let mut body = json!({
             "sessionUpdate": "state_update",
             // vocab-allow: ACP state
@@ -814,6 +957,9 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     let output_text = output.as_ref().map(Value::to_string).unwrap_or_default();
 
     let state = seen.tools.entry(id.clone()).or_default();
+    if scope.is_empty() {
+        seen.tool_indices.insert(id.clone(), index);
+    }
     state.scope = scope.to_owned();
     let first = state.status.is_empty();
     if state.input.is_none() {
@@ -865,6 +1011,9 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
 
     // vocab-allow: ACP tool update wire vocabulary
     let mut body = json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status});
+    if scope.is_empty() && matches!(status, "pending" | "in_progress") && name != "ask_question" {
+        body["capabilities"] = json!({"cancel": {}});
+    }
     if first {
         body["name"] = json!(name);
         body["kind"] = json!(tool_kind(&name, step_type));
@@ -952,27 +1101,182 @@ fn terminal_error(step: &Value) -> Option<String> {
     )
 }
 
-/// `quota/status` groups/buckets -> ACP quota pools.
+const CONTEXT_WINDOW_SIZE: u64 = 1_048_576;
+
+fn json_u64(v: Option<&Value>) -> Option<u64> {
+    v.and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+}
+
+fn extract_step_usage(step: &Value) -> Option<u64> {
+    let usage = step.pointer("/metadata/modelUsage")?;
+    let input = json_u64(usage.get("inputTokens")).unwrap_or(0);
+    let cached = json_u64(usage.get("cacheReadTokens")).unwrap_or(0);
+    let output = json_u64(usage.get("outputTokens"))
+        .or_else(|| json_u64(usage.get("responseOutputTokens")))
+        .unwrap_or(0);
+    let total = input.saturating_add(cached).saturating_add(output);
+    (total > 0).then_some(total)
+}
+
+/// Replay historical steps on `session/resume` with `replayFrom`, ending with `replay_complete`.
+pub(super) fn replay_steps(sid: &str, steps: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = Seen::default();
+    for (idx, step) in steps.iter().enumerate() {
+        let index = idx as i64;
+        if step["type"].as_str() == Some("CORTEX_STEP_TYPE_USER_INPUT") {
+            let mid = step
+                .pointer("/userInput/clientMessageId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("u{index}"));
+            let mut blocks = Vec::new();
+            for item in step
+                .pointer("/userInput/items")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(t) = item["text"].as_str().filter(|t| !t.is_empty()) {
+                    blocks.push(text_block(t));
+                }
+            }
+            if !blocks.is_empty() {
+                out.push(update(
+                    sid,
+                    json!({
+                        "sessionUpdate": "user_message",
+                        "messageId": mid,
+                        "content": blocks,
+                    }),
+                ));
+            }
+            continue;
+        }
+        if let Some(thought) = step["plannerResponse"]["thinking"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+        {
+            out.push(update(
+                sid,
+                json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "messageId": format!("th{index}"),
+                    "content": text_block(thought),
+                }),
+            ));
+        }
+        if let Some(text) = step["plannerResponse"]["response"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+        {
+            let mid = step["plannerResponse"]["messageId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("a{index}"));
+            out.push(update(
+                sid,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": mid.clone(),
+                    "content": text_block(text),
+                }),
+            ));
+            out.push(update(
+                sid,
+                json!({
+                    "sessionUpdate": "cursor_update",
+                    "cursorId": index.to_string(),
+                    "capabilities": {"fork": {}, "rewind": {}},
+                    "anchor": {
+                        "type": "agent_message",
+                        "messageId": mid,
+                        "position": "after",
+                    },
+                }),
+            ));
+            continue;
+        }
+        for mut row in tool_updates(sid, "", index, step, &mut seen) {
+            if let Some(obj) = row
+                .pointer_mut("/params/update")
+                .and_then(Value::as_object_mut)
+            {
+                obj.remove("capabilities");
+            }
+            out.push(row);
+        }
+    }
+    out.push(update(sid, crate::acp::replay_complete()));
+    out
+}
+
+/// `quota/status` groups/buckets -> ACP quota pools (with unique poolId/meterId keys).
 pub(super) fn quota(result: &Value) -> Value {
     let mut pools = Vec::new();
-    for group in result
+    let mut used_pool_ids = HashSet::new();
+    for (g_idx, group) in result
         .pointer("/response/groups")
         .and_then(|g| g.as_array())
         .into_iter()
         .flatten()
+        .enumerate()
     {
-        let label = group["displayName"].as_str().unwrap_or("Plan");
+        let label = group["displayName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Plan");
+        let base_pool_id = group["groupId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(label);
+        let pool_id = if used_pool_ids.insert(base_pool_id.to_owned()) {
+            base_pool_id.to_owned()
+        } else {
+            let candidate = format!("{base_pool_id}-{g_idx}");
+            used_pool_ids.insert(candidate.clone());
+            candidate
+        };
         let mut meters = Vec::new();
-        for bucket in group["buckets"].as_array().into_iter().flatten() {
-            let id = bucket["bucketId"].as_str().unwrap_or("usage");
-            let mut meter =
-                json!({"meterId": id, "label": bucket["displayName"].as_str().unwrap_or(id)});
+        let mut used_meter_ids = HashSet::new();
+        for (b_idx, bucket) in group["buckets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let raw_id = bucket["bucketId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| bucket["window"].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or("usage");
+            let id = if used_meter_ids.insert(raw_id.to_owned()) {
+                raw_id.to_owned()
+            } else {
+                let candidate = format!("{raw_id}-{b_idx}");
+                used_meter_ids.insert(candidate.clone());
+                candidate
+            };
+            let meter_label = bucket["displayName"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| bucket["window"].as_str().filter(|s| !s.is_empty()))
+                .unwrap_or(&id);
+            let mut meter = json!({"meterId": id, "label": meter_label});
             if let Some(frac) = bucket["remainingFraction"].as_f64() {
-                meter["usedPercent"] = json!((1.0 - frac) * 100.0);
+                let clamped = frac.clamp(0.0, 1.0);
+                meter["usedPercent"] = json!((((1.0 - clamped) * 10_000.0).round()) / 100.0);
+            } else if bucket["resetTime"].as_str().is_some_and(|s| !s.is_empty()) {
+                meter["usedPercent"] = json!(100.0);
+            }
+            if let Some(resets_at) = bucket["resetTime"].as_str().filter(|s| !s.is_empty()) {
+                meter["resetsAt"] = json!(resets_at);
             }
             meters.push(meter);
         }
-        pools.push(json!({"poolId": label, "label": label, "meters": meters}));
+        pools.push(json!({"poolId": pool_id, "label": label, "meters": meters}));
     }
     json!({"pools": pools})
 }

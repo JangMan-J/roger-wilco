@@ -40,7 +40,10 @@ fn readiness_scenario(scenario: &str) {
         .env("ACP_SCENARIO", scenario)
         .status()
         .expect("Python required for stdio integration tests");
-    assert!(status.success(), "tests/acp_cascade.py {scenario} exited {status}");
+    assert!(
+        status.success(),
+        "tests/acp_cascade.py {scenario} exited {status}"
+    );
 }
 
 #[test]
@@ -60,12 +63,19 @@ fn native_cascade_empty_registry_skips_the_readiness_gate() {
 
 fn donor_tree_scenario(mode: &str) {
     let status = Command::new(if cfg!(windows) { "python" } else { "python3" })
-        .args(["-I", "tests/acp_cascade_group.py", env!("CARGO_BIN_EXE_roger")])
+        .args([
+            "-I",
+            "tests/acp_cascade_group.py",
+            env!("CARGO_BIN_EXE_roger"),
+        ])
         .env("ACP_STOP_STATE", "idle")
         .env("ACP_TREE_MODE", mode)
         .status()
         .expect("Python required for stdio integration tests");
-    assert!(status.success(), "tests/acp_cascade_group.py {mode} exited {status}");
+    assert!(
+        status.success(),
+        "tests/acp_cascade_group.py {mode} exited {status}"
+    );
 }
 
 #[cfg(unix)]
@@ -87,7 +97,10 @@ fn declared_scenario(scenario: &str) {
         .env("ACP_SCENARIO", scenario)
         .status()
         .expect("Python required for stdio integration tests");
-    assert!(status.success(), "tests/acp_cascade.py {scenario} exited {status}");
+    assert!(
+        status.success(),
+        "tests/acp_cascade.py {scenario} exited {status}"
+    );
 }
 
 #[test]
@@ -103,4 +116,19 @@ fn native_cascade_retries_the_first_donor_call_until_the_listener_binds() {
 #[test]
 fn native_cascade_bootstrap_reply_has_a_deadline() {
     declared_scenario("silent");
+}
+
+#[test]
+fn native_cascade_server_mode_full_surface() {
+    let status = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-I", "tests/acp_cascade.py", env!("CARGO_BIN_EXE_roger")])
+        // vocab-allow: ACP state_update wire value
+        .env("ACP_STOP_STATE", "idle")
+        .env("ACP_SCENARIO", "server-mode")
+        .status()
+        .expect("Python required for stdio integration tests");
+    assert!(
+        status.success(),
+        "tests/acp_cascade.py server-mode exited {status}"
+    );
 }

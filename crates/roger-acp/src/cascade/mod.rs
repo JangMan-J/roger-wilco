@@ -148,12 +148,351 @@ fn session_info(key: &str, summary: &Value) -> Option<Value> {
     if !extra.is_empty() {
         row["additionalDirectories"] = json!(extra);
     }
+    let archived = summary
+        .pointer("/annotations/archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if archived {
+        row["archived"] = json!(true);
+    }
     Some(row)
+}
+
+const LIST_PAGE_SIZE: usize = 50;
+
+#[derive(Clone, Debug)]
+struct Variant {
+    effort: Option<String>,
+    raw_id: String,
+    wire_model: String,
+}
+
+#[derive(Clone, Debug)]
+struct BaseModel {
+    id: String,
+    name: String,
+    variants: Vec<Variant>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ModelSelection {
+    base: Option<String>,
+    effort: Option<String>,
+    wire: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ModelCatalog {
+    loaded: bool,
+    models: Vec<BaseModel>,
+    default_wire: Option<String>,
+}
+
+fn split_effort_id(model_id: &str) -> (&str, Option<&'static str>) {
+    for (suffix, effort) in [
+        ("-xhigh", "xhigh"),
+        ("-high", "high"),
+        ("-medium", "medium"),
+        ("-low", "low"),
+    ] {
+        if let Some(base) = model_id.strip_suffix(suffix).filter(|b| !b.is_empty()) {
+            return (base, Some(effort));
+        }
+    }
+    (model_id, None)
+}
+
+fn strip_effort_label(label: &str) -> String {
+    let trimmed = label.trim();
+    for suffix in [
+        " (XHigh)",
+        " (High)",
+        " (Medium)",
+        " (Low)",
+        " (xhigh)",
+        " (high)",
+        " (medium)",
+        " (low)",
+    ] {
+        if let Some(base) = trimmed
+            .strip_suffix(suffix)
+            .filter(|b| !b.trim().is_empty())
+        {
+            return base.trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn effort_display(effort: &str) -> &'static str {
+    match effort {
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "XHigh",
+        _ => "Default",
+    }
+}
+
+impl ModelCatalog {
+    fn from_donor(payload: &Value) -> Self {
+        let default_wire = payload
+            .pointer("/defaultOverrideModelConfig/modelOrAlias/model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut models: Vec<BaseModel> = Vec::new();
+        for entry in payload["clientModelConfigs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(raw_id) = entry["modelId"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let raw_label = entry["label"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_id);
+            let wire_model = entry
+                .pointer("/modelOrAlias/model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(raw_id)
+                .to_owned();
+            let (base_id, effort) = split_effort_id(raw_id);
+            let base_name = if effort.is_some() {
+                strip_effort_label(raw_label)
+            } else {
+                raw_label.trim().to_owned()
+            };
+            let variant = Variant {
+                effort: effort.map(str::to_owned),
+                raw_id: raw_id.to_owned(),
+                wire_model,
+            };
+            if let Some(existing) = models.iter_mut().find(|m| m.id == base_id) {
+                if !existing.variants.iter().any(|v| v.effort == variant.effort) {
+                    existing.variants.push(variant);
+                }
+            } else {
+                models.push(BaseModel {
+                    id: base_id.to_owned(),
+                    name: base_name,
+                    variants: vec![variant],
+                });
+            }
+        }
+        Self {
+            loaded: true,
+            models,
+            default_wire,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+
+    fn pick_variant<'a>(&self, base: &'a BaseModel, effort: Option<&str>) -> Option<&'a Variant> {
+        if let Some(wanted) = effort {
+            return base
+                .variants
+                .iter()
+                .find(|v| v.effort.as_deref() == Some(wanted));
+        }
+        if let Some(def) = self.default_wire.as_deref()
+            && let Some(v) = base.variants.iter().find(|v| v.wire_model == def)
+        {
+            return Some(v);
+        }
+        for pref in ["high", "medium", "low", "xhigh"] {
+            if let Some(v) = base
+                .variants
+                .iter()
+                .find(|v| v.effort.as_deref() == Some(pref))
+            {
+                return Some(v);
+            }
+        }
+        base.variants.first()
+    }
+
+    fn default_selection(&self) -> Option<(String, Option<String>, String)> {
+        if let Some(def) = self.default_wire.as_deref() {
+            for base in &self.models {
+                if let Some(v) = base.variants.iter().find(|v| v.wire_model == def) {
+                    return Some((base.id.clone(), v.effort.clone(), v.wire_model.clone()));
+                }
+            }
+        }
+        let base = self.models.first()?;
+        let v = self.pick_variant(base, None)?;
+        Some((base.id.clone(), v.effort.clone(), v.wire_model.clone()))
+    }
+
+    fn resolve(
+        &self,
+        requested_model: Option<&str>,
+        requested_effort: Option<&str>,
+    ) -> Result<Option<(String, Option<String>, String)>, String> {
+        if self.models.is_empty() {
+            return Ok(None);
+        }
+        let Some(req) = requested_model.filter(|m| !m.is_empty()) else {
+            let (base_id, def_effort, _) = self
+                .default_selection()
+                .ok_or_else(|| "No models in catalog".to_owned())?;
+            let base = self
+                .models
+                .iter()
+                .find(|m| m.id == base_id)
+                .ok_or_else(|| "Unknown default model".to_owned())?;
+            let chosen = if requested_effort.is_some() {
+                self.pick_variant(base, requested_effort)
+                    .ok_or_else(|| format!("Unsupported thought_level for {base_id}"))?
+            } else {
+                self.pick_variant(base, def_effort.as_deref())
+                    .ok_or_else(|| "No model variant".to_owned())?
+            };
+            return Ok(Some((
+                base.id.clone(),
+                chosen.effort.clone(),
+                chosen.wire_model.clone(),
+            )));
+        };
+        if let Some(base) = self.models.iter().find(|m| m.id == req) {
+            let v = self
+                .pick_variant(base, requested_effort)
+                .or_else(|| {
+                    // When switching models, clamp a previous model's effort if unsupported.
+                    self.pick_variant(base, None)
+                })
+                .ok_or_else(|| format!("No variant for model {req}"))?;
+            if let Some(explicit) = requested_effort
+                && v.effort.as_deref() != Some(explicit)
+                && base.variants.iter().any(|cand| cand.effort.is_some())
+            {
+                return Err(format!("Unsupported thought_level {explicit:?} for {req}"));
+            }
+            return Ok(Some((
+                base.id.clone(),
+                v.effort.clone(),
+                v.wire_model.clone(),
+            )));
+        }
+        for base in &self.models {
+            if let Some(v) = base
+                .variants
+                .iter()
+                .find(|v| v.raw_id == req || v.wire_model == req)
+            {
+                let chosen = if let Some(explicit) = requested_effort {
+                    self.pick_variant(base, Some(explicit))
+                        .ok_or_else(|| format!("Unsupported thought_level {explicit:?}"))?
+                } else {
+                    v
+                };
+                return Ok(Some((
+                    base.id.clone(),
+                    chosen.effort.clone(),
+                    chosen.wire_model.clone(),
+                )));
+            }
+        }
+        Err(format!("Unknown model {req:?}"))
+    }
+
+    fn config_options(&self, base_id: &str, effort: Option<&str>) -> Vec<Value> {
+        if self.models.is_empty() {
+            return Vec::new();
+        }
+        let model_choices: Vec<Value> = self
+            .models
+            .iter()
+            .map(|m| json!({"value": m.id, "name": m.name}))
+            .collect();
+        let mut out = vec![json!({
+            "type": "select",
+            "configId": "model",
+            "category": "model",
+            "name": "Model",
+            "currentValue": base_id,
+            "options": model_choices,
+        })];
+        if let Some(base) = self.models.iter().find(|m| m.id == base_id) {
+            let efforts: Vec<&str> = base
+                .variants
+                .iter()
+                .filter_map(|v| v.effort.as_deref())
+                .collect();
+            if !efforts.is_empty() {
+                let current = effort
+                    .filter(|e| efforts.contains(e))
+                    .or_else(|| efforts.first().copied())
+                    .unwrap_or("high");
+                let effort_choices: Vec<Value> = efforts
+                    .into_iter()
+                    .map(|e| json!({"value": e, "name": effort_display(e)}))
+                    .collect();
+                out.push(json!({
+                    "type": "select",
+                    "configId": "thought_level",
+                    "category": "thought_level",
+                    "name": "Thinking Level",
+                    "currentValue": current,
+                    "options": effort_choices,
+                }));
+            }
+        }
+        out
+    }
+}
+
+fn requested_setup_options(p: &Value) -> (Option<String>, Option<String>) {
+    let mut model = p["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut effort = None;
+    if let Some(list) = p["configOptions"].as_array() {
+        for item in list {
+            let id = item["configId"]
+                .as_str()
+                .or_else(|| item["category"].as_str());
+            let val = item["value"].as_str().filter(|s| !s.is_empty());
+            match (id, val) {
+                (Some("model"), Some(v)) if model.is_none() => model = Some(v.to_owned()),
+                (Some("thought_level"), Some(v)) => effort = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+    } else if let Some(map) = p["configOptions"].as_object() {
+        if model.is_none()
+            && let Some(v) = map
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            model = Some(v.to_owned());
+        }
+        if let Some(v) = map
+            .get("thought_level")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            effort = Some(v.to_owned());
+        }
+    }
+    (model, effort)
 }
 
 #[derive(Default)]
 struct Session {
     model: Option<String>,
+    base_model: Option<String>,
+    thought_level: Option<String>,
+    system_prompt_append: Option<String>,
     seen: project::Seen,
     streaming: bool,
     closing: bool,
@@ -167,9 +506,18 @@ struct Session {
 
 struct Bridge {
     ready: bool,
+    server_mode: bool,
+    daemon_dir: Option<std::path::PathBuf>,
+    daemon_info: Option<std::path::PathBuf>,
+    agent_name: Option<String>,
+    agent_script: Option<Value>,
+    agent_script_checked: bool,
+    catalog: ModelCatalog,
     host: Option<Arc<SidecarClient>>,
     sessions: HashMap<String, Session>,
     quota: Option<Value>,
+    client_auth_status: bool,
+    client_quota: bool,
     updates: mpsc::UnboundedSender<Value>,
     /// Default: render elicitation parks as text and cancel them; forwarding
     /// is a per-target opt-in.
@@ -253,6 +601,7 @@ impl Bridge {
                     if self.listener_pending()
                         && why.contains("no loopback sidecar listener found") =>
                 {
+                    // no-poll: bounded post-bootstrap listener bind backoff (see listener_until)
                     sleep(LISTENER_RETRY_INTERVAL).await;
                 }
                 other => return other,
@@ -314,6 +663,22 @@ impl Bridge {
         if self.bootstrapped {
             return Ok(());
         }
+        if self.server_mode {
+            let (Some(daemon_dir), Some(daemon_info), Some(host)) = (
+                self.daemon_dir.as_deref(),
+                self.daemon_info.as_deref(),
+                self.host.as_ref(),
+            ) else {
+                return Err("server-mode missing daemon overlay paths".into());
+            };
+            let (port, token) =
+                profile::wait_daemon_endpoint(daemon_dir, daemon_info, self.bootstrap_timeout)
+                    .await?;
+            host.set_endpoint(port, token);
+            self.bootstrapped = true;
+            self.load_catalog_and_agent().await;
+            return Ok(());
+        }
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
         let steps = [
             ("initialize", bootstrap_initialize()),
@@ -339,17 +704,41 @@ impl Bridge {
         }
         self.bootstrapped = true;
         self.listener_until = Some(Instant::now() + LISTENER_RETRY_WINDOW);
+        self.load_catalog_and_agent().await;
         Ok(())
     }
 
-    /// Merge client-declared servers into the managed registry. Entries that
-    /// cannot be translated, carry an OAuth hint, or collide with a
-    /// profile-declared name are skipped with a stderr line.
-    fn merge_declarations(
-        &mut self,
-        declared: &[Value],
-        registry: &profile::Registry,
-    ) -> Result<(), String> {
+    async fn load_catalog_and_agent(&mut self) {
+        if !self.catalog.loaded
+            && let Ok((200..300, v)) = self
+                .call_status("GetCascadeModelConfigData", json!({}))
+                .await
+        {
+            self.catalog = ModelCatalog::from_donor(&v);
+        }
+        if !self.agent_script_checked {
+            self.agent_script_checked = true;
+            if let Some(wanted) = self.agent_name.clone()
+                && let Ok((200..300, v)) = self.call_status("GetAgentScripts", json!({})).await
+            {
+                self.agent_script = v["agentScripts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|item| item["name"].as_str() == Some(wanted.as_str()))
+                    .cloned();
+            }
+        }
+    }
+
+    /// Merge or dynamically upsert client-declared MCP servers into the managed registry.
+    async fn sync_declarations(&mut self, declared: &[Value]) -> Result<(), String> {
+        if declared.is_empty() {
+            return Ok(());
+        }
+        let Some(registry) = self.registry.clone() else {
+            return Err("mcpServers need a managed profile".into());
+        };
         let mut entries = Vec::new();
         for server in declared {
             match profile::translate(server) {
@@ -357,14 +746,23 @@ impl Bridge {
                 Err(why) => eprintln!("cascade: skipping client MCP server: {why}"),
             }
         }
-        let merge = registry
-            .merge(entries)
-            .map_err(|e| format!("merging into the managed registry: {e}"))?;
+        let merge = if self.server_mode {
+            registry
+                .upsert(entries)
+                .map_err(|e| format!("updating the managed registry: {e}"))?
+        } else {
+            registry
+                .merge(entries)
+                .map_err(|e| format!("merging into the managed registry: {e}"))?
+        };
         for (name, why) in &merge.skipped {
             eprintln!("cascade: skipping client MCP server {name}: {why}");
         }
-        // The readiness gate waits on what the donor will actually read.
         self.mcp_expected = merge.names;
+        if self.server_mode && self.bootstrapped {
+            let _ = self.call_status("RefreshMcpServers", json!({})).await;
+            self.gated = false;
+        }
         Ok(())
     }
 
@@ -386,27 +784,129 @@ impl Bridge {
         // and rendered as text unless a target explicitly opts into forwarding.
         self.elicit_text =
             p["capabilities"]["_meta"]["roger.elicitation"].as_str() != Some("forward");
-        let caps = json!({
-            "session": {
-                "prompt": {"image": {}},
-                "title": {}, "list": {}, "fork": {}, "delete": {}, "status": {},
-                "additionalDirectories": {},
-                "systemPrompt": {},
-            },
+        let mut session_caps = json!({
+            "prompt": {"image": {}},
+            "title": {}, "list": {}, "fork": {}, "delete": {}, "status": {},
+            "options": {}, "archive": {}, "rewind": {},
+            "additionalDirectories": {},
+            "systemPrompt": {},
+        });
+        if self.registry.is_some() {
+            session_caps["mcp"] = json!({"stdio": {}, "http": {}});
+        }
+        let mut caps = json!({
+            "session": session_caps,
             "auth": {"status": {}},
             "quota": {},
         });
-        let mut caps = caps;
         if self.registry.is_some() {
             // Client `session/new.mcpServers` are written into the managed
-            // registry before the donor reads it.
+            // registry before (or dynamically refreshed while) the donor reads it.
             caps["_meta"] = json!({"roger": {"nativeMcpProfile": true}});
         }
+        self.client_auth_status = true;
+        self.client_quota = true;
         self.seed_quota().await;
         vec![result(
             id,
             json!({"protocolVersion":2,"info":{"name":"cascade","version":env!("CARGO_PKG_VERSION")},"capabilities":caps}),
         )]
+    }
+
+    async fn emit_account_snapshots(&mut self, out: &mut Vec<Out>) {
+        if self.client_auth_status
+            && let Ok((200..300, v)) = self
+                .call_status("GetAuthStatus", lifecycle::auth_status())
+                .await
+        {
+            let state = match v
+                .pointer("/authResult/hasValidAuth")
+                .and_then(Value::as_bool)
+            {
+                Some(true) => "authenticated",
+                Some(false) => "unauthenticated",
+                None => "unknown",
+            };
+            out.push(Out::Client(crate::acp::notification(
+                "auth/status_update",
+                json!({"state": state}),
+            )));
+        }
+        if self.client_quota {
+            self.seed_quota().await;
+            if let Some(q) = &self.quota
+                && q["pools"].as_array().is_some_and(|p| !p.is_empty())
+            {
+                out.push(Out::Client(crate::acp::notification(
+                    "quota/status_update",
+                    q.clone(),
+                )));
+            }
+        }
+    }
+
+    fn available_commands() -> Value {
+        json!([{
+            "type": "command",
+            "name": "compact",
+            "description": "Summarize conversation context"
+        }])
+    }
+
+    fn attach_setup_surface(&self, body: &mut Value, session: &Session, include_commands: bool) {
+        if let Some(base_id) = session.base_model.as_deref() {
+            let opts = self
+                .catalog
+                .config_options(base_id, session.thought_level.as_deref());
+            if !opts.is_empty() {
+                body["configOptions"] = Value::Array(opts);
+            }
+        }
+        if include_commands && (!self.catalog.is_empty() || self.server_mode) {
+            body["availableCommands"] = Self::available_commands();
+        }
+    }
+
+    fn emit_available_commands(&self, sid: &str, out: &mut Vec<Out>) {
+        if !self.catalog.is_empty() || self.server_mode {
+            out.push(update(
+                sid,
+                json!({
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": Self::available_commands(),
+                }),
+            ));
+        }
+    }
+
+    fn configure_session_model(
+        &self,
+        p: &Value,
+        fallback_base: Option<&str>,
+        fallback_effort: Option<&str>,
+        fallback_wire: Option<&str>,
+    ) -> Result<ModelSelection, String> {
+        let (req_model, req_effort) = requested_setup_options(p);
+        if self.catalog.is_empty() {
+            let wire = req_model.or_else(|| fallback_wire.map(str::to_owned));
+            return Ok(ModelSelection {
+                base: None,
+                effort: None,
+                wire,
+            });
+        }
+        let chosen = self.catalog.resolve(
+            req_model.as_deref().or(fallback_base),
+            req_effort.as_deref().or(fallback_effort),
+        )?;
+        Ok(match chosen {
+            Some((base, effort, wire)) => ModelSelection {
+                base: Some(base),
+                effort,
+                wire: Some(wire),
+            },
+            None => ModelSelection::default(),
+        })
     }
 
     async fn seed_quota(&mut self) {
@@ -443,13 +943,94 @@ impl Bridge {
             }
             return vec![];
         };
+        let has_id = f.get("id").is_some_and(|v| !v.is_null());
+        if method == "$/cancel_request" {
+            return vec![];
+        }
         if method == "initialize" {
             return self.initialize(id, p).await;
         }
         if !self.ready {
-            return vec![error(id, -32600, "Not initialized")];
+            return if has_id {
+                vec![error(id, -32600, "Not initialized")]
+            } else {
+                vec![]
+            };
         }
         match method {
+            "session/options" => {
+                if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                    return reply;
+                }
+                if !sid.is_empty() {
+                    let Some(session) = self.sessions.get(&sid).filter(|s| !s.closed) else {
+                        return vec![missing(id, &sid)];
+                    };
+                    let opts = session
+                        .base_model
+                        .as_deref()
+                        .map(|b| {
+                            self.catalog
+                                .config_options(b, session.thought_level.as_deref())
+                        })
+                        .unwrap_or_default();
+                    return vec![result(id, json!({"configOptions": opts}))];
+                }
+                let sel = match self.configure_session_model(p, None, None, None) {
+                    Ok(v) => v,
+                    Err(why) => return vec![error(id, -32602, &why)],
+                };
+                let opts = sel
+                    .base
+                    .as_deref()
+                    .map(|b| self.catalog.config_options(b, sel.effort.as_deref()))
+                    .unwrap_or_default();
+                vec![result(id, json!({"configOptions": opts}))]
+            }
+            "session/set_config_option" => {
+                if sid.is_empty() {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                }
+                let Some(config_id) = p["configId"].as_str().filter(|s| !s.is_empty()) else {
+                    return vec![error(id, -32602, "Missing configId")];
+                };
+                let Some(val) = p["value"].as_str().filter(|s| !s.is_empty()) else {
+                    return vec![error(id, -32602, "Expected string option value")];
+                };
+                if !self.sessions.get(&sid).is_some_and(|s| !s.closed) {
+                    return vec![missing(id, &sid)];
+                }
+                if self.catalog.is_empty() {
+                    if config_id == "model"
+                        && let Some(session) = self.sessions.get_mut(&sid)
+                    {
+                        session.model = Some(val.to_owned());
+                        return vec![result(id, json!({"configOptions": []}))];
+                    }
+                    return vec![error(id, -32602, "Unknown configId")];
+                }
+                let (cur_base, cur_effort) = {
+                    let s = &self.sessions[&sid];
+                    (s.base_model.clone(), s.thought_level.clone())
+                };
+                let resolved = match config_id {
+                    "model" => self.catalog.resolve(Some(val), cur_effort.as_deref()),
+                    "thought_level" => self.catalog.resolve(cur_base.as_deref(), Some(val)),
+                    _ => Err(format!("Unknown configId {config_id:?}")),
+                };
+                let (base, effort, wire) = match resolved {
+                    Ok(Some(found)) => found,
+                    Ok(None) => return vec![error(id, -32602, "No options available")],
+                    Err(why) => return vec![error(id, -32602, &why)],
+                };
+                let opts = self.catalog.config_options(&base, effort.as_deref());
+                if let Some(session) = self.sessions.get_mut(&sid) {
+                    session.base_model = Some(base);
+                    session.thought_level = effort;
+                    session.model = Some(wire);
+                }
+                vec![result(id, json!({"configOptions": opts}))]
+            }
             "session/new" => {
                 let declared: Vec<Value> = p["mcpServers"]
                     .as_array()
@@ -457,10 +1038,10 @@ impl Bridge {
                     .unwrap_or_default();
                 if !self.bootstrapped {
                     if !declared.is_empty() {
-                        let Some(registry) = self.registry.clone() else {
+                        if self.registry.is_none() {
                             return vec![error(id, -32602, "mcpServers need a managed profile")];
-                        };
-                        if let Err(e) = self.merge_declarations(&declared, &registry) {
+                        }
+                        if let Err(e) = self.sync_declarations(&declared).await {
                             return vec![error(id, -32603, &e)];
                         }
                     }
@@ -468,31 +1049,51 @@ impl Bridge {
                         return reply;
                     }
                 } else if !declared.is_empty() {
-                    // The worker has read the registry; a later declaration
-                    // would be silently ignored by the donor.
-                    return vec![error(
-                        id,
-                        -32602,
-                        "mcpServers are accepted only on the first session/new",
-                    )];
+                    if !self.server_mode {
+                        return vec![error(
+                            id,
+                            -32602,
+                            "mcpServers are accepted only on the first session/new",
+                        )];
+                    }
+                    if let Err(e) = self.sync_declarations(&declared).await {
+                        return vec![error(id, -32603, &e)];
+                    }
                 }
-                let Ok(params) = lifecycle::start(p) else {
+                let sel = match self.configure_session_model(p, None, None, None) {
+                    Ok(v) => v,
+                    Err(why) => return vec![error(id, -32602, &why)],
+                };
+                let Ok(mut params) = lifecycle::start(p, self.agent_script.as_ref()) else {
                     return vec![error(id, -32602, "Invalid session start")];
                 };
+                if let Some(wire) = &sel.wire
+                    && params.get("requestedModel").is_some()
+                {
+                    params["requestedModel"] = json!(wire);
+                }
                 match self.call("StartCascade", params).await {
                     Ok(v) => {
                         let Some(new_sid) = v["cascadeId"].as_str().map(str::to_owned) else {
                             return vec![error(id, -32603, "No cascade id returned")];
                         };
-                        self.sessions.insert(
-                            new_sid.clone(),
-                            Session {
-                                model: p["model"].as_str().map(str::to_owned),
-                                ..Default::default()
-                            },
-                        );
+                        let mut seen = project::Seen::default();
+                        seen.cursors = true;
+                        let session = Session {
+                            model: sel.wire,
+                            base_model: sel.base,
+                            thought_level: sel.effort,
+                            system_prompt_append: lifecycle::extract_system_prompt_append(p),
+                            seen,
+                            ..Default::default()
+                        };
+                        let mut body = json!({"sessionId": new_sid});
+                        self.attach_setup_surface(&mut body, &session, true);
+                        self.sessions.insert(new_sid.clone(), session);
                         self.open_stream(&new_sid);
-                        vec![result(id, json!({"sessionId": new_sid}))]
+                        let mut out = vec![result(id, body)];
+                        self.emit_account_snapshots(&mut out).await;
+                        out
                     }
                     Err(e) => vec![error(id, -32603, &e)],
                 }
@@ -501,16 +1102,18 @@ impl Bridge {
                 let Ok(mut params) = lifecycle::prompt(&sid, p) else {
                     return vec![error(id, -32602, "Expected a nonempty text prompt")];
                 };
-                if !self.sessions.contains_key(&sid) {
+                if !self.sessions.get(&sid).is_some_and(|s| !s.closed) {
                     return vec![missing(id, &sid)];
                 }
                 self.first_send_gate().await;
                 let Some(session) = self.sessions.get_mut(&sid) else {
                     return vec![missing(id, &sid)];
                 };
-                if let Some(model) = session.model.clone() {
-                    params["cascadeConfig"] = lifecycle::planner_config(Some(&model));
-                }
+                let prompt_model = session.model.as_deref().or_else(|| p["model"].as_str());
+                params["cascadeConfig"] = lifecycle::planner_config_with_prompt(
+                    prompt_model,
+                    session.system_prompt_append.as_deref(),
+                );
                 let mid = uuid::Uuid::now_v7().to_string();
                 params["clientMessageId"] = json!(mid);
                 let admitted = params["items"]
@@ -537,6 +1140,28 @@ impl Bridge {
                 }
             }
             "session/list" => {
+                let archive_filter = match p.get("archived").and_then(Value::as_str) {
+                    None | Some("exclude") => "exclude",
+                    Some("include") => "include",
+                    Some("only") => "only",
+                    Some(_) => return vec![error(id, -32602, "Invalid archived filter")],
+                };
+                let offset = match p.get("cursor").filter(|v| !v.is_null()) {
+                    None => 0_usize,
+                    Some(v) => {
+                        let Some(raw) = v.as_str() else {
+                            return vec![error(id, -32602, "Invalid cursor")];
+                        };
+                        let Some(num) = raw
+                            .strip_prefix("offset:")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .filter(|n| *n > 0)
+                        else {
+                            return vec![error(id, -32602, &format!("invalid cursor: {raw}"))];
+                        };
+                        num
+                    }
+                };
                 if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
                     return reply;
                 }
@@ -548,6 +1173,19 @@ impl Bridge {
                         let mut rows: Vec<(Option<String>, Value)> = Vec::new();
                         if let Some(map) = v["trajectorySummaries"].as_object() {
                             for (key, summary) in map {
+                                let is_archived = summary
+                                    .pointer("/annotations/archived")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                let keep = match archive_filter {
+                                    "exclude" => !is_archived,
+                                    "include" => true,
+                                    "only" => is_archived,
+                                    _ => false,
+                                };
+                                if !keep {
+                                    continue;
+                                }
                                 let Some(row) = session_info(key, summary) else {
                                     continue;
                                 };
@@ -561,13 +1199,37 @@ impl Bridge {
                             }
                         }
                         rows.sort_by(|a, b| b.0.cmp(&a.0));
-                        let sessions: Vec<Value> = rows.into_iter().map(|(_, row)| row).collect();
-                        vec![result(id, json!({"sessions": sessions}))]
+                        let total = rows.len();
+                        if offset > 0 && offset >= total {
+                            let raw = p["cursor"].as_str().unwrap_or_default();
+                            return vec![error(id, -32602, &format!("invalid cursor: {raw}"))];
+                        }
+                        let page: Vec<Value> = rows
+                            .into_iter()
+                            .skip(offset)
+                            .take(LIST_PAGE_SIZE)
+                            .map(|(_, row)| row)
+                            .collect();
+                        let mut body = json!({"sessions": page});
+                        if offset + page.len() < total {
+                            body["nextCursor"] = json!(format!("offset:{}", offset + page.len()));
+                        }
+                        vec![result(id, body)]
                     }
                     Err(e) => vec![error(id, -32603, &e)],
                 }
             }
             "session/resume" => {
+                let declared: Vec<Value> = p["mcpServers"]
+                    .as_array()
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                if self.server_mode
+                    && !declared.is_empty()
+                    && let Err(e) = self.sync_declarations(&declared).await
+                {
+                    return vec![error(id, -32603, &e)];
+                }
                 if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
                     return reply;
                 }
@@ -576,40 +1238,142 @@ impl Bridge {
                 };
                 match self.call("LoadTrajectory", params).await {
                     Ok(_) => {
+                        let (prev_base, prev_effort, prev_wire) = self
+                            .sessions
+                            .get(&sid)
+                            .map(|s| {
+                                (
+                                    s.base_model.clone(),
+                                    s.thought_level.clone(),
+                                    s.model.clone(),
+                                )
+                            })
+                            .unwrap_or((None, None, None));
+                        let sel = match self.configure_session_model(
+                            p,
+                            prev_base.as_deref(),
+                            prev_effort.as_deref(),
+                            prev_wire.as_deref(),
+                        ) {
+                            Ok(v) => v,
+                            Err(why) => return vec![error(id, -32602, &why)],
+                        };
+                        let append = lifecycle::extract_system_prompt_append(p);
                         let session = self.sessions.entry(sid.clone()).or_default();
+                        session.seen.cursors = true;
                         session.closing = false;
                         session.closed = false;
                         session.close_reply = None;
+                        if sel.base.is_some() || sel.wire.is_some() {
+                            session.base_model = sel.base;
+                            session.thought_level = sel.effort;
+                            session.model = sel.wire;
+                        }
+                        if append.is_some() {
+                            session.system_prompt_append = append;
+                        }
+                        let mut body = json!({"sessionId": sid});
+                        let snapshot_session = Session {
+                            base_model: session.base_model.clone(),
+                            thought_level: session.thought_level.clone(),
+                            ..Default::default()
+                        };
+                        self.attach_setup_surface(&mut body, &snapshot_session, true);
+                        let mut out = Vec::new();
+                        if p.get("replayFrom").is_some_and(|v| !v.is_null()) {
+                            let steps = self
+                                .call(
+                                    "GetCascadeTrajectorySteps",
+                                    lifecycle::trajectory_steps(&sid),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| v["steps"].as_array().cloned())
+                                .unwrap_or_default();
+                            out.extend(
+                                project::replay_steps(&sid, &steps)
+                                    .into_iter()
+                                    .map(Out::Client),
+                            );
+                        }
                         self.open_stream(&sid);
-                        vec![
-                            // vocab-allow: ACP state_update wire value required before the resume response
-                            update(
-                                &sid,
-                                // vocab-allow: ACP state_update wire value
-                                json!({"sessionUpdate":"state_update","state":"idle","background":[]}),
-                            ),
-                            result(id, json!({"sessionId": sid})),
-                        ]
+                        // vocab-allow: ACP state_update wire value required before the resume response
+                        out.push(update(
+                            &sid,
+                            // vocab-allow: ACP state_update wire value
+                            json!({"sessionUpdate":"state_update","state":"idle","background":[]}),
+                        ));
+                        out.push(result(id, body));
+                        self.emit_account_snapshots(&mut out).await;
+                        out
                     }
                     Err(_) => vec![missing(id, &sid)],
                 }
             }
             "session/fork" => {
+                let declared: Vec<Value> = p["mcpServers"]
+                    .as_array()
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                if self.server_mode
+                    && !declared.is_empty()
+                    && let Err(e) = self.sync_declarations(&declared).await
+                {
+                    return vec![error(id, -32603, &e)];
+                }
                 if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
                     return reply;
                 }
-                let Ok(params) = lifecycle::fork(p) else {
+                let Ok(params) = lifecycle::fork(p, self.agent_script.as_ref()) else {
                     return vec![error(id, -32602, "Missing sessionId")];
                 };
-                match self.call("ForkConversation", params).await {
-                    Ok(v) => {
+                match self.call_status("ForkConversation", params).await {
+                    Ok((200..300, v)) => {
                         let Some(child) = v["newCascadeId"].as_str().map(str::to_owned) else {
                             return vec![error(id, -32603, "Fork returned no child")];
                         };
-                        self.sessions.insert(child.clone(), Session::default());
+                        let (src_base, src_effort, src_wire, src_append) = self
+                            .sessions
+                            .get(&sid)
+                            .map(|s| {
+                                (
+                                    s.base_model.clone(),
+                                    s.thought_level.clone(),
+                                    s.model.clone(),
+                                    s.system_prompt_append.clone(),
+                                )
+                            })
+                            .unwrap_or((None, None, None, None));
+                        let sel = match self.configure_session_model(
+                            p,
+                            src_base.as_deref(),
+                            src_effort.as_deref(),
+                            src_wire.as_deref(),
+                        ) {
+                            Ok(v) => v,
+                            Err(why) => return vec![error(id, -32602, &why)],
+                        };
+                        let mut seen = project::Seen::default();
+                        seen.cursors = true;
+                        let child_session = Session {
+                            model: sel.wire,
+                            base_model: sel.base,
+                            thought_level: sel.effort,
+                            system_prompt_append: lifecycle::extract_system_prompt_append(p)
+                                .or(src_append),
+                            seen,
+                            ..Default::default()
+                        };
+                        let mut body = json!({"sessionId": child});
+                        self.attach_setup_surface(&mut body, &child_session, false);
+                        self.sessions.insert(child.clone(), child_session);
                         self.open_stream(&child);
-                        vec![result(id, json!({"sessionId": child}))]
+                        let mut out = vec![result(id, body)];
+                        self.emit_available_commands(&child, &mut out);
+                        out
                     }
+                    Ok((404, _)) => vec![missing(id, &sid)],
+                    Ok((code, _)) => vec![error(id, -32603, &format!("sidecar HTTP {code}"))],
                     Err(e) => vec![error(id, -32603, &e)],
                 }
             }
@@ -640,16 +1404,52 @@ impl Bridge {
                         .call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid))
                         .await;
                 }
-                out.push(result(id, json!({})));
+                if has_id {
+                    out.push(result(id, json!({})));
+                }
                 out
             }
             "tool_call/cancel" => {
-                let indices: Vec<i64> = p["stepIndices"]
+                if sid.is_empty() {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                }
+                let mut indices: Vec<i64> = p["stepIndices"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_i64)
                     .collect();
+                if indices.is_empty() {
+                    let Some(tool_id) = p["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
+                        return vec![error(id, -32602, "Missing toolCallId")];
+                    };
+                    if let Some(idx) = self
+                        .sessions
+                        .get(&sid)
+                        .and_then(|s| s.seen.tool_indices.get(tool_id).copied())
+                    {
+                        indices.push(idx);
+                    } else if let Ok(v) = self
+                        .call(
+                            "GetCascadeTrajectorySteps",
+                            lifecycle::trajectory_steps(&sid),
+                        )
+                        .await
+                    {
+                        for (idx, step) in v["steps"].as_array().into_iter().flatten().enumerate() {
+                            if step
+                                .pointer("/metadata/toolCall/id")
+                                .and_then(Value::as_str)
+                                == Some(tool_id)
+                            {
+                                indices.push(idx as i64);
+                            }
+                        }
+                    }
+                    if indices.is_empty() {
+                        return vec![error(id, -32602, "Unknown toolCallId")];
+                    }
+                }
                 match self
                     .call(
                         "CancelCascadeSteps",
@@ -658,6 +1458,82 @@ impl Bridge {
                     .await
                 {
                     Ok(_) => vec![result(id, json!({}))],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "terminal/cancel" => {
+                if sid.is_empty() {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                }
+                let Some(tid) = p["terminalId"].as_str().filter(|s| !s.is_empty()) else {
+                    return vec![error(id, -32602, "Missing terminalId")];
+                };
+                match self
+                    .call("CloseTerminal", lifecycle::close_terminal(tid))
+                    .await
+                {
+                    Ok(_) => vec![result(id, json!({}))],
+                    Err(e) => vec![error(id, -32603, &e)],
+                }
+            }
+            "session/archive" | "session/unarchive" => {
+                if sid.is_empty() {
+                    return vec![error(id, -32602, "Missing sessionId")];
+                }
+                let archive = method == "session/archive";
+                if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
+                    return reply;
+                }
+                let is_open = self.sessions.get(&sid).is_some_and(|s| !s.closed);
+                if !is_open {
+                    match self
+                        .call_status("GetConversationMetadata", lifecycle::metadata(&sid))
+                        .await
+                    {
+                        Ok((200..300, _)) => {}
+                        Ok((404, _)) => return vec![missing(id, &sid)],
+                        Ok((code, _)) => {
+                            return vec![error(id, -32603, &format!("sidecar HTTP {code}"))];
+                        }
+                        Err(e) => return vec![error(id, -32603, &e)],
+                    }
+                }
+                let mut prelude = Vec::new();
+                if archive && is_open {
+                    let mut child_ids = Vec::new();
+                    if let Some(session) = self.sessions.get_mut(&sid) {
+                        child_ids.extend(session.children.keys().cloned());
+                        for (_, handle) in session.children.drain() {
+                            handle.abort();
+                        }
+                        session.seen.request_cancel();
+                        session.closing = true;
+                        session.closed = true;
+                        session.close_reply = None;
+                    }
+                    let _ = self
+                        .call("CancelCascadeInvocation", lifecycle::close(&sid))
+                        .await;
+                    self.abort_elicitations(&sid, &mut prelude).await;
+                    for conv in child_ids {
+                        let _ = self
+                            .call("CancelCascadeInvocation", lifecycle::close(&conv))
+                            .await;
+                    }
+                }
+                match self
+                    .call_status(
+                        "UpdateConversationAnnotations",
+                        lifecycle::set_archived(&sid, archive),
+                    )
+                    .await
+                {
+                    Ok((200..300, _)) => {
+                        prelude.push(result(id, json!({})));
+                        prelude
+                    }
+                    Ok((404, _)) => vec![missing(id, &sid)],
+                    Ok((code, _)) => vec![error(id, -32603, &format!("sidecar HTTP {code}"))],
                     Err(e) => vec![error(id, -32603, &e)],
                 }
             }
@@ -877,10 +1753,13 @@ impl Bridge {
                             .await;
                     }
                 }
-                match self
+                let primary = self
                     .call_status("DeleteCascadeTrajectory", lifecycle::delete(&sid))
-                    .await
-                {
+                    .await;
+                let _ = self
+                    .call_status("JetboxDeleteSummary", lifecycle::delete(&sid))
+                    .await;
+                match primary {
                     Ok((200..300, _)) => {
                         self.sessions.remove(&sid);
                         prelude.push(result(id, json!({})));
@@ -1179,16 +2058,31 @@ impl Bridge {
 
 async fn serve(
     mut acp: crate::acp::Adapter,
-    program: &str,
-    args: &[String],
-    profile: &profile::ProfileSpec,
+    parsed: &profile::ParsedArgs,
     mcp_expected: Vec<String>,
-    mcp_wait: Duration,
-    bootstrap_timeout: Duration,
 ) -> io::Result<()> {
-    let mut launch_args = args.to_vec();
+    let program = parsed.program.as_str();
+    let profile = &parsed.profile;
+    let home_overlay = parsed.home_overlay;
+    let agent_name = parsed.agent_name.clone();
+    let mcp_wait = Duration::from_millis(parsed.mcp_ready_wait_ms);
+    let bootstrap_timeout = Duration::from_millis(parsed.bootstrap_timeout_ms);
+    let mut launch_args = parsed.donor_args.clone();
+    let overlay = if home_overlay {
+        Some(profile::HomeOverlay::prepare(profile)?)
+    } else {
+        None
+    };
     let prepared = profile::prepare(profile)?;
-    let registry = prepared.clone();
+    let profile_registry = prepared
+        .as_ref()
+        .map(|(_, dir)| profile::Registry::new(dir, profile));
+    let active_registry = overlay
+        .as_ref()
+        .map(profile::HomeOverlay::registry)
+        .or(profile_registry);
+    let daemon_dir = overlay.as_ref().map(|o| o.daemon_dir().to_path_buf());
+    let daemon_info = overlay.as_ref().map(|o| o.daemon_info_path().to_path_buf());
     if let Some((flag, dir)) = prepared {
         if launch_args
             .iter()
@@ -1215,9 +2109,11 @@ async fn serve(
     // teardown can signal all of them, not just the frontend.
     #[cfg(unix)]
     command.process_group(0);
+    command.args(&launch_args).envs(config.environment());
+    if let Some(ov) = &overlay {
+        command.env("HOME", ov.home_dir());
+    }
     command
-        .args(&launch_args)
-        .envs(config.environment())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1231,23 +2127,25 @@ async fn serve(
     let mut donor_out = BufReader::new(child.stdout.take().unwrap()).lines();
     let donor_in = child.stdin.take().unwrap();
     let (donor_tx, donor_replies) = mpsc::unbounded_channel();
-    // The donor is not bootstrapped here: the session worker reads the
-    // managed registry once, when the bootstrap session/new starts it, so the
-    // bootstrap waits for the first client request that needs the donor
-    // (see `Bridge::bootstrap`).
 
-    // Port discovery walks the whole tree from the spawned process: the
-    // listener may bind in that process itself or in a session worker, and
-    // registered MCP servers add unrelated children, so no child is a safe guess.
     host.pid_slot()
         .store(root_pid, std::sync::atomic::Ordering::Release);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut bridge = Bridge {
         ready: false,
+        server_mode: home_overlay,
+        daemon_dir,
+        daemon_info,
+        agent_name,
+        agent_script: None,
+        agent_script_checked: false,
+        catalog: ModelCatalog::default(),
         host: Some(host),
         sessions: HashMap::new(),
         quota: None,
+        client_auth_status: false,
+        client_quota: false,
         updates: tx,
         elicit_text: false,
         client_form: false,
@@ -1262,9 +2160,7 @@ async fn serve(
         bootstrapped: false,
         bootstrap_timeout,
         listener_until: None,
-        registry: registry
-            .as_ref()
-            .map(|(_, dir)| profile::Registry::new(dir, profile)),
+        registry: active_registry,
     };
     // Forward donor replies (the bootstrap's) to the bridge and discard
     // anything else, so the pipe cannot fill.
@@ -1315,21 +2211,11 @@ async fn serve(
 
 pub(super) async fn run(args: &[String]) -> Result<(), String> {
     let parsed = profile::parse_args(args)?;
-    let mcp_expected = profile::registry_names(&parsed.profile)
+    let mcp_expected = profile::registry_names(&parsed.profile, parsed.home_overlay)
         .map_err(|e| format!("cascade MCP registry: {e}"))?;
-    crate::acp::Adapter::serve(|acp| {
-        serve(
-            acp,
-            &parsed.program,
-            &parsed.donor_args,
-            &parsed.profile,
-            mcp_expected,
-            Duration::from_millis(parsed.mcp_ready_wait_ms),
-            Duration::from_millis(parsed.bootstrap_timeout_ms),
-        )
-    })
-    .await
-    .map_err(|e| format!("cascade transport: {e}"))
+    crate::acp::Adapter::serve(|acp| serve(acp, &parsed, mcp_expected))
+        .await
+        .map_err(|e| format!("cascade transport: {e}"))
 }
 
 #[cfg(test)]

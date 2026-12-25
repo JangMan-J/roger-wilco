@@ -1421,7 +1421,7 @@ async fn negotiate(
     let mut bridge_tag: Option<String> = None;
     #[cfg(unix)]
     let mut lend = lend::Profile::from_config(config)
-        .map(lend::Relay::new)
+        .map(|p| lend::Relay::new(p, ingress.tools.pending_hooks.clone()))
         .transpose()?;
     let mut hooks = ingress.hooks.take();
     loop {

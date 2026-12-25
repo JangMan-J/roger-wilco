@@ -92,6 +92,7 @@ struct Call {
 
 pub(super) struct Relay {
     profile: Profile,
+    pending_hooks: Option<crate::PendingHookCalls>,
     prefix: String,
     next: u64,
     loans: HashMap<u64, Loan>,
@@ -101,12 +102,16 @@ pub(super) struct Relay {
 }
 
 impl Relay {
-    pub(super) fn new(profile: Profile) -> Result<Self, Error> {
+    pub(super) fn new(
+        profile: Profile,
+        pending_hooks: Option<crate::PendingHookCalls>,
+    ) -> Result<Self, Error> {
         let mut bytes = [0; 16];
         roger::fill_os_random(&mut bytes).map_err(acp_error)?;
         let (tx, events) = mpsc::unbounded_channel();
         Ok(Self {
             profile,
+            pending_hooks,
             prefix: format!("roger-lend:{}:", roger::hex_encode(&bytes)),
             next: 0,
             loans: HashMap::new(),
@@ -416,6 +421,21 @@ impl Relay {
         }
         if !params["_meta"].is_object() {
             params["_meta"] = json!({});
+        }
+        if method == "tools/call"
+            && let Some(hooks) = &self.pending_hooks
+            && !params["_meta"].as_object().is_some_and(|m| {
+                m.keys().any(|k| {
+                    matches!(
+                        k.rsplit('/').next(),
+                        Some("callId" | "toolCallId" | "toolUseId")
+                    )
+                })
+            })
+            && let Some(name) = params["name"].as_str()
+            && let Some(call_id) = hooks.take_unambiguous(name, &params["arguments"])
+        {
+            params["_meta"]["roger/toolCallId"] = json!(call_id);
         }
         params["_meta"][PROTOCOL] = json!(VERSION);
         // The host does not ask the donor or its tool client to answer MCP forms.

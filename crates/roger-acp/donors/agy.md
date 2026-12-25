@@ -2,11 +2,72 @@
 
 [How to use these pages](README.md) · [Words](../design/glossary.md) · [Settled](../design/defense-ledger.md)
 
-**Settled by the operator, 23 December 2026.** We have full control of `agy`: shown on 1.6.3 in 23-prompt and 13-prompt Pi-ACP sessions and on 1.6.4 controls. Unmodified `agy acp --process-per-session` keeps its own loop and cached Google sign-in while using the host's tools lent over MCP stdio, with built-in workspace tools denied through the `bridge` agent profile and `setup_meta`.
+**Settled by the operator, 25 December 2026.** `agy` 1.6.4 runs as a native ACPv2 target via `roger acp cascade --home-overlay --agent-name bridge -- agy server run` (with `agy acp --process-per-session` + `sidecar_rpc` retained as an alternate v1-adaptive route). Each connection isolates `daemon/cli-server.json`, `log/`, `plugins/`, and `mcp_config.json` inside a `HOME` overlay that preserves cached Google sign-in and stored trajectories/summaries, denies built-in workspace tools through `GetAgentScripts` (`agentScriptItem: bridge`), lends Pi-ACP tools over stdio MCP (`lend.rs` + `RefreshMcpServers`), and speaks Connect-RPC directly over `daemon/cli-server.json`.
 
-## How it is started
+## How it is started (`agy server run` via `roger acp cascade`)
 
-Stock `agy acp --worker` sets `singleSession: true` and exits when its session closes; `agy acp --process-per-session` spawns an isolated worker per session and accepts multiple sessions on one connection. When hooks are active, Roger appends `hook_args` (`--agent=bridge`, `--include-default-customizations=false`, `--gemini-dir={overlay}/.gemini`), stages `.gemini/config/agents/bridge.md` inside a `HOME` overlay that preserves `~/.gemini` and `~/.gemini/config` (reusing cached auth without mutating global customizations), disables built-in workspace tools when MCP tools are lent (`setup_meta`), and reaches each worker's loopback Connect-RPC `LanguageServerService` via `sidecar_rpc`:
+`agy server run` starts `LanguageServerService` and `product.v1.ConversationService` in the foreground, acquires `<HOME>/.gemini/antigravity-cli/daemon/cli-server.lock`, and writes `{pid, port, csrfToken}` atomically to `daemon/cli-server.json` (inspectable with `agy server status`). `roger acp cascade --home-overlay --agent-name bridge` watches `daemon/` via `inotify` (no fake `agy acp` bootstrap trajectory or `/proc/net/tcp` port scan), stages `pi` stdio MCP loans dynamically with `RefreshMcpServers`, loads `GetCascadeModelConfigData` (`23` variants → `8` base models + `thought_level` `[low, medium, high, xhigh]`), and passes the `"bridge"` entry from `GetAgentScripts` as `StartCascadeRequest.agentScriptItem`:
+
+```json
+{
+  "id": "agy",
+  "harness": "agy",
+  "harness_label": "Antigravity",
+  "acp_version": 2,
+  "transport": "local",
+  "command": "roger",
+  "args": [
+    "acp",
+    "cascade",
+    "--home-overlay",
+    "--agent-name",
+    "bridge",
+    "--",
+    "agy",
+    "server",
+    "run"
+  ],
+  "exclude_models": [
+    "gemini-pro-orchestrator*"
+  ],
+  "hooks": {
+    "transport": "command",
+    "format": "named_event_groups",
+    "overlay": {
+      "env_key": "HOME",
+      "base_dir": "~",
+      "preserve_subdirs": [
+        ".gemini",
+        ".gemini/config"
+      ],
+      "config_rel_path": ".gemini/config/hooks.json",
+      "staged_files": [
+        {
+          "rel_path": ".gemini/config/agents/bridge.md",
+          "content": "<see bridge.md below>"
+        }
+      ],
+      "session_files": [
+        {
+          "rel_path": ".gemini/antigravity-cli/annotations/{session_id}.pbtxt",
+          "content": "title: \"ACPx Session\"\n"
+        }
+      ]
+    },
+    "reply_style": "inject_system_steps",
+    "events": [
+      { "wire_event": "SessionStart", "kind": "session_start", "matcher": null, "timeout_secs": 5 },
+      { "wire_event": "PreToolUse", "kind": "tool_before", "matcher": "*", "timeout_secs": 5 },
+      { "wire_event": "PostToolUse", "kind": "tool_after", "matcher": "*", "timeout_secs": 5 },
+      { "wire_event": "Stop", "kind": "work_complete", "matcher": null, "timeout_secs": 5 }
+    ]
+  }
+}
+```
+
+### Alternate v1-adaptive route (`agy acp --process-per-session` + `sidecar_rpc`)
+
+Stock `agy acp --worker` sets `singleSession: true` and exits when its session closes; `agy acp --process-per-session` spawns an isolated worker per session and accepts multiple sessions on one connection. When hooks are active on the v1 route, Roger appends `hook_args` (`--agent=bridge`, `--include-default-customizations=false`, `--gemini-dir={overlay}/.gemini`), disables built-in workspace tools when MCP tools are lent (`setup_meta`), and reaches each worker's loopback Connect-RPC `LanguageServerService` via `sidecar_rpc` (including dual-store `delete` with `summary_path: "/exa.language_server_pb.LanguageServerService/JetboxDeleteSummary"` and `auth_status`):
 
 ```json
 {
@@ -145,6 +206,7 @@ Stock `agy acp --worker` sets `singleSession: true` and exits when its session c
     },
     "delete": {
       "path": "/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory",
+      "summary_path": "/exa.language_server_pb.LanguageServerService/JetboxDeleteSummary",
       "session_field": "cascadeId"
     },
     "auth_status": {
@@ -217,6 +279,10 @@ Measured on `agy` 1.6.3 (13-prompt Carbon session on Pi-ACP `183f8884d` / Roger 
 - **Quota — Pass (`Implemented` / `Accessible`).** `sidecar_rpc.quota` (`RetrieveUserQuotaSummary`) delivered both unsolicited `quota/status_update` and zero-inference `quota/status` across 4 real pools (`gemini-weekly`, `gemini-5h`, `3p-weekly`, `3p-5h`).
 - **Model error — Gap (`Untested`).** No genuine model/provider failure occurred during the live sessions.
 
-## Alternate route: `roger acp cascade` (`1.6.4`)
+## Live `roger acp cascade` (`agy server run`, `1.6.4`)
 
-Native loopback Connect-RPC bridge ([cascade/mod.rs](../src/cascade/mod.rs)). On 25 December 2026 against signed-in `agy` 1.6.4, `auth/status` (`GetAuthStatus`), `session/status` (`GetConversationMetadata`), `session/set_title` (`UpdateConversationAnnotations` on open and saved sessions), `session/list` (`GetAllCascadeTrajectories`), and `session/delete` (`DeleteCascadeTrajectory` removing `.db`, `.pbtxt`, and `brain/<sid>/`) all passed live (`0` `measure.py` findings). Long-session Pi-ACP model selection on `cascade` still lacks a `configOptions` model selector (`GetCascadeModelConfigData` exposes 23 models read-only and is the next wire-up).
+Verified on 25 December 2026 against signed-in `agy` 1.6.4 and Pi-ACP `584b79c9c` (`0` `tests/acp-coverage/v2/measure.py` issues across live ACPv2 traces):
+
+- **Zero-inference catalog and options (`session/options`, `session/new`, `session/set_config_option`).** `roger acp list --stream --target agy` and `pi-acp --list-models agy` discovered `agy/gemini-4-neon`, `agy/gemini-4-carbon`, `agy/gemini-helium`, `agy/gemini-4-hydrogen`, `agy/claude-opus-5-5`, and `agy/claude-sonnet-5-5` (filtering `gemini-pro-orchestrator*`) from `GetCascadeModelConfigData`, projecting per-model `thought_level` (`[low, medium, high, xhigh]`) onto `plannerConfig.planModel`.
+- **Lent Pi tools with built-in workspace tools stripped.** In live `pi-acp --provider ACPx --model agy/gemini-helium`, `GetAgentScripts` (`agentScriptItem: bridge`) exposed only `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (neither `read_file` nor `run_command`), executed Pi's lent `read` tool over `lend.rs` (with hook-linked `roger/toolCallId` stamping), and cold `pi-acp -c` resumed the same cascade across a fresh `agy server run` process and recalled the witness codeword without tools.
+- **Full lifecycle, compaction, rewind, fork, archive, and dual-store delete.** Live `roger acp open agy/gemini-helium` verified `auth/status` + `auth/status_update` (`GetAuthStatus`), `quota/status` + `quota/status_update` (`RetrieveUserQuotaSummary`), `available_commands_update` + `/compact` (`compaction_update` `in_progress` → `completed` with summary), `session/fork` (`ForkConversation` at step cursor), `session/rewind` (`RevertToCascadeStep` with `conversationOnly: true` → `session_rewound`), `session/archive` / `session/unarchive` (`UpdateConversationAnnotations` `archived: true|false` + `session/list` `exclude|include|only` filtering and cursor validation), cold `session/resume` with `replayFrom` (`GetCascadeTrajectorySteps` → `replay_complete`), `session/status` (`open`, `saved`, `-32002`), and dual-store `session/delete` (`DeleteCascadeTrajectory` + `JetboxDeleteSummary`).

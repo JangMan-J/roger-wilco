@@ -82,7 +82,13 @@ pub(super) enum Outcome {
 
 impl Outcome {
     pub(super) fn log(&self, expected: &[String]) {
-        let names = |v: &[String]| if v.is_empty() { "none".to_owned() } else { v.join(", ") };
+        let names = |v: &[String]| {
+            if v.is_empty() {
+                "none".to_owned()
+            } else {
+                v.join(", ")
+            }
+        };
         match self {
             Self::Satisfied => eprintln!(
                 "cascade: MCP servers ready before first send ({})",
@@ -97,9 +103,9 @@ impl Outcome {
                 "cascade: first send proceeding, MCP servers failed [{}]",
                 failed.join(", ")
             ),
-            Self::Unreachable(why) => eprintln!(
-                "cascade: first send proceeding, MCP readiness unavailable: {why}"
-            ),
+            Self::Unreachable(why) => {
+                eprintln!("cascade: first send proceeding, MCP readiness unavailable: {why}")
+            }
         }
     }
 }
@@ -120,9 +126,7 @@ pub(super) async fn wait(
             // Ready and failed snapshots return below, so the stream can
             // only end or time out while a name is still pending.
             Ok(None) => {
-                return Outcome::Unreachable(format!(
-                    "readiness stream ended with {last:?}"
-                ))
+                return Outcome::Unreachable(format!("readiness stream ended with {last:?}"));
             }
             Err(_) => {
                 let Verdict::Pending(pending) = last else {
@@ -187,12 +191,18 @@ mod tests {
         // Another server's READY does not count; an absent name is pending.
         let other = frame(&[("serverInfo_name", "MCP_SERVER_STATUS_READY")]);
         assert_eq!(assess(&other, &expected()), Verdict::Pending(expected()));
-        for failed in ["MCP_SERVER_STATUS_ERROR", "MCP_SERVER_STATUS_DISABLED_BY_ADMIN"] {
+        for failed in [
+            "MCP_SERVER_STATUS_ERROR",
+            "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
+        ] {
             let broken = frame(&[("late_marker", failed)]);
             assert_eq!(assess(&broken, &expected()), Verdict::Failed(expected()));
         }
         // Partial readiness reports the remainder.
-        let two = frame(&[("alpha", "MCP_SERVER_STATUS_READY"), ("beta", "MCP_SERVER_STATUS_PENDING")]);
+        let two = frame(&[
+            ("alpha", "MCP_SERVER_STATUS_READY"),
+            ("beta", "MCP_SERVER_STATUS_PENDING"),
+        ]);
         assert_eq!(
             assess(&two, &["alpha".into(), "beta".into()]),
             Verdict::Pending(vec!["beta".into()])
@@ -204,7 +214,8 @@ mod tests {
     async fn all_ready_first_frame_is_immediate() {
         let begun = begun();
         let (tx, rx) = unbounded_channel();
-        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_READY")])).unwrap();
+        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_READY")]))
+            .unwrap();
         // Virtual time only advances through the budget if the verdict waits;
         // the first frame settles it.
         let outcome = wait(rx, &expected(), Duration::from_secs(30)).await;
@@ -215,11 +226,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn delayed_ready_waits_for_the_transition_frame() {
         let (tx, rx) = unbounded_channel();
-        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_PENDING")])).unwrap();
+        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_PENDING")]))
+            .unwrap();
         let sender = tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            sender.send(frame(&[("late_marker", "MCP_SERVER_STATUS_READY")])).unwrap();
+            sender
+                .send(frame(&[("late_marker", "MCP_SERVER_STATUS_READY")]))
+                .unwrap();
         });
         let outcome = wait(rx, &expected(), Duration::from_secs(30)).await;
         assert_eq!(outcome, Outcome::Satisfied);
@@ -229,7 +243,8 @@ mod tests {
     async fn never_ready_times_out_and_reports_the_pending_name() {
         let begun = begun();
         let (tx, rx) = unbounded_channel();
-        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_PENDING")])).unwrap();
+        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_PENDING")]))
+            .unwrap();
         // `tx` stays alive: the stream is open and silent, so the budget, not
         // a close, ends the wait.
         let outcome = wait(rx, &expected(), Duration::from_millis(50)).await;
@@ -243,7 +258,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_closed_stream_before_ready_is_unreachable_not_a_timeout() {
         let (tx, rx) = unbounded_channel();
-        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_PENDING")])).unwrap();
+        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_PENDING")]))
+            .unwrap();
         drop(tx);
         let outcome = wait(rx, &expected(), Duration::from_secs(30)).await;
         assert!(matches!(outcome, Outcome::Unreachable(_)), "{outcome:?}");
@@ -253,7 +269,11 @@ mod tests {
     async fn failed_status_ends_the_wait_without_waiting_for_the_budget() {
         let begun = begun();
         let (tx, rx) = unbounded_channel();
-        tx.send(frame(&[("late_marker", "MCP_SERVER_STATUS_DISABLED_BY_ADMIN")])).unwrap();
+        tx.send(frame(&[(
+            "late_marker",
+            "MCP_SERVER_STATUS_DISABLED_BY_ADMIN",
+        )]))
+        .unwrap();
         let outcome = wait(rx, &expected(), Duration::from_secs(30)).await;
         assert_eq!(outcome, Outcome::Failed(expected()));
         assert_eq!(Instant::now(), begun);

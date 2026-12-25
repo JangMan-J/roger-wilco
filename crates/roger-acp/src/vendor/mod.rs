@@ -19,9 +19,9 @@ mod wire;
 // Stable public surface of the vendor seam; some items are referenced only by
 // catalog specs or tests, so keep the full re-export even when the lib unused.
 pub use context::ContextUsageSpec;
-pub(crate) use project::{rfc3339, usage_sum};
 #[allow(unused_imports)]
 pub use project::{compaction, usage_delta};
+pub(crate) use project::{rfc3339, usage_sum};
 #[allow(unused_imports)]
 pub use rpc::{Mapper, VendorRpcSpec, VendorRule};
 #[allow(unused_imports)]

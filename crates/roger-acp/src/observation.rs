@@ -108,25 +108,65 @@ pub(super) async fn run(
                                     None
                                 };
                                 match fields {
-                                    Some((sid, title)) if state.sessions.contains_key(sid) => {
-                                        let (sid, title, sc) = (sid.to_owned(), title.to_owned(), sc.clone());
+                                    Some((sid, title)) => {
+                                        let is_open = state.sessions.contains_key(sid);
+                                        let (sid, title, sc) =
+                                            (sid.to_owned(), title.to_owned(), sc.clone());
                                         sidecar_tasks.push(Box::pin(async move {
-                                            vec![sc.handle_title_request(id, sid, title).await]
+                                            sc.handle_title_request(id, sid, title, is_open).await
                                         }));
                                     }
-                                    fields => {
-                                        let (code, message) = if fields.is_some() {
-                                            (-32002, "Session not open on this connection")
-                                        } else {
-                                            (-32602, "Expected sessionId and title")
-                                        };
+                                    None => {
                                         let reply = Reply::Error {
-                                            id, error: Box::new(RawJsonRpcError::new(code, message)),
+                                            id,
+                                            error: Box::new(RawJsonRpcError::new(
+                                                -32602,
+                                                "Expected sessionId and title",
+                                            )),
                                         };
-                                        host.tx.unbounded_send(Single(Message::Response(reply)))
+                                        host.tx
+                                            .unbounded_send(Single(Message::Response(reply)))
                                             .map_err(acp_error)?;
                                     }
                                 }
+                                continue;
+                            }
+                            if request.method.as_ref() == "session/delete" && sc.has_delete() {
+                                let id = request.id.clone();
+                                let sid = if let Some(Object(p)) = &request.params {
+                                    p.get("sessionId").and_then(text).map(str::to_owned)
+                                } else {
+                                    None
+                                };
+                                match sid {
+                                    Some(sid) => {
+                                        state.sessions.remove(sid.as_str());
+                                        let sc = sc.clone();
+                                        sidecar_tasks.push(Box::pin(async move {
+                                            sc.handle_delete_request(id, sid).await
+                                        }));
+                                    }
+                                    None => {
+                                        let reply = Reply::Error {
+                                            id,
+                                            error: Box::new(RawJsonRpcError::new(
+                                                -32602,
+                                                "Expected sessionId",
+                                            )),
+                                        };
+                                        host.tx
+                                            .unbounded_send(Single(Message::Response(reply)))
+                                            .map_err(acp_error)?;
+                                    }
+                                }
+                                continue;
+                            }
+                            if request.method.as_ref() == "auth/status" && sc.has_auth_status() {
+                                let id = request.id.clone();
+                                let sc = sc.clone();
+                                sidecar_tasks.push(Box::pin(async move {
+                                    sc.handle_auth_status_request(id).await
+                                }));
                                 continue;
                             }
                             if request.method.as_ref() == "tool_call/cancel"
@@ -186,6 +226,12 @@ pub(super) async fn run(
                                 let sc = sc.clone();
                                 sidecar_tasks.push(Box::pin(async move {
                                     sc.background_quota_notification().await.into_iter().collect()
+                                }));
+                            }
+                            if was_setup && sc.has_auth_status() {
+                                let sc = sc.clone();
+                                sidecar_tasks.push(Box::pin(async move {
+                                    sc.background_auth_notification().await.into_iter().collect()
                                 }));
                             }
                         }

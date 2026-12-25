@@ -235,6 +235,10 @@ pub struct SidecarRpcSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<SidecarTitleSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete: Option<SidecarDeleteSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_status: Option<SidecarAuthStatusSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<crate::compaction::CompactionSpec>,
 }
 
@@ -246,6 +250,23 @@ pub struct SidecarTitleSpec {
     pub annotations_field: String,
     pub title_field: String,
     pub merge_field: String,
+}
+
+/// Delete a donor conversation by id (plus optional summary index row) through the loopback server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarDeleteSpec {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_path: Option<String>,
+    pub session_field: String,
+}
+
+/// Read donor authentication state through the loopback server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarAuthStatusSpec {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_pointer: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,12 +310,44 @@ impl SidecarRpcSpec {
         if self.step_cancel.is_none()
             && self.quota.is_none()
             && self.title.is_none()
+            && self.delete.is_none()
+            && self.auth_status.is_none()
             && self.compaction.is_none()
         {
-            return Err("sidecar_rpc requires step_cancel, quota, title, or compaction".into());
+            return Err(
+                "sidecar_rpc requires step_cancel, quota, title, delete, auth_status, or compaction"
+                    .into(),
+            );
         }
         if let Some(compaction) = &self.compaction {
             compaction.validate()?;
+        }
+        if let Some(delete) = &self.delete {
+            if !delete.path.starts_with('/') {
+                return Err("sidecar_rpc.delete.path must start with '/'".into());
+            }
+            if delete
+                .summary_path
+                .as_deref()
+                .is_some_and(|p| !p.starts_with('/'))
+            {
+                return Err("sidecar_rpc.delete.summary_path must start with '/'".into());
+            }
+            if delete.session_field.trim().is_empty() {
+                return Err("sidecar_rpc.delete.session_field cannot be empty".into());
+            }
+        }
+        if let Some(auth_status) = &self.auth_status {
+            if !auth_status.path.starts_with('/') {
+                return Err("sidecar_rpc.auth_status.path must start with '/'".into());
+            }
+            if auth_status
+                .state_pointer
+                .as_deref()
+                .is_some_and(|p| !p.starts_with('/'))
+            {
+                return Err("sidecar_rpc.auth_status.state_pointer must start with '/'".into());
+            }
         }
         if let Some(title) = &self.title {
             if !title.path.starts_with('/') {
@@ -373,8 +426,9 @@ impl RpcFail {
 #[derive(Debug)]
 pub(crate) struct SidecarClient {
     spec: SidecarRpcSpec,
-    token: String,
+    token: Mutex<String>,
     pid: Arc<AtomicU32>,
+    pinned_port: Mutex<Option<u16>>,
     cached_port: Mutex<Option<u16>>,
 }
 
@@ -384,8 +438,9 @@ impl SidecarClient {
         *config = config.clone().env(&spec.token_env, &token);
         Arc::new(Self {
             spec,
-            token,
+            token: Mutex::new(token),
             pid: Arc::new(AtomicU32::new(0)),
+            pinned_port: Mutex::new(None),
             cached_port: Mutex::new(None),
         })
     }
@@ -409,11 +464,40 @@ impl SidecarClient {
     /// Ports of the one server that serves a session. Every server answers for every
     /// session, so with several the owner is the process holding the session's file.
     pub(crate) fn owner_ports(&self, session_file: &str) -> Vec<u16> {
+        if let Some(port) = self.pinned_port.lock().ok().and_then(|g| *g) {
+            return vec![port];
+        }
         owner_ports(self.pid.load(Ordering::Acquire), session_file)
     }
 
     pub fn has_title(&self) -> bool {
         self.spec.title.is_some()
+    }
+
+    pub fn has_delete(&self) -> bool {
+        self.spec.delete.is_some()
+    }
+
+    pub fn has_auth_status(&self) -> bool {
+        self.spec.auth_status.is_some()
+    }
+
+    /// Pin an explicitly discovered server endpoint (`daemon/cli-server.json`),
+    /// bypassing `/proc` socket table discovery and replacing the minted token.
+    pub(crate) fn set_endpoint(&self, port: u16, token: String) {
+        if let Ok(mut g) = self.token.lock() {
+            *g = token;
+        }
+        if let Ok(mut g) = self.pinned_port.lock() {
+            *g = Some(port);
+        }
+        if let Ok(mut g) = self.cached_port.lock() {
+            *g = Some(port);
+        }
+    }
+
+    fn current_token(&self) -> String {
+        self.token.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn annotate_initialize(&self, init_result: &mut Value) {
@@ -424,12 +508,29 @@ impl SidecarClient {
         {
             session.entry("title").or_insert_with(|| json!({}));
         }
+        if self.has_delete()
+            && let Some(session) = init_result
+                .pointer_mut("/capabilities/session")
+                .and_then(Value::as_object_mut)
+        {
+            session.entry("delete").or_insert_with(|| json!({}));
+        }
         if self.has_quota()
             && let Some(caps) = init_result
                 .get_mut("capabilities")
                 .and_then(Value::as_object_mut)
         {
             caps.entry("quota").or_insert_with(|| json!({}));
+        }
+        if self.has_auth_status()
+            && let Some(caps) = init_result
+                .get_mut("capabilities")
+                .and_then(Value::as_object_mut)
+        {
+            let auth = caps.entry("auth").or_insert_with(|| json!({}));
+            if let Some(auth_obj) = auth.as_object_mut() {
+                auth_obj.entry("status").or_insert_with(|| json!({}));
+            }
         }
         let Some(synth) = init_result
             .pointer_mut("/capabilities/_meta/roger.synthesis/synthesized")
@@ -449,6 +550,12 @@ impl SidecarClient {
                 .any(|v| v.as_str() == Some("session/set_title"))
         {
             synth.push(json!("session/set_title"));
+        }
+        if self.has_delete() && !synth.iter().any(|v| v.as_str() == Some("session/delete")) {
+            synth.push(json!("session/delete"));
+        }
+        if self.has_auth_status() && !synth.iter().any(|v| v.as_str() == Some("auth/status")) {
+            synth.push(json!("auth/status"));
         }
     }
 
@@ -557,23 +664,157 @@ impl SidecarClient {
         id: Id,
         session: String,
         title: String,
-    ) -> Message {
+        is_open: bool,
+    ) -> Vec<Message> {
+        if title.contains(['\n', '\r']) || title.trim().is_empty() {
+            return vec![Message::Response(Reply::Error {
+                id,
+                error: RpcFail::InvalidParams("Title must be a nonempty single line".into())
+                    .into_jsonrpc(),
+            })];
+        }
+        let trimmed = title.trim().to_owned();
         let spec = self.spec.title.as_ref().expect("configured title sidecar");
         let body = json!({
             &spec.session_field: session,
-            &spec.annotations_field: { &spec.title_field: title },
+            &spec.annotations_field: { &spec.title_field: trimmed },
             &spec.merge_field: true,
         });
-        Message::Response(match self.call(&spec.path, &body).await {
-            Ok(_) => Reply::Result {
+        match self.call_status(&spec.path, &body).await {
+            Ok((200..300, _)) => {
+                let mut out = Vec::new();
+                if is_open
+                    && let Some(obj) = json!({
+                        "sessionId": session,
+                        "update": {
+                            "sessionUpdate": "session_info_update",
+                            "title": trimmed,
+                        },
+                    })
+                    .as_object()
+                    .cloned()
+                {
+                    out.push(Message::Notification(Notification {
+                        method: "session/update".into(),
+                        params: Some(Params::Object(obj)),
+                    }));
+                }
+                out.push(Message::Response(Reply::Result {
+                    id,
+                    result: json!({"title": trimmed}),
+                }));
+                out
+            }
+            Ok((404, v)) if v.get("code").and_then(Value::as_str) == Some("not_found") => {
+                let err = RawJsonRpcError::new(-32002, "Resource not found")
+                    .data(json!({"sessionId": session}));
+                vec![Message::Response(Reply::Error {
+                    id,
+                    error: Box::new(err),
+                })]
+            }
+            Ok((code, _)) => vec![Message::Response(Reply::Error {
                 id,
-                result: json!({"title": title}),
-            },
-            Err(message) => Reply::Error {
+                error: RpcFail::Internal(format!("sidecar HTTP {code}")).into_jsonrpc(),
+            })],
+            Err(message) => vec![Message::Response(Reply::Error {
                 id,
                 error: RpcFail::Internal(message).into_jsonrpc(),
-            },
-        })
+            })],
+        }
+    }
+
+    /// Delete a donor conversation (and its summary index row when configured).
+    /// A missing id is treated as already deleted so `session/delete` stays idempotent.
+    pub async fn handle_delete_request(self: Arc<Self>, id: Id, session: String) -> Vec<Message> {
+        let spec = self
+            .spec
+            .delete
+            .as_ref()
+            .expect("configured delete sidecar");
+        let body = json!({ &spec.session_field: session });
+        let primary = self.call_status(&spec.path, &body).await;
+        if let Some(summary_path) = &spec.summary_path {
+            let _ = self.call_status(summary_path, &body).await;
+        }
+        match primary {
+            Ok((200..300, _)) => vec![Message::Response(Reply::Result {
+                id,
+                result: json!({}),
+            })],
+            Ok((404, v)) if v.get("code").and_then(Value::as_str) == Some("not_found") => {
+                vec![Message::Response(Reply::Result {
+                    id,
+                    result: json!({}),
+                })]
+            }
+            Ok((code, _)) => vec![Message::Response(Reply::Error {
+                id,
+                error: RpcFail::Internal(format!("sidecar HTTP {code}")).into_jsonrpc(),
+            })],
+            Err(message) => vec![Message::Response(Reply::Error {
+                id,
+                error: RpcFail::Internal(message).into_jsonrpc(),
+            })],
+        }
+    }
+
+    async fn fetch_auth_state(&self) -> Result<&'static str, String> {
+        let spec = self
+            .spec
+            .auth_status
+            .as_ref()
+            .ok_or_else(|| "auth_status sidecar not configured".to_owned())?;
+        match self.call_status(&spec.path, &json!({})).await {
+            Ok((200..300, v)) => {
+                let pointer = spec
+                    .state_pointer
+                    .as_deref()
+                    .unwrap_or("/authResult/hasValidAuth");
+                Ok(match v.pointer(pointer).and_then(Value::as_bool) {
+                    Some(true) => "authenticated",
+                    Some(false) => "unauthenticated",
+                    None => "unknown",
+                })
+            }
+            Ok((401, _)) => Ok("unauthenticated"),
+            Ok((code, _)) => Err(format!("sidecar HTTP {code}")),
+            Err(message) => Err(message),
+        }
+    }
+
+    /// Read donor authentication state and lower it to the ACP `auth/status` shape.
+    pub async fn handle_auth_status_request(self: Arc<Self>, id: Id) -> Vec<Message> {
+        match self.fetch_auth_state().await {
+            Ok(state) => {
+                let payload = json!({ "state": state });
+                let mut out = Vec::with_capacity(2);
+                if let Some(obj) = payload.as_object().cloned() {
+                    out.push(Message::Notification(Notification {
+                        method: "auth/status_update".into(),
+                        params: Some(Params::Object(obj)),
+                    }));
+                }
+                out.push(Message::Response(Reply::Result {
+                    id,
+                    result: payload,
+                }));
+                out
+            }
+            Err(message) => vec![Message::Response(Reply::Error {
+                id,
+                error: RpcFail::Internal(message).into_jsonrpc(),
+            })],
+        }
+    }
+
+    pub async fn background_auth_notification(self: Arc<Self>) -> Option<Message> {
+        let state = self.fetch_auth_state().await.ok()?;
+        let obj = json!({ "state": state }).as_object().cloned()?;
+        Some(Message::Notification(Notification {
+            method: "auth/status_update".into(),
+            params: Some(Params::Object(obj)),
+        }))
     }
 
     pub async fn handle_quota_request(self: Arc<Self>, id: Id) -> Vec<Message> {
@@ -628,6 +869,9 @@ impl SidecarClient {
         let is_resource_miss = |status: u16, value: &Value| {
             status == 404 && value.get("code").and_then(Value::as_str) == Some("not_found")
         };
+        if let Some(port) = self.pinned_port.lock().ok().and_then(|g| *g) {
+            return self.post_to_port(port, path, payload).await;
+        }
         let cached = self.cached_port.lock().ok().and_then(|g| *g);
         if let Some(port) = cached {
             match self.post_to_port(port, path, payload).await {
@@ -691,6 +935,9 @@ impl SidecarClient {
         path: &str,
         payload: &Value,
     ) -> Result<tokio::sync::mpsc::UnboundedReceiver<Value>, String> {
+        if let Some(port) = self.pinned_port.lock().ok().and_then(|g| *g) {
+            return self.stream_port(port, path, payload).await;
+        }
         let root_pid = self.pid.load(Ordering::Acquire);
         if root_pid == 0 {
             return Err("sidecar donor process is not running".into());
@@ -736,12 +983,13 @@ impl SidecarClient {
         tokio::spawn(async move {
             let _ = connection.await;
         });
+        let token = self.current_token();
         let mut builder = hyper::Request::builder()
             .method(Method::POST)
             .uri(path)
             .header(header::CONTENT_TYPE, "application/connect+json")
             .header(header::HOST, format!("127.0.0.1:{port}"))
-            .header(self.spec.token_header.as_str(), self.token.as_str());
+            .header(self.spec.token_header.as_str(), token.as_str());
         for (name, value) in &self.spec.headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
@@ -818,6 +1066,13 @@ impl SidecarClient {
     }
 
     async fn post_json(&self, path: &str, payload: &Value) -> Result<Value, String> {
+        if let Some(port) = self.pinned_port.lock().ok().and_then(|g| *g) {
+            return match self.post_to_port(port, path, payload).await {
+                Ok((status, value)) if (200..300).contains(&status) => Ok(value),
+                Ok((status, _)) => Err(format!("sidecar HTTP {status}")),
+                Err(err) => Err(err),
+            };
+        }
         let cached = self.cached_port.lock().ok().and_then(|g| *g);
         if let Some(port) = cached {
             match self.post_to_port(port, path, payload).await {
@@ -885,12 +1140,13 @@ impl SidecarClient {
         tokio::spawn(async move {
             let _ = connection.await;
         });
+        let token = self.current_token();
         let mut builder = hyper::Request::builder()
             .method(Method::POST)
             .uri(path)
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::HOST, format!("127.0.0.1:{port}"))
-            .header(self.spec.token_header.as_str(), self.token.as_str());
+            .header(self.spec.token_header.as_str(), token.as_str());
         for (name, value) in &self.spec.headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
@@ -1329,5 +1585,120 @@ mod tests {
         assert_eq!(pools[1]["meters"][0]["usedPercent"], 0.0);
         assert_eq!(pools[2]["state"], "exhausted");
         assert_eq!(pools[2]["meters"][0]["usedPercent"], 100.0);
+    }
+
+    #[tokio::test]
+    async fn delete_prunes_both_stores_and_auth_status_projects_over_pinned_endpoint() {
+        use axum::{
+            Json, Router, extract::State, http::HeaderMap, http::StatusCode, routing::post,
+        };
+        type CallLog = Arc<Mutex<Vec<(String, Value)>>>;
+        let calls: CallLog = Arc::new(Mutex::new(Vec::new()));
+        let handler = |path: &'static str| {
+            move |State(log): State<CallLog>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                if headers
+                    .get("x-antigravity-csrf-token")
+                    .and_then(|h| h.to_str().ok())
+                    != Some("daemon-csrf-99")
+                {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"code": "unauthenticated"})),
+                    );
+                }
+                log.lock().unwrap().push((path.to_owned(), body));
+                if path == "/rpc/GetAuthStatus" {
+                    (
+                        StatusCode::OK,
+                        Json(json!({"authResult": {"hasValidAuth": true}})),
+                    )
+                } else {
+                    (StatusCode::OK, Json(json!({})))
+                }
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/rpc/DeleteTrajectory",
+                post(handler("/rpc/DeleteTrajectory")),
+            )
+            .route("/rpc/DeleteSummary", post(handler("/rpc/DeleteSummary")))
+            .route("/rpc/GetAuthStatus", post(handler("/rpc/GetAuthStatus")))
+            .with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let spec: SidecarRpcSpec = serde_json::from_value(json!({
+            "token_env": "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+            "token_header": "x-antigravity-csrf-token",
+            "delete": {
+                "path": "/rpc/DeleteTrajectory",
+                "summary_path": "/rpc/DeleteSummary",
+                "session_field": "cascadeId"
+            },
+            "auth_status": {
+                "path": "/rpc/GetAuthStatus",
+                "state_pointer": "/authResult/hasValidAuth"
+            }
+        }))
+        .unwrap();
+        spec.validate().unwrap();
+        let mut cfg = AcpAgentConfig::new("agy");
+        let client = SidecarClient::prepare(&mut cfg, spec);
+        client.set_endpoint(port, "daemon-csrf-99".into());
+
+        assert!(client.has_delete());
+        assert!(client.has_auth_status());
+        let mut init = json!({
+            "capabilities": {
+                "session": {},
+                "_meta": {"roger.synthesis": {"synthesized": []}}
+            }
+        });
+        client.annotate_initialize(&mut init);
+        assert_eq!(init["capabilities"]["session"]["delete"], json!({}));
+        assert_eq!(init["capabilities"]["auth"]["status"], json!({}));
+
+        let auth_msgs = client
+            .clone()
+            .handle_auth_status_request(Id::from(1_i64))
+            .await;
+        assert_eq!(
+            serde_json::to_value(auth_msgs.last().unwrap()).unwrap()["result"],
+            json!({"state": "authenticated"})
+        );
+        let bg = client.clone().background_auth_notification().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&bg).unwrap()["params"],
+            json!({"state": "authenticated"})
+        );
+
+        let del_msgs = client
+            .clone()
+            .handle_delete_request(Id::from(2_i64), "cas-77".into())
+            .await;
+        assert_eq!(
+            serde_json::to_value(&del_msgs[0]).unwrap()["result"],
+            json!({})
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("/rpc/GetAuthStatus".to_owned(), json!({})),
+                ("/rpc/GetAuthStatus".to_owned(), json!({})),
+                (
+                    "/rpc/DeleteTrajectory".to_owned(),
+                    json!({"cascadeId": "cas-77"})
+                ),
+                (
+                    "/rpc/DeleteSummary".to_owned(),
+                    json!({"cascadeId": "cas-77"})
+                ),
+            ]
+        );
+        server.abort();
     }
 }

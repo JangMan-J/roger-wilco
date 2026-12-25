@@ -6,8 +6,10 @@
 
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs, io,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 pub(super) const MCP_CONFIG_ENV: &str = "ROGER_CASCADE_MCP_CONFIG";
@@ -43,9 +45,13 @@ impl ProfileSpec {
 #[derive(Debug)]
 pub(super) struct ParsedArgs {
     pub(super) profile: ProfileSpec,
+    /// Stage an isolated `$HOME` overlay for server-mode hosts (`agy server run`).
+    pub(super) home_overlay: bool,
+    /// Optional agent script name (e.g. `bridge`) looked up via `GetAgentScripts`.
+    pub(super) agent_name: Option<String>,
     /// Bound on the first-send MCP readiness gate; 0 disables it.
     pub(super) mcp_ready_wait_ms: u64,
-    /// Bound on each donor bootstrap reply (initialize, session/new).
+    /// Bound on donor startup/bootstrap replies.
     pub(super) bootstrap_timeout_ms: u64,
     pub(super) program: String,
     pub(super) donor_args: Vec<String>,
@@ -57,6 +63,8 @@ pub(super) const DEFAULT_BOOTSTRAP_TIMEOUT_MS: u64 = 30_000;
 /// Split `cascade` flags before `--` from the donor command and arguments after `--`.
 pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut profile = ProfileSpec::new();
+    let mut home_overlay = false;
+    let mut agent_name: Option<String> = None;
     let mut mcp_ready_wait_ms = DEFAULT_MCP_READY_WAIT_MS;
     let mut bootstrap_timeout_ms = DEFAULT_BOOTSTRAP_TIMEOUT_MS;
     let mut i = 0;
@@ -69,6 +77,14 @@ pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             };
             if program.is_empty() {
                 return Err("Expected non-empty donor PROGRAM after --".into());
+            }
+            if home_overlay && profile.enabled() {
+                return Err(
+                    "Use either --home-overlay or --profile-dir/--profile-name, not both".into(),
+                );
+            }
+            if let Some(name) = &agent_name {
+                validate_leaf("agent-name", name)?;
             }
             if profile.enabled() {
                 if profile.profile_dir.is_some() && profile.profile_name.is_some() {
@@ -98,11 +114,18 @@ pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
             return Ok(ParsedArgs {
                 profile,
+                home_overlay,
+                agent_name,
                 mcp_ready_wait_ms,
                 bootstrap_timeout_ms,
                 program: program.clone(),
                 donor_args: donor_args.to_vec(),
             });
+        }
+        if arg == "--home-overlay" {
+            home_overlay = true;
+            i += 1;
+            continue;
         }
         let next = |idx: usize, flag: &str| -> Result<String, String> {
             args.get(idx + 1)
@@ -110,6 +133,7 @@ pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                 .ok_or_else(|| format!("Missing value for {flag}"))
         };
         match arg {
+            "--agent-name" => agent_name = Some(next(i, arg)?),
             "--profile-dir" => profile.profile_dir = Some(PathBuf::from(next(i, arg)?)),
             "--profile-name" => profile.profile_name = Some(next(i, arg)?),
             "--profile-flag" => profile.profile_flag = Some(next(i, arg)?),
@@ -121,12 +145,18 @@ pub(super) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--mcp-config" => profile.mcp_config = Some(expand_home(&next(i, arg)?)?),
             "--bootstrap-timeout-ms" => {
                 bootstrap_timeout_ms = next(i, arg)?.parse().map_err(|_| {
-                    format!("--bootstrap-timeout-ms expects a non-negative integer, got {:?}", args.get(i + 1))
+                    format!(
+                        "--bootstrap-timeout-ms expects a non-negative integer, got {:?}",
+                        args.get(i + 1)
+                    )
                 })?;
             }
             "--mcp-ready-wait-ms" => {
                 mcp_ready_wait_ms = next(i, arg)?.parse().map_err(|_| {
-                    format!("--mcp-ready-wait-ms expects a non-negative integer, got {:?}", args.get(i + 1))
+                    format!(
+                        "--mcp-ready-wait-ms expects a non-negative integer, got {:?}",
+                        args.get(i + 1)
+                    )
                 })?;
             }
             other => return Err(format!("Unknown cascade option before '--': {other}")),
@@ -225,7 +255,8 @@ fn load_registry_bytes(source: Option<&Path>) -> io::Result<Vec<u8>> {
             ),
         ));
     }
-    let mut out = serde_json::to_vec_pretty(&parsed).map_err(|e| io::Error::other(e.to_string()))?;
+    let mut out =
+        serde_json::to_vec_pretty(&parsed).map_err(|e| io::Error::other(e.to_string()))?;
     out.push(b'\n');
     Ok(out)
 }
@@ -233,8 +264,8 @@ fn load_registry_bytes(source: Option<&Path>) -> io::Result<Vec<u8>> {
 /// Server names the managed registry will declare, read from the same source
 /// `prepare` materializes. Empty when no profile is managed or the registry is
 /// empty, which leaves the first-send gate off.
-pub(super) fn registry_names(spec: &ProfileSpec) -> io::Result<Vec<String>> {
-    if !spec.enabled() {
+pub(super) fn registry_names(spec: &ProfileSpec, home_overlay: bool) -> io::Result<Vec<String>> {
+    if !spec.enabled() && !home_overlay {
         return Ok(Vec::new());
     }
     let env_mcp = std::env::var_os(MCP_CONFIG_ENV)
@@ -261,6 +292,7 @@ pub(super) struct Merge {
 /// a partial environment fails later, quietly.
 fn env_map(env: &Value) -> Result<Option<Value>, String> {
     match env {
+        Value::Null => Ok(None),
         Value::Object(map) if !map.is_empty() => Ok(Some(Value::Object(map.clone()))),
         Value::Object(_) => Ok(None),
         Value::Array(pairs) if pairs.is_empty() => Ok(None),
@@ -283,7 +315,9 @@ fn env_map(env: &Value) -> Result<Option<Value>, String> {
             }
             Ok(Some(Value::Object(map)))
         }
-        other => Err(format!("env must be a map or a list of pairs, got {other:?}")),
+        other => Err(format!(
+            "env must be a map or a list of pairs, got {other:?}"
+        )),
     }
 }
 
@@ -297,12 +331,13 @@ pub(super) fn translate(server: &Value) -> Result<(String, Value), String> {
         return Err("missing server name".into());
     };
     let oauth = |map: &Value| {
-        map.as_object().is_some_and(|o| {
-            o.keys().any(|k| k.to_ascii_lowercase().contains("oauth"))
-        })
+        map.as_object()
+            .is_some_and(|o| o.keys().any(|k| k.to_ascii_lowercase().contains("oauth")))
     };
     if oauth(server) {
-        return Err(format!("{name}: OAuth servers are not written to the donor registry"));
+        return Err(format!(
+            "{name}: OAuth servers are not written to the donor registry"
+        ));
     }
     match server["type"].as_str() {
         Some("acp") => Err(format!("{name}: ACP-native servers are not donor-native")),
@@ -320,7 +355,9 @@ pub(super) fn translate(server: &Value) -> Result<(String, Value), String> {
                 _ => true,
             };
             if carries_headers {
-                return Err(format!("{name}: HTTP headers cannot be expressed in the donor registry"));
+                return Err(format!(
+                    "{name}: HTTP headers cannot be expressed in the donor registry"
+                ));
             }
             Ok((name.to_owned(), json!({"url": url})))
         }
@@ -344,13 +381,26 @@ pub(super) fn translate(server: &Value) -> Result<(String, Value), String> {
 #[derive(Clone, Debug)]
 pub(super) struct Registry {
     path: PathBuf,
+    protected: HashSet<String>,
 }
 
 impl Registry {
     pub(super) fn new(dir: &Path, spec: &ProfileSpec) -> Self {
-        Self {
-            path: dir.join(&spec.config_subdir).join(&spec.registry_file),
-        }
+        let path = dir.join(&spec.config_subdir).join(&spec.registry_file);
+        Self::at_path(path)
+    }
+
+    pub(super) fn at_path(path: PathBuf) -> Self {
+        let protected = fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+            .map(|v| {
+                crate::cascade::readiness::expected_names(&v)
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self { path, protected }
     }
 
     fn load(&self) -> io::Result<Value> {
@@ -358,8 +408,7 @@ impl Registry {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
     }
 
-    /// Merge client entries. A name the profile already declares is left as
-    /// the profile wrote it and the client entry is skipped.
+    /// Merge client entries once before bootstrap. Existing names win.
     pub(super) fn merge(&self, entries: Vec<(String, Value)>) -> io::Result<Merge> {
         let mut registry = self.load()?;
         let Some(servers) = registry["mcpServers"].as_object_mut() else {
@@ -380,6 +429,282 @@ impl Registry {
         write_private_atomic(&self.path, &serde_json::to_vec_pretty(&registry)?)?;
         Ok(Merge { names, skipped })
     }
+
+    /// Upsert client entries on a dynamic server-mode host (`RefreshMcpServers`).
+    /// Entries declared by the initial managed profile remain protected; prior
+    /// client-declared entries (such as a reattached `pi` loan socket) update in place.
+    pub(super) fn upsert(&self, entries: Vec<(String, Value)>) -> io::Result<Merge> {
+        let mut registry = self.load()?;
+        let Some(servers) = registry["mcpServers"].as_object_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "registry has no mcpServers object",
+            ));
+        };
+        let mut skipped = Vec::new();
+        for (name, entry) in entries {
+            if self.protected.contains(&name) {
+                skipped.push((name, "declared by the managed profile".to_owned()));
+            } else {
+                servers.insert(name, entry);
+            }
+        }
+        let names = crate::cascade::readiness::expected_names(&registry);
+        write_private_atomic(&self.path, &serde_json::to_vec_pretty(&registry)?)?;
+        Ok(Merge { names, skipped })
+    }
+}
+
+/// Per-instance isolated `$HOME` overlay for server-mode hosts (`agy server run`).
+/// Preserves auth, saved trajectories, summary store, hooks, and staged agent scripts
+/// from the incoming `$HOME` while isolating `daemon/`, `log/`, `plugins/`, and `mcp_config.json`.
+pub(super) struct HomeOverlay {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    daemon_dir: PathBuf,
+    daemon_info: PathBuf,
+    registry: Registry,
+}
+
+impl HomeOverlay {
+    pub(super) fn prepare(spec: &ProfileSpec) -> io::Result<Self> {
+        let base_home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cannot prepare --home-overlay: HOME is unset",
+                )
+            })?;
+        let runtime_base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("roger-acp"))
+            .unwrap_or_else(std::env::temp_dir);
+        ensure_private_dir(&runtime_base)?;
+        let root = tempfile::Builder::new()
+            .prefix("cascade-home-")
+            .tempdir_in(runtime_base)?;
+        ensure_private_dir(root.path())?;
+        let home = root.path().join("home");
+        ensure_private_dir(&home)?;
+        link_children(&base_home, &home)?;
+
+        for rel in [
+            ".gemini",
+            ".gemini/config",
+            ".gemini/config/agents",
+            ".gemini/antigravity-cli",
+        ] {
+            materialize_overlay_dir(&base_home, &home, Path::new(rel))?;
+        }
+
+        // Isolate per-instance daemon lock/status, logs, and plugins from ambient state.
+        let cli_dir = home.join(".gemini/antigravity-cli");
+        remove_entry(&cli_dir.join("cli.log"))?;
+        let daemon_dir = replace_with_empty_dir(&cli_dir.join("daemon"))?;
+        let _ = replace_with_empty_dir(&cli_dir.join("log"))?;
+        let config_dir = home.join(".gemini/config");
+        let _ = replace_with_empty_dir(&config_dir.join("plugins"))?;
+
+        let registry_path = config_dir.join(&spec.registry_file);
+        remove_entry(&registry_path)?;
+        let env_mcp = std::env::var_os(MCP_CONFIG_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let source = spec.mcp_config.as_deref().or(env_mcp.as_deref());
+        let registry_bytes = load_registry_bytes(source)?;
+        write_private_atomic(&registry_path, &registry_bytes)?;
+        let registry = Registry::at_path(registry_path);
+        let daemon_info = daemon_dir.join("cli-server.json");
+
+        Ok(Self {
+            _root: root,
+            home,
+            daemon_dir,
+            daemon_info,
+            registry,
+        })
+    }
+
+    pub(super) fn home_dir(&self) -> &Path {
+        &self.home
+    }
+
+    pub(super) fn daemon_dir(&self) -> &Path {
+        &self.daemon_dir
+    }
+
+    pub(super) fn daemon_info_path(&self) -> &Path {
+        &self.daemon_info
+    }
+
+    pub(super) fn registry(&self) -> Registry {
+        self.registry.clone()
+    }
+}
+
+fn remove_entry(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {
+            fs::remove_dir_all(path)
+        }
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn replace_with_empty_dir(path: &Path) -> io::Result<PathBuf> {
+    remove_entry(path)?;
+    ensure_private_dir(path)?;
+    Ok(path.to_path_buf())
+}
+
+fn link_children(src: &Path, dst: &Path) -> io::Result<()> {
+    let Ok(entries) = fs::read_dir(src) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let target = dst.join(entry.file_name());
+        if fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(entry.path(), &target)?;
+    }
+    Ok(())
+}
+
+fn materialize_overlay_dir(base_home: &Path, overlay_home: &Path, rel: &Path) -> io::Result<()> {
+    let mut cur_overlay = overlay_home.to_path_buf();
+    let mut cur_base = base_home.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        cur_overlay.push(seg);
+        cur_base.push(seg);
+        if fs::symlink_metadata(&cur_overlay)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+        {
+            fs::remove_file(&cur_overlay)?;
+        }
+        if !cur_overlay.is_dir() {
+            ensure_private_dir(&cur_overlay)?;
+            link_children(&cur_base, &cur_overlay)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn read_daemon_info(info_path: &Path) -> Option<(u16, String)> {
+    let raw = fs::read(info_path).ok()?;
+    let parsed: Value = serde_json::from_slice(&raw).ok()?;
+    let port = parsed["port"].as_u64()?;
+    let port = u16::try_from(port).ok().filter(|p| *p > 0)?;
+    let token = parsed["csrfToken"]
+        .as_str()
+        .filter(|t| !t.is_empty())?
+        .to_owned();
+    Some((port, token))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn wait_daemon_endpoint(
+    daemon_dir: &Path,
+    info_path: &Path,
+    budget: Duration,
+) -> Result<(u16, String), String> {
+    use std::ffi::CString;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use tokio::io::unix::AsyncFd;
+    use tokio::time::{Instant, timeout_at};
+
+    if let Some(found) = read_daemon_info(info_path) {
+        return Ok(found);
+    }
+    let deadline = Instant::now() + budget;
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if raw_fd < 0 {
+        return Err(format!("inotify_init1: {}", io::Error::last_os_error()));
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let c_dir = CString::new(daemon_dir.as_os_str().as_bytes())
+        .map_err(|e| format!("daemon dir path: {e}"))?;
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            raw_fd,
+            c_dir.as_ptr(),
+            libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_CREATE,
+        )
+    };
+    if wd < 0 {
+        return Err(format!(
+            "inotify_add_watch {}: {}",
+            daemon_dir.display(),
+            io::Error::last_os_error()
+        ));
+    }
+    if let Some(found) = read_daemon_info(info_path) {
+        return Ok(found);
+    }
+    let async_fd =
+        unsafe { AsyncFd::register(owned) }.map_err(|e| format!("AsyncFd inotify: {e}"))?;
+    let mut buf = [0u8; 1024];
+    loop {
+        let mut guard = match timeout_at(deadline, async_fd.readable()).await {
+            Ok(Ok(guard)) => guard,
+            Ok(Err(e)) => return Err(format!("inotify readable: {e}")),
+            Err(_) => {
+                if let Some(found) = read_daemon_info(info_path) {
+                    return Ok(found);
+                }
+                return Err(format!(
+                    "daemon endpoint {} did not appear within {} ms",
+                    info_path.display(),
+                    budget.as_millis()
+                ));
+            }
+        };
+        let _ = guard.try_io(|inner| {
+            use std::os::fd::AsRawFd;
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        inner.get_ref().as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                if n == 0 {
+                    return Ok(());
+                }
+            }
+        });
+        if let Some(found) = read_daemon_info(info_path) {
+            return Ok(found);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) async fn wait_daemon_endpoint(
+    _daemon_dir: &Path,
+    info_path: &Path,
+    _budget: Duration,
+) -> Result<(u16, String), String> {
+    read_daemon_info(info_path)
+        .ok_or_else(|| format!("daemon endpoint {} not present", info_path.display()))
 }
 
 /// Resolve and materialize the managed profile directory, returning the `(flag, dir)` pair
@@ -456,18 +781,22 @@ mod tests {
         assert_eq!(parsed.donor_args, strings(&["serve", "--flag"]));
         assert_eq!(parsed.mcp_ready_wait_ms, DEFAULT_MCP_READY_WAIT_MS);
         assert_eq!(parsed.bootstrap_timeout_ms, DEFAULT_BOOTSTRAP_TIMEOUT_MS);
-        assert!(registry_names(&parsed.profile).unwrap().is_empty());
+        assert!(
+            registry_names(&parsed.profile, parsed.home_overlay)
+                .unwrap()
+                .is_empty()
+        );
 
-        let parsed = parse_args(&strings(&[
-            "--mcp-ready-wait-ms", "0", "--", "donor",
-        ]))
-        .unwrap();
-        assert_eq!(parsed.mcp_ready_wait_ms, 0, "0 disables the first-send gate");
-        let err = parse_args(&strings(&["--mcp-ready-wait-ms", "soon", "--", "donor"]))
-            .unwrap_err();
+        let parsed = parse_args(&strings(&["--mcp-ready-wait-ms", "0", "--", "donor"])).unwrap();
+        assert_eq!(
+            parsed.mcp_ready_wait_ms, 0,
+            "0 disables the first-send gate"
+        );
+        let err =
+            parse_args(&strings(&["--mcp-ready-wait-ms", "soon", "--", "donor"])).unwrap_err();
         assert!(err.contains("--mcp-ready-wait-ms"), "{err}");
-        let err = parse_args(&strings(&["--bootstrap-timeout-ms", "soon", "--", "donor"]))
-            .unwrap_err();
+        let err =
+            parse_args(&strings(&["--bootstrap-timeout-ms", "soon", "--", "donor"])).unwrap_err();
         assert!(err.contains("--bootstrap-timeout-ms"), "{err}");
     }
 
@@ -527,9 +856,10 @@ mod tests {
         assert_eq!(flag, "--data-dir");
         assert_eq!(dir, profile);
 
-        let reg: Value =
-            serde_json::from_str(&fs::read_to_string(profile.join("config/mcp_config.json")).unwrap())
-                .unwrap();
+        let reg: Value = serde_json::from_str(
+            &fs::read_to_string(profile.join("config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(reg, json!({"mcpServers": {}}));
         assert_eq!(
             fs::read_to_string(profile.join("state/tok")).unwrap(),
@@ -567,12 +897,13 @@ mod tests {
             ..ProfileSpec::default()
         };
         prepare(&spec).unwrap();
-        let reg: Value =
-            serde_json::from_str(&fs::read_to_string(profile.join("config/mcp_config.json")).unwrap())
-                .unwrap();
+        let reg: Value = serde_json::from_str(
+            &fs::read_to_string(profile.join("config/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(reg["mcpServers"]["docs"]["url"], "http://127.0.0.1:9/mcp");
         // The first-send gate waits on the registry keys the donor will report.
-        assert_eq!(registry_names(&spec).unwrap(), ["docs"]);
+        assert_eq!(registry_names(&spec, false).unwrap(), ["docs"]);
 
         // Any plugin placed inside the managed profile must fail closed.
         fs::create_dir_all(profile.join("config/plugins/rogue")).unwrap();
@@ -584,8 +915,12 @@ mod tests {
     fn translate_maps_stdio_and_http_and_refuses_the_rest() {
         assert_eq!(
             translate(&json!({"type": "stdio", "name": "docs", "command": "npx",
-                              "args": ["-y", "docs"], "env": {"TOKEN": "x"}})).unwrap(),
-            ("docs".into(), json!({"command": "npx", "args": ["-y", "docs"], "env": {"TOKEN": "x"}}))
+                              "args": ["-y", "docs"], "env": {"TOKEN": "x"}}))
+            .unwrap(),
+            (
+                "docs".into(),
+                json!({"command": "npx", "args": ["-y", "docs"], "env": {"TOKEN": "x"}})
+            )
         );
         // A declaration without a type and with a command is stdio; an empty
         // env is left out. The map form of env is the lenient extension.
@@ -594,15 +929,35 @@ mod tests {
             ("bare".into(), json!({"command": "run"}))
         );
         assert_eq!(
-            translate(&json!({"type": "http", "name": "web", "url": "http://127.0.0.1:9/mcp"})).unwrap(),
+            translate(
+                &json!({"type": "stdio", "name": "pi", "command": "roger", "args": ["acp", "lend"]})
+            )
+            .unwrap(),
+            (
+                "pi".into(),
+                json!({"command": "roger", "args": ["acp", "lend"]})
+            )
+        );
+        assert_eq!(
+            translate(&json!({"type": "http", "name": "web", "url": "http://127.0.0.1:9/mcp"}))
+                .unwrap(),
             ("web".into(), json!({"url": "http://127.0.0.1:9/mcp"}))
         );
         for (server, reason) in [
-            (json!({"type": "http", "name": "h", "url": "http://x", "headers": [{"name": "Authorization"}]}), "headers"),
+            (
+                json!({"type": "http", "name": "h", "url": "http://x", "headers": [{"name": "Authorization"}]}),
+                "headers",
+            ),
             (json!({"type": "acp", "name": "a"}), "ACP-native"),
-            (json!({"type": "stdio", "name": "o", "command": "c", "oauth": {"provider": "p"}}), "OAuth"),
+            (
+                json!({"type": "stdio", "name": "o", "command": "c", "oauth": {"provider": "p"}}),
+                "OAuth",
+            ),
             (json!({"type": "sse", "name": "s"}), "unsupported"),
-            (json!({"type": "stdio", "command": "c"}), "missing server name"),
+            (
+                json!({"type": "stdio", "command": "c"}),
+                "missing server name",
+            ),
         ] {
             assert!(translate(&server).unwrap_err().contains(reason), "{server}");
         }
@@ -610,8 +965,10 @@ mod tests {
 
     #[test]
     fn translate_refuses_every_non_empty_headers_shape() {
-        let server = |headers: Value| json!({"type": "http", "name": "web",
-            "url": "http://127.0.0.1:9/mcp", "headers": headers});
+        let server = |headers: Value| {
+            json!({"type": "http", "name": "web",
+            "url": "http://127.0.0.1:9/mcp", "headers": headers})
+        };
         // Absent, null and empty headers pass through.
         for headers in [Value::Null, json!([]), json!({})] {
             assert_eq!(
@@ -639,10 +996,14 @@ mod tests {
                            "env": [{"name": "TOKEN", "value": "x"}, {"name": "N", "value": "1"}]});
         assert_eq!(
             translate(&pairs).unwrap(),
-            ("notes".into(), json!({"command": "notes", "env": {"TOKEN": "x", "N": "1"}}))
+            (
+                "notes".into(),
+                json!({"command": "notes", "env": {"TOKEN": "x", "N": "1"}})
+            )
         );
         assert_eq!(
-            translate(&json!({"type": "stdio", "name": "m", "command": "c", "env": {"A": "1"}})).unwrap(),
+            translate(&json!({"type": "stdio", "name": "m", "command": "c", "env": {"A": "1"}}))
+                .unwrap(),
             ("m".into(), json!({"command": "c", "env": {"A": "1"}}))
         );
         // A malformed or duplicated pair refuses the entry rather than
@@ -650,8 +1011,14 @@ mod tests {
         for (env, reason) in [
             (json!([{"name": "A"}]), "missing a name or a string value"),
             (json!([{"value": "1"}]), "missing a name or a string value"),
-            (json!([{"name": "A", "value": 1}]), "missing a name or a string value"),
-            (json!([{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]), "duplicate"),
+            (
+                json!([{"name": "A", "value": 1}]),
+                "missing a name or a string value",
+            ),
+            (
+                json!([{"name": "A", "value": "1"}, {"name": "A", "value": "2"}]),
+                "duplicate",
+            ),
         ] {
             let server = json!({"type": "stdio", "name": "notes", "command": "c", "env": env});
             assert!(translate(&server).unwrap_err().contains(reason), "{server}");
@@ -668,21 +1035,41 @@ mod tests {
             ..ProfileSpec::new()
         };
         let declared = tmp.path().join("profile.json");
-        fs::write(&declared, r#"{"mcpServers":{"docs":{"url":"http://127.0.0.1:9/mcp"}}}"#).unwrap();
-        let spec = ProfileSpec { mcp_config: Some(declared), ..spec };
+        fs::write(
+            &declared,
+            r#"{"mcpServers":{"docs":{"url":"http://127.0.0.1:9/mcp"}}}"#,
+        )
+        .unwrap();
+        let spec = ProfileSpec {
+            mcp_config: Some(declared),
+            ..spec
+        };
         prepare(&spec).unwrap();
         let registry = Registry::new(&dir, &spec);
         let merge = registry
             .merge(vec![
                 ("docs".into(), json!({"command": "client-wins?"})),
-                ("notes".into(), json!({"command": "notes", "args": ["serve"]})),
+                (
+                    "notes".into(),
+                    json!({"command": "notes", "args": ["serve"]}),
+                ),
             ])
             .unwrap();
         assert_eq!(merge.names, ["docs", "notes"]);
-        assert_eq!(merge.skipped, [("docs".to_owned(), "declared by the managed profile".to_owned())]);
+        assert_eq!(
+            merge.skipped,
+            [(
+                "docs".to_owned(),
+                "declared by the managed profile".to_owned()
+            )]
+        );
         let after: Value =
-            serde_json::from_str(&fs::read_to_string(dir.join("config/mcp_config.json")).unwrap()).unwrap();
-        assert_eq!(after["mcpServers"]["docs"], json!({"url": "http://127.0.0.1:9/mcp"}));
+            serde_json::from_str(&fs::read_to_string(dir.join("config/mcp_config.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            after["mcpServers"]["docs"],
+            json!({"url": "http://127.0.0.1:9/mcp"})
+        );
         assert_eq!(after["mcpServers"]["notes"]["command"], "notes");
         assert_eq!(merge_names(&registry), ["docs", "notes"]);
         let perms = fs::metadata(dir.join("config/mcp_config.json")).unwrap();

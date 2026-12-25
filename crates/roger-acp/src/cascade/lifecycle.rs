@@ -8,7 +8,7 @@ pub(super) fn rpc(name: &str) -> String {
 }
 
 /// `session/new` -> StartCascade.
-pub(super) fn start(p: &Value) -> Result<Value, &'static str> {
+pub(super) fn start(p: &Value, agent_script: Option<&Value>) -> Result<Value, &'static str> {
     let cwd = p["cwd"]
         .as_str()
         .filter(|v| !v.is_empty())
@@ -24,6 +24,9 @@ pub(super) fn start(p: &Value) -> Result<Value, &'static str> {
         "interactionMode": "INTERACTION_MODE_INTERACTIVE",
         "workspaceUris": [uri],
     });
+    if let Some(script) = agent_script {
+        request["agentScriptItem"] = script.clone();
+    }
     if let Some(model) = p["model"].as_str() {
         request["requestedModel"] = json!(model);
     }
@@ -43,6 +46,23 @@ pub(super) fn start(p: &Value) -> Result<Value, &'static str> {
     Ok(request)
 }
 
+/// Extract an optional `systemPrompt` (`mode == "append"`) string from setup params.
+pub(super) fn extract_system_prompt_append(p: &Value) -> Option<String> {
+    let prompt = p.get("systemPrompt")?;
+    if prompt.get("mode").and_then(Value::as_str) != Some("append") {
+        return None;
+    }
+    let text = prompt
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// Prompt sections the donor can populate between turns (`featured_plugins`
 /// fills in when its marketplace warmup lands), which moves every later byte of
 /// the system instruction and busts the provider prefix cache. Titles are
@@ -57,10 +77,26 @@ const REMOVED_PROMPT_SECTIONS: [&str; 1] = ["featured_plugins"];
 /// Key order is insertion order (`preserve_order` is on workspace-wide) and is
 /// part of the wire bytes; keep the removal slot ahead of `planModel`.
 pub(super) fn planner_config(model: Option<&str>) -> Value {
+    planner_config_with_prompt(model, None)
+}
+
+pub(super) fn planner_config_with_prompt(
+    model: Option<&str>,
+    append_prompt: Option<&str>,
+) -> Value {
+    let mut sections = json!({
+        "removePromptSections": REMOVED_PROMPT_SECTIONS,
+    });
+    if let Some(text) = append_prompt.filter(|t| !t.trim().is_empty()) {
+        sections["addPromptSections"] = json!([{
+            "promptSection": {
+                "title": "client_instructions",
+                "content": text,
+            }
+        }]);
+    }
     let mut planner = json!({
-        "promptSectionCustomizationConfig": {
-            "removePromptSections": REMOVED_PROMPT_SECTIONS,
-        }
+        "promptSectionCustomizationConfig": sections,
     });
     if let Some(model) = model {
         planner["planModel"] = json!(model);
@@ -68,12 +104,17 @@ pub(super) fn planner_config(model: Option<&str>) -> Value {
     json!({"plannerConfig": planner})
 }
 
-/// `session/prompt` -> SendUserCascadeMessage.
+/// `session/prompt` -> SendUserCascadeMessage (including `/compact` slash-command lowering).
 pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
+    let mut text_parts = Vec::new();
     let mut items = Vec::new();
     for block in p["prompt"].as_array().into_iter().flatten() {
         match block["type"].as_str() {
-            Some("text") => items.push(json!({"text": block["text"].as_str().unwrap_or("")})),
+            Some("text") => {
+                let text = block["text"].as_str().unwrap_or("");
+                text_parts.push(text);
+                items.push(json!({"text": text}));
+            }
             Some("image") => {
                 // Images travel as media, not text.
                 continue;
@@ -83,6 +124,18 @@ pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
     }
     if items.is_empty() {
         return Err("Expected a nonempty text prompt");
+    }
+    let joined = text_parts.join("\n");
+    if joined.trim() == "/compact" {
+        items = vec![json!({
+            "item": {
+                "slashCommand": {
+                    "info": {
+                        "name": "compact"
+                    }
+                }
+            }
+        })];
     }
     let mut request = json!({"cascadeId": sid, "items": items});
     let mut media = Vec::new();
@@ -111,7 +164,7 @@ pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
 }
 
 /// `session/fork` -> ForkConversation.
-pub(super) fn fork(p: &Value) -> Result<Value, &'static str> {
+pub(super) fn fork(p: &Value, agent_script: Option<&Value>) -> Result<Value, &'static str> {
     let sid = p["sessionId"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -119,6 +172,17 @@ pub(super) fn fork(p: &Value) -> Result<Value, &'static str> {
     let mut request = json!({"sourceCascadeId": sid});
     if let Some(index) = p["cursorId"].as_str().and_then(|c| c.parse::<i64>().ok()) {
         request["forkAtStepIndex"] = json!(index);
+    }
+    if let Some(cwd) = p["cwd"].as_str().filter(|c| !c.is_empty()) {
+        let uri = if cwd.starts_with("file://") {
+            cwd.to_owned()
+        } else {
+            format!("file://{cwd}")
+        };
+        request["sourceWorkspaceUris"] = json!([uri]);
+    }
+    if let Some(script) = agent_script {
+        request["agentScriptOverride"] = script.clone();
     }
     Ok(request)
 }
@@ -193,6 +257,25 @@ pub(super) fn set_title(sid: &str, title: &str) -> Value {
         "annotations": {"title": title},
         "mergeAnnotations": true,
     })
+}
+
+/// `session/archive` / `session/unarchive` -> UpdateConversationAnnotations.
+pub(super) fn set_archived(sid: &str, archived: bool) -> Value {
+    json!({
+        "cascadeId": sid,
+        "annotations": {"archived": archived},
+        "mergeAnnotations": true,
+    })
+}
+
+/// `GetCascadeTrajectorySteps` request body.
+pub(super) fn trajectory_steps(sid: &str) -> Value {
+    json!({"cascadeId": sid})
+}
+
+/// `terminal/cancel` -> CloseTerminal with force enabled.
+pub(super) fn close_terminal(terminal_id: &str) -> Value {
+    json!({"terminalId": terminal_id, "force": true})
 }
 
 /// Validate and normalize a client-supplied single-line session title.
