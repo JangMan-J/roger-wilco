@@ -48,6 +48,8 @@ For a word of the protocol, read the protocol's own documents. For a word of a d
 
 ## How far we are
 
+**Measuring stick**: our standard for ACPv2 compliance across hosts and donors. The [method criteria](../../../tests/acp-coverage/v2/criteria.md) and [trace checker](../../../tests/acp-coverage/v2/README.md) use the pinned ACPv2 schema and Rust SDK 5.10.0. We count 35 method names and 37 forms: `mcp/message` and `proxy/successor` each have a request and a notification. The test host’s capabilities do not narrow the list. Seeing a message on the wire is evidence; a pass requires the effect ACP specifies.
+
 **Inspectable**: a suspected candidate for a needed capability of a donor. We can detect it, generally through binary disassembly or wire traffic, but have not established or confirmed it. A method name found in a binary is inspectable.
 
 **Accessible**: a capability of a donor that we can reach, meaning interact with. We called the method and it did what it is for. A refusal is an answer, but not that.
