@@ -946,6 +946,9 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     }
     let source_call = step.pointer("/systemMessage/agentMessage/sourceMetadata/tool/toolCall");
     let call = meta_call.or(source_call);
+    if step_type == "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" && call.is_none() {
+        return Vec::new();
+    }
     let id = call
         .and_then(|c| c["id"].as_str())
         .filter(|id| !id.is_empty())
@@ -1973,6 +1976,23 @@ mod tests {
         assert_eq!(
             settled.last().unwrap()["params"]["update"]["stopReason"],
             "end_turn"
+        );
+
+        let restart_banner = json!({
+            "type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "systemMessage": {
+                "message": "[Notice] All your subagents and background tasks have been stopped due to server restart.",
+                "renderInfo": {"title": "System Message"},
+            },
+        });
+        assert!(
+            reactive(
+                "s",
+                &frame("CASCADE_RUN_STATUS_RUNNING", false, json!([restart_banner])),
+                &mut seen,
+            )
+            .is_empty()
         );
 
         let notification = json!({
