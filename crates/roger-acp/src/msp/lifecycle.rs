@@ -67,16 +67,23 @@ pub(super) fn history(sid: &str, history: &Value) -> Vec<Out> {
 }
 
 /// Silent resume still needs the snapshot's standing effort, not its messages.
-pub(super) fn resume_params(p: &Value, mcp: bool) -> Result<(Value, bool), &'static str> {
+pub(super) fn resume_params(
+    p: &Value,
+    mcp: bool,
+) -> Result<(Value, bool, super::setup::SetupExtras), &'static str> {
     let sid = p["sessionId"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("Missing sessionId")?;
+    let extras = super::setup::extract_extras(p, mcp, false)?;
     let mut params = json!({"sessionId":sid,"commandId":command()});
-    let servers = super::setup::mcp_servers(p, mcp)?;
-    if !servers.is_empty() {
-        params["config"]["mcpServers"] = Value::Object(servers);
+    if let Some(cwd) = extras.workspace_roots.first() {
+        params["workspaceRoot"] = cwd.clone();
     }
+    if extras.workspace_roots.len() > 1 {
+        params["workspaceRoots"] = Value::Array(extras.workspace_roots.clone());
+    }
+    super::setup::apply_config(&mut params, &extras);
     let replay = match p.get("replayFrom") {
         None | Some(Value::Null) => false,
         Some(cursor) if cursor.is_object() && cursor["type"] == "start" => true,
@@ -85,26 +92,30 @@ pub(super) fn resume_params(p: &Value, mcp: bool) -> Result<(Value, bool), &'sta
     // Anchored snapshots carry both folded items and the retained todo list.
     // MSP may still downgrade the preference under its response budget.
     params["history"] = json!(if replay { "anchored" } else { "snapshot" });
-    Ok((params, replay))
+    Ok((params, replay, extras))
 }
 
 /// `session/fork` client request -> native fork params, optional cut point.
 pub(super) fn fork_params(
     p: &Value,
     session: Option<&super::Session>,
-) -> Result<Value, &'static str> {
+    mcp: bool,
+) -> Result<(Value, super::setup::SetupExtras), &'static str> {
     let sid = p["sessionId"]
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or("Missing sessionId")?;
+    let extras = super::setup::extract_extras(p, mcp, false)?;
     let mut params = json!({"sessionId":sid,"commandId":command()});
     if !p["cursorId"].is_null() {
         let cut = p["cursorId"]
             .as_str()
             .filter(|cut| session.is_some_and(|s| s.fork_points.contains(*cut)))
             .ok_or("Unknown fork cursor")?;
+        // vocab-allow: MSP cutPoint field name
         params["cutPoint"] = json!({"lastTurnId":cut});
     }
+    super::setup::apply_config(&mut params, &extras);
     params["history"] = json!("snapshot");
-    Ok(params)
+    Ok((params, extras))
 }

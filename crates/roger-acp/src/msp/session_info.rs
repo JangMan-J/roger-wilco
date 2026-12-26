@@ -26,11 +26,16 @@ impl Bridge {
         sid: Option<&str>,
         model: Option<String>,
         standing: Option<String>,
+        mode: Option<String>,
     ) -> Vec<Out> {
         let params = sid.map_or_else(|| json!({}), |s| json!({"sessionId":s}));
         self.send(
             id,
-            Pending::Options { model, standing },
+            Pending::Options {
+                model,
+                standing,
+                mode,
+            },
             "model/list",
             params,
         )
@@ -41,15 +46,22 @@ impl Bridge {
             return vec![error(id, -32603, "Session read returned another session")];
         }
         let model = nonblank(&session["modelId"]).map(str::to_owned);
+        let mode = setup::approval_mode(session);
         if let Some(bound) = self.sessions.get(&sid).filter(|s| s.bound) {
-            return self.preview(id, Some(&sid), model, bound.standing.clone());
+            return self.preview(
+                id,
+                Some(&sid),
+                model,
+                bound.standing.clone(),
+                bound.mode.clone().or(mode),
+            );
         }
         let Some(model) = model else {
-            return self.preview(id, Some(&sid), None, None);
+            return self.preview(id, Some(&sid), None, None, mode);
         };
         // A stored session has no active catalog row. session/read gives the model
         // but omits the standing tier, including when item history is requested.
-        self.effort_page(id, sid, model, None)
+        self.effort_page(id, sid, model, None, mode)
     }
 
     fn effort_page(
@@ -58,6 +70,7 @@ impl Bridge {
         sid: String,
         model: String,
         cursor: Option<String>,
+        mode: Option<String>,
     ) -> Vec<Out> {
         let mut params = json!({"sessionId":sid,"direction":"backward","limit":100});
         if let Some(c) = &cursor {
@@ -65,7 +78,12 @@ impl Bridge {
         }
         self.send(
             id,
-            Pending::EffortPage { sid, model, cursor },
+            Pending::EffortPage {
+                sid,
+                model,
+                cursor,
+                mode,
+            },
             "view/page",
             params,
         )
@@ -77,6 +95,7 @@ impl Bridge {
         sid: String,
         model: String,
         cursor: Option<String>,
+        mode: Option<String>,
         page: &Value,
     ) -> Vec<Out> {
         let Some(events) = page["events"].as_array() else {
@@ -93,12 +112,12 @@ impl Bridge {
             if cursor.as_deref() == Some(next) {
                 return vec![error(id, -32603, "MSP view cursor did not advance")];
             }
-            return self.effort_page(id, sid, model, Some(next.into()));
+            return self.effort_page(id, sid, model, Some(next.into()), mode);
         }
         let standing = latest
             .and_then(|e| e["params"]["reasoningEffort"].as_str())
             .map(str::to_owned);
-        self.preview(id, None, Some(model), standing)
+        self.preview(id, None, Some(model), standing, mode)
     }
 }
 
@@ -106,6 +125,7 @@ pub(super) fn options(
     id: Value,
     model: Option<String>,
     standing: Option<String>,
+    mode: Option<String>,
     list: &Value,
 ) -> Out {
     let Some(rows) = list["models"].as_array() else {
@@ -119,7 +139,7 @@ pub(super) fn options(
             .cloned()
             .unwrap_or_default(),
     };
-    let options = setup::models(&selected, list, standing.as_deref());
+    let options = setup::models(&selected, list, standing.as_deref(), mode.as_deref());
     result(id, json!({"configOptions":options}))
 }
 

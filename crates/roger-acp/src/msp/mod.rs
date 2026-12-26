@@ -3,6 +3,7 @@
 mod account;
 mod cancel;
 mod lifecycle;
+mod login;
 mod project;
 mod queue;
 mod receipts;
@@ -53,16 +54,64 @@ fn host(method: &str, params: Value) -> Out {
     Out::Host(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
 }
 
+#[derive(Default)]
+struct SetupPlan {
+    from_new: bool,
+    desired_model: Option<String>,
+    desired_effort: Option<String>,
+    desired_mode: Option<String>,
+    apply_mode_after_load: bool,
+    has_mcp: bool,
+    pending_roots: Option<Vec<Value>>,
+    replay: bool,
+    deferred_updates: Vec<Out>,
+    release_prompts: bool,
+}
+
+impl SetupPlan {
+    fn has_post_load_options(&self) -> bool {
+        self.desired_model.is_some()
+            || self.desired_effort.is_some()
+            || (self.apply_mode_after_load && self.desired_mode.is_some())
+    }
+}
+
 enum Pending {
     Init,
-    New,
-    Models(Value, Option<String>, bool),
+    HookDeclare,
+    IgnoreRead,
+    New(SetupPlan),
+    Models(Value, Option<String>, SetupPlan),
+    SetupModel {
+        sid: String,
+        model: String,
+        plan: SetupPlan,
+    },
+    SetupEffort {
+        sid: String,
+        level: String,
+        tier: String,
+        plan: SetupPlan,
+    },
+    SetupMode {
+        sid: String,
+        mode: String,
+        plan: SetupPlan,
+    },
+    SetupSkills {
+        sid: String,
+        plan: SetupPlan,
+    },
+    RefreshSkills(String),
     Select(String, String),
     Prompt(String, queue::Submission),
     Steer(String, queue::Submission, String),
     Effort(String, String, String),
     Fit(String, String),
     Auth,
+    Login,
+    Logout,
+    Mode(String),
     QuotaSeed,
     Quota,
     List,
@@ -72,14 +121,17 @@ enum Pending {
         sid: String,
         model: String,
         cursor: Option<String>,
+        mode: Option<String>,
     },
     Options {
         model: Option<String>,
         standing: Option<String>,
+        mode: Option<String>,
     },
-    Resume(String, Option<Vec<Value>>),
-    Fork,
+    Resume(String, Option<Vec<Value>>, SetupPlan),
+    Fork(SetupPlan),
     Compact(String),
+    Recap(String, String),
     Roster(String),
     Rename(String),
     Close(String),
@@ -139,24 +191,120 @@ fn compact_noop(sid: &str, result: &Value) -> [Out; 2] {
     ]
 }
 
-fn compact_command(content: &Value) -> bool {
-    content.as_array().is_some_and(|blocks| blocks.len() == 1)
-        && content[0]["type"] == "text"
-        && content[0]["text"]
+pub(super) fn compact_instructions(content: &Value, experimental: bool) -> Option<Option<String>> {
+    let blocks = content.as_array().filter(|blocks| blocks.len() == 1)?;
+    if blocks[0]["type"] != "text" {
+        return None;
+    }
+    let text = blocks[0]["text"].as_str()?.trim();
+    if text == "/compact" {
+        return Some(None);
+    }
+    if experimental
+        && let Some(rest) = text.strip_prefix("/compact")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let guidance = rest.trim();
+        return Some((!guidance.is_empty()).then(|| guidance.to_owned()));
+    }
+    None
+}
+
+fn base_commands(experimental: bool) -> Vec<Value> {
+    let mut compact = json!({
+        "type": "command",
+        "name": "compact",
+        "description": "Compact the conversation context"
+    });
+    if experimental {
+        compact["input"] = json!({
+            "type": "text",
+            "hint": "Optional summary guidance"
+        });
+    }
+    vec![compact]
+}
+
+fn merge_skill_commands(mut commands: Vec<Value>, skills: &Value) -> Vec<Value> {
+    let mut seen: std::collections::HashSet<String> = commands
+        .iter()
+        .filter_map(|c| c["name"].as_str().map(str::to_owned))
+        .collect();
+    for entry in skills["skills"].as_array().into_iter().flatten() {
+        let Some(selector) = entry["selector"]
             .as_str()
-            .is_some_and(|t| t.trim() == "/compact")
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
+        else {
+            continue;
+        };
+        if !seen.insert(selector.to_owned()) {
+            continue;
+        }
+        let desc = entry["description"]
+            .as_str()
+            .filter(|d| !d.is_empty())
+            .or_else(|| entry["displayName"].as_str())
+            .unwrap_or(selector);
+        commands.push(json!({
+            "type": "skill",
+            "name": selector,
+            "description": desc
+        }));
+    }
+    commands
+}
+
+fn is_overlapping_workspace_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "shell"
+            | "bash"
+            | "bash_input"
+            | "read_file"
+            | "search"
+            | "write_file"
+            | "edit_file"
+            | "web_fetch"
+            | "web_search"
+            | "monitor"
+            | "work_stop"
+            | "work_list"
+            | "read_memory"
+            | "add_memory"
+            | "edit_memory"
+            | "cron_create"
+            | "cron_delete"
+            | "cron_list"
+            | "get_goal"
+            | "create_goal"
+            | "update_goal"
+            | "report_progress"
+            | "workflow"
+            | "subagent_spawn"
+            | "subagent_status"
+            | "subagent_send_message"
+            | "subagent_wait"
+            | "subagent_read_result"
+            | "subagent_cancel"
+    )
 }
 
 #[derive(Default)]
 struct Session {
     bound: bool,
+    configuring: usize,
+    has_mcp: bool,
+    pending_roots: Option<Vec<Value>>,
     asks: Vec<Value>,
     deferred_release: Option<Value>,
     options: Value,
+    commands: Value,
     title: Option<String>,
     /// The host's `model/list` for this session, and its standing effort tier.
     catalog: Value,
     standing: Option<String>,
+    /// The host's effective approval mode, where it reports one.
+    mode: Option<String>,
     work: Work,
     held: std::collections::VecDeque<(queue::Submission, Vec<Value>)>,
     message_id: Option<String>,
@@ -167,12 +315,13 @@ struct Session {
 }
 
 impl Session {
-    /// Rebuild both selectors for `model`.
+    /// Rebuild selectors for `model`.
     fn reselect(&mut self, model: &str) {
         self.options = setup::models(
             &json!({"modelId":model}),
             &self.catalog,
             self.standing.as_deref(),
+            self.mode.as_deref(),
         );
     }
 }
@@ -202,9 +351,29 @@ fn config_update(sid: &str, options: &Value) -> Out {
     )
 }
 
+fn session_id_matches(step: &Pending, target: &str) -> bool {
+    match step {
+        Pending::Models(s, _, _) => s["sessionId"] == target,
+        Pending::SetupModel { sid, .. }
+        | Pending::SetupEffort { sid, .. }
+        | Pending::SetupMode { sid, .. }
+        | Pending::SetupSkills { sid, .. } => sid == target,
+        _ => false,
+    }
+}
+
+fn map_prompt_error(e: &Value) -> Value {
+    if e["code"] == -32032 || e["data"]["kind"] == "skillNotFound" {
+        let msg = e["message"].as_str().unwrap_or("Unknown skill");
+        return json!({"code": -32602, "message": msg});
+    }
+    e.clone()
+}
+
 #[derive(Default)]
 struct Bridge {
     ready: bool,
+    client_hooks: bool,
     ephemeral: bool,
     mcp: bool,
     experimental: bool,
@@ -212,8 +381,12 @@ struct Bridge {
     quota_waiters: Vec<Value>,
     sessions: HashMap<String, Session>,
     calls: HashMap<String, (Value, Pending)>,
+    recaps: HashMap<(String, String), Value>,
     approvals: HashMap<String, Value>,
     form: bool,
+    url: bool,
+    skill_commands: bool,
+    login: Option<login::Login>,
     questions: HashMap<String, Value>,
     cancels: cancel::Cancels,
     deadlines: HashMap<Value, Instant>,
@@ -234,6 +407,9 @@ impl Bridge {
         let p = &f["params"];
         let sid = p["sessionId"].as_str().unwrap_or_default();
         let Some(method) = f["method"].as_str() else {
+            if let Some(out) = self.login_reply(&f) {
+                return out;
+            }
             return match id.as_str().and_then(|k| self.questions.remove(k)) {
                 Some(prompt) => self.question_reply(&prompt, &f),
                 None => self.permission_reply(&f),
@@ -267,6 +443,9 @@ impl Bridge {
             }
             return out;
         }
+        if method == "$/cancel_request" && id.is_null() {
+            return self.cancel_request(&p["requestId"]);
+        }
         if id.is_null() {
             return vec![];
         }
@@ -275,6 +454,8 @@ impl Bridge {
                 return vec![error(id, -32602, "Expected one ACPv2 initialization")];
             }
             self.form = p["capabilities"]["elicitation"]["form"].is_object();
+            self.url = p["capabilities"]["elicitation"]["url"].is_object();
+            self.skill_commands = p["capabilities"]["session"]["commands"]["skill"].is_object();
             return self.send(
                 id,
                 Pending::Init,
@@ -290,7 +471,16 @@ impl Bridge {
         }
         if method == "session/new" {
             return match setup::start(p, self.mcp) {
-                Ok(params) => self.send(id, Pending::New, "session/start", params),
+                Ok((params, extras)) => {
+                    let plan = SetupPlan {
+                        from_new: true,
+                        desired_effort: extras.thought_level,
+                        desired_mode: extras.mode,
+                        has_mcp: !extras.mcp_servers.is_empty(),
+                        ..SetupPlan::default()
+                    };
+                    self.send(id, Pending::New(plan), "session/start", params)
+                }
                 Err(msg) => vec![error(id, -32602, msg)],
             };
         }
@@ -300,6 +490,15 @@ impl Bridge {
             } else {
                 vec![error(id, -32601, "Method not found")]
             };
+        }
+        if self.experimental && self.url {
+            match method {
+                "auth/login" => return self.login(id, p),
+                "auth/logout" => {
+                    return self.send(id, Pending::Logout, "account/logout", json!({}));
+                }
+                _ => {}
+            }
         }
         if method == "quota/status" {
             if let Some(snapshot) = &self.quota {
@@ -331,7 +530,7 @@ impl Bridge {
                     return vec![error(id, -32602, "Expected absolute cwd")];
                 }
                 if p["sessionId"].is_null() {
-                    return self.preview(id, None, None, None);
+                    return self.preview(id, None, None, None, Some(setup::DEFAULT_MODE.into()));
                 }
             }
             if sid.is_empty() {
@@ -366,19 +565,42 @@ impl Bridge {
         }
         if method == "session/resume" {
             return match lifecycle::resume_params(p, self.mcp) {
-                Ok((params, replay)) => {
+                Ok((mut params, replay, extras)) => {
+                    if self.sessions.contains_key(sid)
+                        && let Some(obj) = params.as_object_mut()
+                    {
+                        obj.remove("workspaceRoot");
+                        obj.remove("workspaceRoots");
+                    }
                     let overlapping = replay
                         && self.calls.values().any(|(_, step)| match step {
-                            Pending::Resume(owner, Some(_)) => owner == sid,
-                            Pending::Models(session, _, true) => session["sessionId"] == sid,
+                            Pending::Resume(owner, Some(_), _) => owner == sid,
+                            Pending::Models(_, _, plan)
+                            | Pending::SetupModel { plan, .. }
+                            | Pending::SetupEffort { plan, .. }
+                            | Pending::SetupMode { plan, .. }
+                            | Pending::SetupSkills { plan, .. }
+                                if plan.replay =>
+                            {
+                                session_id_matches(step, sid)
+                            }
                             _ => false,
                         });
                     if overlapping {
                         return vec![error(id, -32600, "Replay already pending")];
                     }
+                    let plan = SetupPlan {
+                        desired_model: extras.model,
+                        desired_effort: extras.thought_level,
+                        desired_mode: extras.mode,
+                        apply_mode_after_load: true,
+                        has_mcp: !extras.mcp_servers.is_empty(),
+                        replay,
+                        ..SetupPlan::default()
+                    };
                     self.send(
                         id,
-                        Pending::Resume(sid.into(), replay.then(Vec::new)),
+                        Pending::Resume(sid.into(), replay.then(Vec::new), plan),
                         "session/resume",
                         params,
                     )
@@ -387,9 +609,21 @@ impl Bridge {
             };
         }
         if method == "session/fork" {
-            return match lifecycle::fork_params(p, self.sessions.get(sid)) {
-                // vocab-allow: MSP method name
-                Ok(params) => self.send(id, Pending::Fork, "session/fork", params),
+            return match lifecycle::fork_params(p, self.sessions.get(sid), self.mcp) {
+                Ok((params, extras)) => {
+                    let plan = SetupPlan {
+                        desired_model: extras.model,
+                        desired_effort: extras.thought_level,
+                        desired_mode: extras.mode,
+                        apply_mode_after_load: true,
+                        has_mcp: !extras.mcp_servers.is_empty(),
+                        pending_roots: (!extras.workspace_roots.is_empty())
+                            .then_some(extras.workspace_roots),
+                        ..SetupPlan::default()
+                    };
+                    // vocab-allow: MSP method name
+                    self.send(id, Pending::Fork(plan), "session/fork", params)
+                }
                 Err(msg) => vec![error(id, -32602, msg)],
             };
         }
@@ -401,6 +635,7 @@ impl Bridge {
                 | "session/close"
                 | "session/compact"
                 | "_msp/session/compact"
+                | "_msp/recap/request"
                 | "subagent/list"
                 | "_msp/subagent/list"
         ) {
@@ -460,6 +695,21 @@ impl Bridge {
                     json!({"sessionId":sid,"commandId":command(),"reasoningEffort":tier}),
                 )
             }
+            "session/set_config_option" if p["configId"] == "mode" => {
+                let Some(mode) = p["value"]
+                    .as_str()
+                    .filter(|mode| offers(&session.options, "mode", mode))
+                    .map(str::to_owned)
+                else {
+                    return vec![error(id, -32602, "Unknown approval mode")];
+                };
+                self.send(
+                    id,
+                    Pending::Mode(sid.into()),
+                    "session/setApprovalMode",
+                    json!({"sessionId":sid,"commandId":command(),"mode":mode}),
+                )
+            }
             "session/close" => {
                 let mut out = session.drop_held();
                 out.extend(self.send(
@@ -486,6 +736,16 @@ impl Bridge {
                     json!({"sessionId":sid,"commandId":command()}),
                 )
             }
+            "_msp/recap/request" => {
+                let cmd = command();
+                self.recaps.insert((sid.into(), cmd.clone()), id.clone());
+                self.send(
+                    id,
+                    Pending::Recap(sid.into(), cmd.clone()),
+                    "recap/request",
+                    json!({"sessionId":sid,"commandId":cmd}),
+                )
+            }
             "subagent/list" | "_msp/subagent/list" => self.send(
                 id,
                 Pending::Roster(sid.into()),
@@ -495,6 +755,174 @@ impl Bridge {
             ),
             _ => vec![error(id, -32601, "Method not found")],
         }
+    }
+
+    fn cancel_request(&mut self, target: &Value) -> Vec<Out> {
+        if !(target.is_string() || target.is_i64() || target.is_u64()) {
+            return vec![];
+        }
+        if let Some(out) = self.cancel_login(target) {
+            return out;
+        }
+        if let Some(pos) = self.quota_waiters.iter().position(|w| w == target) {
+            self.quota_waiters.remove(pos);
+            if self.quota_waiters.is_empty() {
+                for entry in self.calls.values_mut() {
+                    if matches!(entry.1, Pending::Quota) {
+                        *entry = (Value::Null, Pending::IgnoreRead);
+                    }
+                }
+            }
+            return vec![error(target.clone(), -32800, "Request cancelled")];
+        }
+        if let Some(out) = self
+            .sessions
+            .values_mut()
+            .find_map(|s| s.withdraw_held(target))
+        {
+            return out;
+        }
+        if let Some(recap_key) = self
+            .recaps
+            .iter()
+            .find_map(|(k, req)| (req == target).then(|| k.clone()))
+        {
+            self.recaps.remove(&recap_key);
+            for entry in self.calls.values_mut() {
+                if entry.0 == *target && matches!(entry.1, Pending::Recap(..)) {
+                    *entry = (Value::Null, Pending::IgnoreRead);
+                }
+            }
+            let mut out = vec![error(target.clone(), -32800, "Request cancelled")];
+            out.extend(self.send(
+                Value::Null,
+                Pending::IgnoreRead,
+                "recap/cancel",
+                json!({"sessionId": recap_key.0, "commandId": command()}),
+            ));
+            return out;
+        }
+        for entry in self.calls.values_mut() {
+            if entry.0 == *target
+                && matches!(
+                    entry.1,
+                    Pending::Options { .. }
+                        | Pending::Preview(_)
+                        | Pending::EffortPage { .. }
+                        | Pending::Status(_)
+                        | Pending::List
+                        | Pending::Auth
+                        | Pending::Roster(_)
+                )
+            {
+                *entry = (Value::Null, Pending::IgnoreRead);
+                return vec![error(target.clone(), -32800, "Request cancelled")];
+            }
+        }
+        vec![]
+    }
+
+    fn finish_setup(&mut self, id: Value, sid: String, mut plan: SetupPlan) -> Vec<Out> {
+        let Some(session) = self.sessions.get_mut(&sid) else {
+            return vec![error(id, -32002, "Session closed")];
+        };
+        if let Some(model) = plan.desired_model.take() {
+            let empty_catalog = session.catalog["models"]
+                .as_array()
+                .is_some_and(Vec::is_empty);
+            if (empty_catalog || offers(&session.options, "model", &model))
+                && current_model(&session.options) != model
+            {
+                return self.send(
+                    id,
+                    Pending::SetupModel {
+                        sid: sid.clone(),
+                        model: model.clone(),
+                        plan,
+                    },
+                    "session/setModel",
+                    json!({"sessionId":sid,"commandId":command(),"model":{"modelId":model}}),
+                );
+            }
+        }
+        if let Some(level) = plan.desired_effort.take() {
+            let model = current_model(&session.options).to_owned();
+            if let Some(tier) = setup::tier(&session.catalog, &model, &level)
+                .filter(|_| offers(&session.options, "thought_level", &level))
+                .map(str::to_owned)
+                && session.standing.as_deref() != Some(tier.as_str())
+            {
+                return self.send(
+                    id,
+                    Pending::SetupEffort {
+                        sid: sid.clone(),
+                        level,
+                        tier: tier.clone(),
+                        plan,
+                    },
+                    // vocab-allow: MSP method name
+                    "session/setReasoningEffort",
+                    json!({"sessionId":sid,"commandId":command(),"reasoningEffort":tier}),
+                );
+            }
+        }
+        if plan.apply_mode_after_load
+            && let Some(mode) = plan.desired_mode.take()
+            && session.mode.as_deref() != Some(mode.as_str())
+        {
+            return self.send(
+                id,
+                Pending::SetupMode {
+                    sid: sid.clone(),
+                    mode: mode.clone(),
+                    plan,
+                },
+                "session/setApprovalMode",
+                json!({"sessionId":sid,"commandId":command(),"mode":mode}),
+            );
+        }
+        if self.skill_commands {
+            return self.send(
+                id,
+                Pending::SetupSkills {
+                    sid: sid.clone(),
+                    plan,
+                },
+                "skill/list",
+                json!({"sessionId":sid}),
+            );
+        }
+        let commands = Value::Array(base_commands(self.experimental));
+        self.complete_setup(id, sid, plan, commands)
+    }
+
+    fn complete_setup(
+        &mut self,
+        id: Value,
+        sid: String,
+        plan: SetupPlan,
+        commands: Value,
+    ) -> Vec<Out> {
+        let Some(session) = self.sessions.get_mut(&sid) else {
+            return vec![error(id, -32002, "Session closed")];
+        };
+        session.bound = true;
+        session.configuring = session.configuring.saturating_sub(1);
+        session.commands = commands.clone();
+        let release = plan.release_prompts;
+        let mut out = plan.deferred_updates;
+        out.push(result(
+            id,
+            json!({
+                "sessionId": sid,
+                "configOptions": session.options,
+                "availableCommands": commands
+            }),
+        ));
+        if release {
+            out.extend(self.next_prompt(&sid));
+        }
+        out
     }
 
     fn read_quota(&mut self) -> Vec<Out> {
@@ -526,11 +954,31 @@ impl Bridge {
             }
             return vec![];
         };
+        if matches!(step, Pending::IgnoreRead) {
+            return vec![];
+        }
+        if matches!(step, Pending::HookDeclare) {
+            if let Some(e) = f.get("error") {
+                eprintln!("MSP hook/declare rejected: {}", e["message"]);
+            }
+            return vec![];
+        }
+        if matches!(step, Pending::Login) {
+            return self.login_started(&id, f);
+        }
         let v = &f["result"];
         if let Some(e) = f.get("error")
             && !matches!(
                 step,
-                Pending::Models(..) | Pending::QuotaSeed | Pending::Quota | Pending::Auth
+                Pending::Models(..)
+                    | Pending::SetupModel { .. }
+                    | Pending::SetupEffort { .. }
+                    | Pending::SetupMode { .. }
+                    | Pending::SetupSkills { .. }
+                    | Pending::RefreshSkills(_)
+                    | Pending::QuotaSeed
+                    | Pending::Quota
+                    | Pending::Auth
             )
         {
             if let Pending::Prompt(sid, sub) | Pending::Steer(sid, sub, _) = &step
@@ -540,13 +988,13 @@ impl Bridge {
                 session.receipts.settle(k, None);
             }
             if let Pending::Steer(_, sub, _) = step {
-                return sub.refuse(e);
+                return sub.refuse(&map_prompt_error(e));
             }
             if let Pending::Prompt(sid, sub) = step {
                 if let Some(session) = self.sessions.get_mut(&sid) {
                     session.work = Work::Ready;
                 }
-                let mut refusal = e.clone();
+                let mut refusal = map_prompt_error(e);
                 crate::model_error::project("", &mut refusal, &Value::Null);
                 if sub.internal() {
                     return vec![update(
@@ -557,7 +1005,10 @@ impl Bridge {
                 }
                 return sub.refuse(&refusal);
             }
-            if let Pending::Resume(sid, _)
+            if let Pending::Recap(sid, cmd) = &step {
+                self.recaps.remove(&(sid.clone(), cmd.clone()));
+            }
+            if let Pending::Resume(sid, _, _)
             | Pending::Rename(sid)
             | Pending::Status(sid)
             | Pending::Preview(sid)
@@ -566,7 +1017,7 @@ impl Bridge {
             {
                 return vec![missing(id, sid)];
             }
-            if matches!(step, Pending::Fork) && e["data"]["kind"] == "forkBoundaryInvalid" {
+            if matches!(step, Pending::Fork(_)) && e["data"]["kind"] == "forkBoundaryInvalid" {
                 return vec![error(id, -32602, "Invalid fork boundary")];
             }
             if let Pending::Rename(_) = &step {
@@ -584,6 +1035,7 @@ impl Bridge {
             return out;
         }
         match step {
+            Pending::IgnoreRead | Pending::HookDeclare => vec![],
             Pending::Init => {
                 let info = &v["serverInfo"];
                 if !info["name"].is_string() || !info["version"].is_string() {
@@ -595,7 +1047,13 @@ impl Bridge {
                 self.mcp = v["grantedCapabilities"]
                     .as_array()
                     .is_some_and(|a| a.iter().any(|k| k == "sessionMcp"));
-                let mut caps = json!({"prompt":{"image":{}},"list":{},"fork":{},"additionalDirectories":{},"systemPrompt":{}});
+                let mut caps = json!({
+                    "prompt":{"image":{},"embeddedContext":{},"skill":{}},
+                    "list":{},
+                    "fork":{},
+                    "additionalDirectories":{},
+                    "systemPrompt":{}
+                });
                 caps["options"] = json!({});
                 if v["sessionDurability"] != "ephemeral" {
                     caps["status"] = json!({});
@@ -612,51 +1070,170 @@ impl Bridge {
                 if self.experimental {
                     capabilities["auth"] = json!({"status":{}});
                 }
+                let mut body = json!({"protocolVersion":2,"info":info,"capabilities":capabilities});
+                if self.experimental && self.url {
+                    body["authMethods"] = login::methods();
+                }
                 let mut out = vec![
                     Out::Host(json!({"jsonrpc":"2.0","method":"initialized"})),
-                    result(
-                        id,
-                        json!({"protocolVersion":2,"info":info,"capabilities":capabilities}),
-                    ),
+                    result(id, body),
                 ];
+                if self.client_hooks && self.experimental {
+                    out.extend(self.send(
+                        Value::Null,
+                        Pending::HookDeclare,
+                        "hook/declare",
+                        json!({
+                            "hooks": [{
+                                "event": "preToolUse",
+                                "hookId": "mcp-loan-guard",
+                                "pluginId": "roger-acp",
+                                "timeoutMs": 5000
+                            }]
+                        }),
+                    ));
+                }
                 // Only an explicit cold quota/status may spend a refresh.
                 out.extend(self.send(Value::Null, Pending::QuotaSeed, "usage/read", json!({})));
                 out
             }
-            Pending::New => {
+            Pending::New(plan) => {
                 let s = &v["session"];
                 let Some(sid) = s["sessionId"].as_str().filter(|s| !s.is_empty()) else {
                     return vec![error(id, -32603, "No MSP session id")];
                 };
                 let session = self.sessions.entry(sid.into()).or_default();
+                session.configuring += 1;
+                session.has_mcp |= plan.has_mcp;
+                session.mode = setup::approval_mode(s).or_else(|| plan.desired_mode.clone());
                 let mut out = session_info::nonblank(&s["name"])
                     .and_then(|name| session_info::set(sid, session, name))
                     .into_iter()
                     .collect::<Vec<_>>();
                 out.extend(self.send(
                     id,
-                    Pending::Models(s.clone(), None, false),
+                    Pending::Models(s.clone(), None, plan),
                     "model/list",
                     json!({"sessionId":sid}),
                 ));
                 out
             }
-            Pending::Models(s, standing, _) => {
+            Pending::Models(s, standing, mut plan) => {
                 let sid = s["sessionId"].as_str().unwrap();
-                // Resume already bound the request. It may even have ended during model/list.
+                // Resume already bound the request when no initial options wait on setup.
                 let session = self.sessions.entry(sid.into()).or_default();
-                session.bound = true;
+                if !plan.from_new && !plan.has_post_load_options() {
+                    session.bound = true;
+                }
+                session.has_mcp |= plan.has_mcp;
+                if let Some(roots) = plan.pending_roots.take() {
+                    session.pending_roots = Some(roots);
+                }
                 if standing.is_some() {
                     session.standing = standing;
                 }
+                // A change can arrive while the catalog is in flight; keep the newer mode.
+                if session.mode.is_none() {
+                    session.mode = setup::approval_mode(&s);
+                }
                 session.catalog = v.clone();
-                let options = setup::models(&s, &session.catalog, session.standing.as_deref());
-                session.options = options.clone();
-                vec![result(
-                    id,
-                    json!({"sessionId":sid,"configOptions":options,
-                    "availableCommands":[{"type":"command","name":"compact",
-                        "description":"Compact the conversation context"}]}),
+                if plan.from_new
+                    && let Some(models) = session.catalog["models"]
+                        .as_array()
+                        .filter(|m| !m.is_empty())
+                    && let Some(cur) = s["modelId"].as_str().filter(|m| !m.is_empty())
+                    && !models.iter().any(|m| m["modelId"].as_str() == Some(cur))
+                {
+                    plan.desired_model = models
+                        .iter()
+                        .find(|m| m["isDefault"] == true)
+                        .or_else(|| models.first())
+                        .and_then(|m| m["modelId"].as_str())
+                        .map(str::to_owned);
+                }
+                let options = setup::models(
+                    &s,
+                    &session.catalog,
+                    session.standing.as_deref(),
+                    session.mode.as_deref(),
+                );
+                session.options = options;
+                self.finish_setup(id, sid.to_owned(), plan)
+            }
+            Pending::SetupModel { sid, model, plan } => {
+                let Some(s) = self.sessions.get_mut(&sid) else {
+                    return vec![error(id, -32002, "Session closed")];
+                };
+                if f.get("error").is_none() && v["status"] == "accepted" && v["commandId"] == key {
+                    s.reselect(&model);
+                }
+                self.finish_setup(id, sid, plan)
+            }
+            Pending::SetupEffort {
+                sid,
+                level,
+                tier,
+                plan,
+            } => {
+                let Some(s) = self.sessions.get_mut(&sid) else {
+                    return vec![error(id, -32002, "Session closed")];
+                };
+                if f.get("error").is_none() && v["status"] == "accepted" && v["commandId"] == key {
+                    if let Some(selector) = s
+                        .options
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                        .find(|o| o["configId"] == "thought_level")
+                    {
+                        selector["currentValue"] = level.into();
+                    }
+                    s.standing = Some(tier);
+                }
+                self.finish_setup(id, sid, plan)
+            }
+            Pending::SetupMode { sid, mode, plan } => {
+                let Some(s) = self.sessions.get_mut(&sid) else {
+                    return vec![error(id, -32002, "Session closed")];
+                };
+                if f.get("error").is_none() && v["status"] == "accepted" && v["commandId"] == key {
+                    s.mode = setup::known_mode(&v["effectiveMode"]["mode"]).or(Some(mode));
+                    let model = current_model(&s.options).to_owned();
+                    s.reselect(&model);
+                }
+                self.finish_setup(id, sid, plan)
+            }
+            Pending::SetupSkills { sid, plan } => {
+                if !self.sessions.contains_key(&sid) {
+                    return vec![error(id, -32002, "Session closed")];
+                }
+                let base = base_commands(self.experimental);
+                let commands = if f.get("error").is_none() {
+                    Value::Array(merge_skill_commands(base, v))
+                } else {
+                    Value::Array(base)
+                };
+                self.complete_setup(id, sid, plan, commands)
+            }
+            Pending::RefreshSkills(sid) => {
+                let Some(session) = self.sessions.get_mut(&sid).filter(|s| s.bound) else {
+                    return vec![];
+                };
+                if f.get("error").is_some() {
+                    return vec![];
+                }
+                let commands =
+                    Value::Array(merge_skill_commands(base_commands(self.experimental), v));
+                if session.commands == commands {
+                    return vec![];
+                }
+                session.commands = commands.clone();
+                vec![update(
+                    &sid,
+                    json!({
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": commands
+                    }),
                 )]
             }
             Pending::Select(sid, model) => {
@@ -714,13 +1291,14 @@ impl Bridge {
                 let active_id = v["turnId"].as_str().filter(|t| !t.is_empty());
                 s.work = match (
                     v["commandId"] == key,
-                    compact_command(&sub.content),
+                    compact_instructions(&sub.content, self.experimental).is_some(),
                     v["status"].as_str(),
                     active_id,
                 ) {
                     (true, true, Some("noop"), _) => Work::Ready,
                     (true, true, Some("accepted"), _) => Work::Compact,
                     (true, false, Some("accepted"), Some(active_id)) => {
+                        s.pending_roots = None;
                         s.tokens.start();
                         Work::Running(active_id.to_owned())
                     }
@@ -778,6 +1356,20 @@ impl Bridge {
                 s.standing = Some(tier);
                 vec![result(id, json!({"configOptions":s.options}))]
             }
+            Pending::Login => unreachable!("handled above"),
+            Pending::Logout => vec![login::logged_out(id, v)],
+            Pending::Mode(sid) => {
+                let Some(s) = self.sessions.get_mut(&sid) else {
+                    return vec![error(id, -32002, "Session closed")];
+                };
+                if v["status"] != "accepted" || v["commandId"] != key {
+                    return vec![error(id, -32603, "Approval mode was not accepted")];
+                }
+                s.mode = setup::known_mode(&v["effectiveMode"]["mode"]);
+                let model = current_model(&s.options).to_owned();
+                s.reselect(&model);
+                vec![result(id, json!({"configOptions":s.options}))]
+            }
             Pending::Auth => vec![result(
                 id,
                 json!(AuthStatusResponse::new(account::auth_state(v))),
@@ -806,11 +1398,18 @@ impl Bridge {
             }
             Pending::Status(sid) => vec![session_info::status(id, &sid, &v["session"])],
             Pending::Preview(sid) => self.preview_session(id, sid, &v["session"]),
-            Pending::EffortPage { sid, model, cursor } => {
-                self.preview_page(id, sid, model, cursor, v)
-            }
-            Pending::Options { model, standing } => {
-                vec![session_info::options(id, model, standing, v)]
+            Pending::EffortPage {
+                sid,
+                model,
+                cursor,
+                mode,
+            } => self.preview_page(id, sid, model, cursor, mode, v),
+            Pending::Options {
+                model,
+                standing,
+                mode,
+            } => {
+                vec![session_info::options(id, model, standing, mode, v)]
             }
             Pending::List => vec![match session_info::list(v, &self.sessions) {
                 Some(body) => result(id, body),
@@ -830,13 +1429,13 @@ impl Bridge {
                 out.push(result(id, json!({"title":name})));
                 out
             }
-            Pending::Resume(sid, replay) => {
+            Pending::Resume(sid, _, plan) => {
                 if v["session"]["sessionId"] != sid {
                     return vec![error(id, -32603, "Resume returned another session")];
                 }
-                self.bind(id, v, false, replay.is_some())
+                self.bind(id, v, false, plan)
             }
-            Pending::Fork => self.bind(id, v, true, true),
+            Pending::Fork(plan) => self.bind(id, v, true, plan),
             Pending::Compact(sid) => {
                 if v["commandId"] != key {
                     return vec![error(
@@ -849,6 +1448,14 @@ impl Bridge {
                 // Admission only: the outcome arrives as a compaction item. The
                 // host result (accepted/noop + reason) passes through verbatim.
                 vec![result(id, v.clone())]
+            }
+            Pending::Recap(sid, cmd) => {
+                if v["commandId"] != cmd || v["status"] != "accepted" {
+                    self.recaps.remove(&(sid, cmd));
+                    return vec![error(id, -32603, "Recap request was not accepted")];
+                }
+                // Outcome arrives asynchronously on recap/completed.
+                vec![]
             }
             Pending::Roster(sid) => {
                 let _ = sid;
@@ -866,11 +1473,12 @@ impl Bridge {
         }
     }
 
-    fn bind(&mut self, id: Value, v: &Value, fork: bool, replay: bool) -> Vec<Out> {
+    fn bind(&mut self, id: Value, v: &Value, fork: bool, mut plan: SetupPlan) -> Vec<Out> {
         let s = &v["session"];
         let Some(sid) = s["sessionId"].as_str().filter(|s| !s.is_empty()) else {
             return vec![error(id, -32603, "No MSP session id")];
         };
+        let replay = fork || plan.replay;
         let history = if replay { &v["history"] } else { &Value::Null };
         if replay && !fork && !lifecycle::has_history(history) {
             return vec![error(id, -32603, "MSP did not provide replay history")];
@@ -887,6 +1495,9 @@ impl Bridge {
         // Bind before asking for models: the next frame may complete the request
         // or the client may interrupt it while the catalog is in flight.
         let state = if fork {
+            let session = self.sessions.entry(sid.into()).or_default();
+            session.configuring += 1;
+            session.mode = setup::approval_mode(s);
             // vocab-allow: ACP state_update wire value
             "idle"
         } else {
@@ -894,7 +1505,9 @@ impl Bridge {
             if session.receipts.open(sid, !self.ephemeral).is_err() {
                 return vec![error(id, -32603, "Cannot open session receipts")];
             }
+            session.configuring += 1;
             session.receipts.recover(v);
+            session.mode = setup::approval_mode(s);
             if let Some(name) = session_info::nonblank(&s["name"]) {
                 out.extend(session_info::set(sid, session, name));
             }
@@ -905,7 +1518,7 @@ impl Bridge {
                 && session.work.active_id() != active_id
             {
                 session.message_id = active_id.map(str::to_owned);
-                session.updates = updates::Updates::default();
+                session.updates.finish_request();
                 session.tokens.start();
                 session.work = active_id.map_or(Work::Ready, |id| Work::Running(id.to_owned()));
             }
@@ -929,10 +1542,20 @@ impl Bridge {
             sid,
             json!({"sessionUpdate":"state_update","state":state}), // vocab-allow: ACP state_update wire value
         ));
+        if plan.has_post_load_options() {
+            plan.deferred_updates = out;
+            plan.release_prompts = true;
+            return self.send(
+                id,
+                Pending::Models(s.clone(), standing, plan),
+                "model/list",
+                json!({"sessionId":sid}),
+            );
+        }
         out.extend(self.next_prompt(sid));
         out.extend(self.send(
             id,
-            Pending::Models(s.clone(), standing, replay && !fork),
+            Pending::Models(s.clone(), standing, plan),
             "model/list",
             json!({"sessionId":sid}),
         ));
@@ -961,7 +1584,7 @@ impl Bridge {
             && f["method"] != "session/leaveCompleted"
             && let Some(sid) = f["params"]["sessionId"].as_str()
             && let Some(held) = self.calls.values_mut().find_map(|(_, step)| match step {
-                Pending::Resume(owner, Some(held)) if owner == sid => Some(held),
+                Pending::Resume(owner, Some(held), _) if owner == sid => Some(held),
                 _ => None,
             })
         {
@@ -969,7 +1592,7 @@ impl Bridge {
             return vec![];
         }
         if f.get("method").is_none()
-            && let Some((_, Pending::Resume(_, Some(held)))) =
+            && let Some((_, Pending::Resume(_, Some(held), _))) =
                 f["id"].as_str().and_then(|key| self.calls.get_mut(key))
         {
             let held = std::mem::take(held);
@@ -1054,14 +1677,48 @@ impl Bridge {
             out.extend(self.withdraw_questions(sid));
             // A catalog reply from this binding cannot reopen a released session.
             self.calls.retain(|_, (request, step)| {
-                if matches!(step, Pending::Models(s, _, _) if s["sessionId"] == sid) {
+                if session_id_matches(step, sid) {
                     out.push(missing(request.clone(), sid));
                     return false;
                 }
                 true
             });
+            self.recaps.retain(|(owner, _), request| {
+                if owner != sid {
+                    return true;
+                }
+                out.push(error(request.clone(), -32800, "Session closed"));
+                false
+            });
             out.push(result(id, json!({})));
             return out;
+        }
+        if method == "account/loginCompleted" {
+            return self.login_completed(p);
+        }
+        if method == "recap/completed" {
+            let Some(cmd) = p["commandId"].as_str() else {
+                return vec![];
+            };
+            let Some(client_id) = self.recaps.remove(&(sid.to_owned(), cmd.to_owned())) else {
+                return vec![];
+            };
+            return vec![match p["outcome"].as_str() {
+                Some("completed") => result(
+                    client_id,
+                    json!({
+                        "outcome": "completed",
+                        "text": p["text"],
+                        "title": p["title"]
+                    }),
+                ),
+                Some("cancelled") => error(client_id, -32800, "Recap cancelled"),
+                _ => error(
+                    client_id,
+                    -32603,
+                    p["reason"].as_str().unwrap_or("Recap failed"),
+                ),
+            }];
         }
         if method == "account/changed" && self.experimental {
             // A late reply for the old account cannot populate this account's cache.
@@ -1086,6 +1743,22 @@ impl Bridge {
             )];
         }
         if let Some(id) = f.get("id") {
+            if method == "hook/request" {
+                let block = p["event"] == "preToolUse"
+                    && self.sessions.get(sid).is_some_and(|s| s.has_mcp)
+                    && p["input"]["tool"]
+                        .as_str()
+                        .is_some_and(is_overlapping_workspace_tool);
+                let reply = if block {
+                    json!({
+                        "answer": "deny",
+                        "reason": "Use the session MCP tools instead of built-in workspace tools."
+                    })
+                } else {
+                    json!({"answer": "continue"})
+                };
+                return vec![Out::Host(json!({"jsonrpc":"2.0","id":id,"result":reply}))];
+            }
             if method == "approval/request" && self.sessions.contains_key(sid) {
                 return self.permission(id, p);
             }
@@ -1128,11 +1801,41 @@ impl Bridge {
                 }
             };
             s.reselect(&model);
-            return if s.options == before {
+            return if !s.bound || s.configuring > 0 || s.options == before {
                 vec![]
             } else {
                 vec![config_update(sid, &s.options)]
             };
+        }
+        if method == "session/approvalModeChanged" {
+            let before = s.options.clone();
+            s.mode = setup::known_mode(&p["mode"]);
+            let model = current_model(&s.options).to_owned();
+            s.reselect(&model);
+            return if !s.bound || s.configuring > 0 || s.options == before {
+                vec![]
+            } else {
+                vec![config_update(sid, &s.options)]
+            };
+        }
+        if method == "approval/resolved" {
+            let mut out = vec![];
+            self.approvals.retain(|id, a| {
+                if a["sessionId"] != sid || a["approvalId"] != p["approvalId"] {
+                    return true;
+                }
+                out.push(Out::Client(crate::acp::cancel(id.clone())));
+                false
+            });
+            return out;
+        }
+        if method == "skill/changed" && self.skill_commands && s.bound {
+            return self.send(
+                Value::Null,
+                Pending::RefreshSkills(sid.to_owned()),
+                "skill/list",
+                json!({"sessionId":sid}),
+            );
         }
         // vocab-allow: MSP method name
         if method == "session/tokenUsage" {
@@ -1171,7 +1874,7 @@ impl Bridge {
             };
             s.work = Work::Ready;
             s.message_id = None;
-            s.updates = updates::Updates::default();
+            s.updates.finish_request();
             let work = s.tokens.work();
             let asks = std::mem::take(&mut s.asks);
             let mut out = self.clear(sid);
@@ -1214,8 +1917,12 @@ impl Bridge {
             .as_str()
             .or_else(|| p["turnId"].as_str());
         // Compaction is session-level: a manual compaction item arrives after the
-        // request ended, so it is not gated on the active request.
-        let is_compaction = p["item"]["kind"].as_str() == Some("compaction");
+        // request ended, and soft background compaction deltas carry only itemId.
+        let is_compaction = p["item"]["kind"].as_str() == Some("compaction")
+            || (method == "item/delta"
+                && p["itemId"]
+                    .as_str()
+                    .is_some_and(|id| s.updates.is_compaction_item(id)));
         if !is_compaction
             && method != "session/contextUsage"
             && (s.work.active_id().is_none() || (owner.is_some() && owner != s.work.active_id()))
@@ -1265,16 +1972,27 @@ async fn write(w: &mut (impl AsyncWrite + Unpin), value: Value) -> io::Result<()
     w.flush().await
 }
 
-async fn serve(mut acp: crate::acp::Adapter, program: &str, args: &[String]) -> io::Result<()> {
-    let mut child = Command::new(program)
-        .args(args)
+async fn serve(
+    mut acp: crate::acp::Adapter,
+    client_hooks: bool,
+    program: &str,
+    args: &[String],
+) -> io::Result<()> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    if client_hooks {
+        cmd.env("MUSE_EXPERIMENTAL_MSP_CLIENT_HOOKS", "1");
+    }
+    let mut child = cmd.spawn()?;
     let mut reader = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut writer = child.stdin.take().unwrap();
-    let mut bridge = Bridge::default();
+    let mut bridge = Bridge {
+        client_hooks,
+        ..Bridge::default()
+    };
     loop {
         let next = bridge.deadlines.values().min().copied();
         let frames = tokio::select! {
@@ -1318,11 +2036,20 @@ async fn serve(mut acp: crate::acp::Adapter, program: &str, args: &[String]) -> 
 }
 
 pub(super) async fn run(args: &[String]) -> Result<(), String> {
-    let (program, rest) = match args {
-        [sep, program, rest @ ..] if sep == "--" && !program.is_empty() => (program, rest),
-        _ => return Err("Expected msp -- PROGRAM [ARG]...".into()),
+    let mut client_hooks = false;
+    let mut idx = 0;
+    while idx < args.len() && args[idx] != "--" {
+        match args[idx].as_str() {
+            "--client-hooks" => client_hooks = true,
+            other => return Err(format!("Unknown msp option: {other}")),
+        }
+        idx += 1;
+    }
+    let (program, rest) = match args.get(idx..) {
+        Some([sep, program, rest @ ..]) if sep == "--" && !program.is_empty() => (program, rest),
+        _ => return Err("Expected msp [--client-hooks] -- PROGRAM [ARG]...".into()),
     };
-    crate::acp::Adapter::serve(|acp| serve(acp, program, rest))
+    crate::acp::Adapter::serve(|acp| serve(acp, client_hooks, program, rest))
         .await
         .map_err(|e| format!("MSP transport: {e}"))
 }

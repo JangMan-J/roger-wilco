@@ -7,6 +7,7 @@ mod project;
 mod readiness;
 
 use crate::sidecar::{SidecarClient, SidecarRpcSpec};
+use crate::steering::{STEERING, STEERING_VERSION, steering_request};
 use serde_json::{Value, json};
 use std::{collections::HashMap, io, process::Stdio, sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
@@ -786,6 +787,7 @@ impl Bridge {
             p["capabilities"]["_meta"]["roger.elicitation"].as_str() != Some("forward");
         let mut session_caps = json!({
             "prompt": {"image": {}},
+            "_meta": {STEERING: STEERING_VERSION},
             "title": {}, "list": {}, "fork": {}, "delete": {}, "status": {},
             "options": {}, "archive": {}, "rewind": {},
             "additionalDirectories": {},
@@ -1102,13 +1104,17 @@ impl Bridge {
                 let Ok(mut params) = lifecycle::prompt(&sid, p) else {
                     return vec![error(id, -32602, "Expected a nonempty text prompt")];
                 };
-                if !self.sessions.get(&sid).is_some_and(|s| !s.closed) {
-                    return vec![missing(id, &sid)];
-                }
-                self.first_send_gate().await;
-                let Some(session) = self.sessions.get_mut(&sid) else {
+                let Some(session) = self.sessions.get(&sid).filter(|s| !s.closed && !s.closing)
+                else {
                     return vec![missing(id, &sid)];
                 };
+                let target = match steering_request(p) {
+                    Ok(target) => target,
+                    Err(reason) => return vec![error(id, -32602, reason)],
+                };
+                if let Err(reason) = session.seen.check_target(target) {
+                    return vec![error(id, -32000, reason)];
+                }
                 let prompt_model = session.model.as_deref().or_else(|| p["model"].as_str());
                 params["cascadeConfig"] = lifecycle::planner_config_with_prompt(
                     prompt_model,
@@ -1123,21 +1129,30 @@ impl Bridge {
                     .filter_map(|item| item["text"].as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                session.seen.admit(mid.clone(), admitted);
-                if !session.streaming {
-                    self.open_stream(&sid);
+                let manual_compact = params
+                    .pointer("/items/0/item/slashCommand/info/name")
+                    .and_then(Value::as_str)
+                    == Some("compact");
+                self.first_send_gate().await;
+                self.open_stream(&sid);
+                // Stream frames queue while this RPC runs. Commit the receipt before
+                // projecting them, but leave the original request untouched on rejection.
+                if let Err(e) = self.call("SendUserCascadeMessage", params).await {
+                    return vec![error(id, -32603, &e)];
                 }
-                match self.call("SendUserCascadeMessage", params).await {
-                    Ok(_) => vec![
-                        result(id, crate::acp::receipt(&mid)),
-                        // Just admitted: no open tool calls can be listed yet.
-                        update(
-                            &sid,
-                            json!({"sessionUpdate":"state_update","state":"running","background":[]}),
-                        ),
-                    ],
-                    Err(e) => vec![error(id, -32603, &e)],
+                let seen = &mut self.sessions.get_mut(&sid).expect("open session").seen;
+                let mut out = vec![result(id, crate::acp::receipt(&mid))];
+                if target.is_some() {
+                    seen.insert(mid, admitted);
+                } else {
+                    seen.admit(mid, admitted);
+                    seen.manual_compact = manual_compact;
+                    out.push(update(
+                        &sid,
+                        json!({"sessionUpdate":"state_update","state":"running","background":[]}),
+                    ));
                 }
+                out
             }
             "session/list" => {
                 let archive_filter = match p.get("archived").and_then(Value::as_str) {

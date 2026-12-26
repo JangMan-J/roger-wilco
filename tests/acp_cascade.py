@@ -143,6 +143,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._stream_interactions()
                 return
             if os.environ.get("ACP_SCENARIO") == "server-mode":
+                # The fixture reuses one ID for both session/new calls. Only one
+                # subscriber should consume the shared queue of sends.
+                if not self.server.stream_owner.acquire(blocking=False):
+                    self.wfile.write(b"0\r\n\r\n")
+                    return
                 self._stream_server_mode()
                 return
             for flags, payload in self.server.frames:
@@ -341,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                     "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
                     "activeHook": {"hookName": "context_summary"},
                     "contextWindowUsage": {"estimatedTokensUsed": 1800, "estimatedAfterCompaction": True},
-                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [4], "steps": [{
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [7], "steps": [{
                         "type": "CORTEX_STEP_TYPE_CHECKPOINT",
                         "status": "CORTEX_STEP_STATUS_RUNNING",
                     }]}},
@@ -349,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                 emit({"update": {
                     "status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True,
                     "contextWindowUsage": {"estimatedTokensUsed": 1800, "estimatedAfterCompaction": True},
-                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [4], "steps": [{
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [7], "steps": [{
                         "type": "CORTEX_STEP_TYPE_CHECKPOINT",
                         "status": "CORTEX_STEP_STATUS_DONE",
                         "checkpoint": {
@@ -385,6 +390,32 @@ class Handler(BaseHTTPRequestHandler):
                 "plannerResponse": {"thinking": "pondering...", "response": "SERVER_MODE_OK"},
                 "metadata": {"modelUsage": {"inputTokens": 4000, "cacheReadTokens": 1000, "outputTokens": 50}},
             }
+            # A stale quiet frame can race the insertion's own user echo.
+            assert self.server.sent.wait(5), "missing steering submission"
+            self.server.sent.clear()
+            inserted = self.server.send_bodies[-1]
+            assert inserted["items"] == [{"text": "steer"}], inserted
+            emit({"update": {"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True}})
+            echo = {"type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "userInput": {"clientMessageId": inserted["clientMessageId"], "items": inserted["items"]}}
+            emit({"update": {"status": "CASCADE_RUN_STATUS_RUNNING",
+                             "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [3], "steps": [echo]}}}})
+            # The pre-invocation check alone does not imply compaction.
+            emit({"update": {
+                "status": "CASCADE_RUN_STATUS_RUNNING",
+                "activeHook": {"hookName": "context_summary"},
+                "contextWindowUsage": {"estimatedTokensUsed": 5300},
+                "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [1], "steps": [tool_running]}},
+            }})
+            # Cancelled and failed checkpoints can be repeated. The last one
+            # disappears before a terminal step; settle it at the turn boundary.
+            for idx, status in [(4, "CANCELED"), (4, "CANCELED"), (5, "ERROR"), (6, "RUNNING")]:
+                emit({"update": {
+                    "status": "CASCADE_RUN_STATUS_RUNNING",
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [idx], "steps": [{
+                        "type": "CORTEX_STEP_TYPE_CHECKPOINT", "status": "CORTEX_STEP_STATUS_" + status,
+                    }]}},
+                }})
             self.server.steps[CASCADE] = [user_step, tool_done, planner]
             emit({"update": {
                 "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
@@ -433,6 +464,7 @@ def serve():
     server.socket = sock
     server.sent = threading.Event()
     server.finished = threading.Event()
+    server.stream_owner = threading.Lock()
     server.step_cancel_event = threading.Event()
     server.answers = []
     server.answered_elicit = threading.Event()
@@ -981,6 +1013,8 @@ if __name__ == "__main__":
                  capabilities={"session": {"rewind": {}}})
             init, _ = recv(1)
             caps = init["result"]["capabilities"]
+            steering = "pi.sameTurnSteering"
+            assert caps["session"].get("_meta", {}).get(steering) == "messageId/1", caps
             assert caps["session"]["options"] == {}, caps
             assert caps["session"]["archive"] == {}, caps
             assert caps["session"]["rewind"] == {}, caps
@@ -1031,14 +1065,33 @@ if __name__ == "__main__":
             receipt, pre_notes = recv(7)
             assert receipt["result"]["messageId"], receipt
             thoughts, answer, usage_seen, cursor_id, cancel_sent = "", "", False, None, False
+            auto, echoes, running = [], [], 0
+            primary = receipt["result"]["messageId"]
+            insertion = None
             all_notes = list(pre_notes)
             settled = None
             while settled is None:
                 for frame in all_notes:
                     u = frame.get("params", {}).get("update", {})
                     kind = u.get("sessionUpdate")
+                    if kind == "user_message":
+                        echoes.append(u["messageId"])
+                    if kind == "state_update" and u.get("state") == "running":
+                        running += 1
+                    if kind == "compaction_update":
+                        auto.append(u)
                     if kind == "tool_call_update" and u.get("toolCallId") == "call_live" and not cancel_sent:
                         assert u.get("capabilities", {}).get("cancel") == {}, u
+                        for rid, target, code in [(70, "", -32602), (71, "stale", -32000), (72, primary, None)]:
+                            call(rid, "session/prompt", sessionId=CASCADE, idempotencyKey=f"sm-{rid}",
+                                 prompt=[{"type": "text", "text": "steer"}], _meta={steering: target})
+                            reply, extra = recv(rid)
+                            all_notes.extend(extra)
+                            if code:
+                                assert reply["error"]["code"] == code, reply
+                            else:
+                                insertion = reply["result"]["messageId"]
+                                assert insertion != primary
                         call(8, "tool_call/cancel", sessionId=CASCADE, toolCallId="call_live")
                         cancel_sent = True
                     elif kind == "agent_thought_chunk":
@@ -1046,6 +1099,8 @@ if __name__ == "__main__":
                     elif kind == "agent_message_chunk":
                         answer += u["content"]["text"]
                     elif kind == "usage_update":
+                        if u.get("used") == 5300:
+                            assert not auto, "context_summary check started a phantom compaction"
                         usage_seen = u.get("used", 0) > 0
                     elif kind == "cursor_update":
                         if u.get("capabilities", {}).get("rewind") == {}:
@@ -1059,11 +1114,21 @@ if __name__ == "__main__":
                     frame = json.loads(line)
                     if "method" in frame:
                         all_notes.append(frame)
+            assert echoes == [primary, insertion] and running == 1, (echoes, running)
+            call(73, "session/prompt", sessionId=CASCADE, idempotencyKey="sm-late",
+                 prompt=[{"type": "text", "text": "late"}], _meta={steering: primary})
+            assert recv(73)[0]["error"]["code"] == -32000
             assert thoughts == "pondering...", thoughts
             assert answer == "SERVER_MODE_OK", answer
             assert usage_seen, "expected usage_update"
             assert cursor_id is not None, "expected rewindable cursor_update"
             assert settled["state"] == os.environ["ACP_STOP_STATE"], settled
+            assert [c["status"] for c in auto] == [
+                "in_progress", "cancelled", "in_progress", "failed", "in_progress", "failed",
+            ], auto
+            assert len({c["compactionId"] for c in auto}) == 3
+            for start, end in zip(auto[::2], auto[1::2]):
+                assert start["compactionId"] == end["compactionId"]
 
             # Rewind and Fork at step cursor.
             call(9, "session/fork", sessionId=CASCADE, cwd="/work", mcpServers=[], cursorId=cursor_id)
@@ -1105,7 +1170,9 @@ if __name__ == "__main__":
                     frame = json.loads(line)
                     if "method" in frame:
                         buf.append(frame)
-            assert any(c.get("status") == "completed" and c.get("summary") for c in compactions), compactions
+            assert [c["status"] for c in compactions] == ["in_progress", "completed"], compactions
+            assert compactions[0]["compactionId"] == compactions[1]["compactionId"]
+            assert compactions[1]["summary"]
 
             # Archive / list filters / pagination / unarchive / replay / delete.
             call(12, "session/archive", sessionId=CASCADE)
@@ -1134,6 +1201,7 @@ if __name__ == "__main__":
 
             with open(record_file) as rec_in:
                 recorded = json.load(rec_in)
+            assert len(recorded["sends"]) == 3, recorded["sends"]
             assert recorded["started"][0]["agentScriptItem"]["name"] == "bridge", recorded["started"]
             assert recorded["sends"][0]["cascadeConfig"]["plannerConfig"]["planModel"] == "M_HELIUM_LOW", recorded["sends"]
             assert recorded["mcp_servers"] == {"pi": {"command": "/bin/echo", "args": ["v2"]}}, recorded

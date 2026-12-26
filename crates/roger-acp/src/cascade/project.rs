@@ -27,6 +27,7 @@ pub(super) struct Seen {
     thought_ids: HashMap<i64, String>,
     tools: HashMap<String, ToolState>,
     pub(super) tool_indices: HashMap<String, i64>,
+    primary: String,
     pending_user: VecDeque<(String, String)>,
     active: bool,
     saw_turn: bool,
@@ -36,6 +37,7 @@ pub(super) struct Seen {
     pub(super) cursors: bool,
     last_anchor: Option<(i64, String, bool)>,
     last_usage: Option<u64>,
+    pub(super) manual_compact: bool,
     compaction_id: Option<String>,
     compaction_done: HashSet<i64>,
     children_seen: HashSet<String>,
@@ -83,6 +85,7 @@ impl Seen {
         self.tools.clear();
         self.tool_indices.clear();
         self.pending_user.clear();
+        self.primary = id.clone();
         self.pending_user.push_back((id, text));
         self.active = true;
         self.saw_turn = false;
@@ -90,10 +93,29 @@ impl Seen {
         self.cancel_requested = false;
         self.terminal_error = None;
         self.last_anchor = None;
-        self.compaction_id = None;
+        self.manual_compact = false;
         self.interactions.clear();
         self.blocked = false;
         self.waiting.clear();
+    }
+
+    pub(super) fn check_target(&self, target: Option<&str>) -> Result<(), &'static str> {
+        match target {
+            Some(id)
+                if !self.active
+                    || self.cancel_requested
+                    || self.terminal_error.is_some()
+                    || id != self.primary =>
+            {
+                Err("No matching primary prompt for steering")
+            }
+            None if self.active => Err("A prompt is already running"),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn insert(&mut self, id: String, text: String) {
+        self.pending_user.push_back((id, text));
     }
 
     /// Arm a cancel. A prompt that already finished emits nothing.
@@ -103,6 +125,44 @@ impl Seen {
         }
         self.cancel_requested = true;
         true
+    }
+
+    fn begin_compaction(&mut self, sid: &str, out: &mut Vec<Value>) {
+        if self.compaction_id.is_some() {
+            return;
+        }
+        // vocab-allow: existing Seen field name
+        self.saw_turn = true;
+        let id = uuid::Uuid::now_v7().to_string();
+        out.push(update(
+            sid,
+            json!({
+                "sessionUpdate":"compaction_update", "compactionId":id, "status":"in_progress",
+            }),
+        ));
+        self.compaction_id = Some(id);
+    }
+
+    fn end_compaction(
+        &mut self,
+        sid: &str,
+        status: &str,
+        summary: Option<&str>,
+        out: &mut Vec<Value>,
+    ) {
+        let Some(id) = self.compaction_id.take() else {
+            return;
+        };
+        self.manual_compact = false;
+        let mut body = json!({
+            "sessionUpdate":"compaction_update", "compactionId":id, "status":status,
+        });
+        if status == "completed"
+            && let Some(text) = summary.filter(|s| !s.trim().is_empty())
+        {
+            body["summary"] = json!([text_block(text)]);
+        }
+        out.push(update(sid, body));
     }
 
     /// Whether the current prompt has emitted its terminal state update.
@@ -171,6 +231,14 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             frame_update["fullyIdle"],
         );
     }
+    // context_summary also runs as a pre-invocation check on ordinary
+    // messages. Only an explicit /compact makes that hook evidence of work.
+    if seen.active
+        && seen.manual_compact
+        && frame_update["activeHook"]["hookName"].as_str() == Some("context_summary")
+    {
+        seen.begin_compaction(sid, &mut out);
+    }
     let indices = main["stepsUpdate"]["indices"].as_array();
     for (position, step) in main["stepsUpdate"]["steps"]
         .as_array()
@@ -195,43 +263,17 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             out.push(update(sid, message));
         }
         if step["type"].as_str() == Some("CORTEX_STEP_TYPE_CHECKPOINT")
-            || frame_update["activeHook"]["hookName"].as_str() == Some("context_summary")
+            && seen.active
+            && !seen.compaction_done.contains(&index)
         {
-            // vocab-allow: existing Seen field name
-            seen.saw_turn = true;
-            if seen.compaction_id.is_none() && !seen.compaction_done.contains(&index) {
-                let cid = format!("compact-{index}");
-                seen.compaction_id = Some(cid.clone());
-                out.push(update(
-                    sid,
-                    json!({
-                        "sessionUpdate": "compaction_update",
-                        "compactionId": cid,
-                        "status": "in_progress",
-                    }),
-                ));
-            }
-            if step["type"].as_str() == Some("CORTEX_STEP_TYPE_CHECKPOINT")
-                && step["status"].as_str() == Some("CORTEX_STEP_STATUS_DONE")
-                && seen.compaction_done.insert(index)
-            {
-                let cid = seen
-                    .compaction_id
-                    .take()
-                    .unwrap_or_else(|| format!("compact-{index}"));
-                let mut body = json!({
-                    "sessionUpdate": "compaction_update",
-                    "compactionId": cid,
-                    "status": "completed",
-                });
-                if let Some(summary) = step
+            seen.begin_compaction(sid, &mut out);
+            let status = step_status(step);
+            if matches!(status, "completed" | "failed" | "cancelled") {
+                seen.compaction_done.insert(index);
+                let summary = step
                     .pointer("/checkpoint/sessionSummary")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    body["summary"] = json!([text_block(summary)]);
-                }
-                out.push(update(sid, body));
+                    .and_then(Value::as_str);
+                seen.end_compaction(sid, status, summary, &mut out);
             }
         }
         if let Some(used) = extract_step_usage(step)
@@ -359,8 +401,23 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
     let quiet = !running
         && (frame_update["fullyIdle"].as_bool() == Some(true)
             || frame_update["status"].as_str() == Some("CASCADE_RUN_STATUS_IDLE"));
-    // vocab-allow: existing Seen field name
-    if quiet && seen.active && !seen.settled && (seen.saw_turn || seen.cancel_requested) {
+    // An old quiet frame can race the insertion. Wait for its clientMessageId
+    // unless the request failed or was cancelled.
+    let pending_insert = seen.pending_user.iter().any(|(id, _)| id != &seen.primary);
+    if quiet
+        && seen.active
+        && !seen.settled
+        // vocab-allow: existing Seen field name
+        && (seen.saw_turn || seen.cancel_requested)
+        && (!pending_insert || seen.cancel_requested || seen.terminal_error.is_some())
+    {
+        // A dropped checkpoint is not proof of successful compaction.
+        let status = if seen.cancel_requested {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        seen.end_compaction(sid, status, None, &mut out);
         seen.settled = true;
         seen.active = false;
         let reason = if seen.cancel_requested {
@@ -1051,7 +1108,7 @@ fn take_user(seen: &mut Seen, step: &Value) -> Option<Value> {
     let pos = echoed.and_then(|id| seen.pending_user.iter().position(|(have, _)| have == id));
     let (id, fallback) = if let Some(pos) = pos {
         seen.pending_user.remove(pos)?
-    } else if echoed.is_none() {
+    } else if echoed.is_none() && seen.pending_user.front()?.0 == seen.primary {
         seen.pending_user.pop_front()?
     } else {
         return None;

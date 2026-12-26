@@ -217,7 +217,8 @@ async def exercise(proc, folder, case, log):
     if case in COMPACTIONS:
         await prompt('KEEP')
         if case in SLASH:
-            check(any(c.get('name') == 'compact' and c.get('type') == 'command' and not c.get('input')
+            check(any(c.get('name') == 'compact' and c.get('type') == 'command'
+                      and c.get('input') == dict(type='text', hint='Optional summary guidance')
                       for c in session.get('availableCommands', [])), 'compact command not offered', session)
             rows.clear()
             request = dict(scope, idempotencyKey='compact-once', prompt=[dict(type='text', text='/compact')])

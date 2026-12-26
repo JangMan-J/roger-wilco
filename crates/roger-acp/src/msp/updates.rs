@@ -58,6 +58,21 @@ pub(super) struct Updates {
 }
 
 impl Updates {
+    pub(super) fn is_compaction_item(&self, id: &str) -> bool {
+        self.items
+            .get(id)
+            .is_some_and(|item| item.kind == Some(Kind::Compaction) && !item.done)
+    }
+
+    /// Retain in-flight compactions across a request completion while dropping
+    /// request-scoped items and children.
+    pub(super) fn finish_request(&mut self) {
+        self.items
+            .retain(|_, item| item.kind == Some(Kind::Compaction) && !item.done);
+        self.children.clear();
+        self.last_answer = None;
+    }
+
     /// One native notification in, zero or more complete JSON-RPC
     /// `session/update` notification objects out.
     pub(super) fn updates(&mut self, method: &str, p: &Value) -> Vec<Value> {
@@ -135,7 +150,9 @@ impl Updates {
             }
             return vec![send(session, body)];
         }
-        self.last_answer = None;
+        if kind != Kind::Compaction {
+            self.last_answer = None;
+        }
         match kind {
             Kind::Tool => {
                 // Every accepted revision is emitted; the cancel book reads

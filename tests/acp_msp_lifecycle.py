@@ -17,7 +17,7 @@ PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY4
 ACTIVE = '01a29c19-d324-7932-af33-00000000000b'
 CASES = ('resume', 'snapshot', 'silent', 'rebind', 'denied', 'active', 'during', 'early', 'overlap', 'released', 'withdraw',
          'fork', 'child', 'plan', 'subagent', 'roots', 'developer', 'stdio', 'image', 'combined',
-         'resource', 'cursor', 'retained', 'receipt', 'lost-ack', 'resume-starting', 'replay-overlap', 'replay-early', 'missing-history', 'close-starting', 'replay-cut')
+         'resource', 'cursor', 'retained', 'receipt', 'lost-ack', 'resume-starting', 'replay-overlap', 'replay-early', 'missing-history', 'close-starting', 'replay-cut', 'deepen')
 
 
 def check(ok, *detail):
@@ -115,6 +115,26 @@ def native(folder, case, caps):
         requests = [f['params'] for f in frames if f.get('method')=='session/resume']
         check(len(requests)==3 and [r['history'] for r in requests]==['anchored','snapshot','anchored'],
               'overlap reached donor or silent blocked', requests)
+    if case == 'deepen':
+        declared = [f['params'] for f in frames if f.get('method') == 'hook/declare']
+        check(len(declared) == 1 and declared[0]['hooks'][0]['event'] == 'preToolUse', declared)
+        hook_replies = [f['result']['answer'] for f in frames if f.get('id') in ('hk-1', 'hk-2', 'hk-3')]
+        check(hook_replies == ['deny', 'continue', 'continue'], 'hook guard answers', hook_replies)
+        fork_req = [f['params'] for f in frames if f.get('method') == 'session/fork'][0]
+        check('loan' in fork_req.get('config', {}).get('mcpServers', {}), 'fork lost mcpServers', fork_req)
+        check('modelId' not in fork_req, 'fork sent unchecked modelId', fork_req)
+        check(fork_req.get('config', {}).get('developerPrompt') == 'Fork instructions', fork_req)
+        fork_turns = [f['params'] for f in frames if f.get('method') == 'turn/start' and f['params']['sessionId'] == FORK]
+        check(len(fork_turns) == 2 and all(t.get('workspaceRoots') == [str(folder/'project'), str(folder/'extra-a')] for t in fork_turns),
+              'fork pending_roots lost after refused turn', fork_turns)
+        warm_resumes = [f['params'] for f in frames if f.get('method') == 'session/resume']
+        check(len(warm_resumes) == 1 and 'workspaceRoot' not in warm_resumes[0] and 'modelId' not in warm_resumes[0],
+              'warm resume sent workspaceRoot or modelId', warm_resumes)
+        recap_cancels = [f['params'] for f in frames if f.get('method') == 'recap/cancel']
+        check(len(recap_cancels) == 1 and set(recap_cancels[0]) == {'sessionId', 'commandId'}, recap_cancels)
+        cmp_req = [f['params'] for f in frames if f.get('method') == 'session/compact'][0]
+        check(cmp_req.get('instructions') == 'keep architecture decisions', cmp_req)
+        return
     if case not in ('roots','developer','stdio','image','combined','resource'):
         return
     start = params('session/start')
@@ -198,10 +218,221 @@ async def exercise(proc, folder, case, log):
                     check(result and u['state']=='idle' and u['stopReason']=='end_turn', f)
                     return result, rows
 
-    init,_ = await call('initialize', dict(protocolVersion=2, info=dict(name='fixture',version='1'), capabilities={}))
+    init_caps = (
+        dict(elicitation=dict(url={}, form={}), session=dict(commands=dict(skill={})))
+        if case == 'deepen'
+        else {}
+    )
+    init,_ = await call('initialize', dict(protocolVersion=2, info=dict(name='fixture',version='1'), capabilities=init_caps))
     check(init['protocolVersion']==2, init)
     caps = init['capabilities']['session']
     setup = dict(cwd=str(folder/'project'), mcpServers=[])
+    if case == 'deepen':
+        check(init.get('authMethods') == [dict(
+            type='agent', methodId='device_code', name='Device sign-in',
+            description='Open the verification URL and confirm the device code')], init)
+        check(caps.get('prompt') == dict(image={}, embeddedContext={}, skill={}), caps)
+        # 1. URL device-code auth/login -> accept -> elicitation/complete, early grant -> withdrawal, cancel -> -32800, logout, not_required
+        login_id = request('auth/login', dict(methodId='device_code'))
+        elicit = json.loads(await proc.stdout.readline())
+        print(json.dumps(['roger', elicit]), file=log)
+        check(elicit.get('method') == 'elicitation/create'
+              and elicit['params']['mode'] == 'url'
+              and elicit['params']['requestId'] == login_id
+              and 'CODE-77' in elicit['params']['message'], elicit)
+        elicit_id = elicit['params']['elicitationId']
+        ans = dict(jsonrpc='2.0', id=elicit['id'], result=dict(action='accept'))
+        print(json.dumps(['client', ans]), file=log)
+        proc.stdin.write((json.dumps(ans)+'\n').encode())
+        # Trigger peer's post-accept loginCompleted via auth/status
+        probe_id = request('auth/status', {})
+        seen_l1 = {}
+        got_complete = False
+        while login_id not in seen_l1 or probe_id not in seen_l1 or not got_complete:
+            f = json.loads(await proc.stdout.readline())
+            print(json.dumps(['roger', f]), file=log)
+            if f.get('method') == 'elicitation/complete':
+                check(f['params'] == dict(elicitationId=elicit_id), f)
+                got_complete = True
+            elif 'id' in f:
+                seen_l1[f['id']] = f
+        check(seen_l1[login_id].get('result') == {}, seen_l1)
+        check(seen_l1[probe_id].get('result') == dict(state='not_required'), seen_l1)
+
+        # 1b. Early account/loginCompleted before client answers elicitation/create withdraws question & succeeds
+        early_login = request('auth/login', dict(methodId='device_code'))
+        elicit_early = json.loads(await proc.stdout.readline())
+        print(json.dumps(['roger', elicit_early]), file=log)
+        check(elicit_early.get('method') == 'elicitation/create', elicit_early)
+        seen_early = [json.loads(await proc.stdout.readline()), json.loads(await proc.stdout.readline())]
+        for f in seen_early:
+            print(json.dumps(['roger', f]), file=log)
+        check(seen_early[0].get('method') == '$/cancel_request'
+              and seen_early[0]['params']['requestId'] == elicit_early['id'], seen_early)
+        check(seen_early[1].get('id') == early_login and seen_early[1].get('result') == {}, seen_early)
+
+        cancel_login = request('auth/login', dict(methodId='device_code'))
+        elicit2 = json.loads(await proc.stdout.readline())
+        print(json.dumps(['roger', elicit2]), file=log)
+        check(elicit2.get('method') == 'elicitation/create', elicit2)
+        cmsg = dict(jsonrpc='2.0', method='$/cancel_request', params=dict(requestId=cancel_login))
+        print(json.dumps(['client', cmsg]), file=log)
+        proc.stdin.write((json.dumps(cmsg)+'\n').encode())
+        seen_c = [json.loads(await proc.stdout.readline()), json.loads(await proc.stdout.readline())]
+        for f in seen_c:
+            print(json.dumps(['roger', f]), file=log)
+        check(seen_c[0].get('method') == '$/cancel_request' and seen_c[0]['params']['requestId'] == elicit2['id'], seen_c)
+        check(seen_c[1].get('id') == cancel_login and seen_c[1].get('error', {}).get('code') == -32800, seen_c)
+
+        out_res, _ = await call('auth/logout', {})
+        check(out_res == {}, out_res)
+        st_res, _ = await call('auth/status', {})
+        check(st_res == dict(state='not_required'), st_res)
+
+        # 2. Override systemPrompt & malformed configOptions rejected with -32602
+        await call('session/new', dict(setup, systemPrompt=dict(mode='override', content=[text('no')])), expect_error=-32602)
+        await call('session/new', dict(setup, configOptions=[
+            dict(configId='mode', type='id', value='allowAll'),
+            dict(configId='mode', type='id', value='onRequest'),
+        ]), expect_error=-32602)
+        await call('session/new', dict(setup, configOptions=[
+            dict(configId='mode', type='bogus', value='allowAll'),
+        ]), expect_error=-32602)
+
+        # 3. session/new with mcpServers, configOptions(thought_level, mode), skills in availableCommands (no early config_option_update)
+        mcp_srv = dict(type='stdio', name='loan', command=str(folder/'never-executed'), args=[], env=[])
+        created, new_rows = await call('session/new', dict(
+            setup,
+            mcpServers=[mcp_srv],
+            configOptions=[
+                dict(configId='thought_level', type='id', value='low'),
+                dict(configId='mode', type='id', value='promptUnmatched'),
+            ],
+        ))
+        check(not any(u['sessionUpdate'] == 'config_option_update' for u in new_rows), new_rows)
+        opts = {o['configId']: o['currentValue'] for o in created['configOptions']}
+        check(opts == dict(model='model35', thought_level='low', mode='promptUnmatched'), created)
+        cmds = [(c['type'], c['name'], bool(c.get('input'))) for c in created['availableCommands']]
+        check(cmds == [('command', 'compact', True), ('skill', 'fix-issue', False)], cmds)
+
+        # 4. Change approval mode via session/set_config_option
+        set_mode, _ = await call('session/set_config_option', dict(
+            sessionId=SRC, configId='mode', type='id', value='allowAll'))
+        check({o['configId']: o['currentValue'] for o in set_mode['configOptions']}['mode'] == 'allowAll', set_mode)
+
+        # 5. EmbeddedContext (text + PDF) + position-0 skill + invalid skill (-32032 -> -32602) + invalid binary (-32602)
+        await call('session/prompt', dict(sessionId=SRC, prompt=[
+            dict(type='resource', resource=dict(uri='file:///a.bin', mimeType='application/octet-stream', blob='AA=='))
+        ]), expect_error=-32602)
+        await call('session/prompt', dict(sessionId=SRC, prompt=[
+            dict(type='skill', name='missing-skill')
+        ]), expect_error=-32602)
+        _, rows1 = await call('session/prompt', dict(sessionId=SRC, idempotencyKey='rich-1', prompt=[
+            dict(type='resource', resource=dict(uri='file:///doc/@readme.txt', text='alpha')),
+            dict(type='resource', resource=dict(uri='file:///spec.pdf', mimeType='application/pdf', blob='JVBERi0xLjQK')),
+        ]))
+        check(any(u['sessionUpdate'] == 'cursor_update' for u in rows1), 'compaction wiped cursor', rows1)
+        check(any(u['sessionUpdate'] == 'compaction_update' and u.get('status') == 'in_progress' for u in rows1), rows1)
+        # Background compaction delta + completion arrive after idle!
+        post_compact = []
+        while len(post_compact) < 2:
+            f = json.loads(await proc.stdout.readline())
+            print(json.dumps(['roger', f]), file=log)
+            post_compact.append(f['params']['update'])
+        check([u['sessionUpdate'] for u in post_compact] == ['compaction_summary_chunk', 'compaction_update'], post_compact)
+
+        _, rows2 = await call('session/prompt', dict(sessionId=SRC, idempotencyKey='skill-1', prompt=[
+            dict(type='skill', name='fix-issue'),
+            text('target bug 9'),
+        ]))
+        if not any(u['sessionUpdate'] == 'available_commands_update' for u in rows2):
+            f = json.loads(await proc.stdout.readline())
+            print(json.dumps(['roger', f]), file=log)
+            rows2.append(f['params']['update'])
+        check(any(u['sessionUpdate'] == 'available_commands_update' for u in rows2), rows2)
+
+        # 6. /compact <guidance> forwards instructions under experimentalApi
+        _, rows_c = await call('session/prompt', dict(sessionId=SRC, idempotencyKey='cmp-1', prompt=[
+            text('/compact keep architecture decisions')
+        ]))
+        check(any(u['sessionUpdate'] == 'compaction_update' and u.get('status') == 'completed' for u in rows_c), rows_c)
+
+        # 7. $/cancel_request on held prompt, read-only session/status, and _msp/recap/request
+        hold_turn = request('session/prompt', dict(sessionId=SRC, idempotencyKey='hold-1', prompt=[text('hold-active')]))
+        # Wait for running state_update so next prompt is held in queue
+        while True:
+            f = json.loads(await proc.stdout.readline())
+            print(json.dumps(['roger', f]), file=log)
+            if f.get('id') == hold_turn:
+                continue
+            if f.get('method') == 'session/update' and f['params']['update'].get('state') == 'running':
+                break
+        queued_p = request('session/prompt', dict(sessionId=SRC, idempotencyKey='drop-me', prompt=[text('never-sent')]))
+        st_req = request('session/status', dict(sessionId=SRC))
+        rc_req = request('_msp/recap/request', dict(sessionId=SRC))
+        for target_id in (queued_p, st_req, rc_req):
+            c = dict(jsonrpc='2.0', method='$/cancel_request', params=dict(requestId=target_id))
+            print(json.dumps(['client', c]), file=log)
+            proc.stdin.write((json.dumps(c)+'\n').encode())
+        cancelled_ids = set()
+        perm = None
+        w_perm = None
+        while len(cancelled_ids) < 3 or perm is None or w_perm is None:
+            f = json.loads(await proc.stdout.readline())
+            print(json.dumps(['roger', f]), file=log)
+            if f.get('method') == 'session/request_permission':
+                perm = f
+            elif f.get('method') == '$/cancel_request':
+                w_perm = f
+            elif 'id' in f and 'method' not in f:
+                check(f.get('error', {}).get('code') == -32800, 'expected -32800', f)
+                cancelled_ids.add(f['id'])
+        check(cancelled_ids == {queued_p, st_req, rc_req}, cancelled_ids)
+        check([o['kind'] for o in perm['params']['options']] == ['allow_once', 'reject_once'], perm)
+        check(perm['params']['subject']['toolCall']['toolCallId'] == uid(77), perm)
+        check(w_perm['params']['requestId'] == perm['id'], w_perm)
+        cancel()
+        while True:
+            f = json.loads(await proc.stdout.readline())
+            print(json.dumps(['roger', f]), file=log)
+            if f.get('method') == 'session/update' and f['params']['update'].get('stopReason') == 'cancelled':
+                break
+
+        # 8. Warm session/resume omits workspaceRoot, ignores unavailable initial options, applies valid options before replay, preserves has_mcp
+        warm_res, warm_rows = await call('session/resume', dict(
+            setup,
+            sessionId=SRC,
+            replayFrom=dict(type='start'),
+            configOptions=[
+                dict(configId='model', type='id', value='no-such-model'),
+                dict(configId='thought_level', type='id', value='bogus-effort'),
+                dict(configId='mode', type='id', value='denyUnmatched'),
+            ],
+        ))
+        check(not any(u['sessionUpdate'] == 'config_option_update' for u in warm_rows), warm_rows)
+        check(any(u['sessionUpdate'] == 'replay_complete' for u in warm_rows), warm_rows)
+        w_opts = {o['configId']: o['currentValue'] for o in warm_res['configOptions']}
+        check(w_opts['model'] == 'model35' and w_opts['mode'] == 'denyUnmatched', warm_res)
+
+        # 9. session/fork setup parity: preserves mcpServers, chains mode & thought_level, keeps sticky additionalDirectories across refused turn
+        forked, _ = await call('session/fork', dict(
+            cwd=str(folder/'project'),
+            sessionId=SRC,
+            mcpServers=[mcp_srv],
+            additionalDirectories=[str(folder/'extra-a')],
+            systemPrompt=dict(mode='append', content=[text('Fork instructions')]),
+            configOptions=[
+                dict(configId='model', type='id', value='no-such-model'),
+                dict(configId='thought_level', type='id', value='high'),
+                dict(configId='mode', type='id', value='onRequest'),
+            ],
+        ), FORK)
+        f_opts = {o['configId']: o['currentValue'] for o in forked['configOptions']}
+        check(f_opts == dict(model='model35', thought_level='high', mode='onRequest'), forked)
+        await call('session/prompt', dict(sessionId=FORK, prompt=[dict(type='skill', name='missing-skill')]), FORK, expect_error=-32602)
+        await call('session/prompt', dict(sessionId=FORK, idempotencyKey='fork-p1', prompt=[text('fork-turn')]), FORK)
+        native(folder, case, caps)
+        return
     if case == 'replay-cut':
         _, rows = await call('session/resume', dict(setup, sessionId=SRC, replayFrom=dict(type='start')))
         answers = [u['content'][0]['text'] for u in rows if u['sessionUpdate']=='agent_message']
@@ -445,8 +676,10 @@ async def run(binary, root, case, restart=False):
     try:
         mode = 'a' if restart else 'w'
         with (folder/'acp.jsonl').open(mode, buffering=1) as log, (folder/'stderr').open(mode) as err:
-            proc = await asyncio.create_subprocess_exec(binary, 'acp', 'msp', '--', sys.executable, '-I',
-                str(HERE/'acp_msp_lifecycle_peer.py'), case, str(folder), cwd=folder, env=env, stdin=asyncio.subprocess.PIPE,
+            msp_args = ['acp', 'msp', *(['--client-hooks'] if case == 'deepen' else []), '--',
+                        sys.executable, '-I', str(HERE/'acp_msp_lifecycle_peer.py'), case, str(folder)]
+            proc = await asyncio.create_subprocess_exec(binary, *msp_args,
+                cwd=folder, env=env, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=err)
             try:
                 await asyncio.wait_for(exercise(proc,folder,case,log), 6)

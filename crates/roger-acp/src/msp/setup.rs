@@ -6,25 +6,101 @@ use serde_json::{Value, json};
 // Keep the existing path used by updates.rs.
 pub(super) use super::project::subagent;
 
-pub(super) fn start(p: &Value, mcp: bool) -> Result<Value, &'static str> {
-    let cwd = p["cwd"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .ok_or("Missing cwd")?;
-    let mut request = json!({"workspaceRoot":cwd,"commandId":command(),"approvalMode":"onRequest"});
-    let model = p["model"].as_str().or_else(|| {
-        p["configOptions"]
-            .as_array()?
-            .iter()
-            .find(|entry| entry["configId"] == "model" && entry["type"] == "id")?["value"]
-            .as_str()
-    });
-    if let Some(model) = model {
-        request["modelId"] = model.into();
+pub(super) const DEFAULT_MODE: &str = "onRequest";
+
+/// MSP's closed approval modes, in order of how much runs without asking.
+const MODES: [(&str, &str, &str); 4] = [
+    (
+        "onRequest",
+        "Ask when needed",
+        "Work in the sandbox; review protected writes and network access",
+    ),
+    (
+        "promptUnmatched",
+        "Ask for unlisted actions",
+        "Review every action no rule allows",
+    ),
+    (
+        "denyUnmatched",
+        "Deny unlisted actions",
+        "Refuse every action no rule allows, without asking",
+    ),
+    ("allowAll", "Allow everything", "Never ask before an action"),
+];
+
+pub(super) fn known_mode(mode: &Value) -> Option<String> {
+    let mode = mode.as_str()?;
+    MODES.iter().any(|m| m.0 == mode).then(|| mode.into())
+}
+
+pub(super) fn approval_mode(session: &Value) -> Option<String> {
+    known_mode(&session["approvalMode"]["mode"])
+}
+
+fn mode_selector(mode: &str) -> Value {
+    let options: Vec<_> = MODES
+        .iter()
+        .map(|(value, name, description)| {
+            json!({"value":value,"name":name,"description":description})
+        })
+        .collect();
+    json!({
+        "type": "select",
+        "configId": "mode",
+        "category": "mode",
+        "name": "Approval mode",
+        "currentValue": mode,
+        "options": options
+    })
+}
+
+pub(super) struct SetupExtras {
+    pub model: Option<String>,
+    pub thought_level: Option<String>,
+    pub mode: Option<String>,
+    pub developer_prompt: Option<String>,
+    pub workspace_roots: Vec<Value>,
+    pub mcp_servers: serde_json::Map<String, Value>,
+}
+
+fn validate_initial_options(p: &Value) -> Result<(), &'static str> {
+    let Some(raw) = p.get("configOptions").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let entries = raw.as_array().ok_or("Invalid configOptions")?;
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        let Some(id) = entry["configId"].as_str().filter(|s| !s.is_empty()) else {
+            return Err("Missing configId in configOptions");
+        };
+        if !seen.insert(id) {
+            return Err("Duplicate configId in configOptions");
+        }
+        match entry["type"].as_str() {
+            Some("id") if entry["value"].is_string() => {}
+            Some("boolean") if entry["value"].is_boolean() => {}
+            Some("id" | "boolean") => return Err("Invalid config option value"),
+            _ => return Err("Unsupported config option type"),
+        }
     }
-    let developer = match p.get("systemPrompt") {
-        None | Some(Value::Null) => None,
+    Ok(())
+}
+
+fn chosen<'a>(p: &'a Value, config: &str) -> Option<&'a Value> {
+    p["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["configId"] == config && entry["type"] == "id")
+        .map(|entry| &entry["value"])
+}
+
+fn developer_prompt(p: &Value) -> Result<Option<String>, &'static str> {
+    match p.get("systemPrompt") {
+        None | Some(Value::Null) => Ok(None),
         Some(sp) => {
+            if sp["mode"].as_str() == Some("override") {
+                return Err("System prompt override mode is not supported");
+            }
             let blocks = sp["content"].as_array().ok_or("Invalid system prompt")?;
             let mut text = String::new();
             for block in blocks {
@@ -36,31 +112,85 @@ pub(super) fn start(p: &Value, mcp: bool) -> Result<Value, &'static str> {
                 }
                 text.push_str(part);
             }
-            Some(text)
+            Ok(Some(text))
         }
-    };
-    let mut roots = vec![json!(cwd)];
+    }
+}
+
+pub(super) fn extract_extras(
+    p: &Value,
+    mcp: bool,
+    require_cwd: bool,
+) -> Result<SetupExtras, &'static str> {
+    validate_initial_options(p)?;
+    let mut workspace_roots = Vec::new();
+    if let Some(cwd) = p["cwd"].as_str().filter(|v| !v.is_empty()) {
+        workspace_roots.push(json!(cwd));
+    } else if require_cwd {
+        return Err("Missing cwd");
+    }
     for dir in p["additionalDirectories"].as_array().into_iter().flatten() {
         let Some(dir) = dir.as_str().filter(|d| !d.is_empty()) else {
             return Err("Invalid additional directory");
         };
-        roots.push(json!(dir));
+        if workspace_roots.is_empty() {
+            return Err("Additional directories require cwd");
+        }
+        workspace_roots.push(json!(dir));
     }
-    if roots.len() > 1 {
-        request["workspaceRoots"] = Value::Array(roots);
-    }
+    // ACPv2 requires unknown or unoffered initial config values to be ignored.
+    let mode = chosen(p, "mode").and_then(known_mode);
+    let thought_level = chosen(p, "thought_level")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let model = p["model"]
+        .as_str()
+        .or_else(|| chosen(p, "model")?.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(SetupExtras {
+        model,
+        thought_level,
+        mode,
+        developer_prompt: developer_prompt(p)?,
+        workspace_roots,
+        mcp_servers: mcp_servers(p, mcp)?,
+    })
+}
+
+pub(super) fn apply_config(request: &mut Value, extras: &SetupExtras) {
     let mut config = serde_json::Map::new();
-    let servers = mcp_servers(p, mcp)?;
-    if !servers.is_empty() {
-        config.insert("mcpServers".into(), Value::Object(servers));
+    if !extras.mcp_servers.is_empty() {
+        config.insert(
+            "mcpServers".into(),
+            Value::Object(extras.mcp_servers.clone()),
+        );
     }
-    if let Some(text) = developer {
+    if let Some(text) = &extras.developer_prompt {
         config.insert("developerPrompt".into(), json!(text));
     }
     if !config.is_empty() {
         request["config"] = Value::Object(config);
     }
-    Ok(request)
+}
+
+pub(super) fn start(p: &Value, mcp: bool) -> Result<(Value, SetupExtras), &'static str> {
+    let extras = extract_extras(p, mcp, true)?;
+    let mode = extras.mode.as_deref().unwrap_or(DEFAULT_MODE);
+    let mut request = json!({
+        "workspaceRoot": extras.workspace_roots[0],
+        "commandId": command(),
+        "approvalMode": mode
+    });
+    if let Some(model) = &extras.model {
+        request["modelId"] = model.clone().into();
+    }
+    if extras.workspace_roots.len() > 1 {
+        request["workspaceRoots"] = Value::Array(extras.workspace_roots.clone());
+    }
+    apply_config(&mut request, &extras);
+    Ok((request, extras))
 }
 
 pub(super) fn mcp_servers(
@@ -112,37 +242,130 @@ pub(super) fn mcp_servers(
     Ok(servers)
 }
 
-pub(super) fn input(prompt: &Value) -> Option<Vec<Value>> {
-    let parts = prompt.as_array().filter(|p| !p.is_empty())?;
-    parts
-        .iter()
-        .map(|b| match b["type"].as_str()? {
-            "text" => Some(json!({"type":"text","text":b["text"].as_str()?})),
-            "resource_link" => {
-                b["uri"].as_str().filter(|s| !s.is_empty())?;
-                b["name"].as_str()?;
+pub(super) fn input(prompt: &Value) -> Result<Vec<Value>, &'static str> {
+    let parts = prompt
+        .as_array()
+        .filter(|p| !p.is_empty())
+        .ok_or("Expected supported, nonempty prompt blocks")?;
+    let mut skill_selector: Option<&str> = None;
+    let mut skill_args = Vec::new();
+    let mut items = Vec::with_capacity(parts.len());
+    for (idx, b) in parts.iter().enumerate() {
+        match b["type"].as_str() {
+            Some("skill") => {
+                if idx != 0 || skill_selector.is_some() {
+                    return Err("At most one position-0 skill block is supported");
+                }
+                let name = b["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Missing skill name")?;
+                skill_selector = Some(name);
+            }
+            Some("text") => {
+                let text = b["text"]
+                    .as_str()
+                    .ok_or("Expected supported, nonempty prompt blocks")?;
+                if skill_selector.is_some() {
+                    if !text.is_empty() {
+                        skill_args.push(text.to_owned());
+                    }
+                } else {
+                    items.push(json!({"type":"text","text":text}));
+                }
+            }
+            Some("resource_link") => {
+                b["uri"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Invalid resource_link")?;
+                b["name"].as_str().ok_or("Invalid resource_link")?;
                 // MSP has no link block. Keep client metadata out of model
                 // input and escape @ so names cannot become file mentions.
-                let mut link = b.as_object()?.clone();
+                let mut link = b.as_object().ok_or("Invalid resource_link")?.clone();
                 link.remove("_meta");
-                let reference = serde_json::to_string(&link).ok()?.replace('@', "\\u0040");
-                Some(json!({"type":"text","text":format!("Resource link: {reference}")}))
+                let reference = serde_json::to_string(&link)
+                    .map_err(|_| "Invalid resource_link")?
+                    .replace('@', "\\u0040");
+                let text = format!("Resource link: {reference}");
+                if skill_selector.is_some() {
+                    skill_args.push(text);
+                } else {
+                    items.push(json!({"type":"text","text":text}));
+                }
             }
-            "image" => Some(json!({
-                "type":"image",
-                "base64Data":b["data"].as_str()?,
-                "mediaType":b["mimeType"].as_str().unwrap_or("image/png"),
-            })),
-            _ => None,
-        })
-        .collect()
+            Some("resource") => {
+                let r = b["resource"].as_object().ok_or("Invalid resource block")?;
+                let uri = r
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Missing resource uri")?;
+                if let Some(text) = r.get("text").and_then(Value::as_str) {
+                    let safe_uri = uri.replace('@', "\\u0040");
+                    let formatted = format!("Resource ({safe_uri}):\n{text}");
+                    if skill_selector.is_some() {
+                        skill_args.push(formatted);
+                    } else {
+                        items.push(json!({"type":"text","text":formatted}));
+                    }
+                } else if let Some(blob) = r.get("blob").and_then(Value::as_str) {
+                    if r.get("mimeType").and_then(Value::as_str) != Some("application/pdf") {
+                        return Err(
+                            "Only text resources and application/pdf blob resources are supported",
+                        );
+                    }
+                    if skill_selector.is_some() {
+                        return Err("Skill submissions accept only text arguments and image media");
+                    }
+                    let name = uri
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("document.pdf");
+                    items.push(json!({
+                        "type": "document",
+                        "name": name,
+                        "mediaType": "application/pdf",
+                        "base64Data": blob,
+                    }));
+                } else {
+                    return Err("Invalid resource contents");
+                }
+            }
+            Some("image") => {
+                let data = b["data"].as_str().ok_or("Missing image data")?;
+                items.push(json!({
+                    "type":"image",
+                    "base64Data":data,
+                    "mediaType":b["mimeType"].as_str().unwrap_or("image/png"),
+                }));
+            }
+            _ => return Err("Expected supported, nonempty prompt blocks"),
+        }
+    }
+    if let Some(selector) = skill_selector {
+        let mut part = json!({"type":"skill","selector":selector});
+        let joined = skill_args.join("\n").trim().to_owned();
+        if !joined.is_empty() {
+            part["arguments"] = json!(joined);
+        }
+        items.insert(0, part);
+    }
+    Ok(items)
 }
 
-/// The model and reasoning selectors. `standing` is the host's session-default
-/// tier where Roger knows it.
-pub(super) fn models(session: &Value, list: &Value, standing: Option<&str>) -> Value {
-    let Some(model) = session["modelId"].as_str() else {
-        return json!([]);
+/// The model, reasoning and approval-mode selectors. `standing` is the host's
+/// session-default tier where Roger knows it.
+pub(super) fn models(
+    session: &Value,
+    list: &Value,
+    standing: Option<&str>,
+    mode: Option<&str>,
+) -> Value {
+    let mode = mode.map(mode_selector);
+    let Some(model) = session["modelId"].as_str().filter(|m| !m.is_empty()) else {
+        return Value::Array(mode.into_iter().collect());
     };
     let mut options: Vec<_> = list["models"]
         .as_array()
@@ -162,6 +385,7 @@ pub(super) fn models(session: &Value, list: &Value, standing: Option<&str>) -> V
     if let Some(effort) = effort_selector(list, model, standing) {
         selectors.push(effort);
     }
+    selectors.extend(mode);
     Value::Array(selectors)
 }
 
@@ -236,15 +460,24 @@ fn as_text(p: &Value) -> Out {
 impl Bridge {
     pub(super) fn permission(&mut self, id: &Value, p: &Value) -> Vec<Out> {
         let key = command();
-        let options: Vec<_> = p["availableChoices"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|choice| choice["scope"] == "once")
+        let once = || {
+            p["availableChoices"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|choice| choice["scope"] == "once")
+        };
+        // Real hosts can label their single-action refusal as `abort`.
+        let refusal = if once().any(|c| c["decision"] == "denied") {
+            "denied"
+        } else {
+            "abort"
+        };
+        let options: Vec<_> = once()
             .filter_map(|choice| {
                 let kind = match choice["decision"].as_str()? {
                     "approved" => "allow_once",
-                    "denied" => "reject_once",
+                    said if said == refusal => "reject_once",
                     _ => return None,
                 };
                 Some(json!({
@@ -255,9 +488,14 @@ impl Bridge {
             })
             .collect();
         let tool = &p["toolName"];
+        let call_id = p["itemId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(Value::from)
+            .unwrap_or_else(|| p["taskId"].clone());
         let request = json!({"jsonrpc":"2.0","id":key,"method":"session/request_permission","params":{
             "sessionId":p["sessionId"],"title":tool,"options":options,
-            "subject":{"type":"tool_call","toolCall":{"toolCallId":p["taskId"],"name":tool,"title":tool}}
+            "subject":{"type":"tool_call","toolCall":{"toolCallId":call_id,"name":tool,"title":tool}}
         }});
         self.approvals.insert(key, p.clone());
         vec![
@@ -354,7 +592,10 @@ impl Bridge {
         let selected = choices.clone().find(|c| {
             outcome["outcome"] == "selected"
                 && outcome["optionId"] == c["choiceId"]
-                && matches!(c["decision"].as_str(), Some("approved" | "denied"))
+                && matches!(
+                    c["decision"].as_str(),
+                    Some("approved" | "denied" | "abort")
+                )
         });
         let Some(choice) = selected
             .or_else(|| choices.find(|c| c["decision"] == "denied" || c["decision"] == "abort"))

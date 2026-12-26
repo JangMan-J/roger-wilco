@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 pub(super) fn auth_state(account: &Value) -> AuthState {
     match account["state"].as_str() {
         Some("accountLogin" | "apiKey" | "envKey") => AuthState::Authenticated,
+        // An endpoint without caller credentials can open a session signed out.
+        Some("loggedOut") if account["credentialRequired"] == false => AuthState::NotRequired,
         Some("loggedOut") => AuthState::Unauthenticated,
         _ => AuthState::Unknown,
     }
@@ -33,7 +35,7 @@ impl Tokens {
     }
 
     /// MSP sends one event per completed model call. promptTokens already
-    /// includes cached input, outputTokens includes reasoning. Do not turn a
+    /// includes cached input, outputTokens includes reasoning. Do not convert a
     /// session total, replayed state or context gauge into another charge.
     pub(super) fn add(&mut self, p: &Value) -> Option<SessionUpdate> {
         let usage = &p["usage"];

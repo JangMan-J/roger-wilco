@@ -73,7 +73,8 @@ def peer():
             else:
                 state = ("running" if running else READY_STATE) if loaded else "notLoaded"
                 emit(id=frame["id"], result=dict(session=dict(sessionId=SESSION, status=state,
-                     modelId="test-model", activeTurnId=request if running else None)))
+                     modelId="test-model", activeTurnId=request if running else None,
+                     approvalMode=dict(mode="onRequest", source="startup", lastCommandId=None))))
             continue
         if method == "view/page":
             assert not loaded and p["sessionId"] == SESSION and p["direction"] == "backward"
@@ -121,6 +122,7 @@ def peer():
             work = Path(p["workspaceRoot"])
             session = dict(sessionId=SESSION, workspaceRoot=str(work), status=READY_STATE, activeTurnId=None,
                            path="", providerId="meta", modelId="test-model", turnCount=0, forkedFrom=None,
+                           approvalMode=dict(mode="onRequest", source="startup", lastCommandId=None),
                            createdAt="2026-01-01T00:00:00Z", updatedAt="2026-01-01T00:00:00Z")
             emit(method="session/started", params=dict(session=session))
             emit(id=rid, result=dict(session=session, viewCursor="pending:seam-c-session-view-fold"))
@@ -234,7 +236,7 @@ async def drive(binary, work):
         assert caps.get("options") == caps.get("status") == {}, caps
         options = preview["result"]["configOptions"]
         assert [(o["configId"], o["currentValue"]) for o in options] == [
-            ("model", "test-model"), ("thought_level", "high")]
+            ("model", "test-model"), ("thought_level", "high"), ("mode", "onRequest")]
         for i, method in enumerate(("session/status", "session/options"), 11):
             args = {"cwd": str(work)} if i == 12 else {}
             err = (await inspect(i, method, sessionId=TARGET, **args))["error"]

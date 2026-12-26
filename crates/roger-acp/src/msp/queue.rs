@@ -1,13 +1,14 @@
 //! Coalesce retries before looking up committed receipts. Only one ordinary
 //! admission is in flight per session; steering targets the running request.
 use super::{
-    Bridge, Out, Pending, STEERING, Session, Work, command, compact_command, error, result, setup,
-    update,
+    Bridge, Out, Pending, STEERING, Session, Work, command, compact_instructions, error, result,
+    setup, update,
 };
 use serde_json::{Value, json};
 
 pub(super) struct Submission {
     ids: Vec<Value>,
+    cancelled: Vec<Value>,
     pub content: Value,
     pub retry: Option<String>,
 }
@@ -15,6 +16,16 @@ pub(super) struct Submission {
 impl Submission {
     pub(super) fn internal(&self) -> bool {
         self.ids.is_empty()
+    }
+
+    pub(super) fn mark_cancelled(&mut self, target: &Value) -> Option<bool> {
+        if !self.ids.contains(target) {
+            return None;
+        }
+        if !self.cancelled.contains(target) {
+            self.cancelled.push(target.clone());
+        }
+        Some(self.cancelled.len() >= self.ids.len())
     }
 
     pub(super) fn reject(self, code: i64, message: &str) -> Vec<Out> {
@@ -52,16 +63,32 @@ impl Session {
             .flat_map(|(p, _)| p.reject(-32800, "Request cancelled"))
             .collect()
     }
+
+    pub(super) fn withdraw_held(&mut self, target: &Value) -> Option<Vec<Out>> {
+        if target.is_null() {
+            return None;
+        }
+        for idx in 0..self.held.len() {
+            if self.held[idx].0.internal() {
+                continue;
+            }
+            if let Some(all_cancelled) = self.held[idx].0.mark_cancelled(target) {
+                if all_cancelled {
+                    let (sub, _) = self.held.remove(idx).expect("checked index");
+                    return Some(sub.reject(-32800, "Request cancelled"));
+                }
+                return Some(vec![]);
+            }
+        }
+        None
+    }
 }
 
 impl Bridge {
     pub(super) fn prompt(&mut self, sid: &str, id: Value, p: &Value) -> Vec<Out> {
-        let Some(input) = setup::input(&p["prompt"]) else {
-            return vec![error(
-                id,
-                -32602,
-                "Expected supported, nonempty prompt blocks",
-            )];
+        let input = match setup::input(&p["prompt"]) {
+            Ok(input) => input,
+            Err(why) => return vec![error(id, -32602, why)],
         };
         let s = self.sessions.get_mut(sid).expect("checked session");
         let retry = match p.get("idempotencyKey") {
@@ -95,6 +122,7 @@ impl Bridge {
         };
         let sub = Submission {
             ids: if id.is_null() { vec![] } else { vec![id] },
+            cancelled: vec![],
             content: p["prompt"].clone(),
             retry,
         };
@@ -150,13 +178,20 @@ impl Bridge {
                 early: vec![],
             };
             let mut params = json!({"sessionId":sid,"commandId":key});
-            let method = if compact_command(&sub.content) {
-                "session/compact"
-            } else {
-                params["input"] = Value::Array(input);
-                // vocab-allow: MSP method name
-                "turn/start"
-            };
+            let method =
+                if let Some(instructions) = compact_instructions(&sub.content, self.experimental) {
+                    if let Some(instructions) = instructions {
+                        params["instructions"] = json!(instructions);
+                    }
+                    "session/compact"
+                } else {
+                    params["input"] = Value::Array(input);
+                    if let Some(roots) = s.pending_roots.clone() {
+                        params["workspaceRoots"] = Value::Array(roots);
+                    }
+                    // vocab-allow: MSP method name
+                    "turn/start"
+                };
             out.extend(self.send(
                 Value::Null,
                 Pending::Prompt(sid.into(), sub),
