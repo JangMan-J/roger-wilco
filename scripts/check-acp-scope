@@ -1,0 +1,33 @@
+# Sourced by the harness and vocabulary checks. The ACP adapter speaks
+# donor protocols directly, including in its CLI fixtures and user guide.
+is_acp_file() {
+  case "$1" in
+    crates/roger-acp/*|tests/acp_*.rs|tests/acp_*.py) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Preserve line numbers for diagnostics. Only the adapter-specific scans
+# skip the ACP section; resume at the next top-level or second-level heading.
+scan_markdown() {
+  awk -v adapter_terms="$2" '
+    NR == 1 && /^---[[:space:]]*$/ { fm = 1; buf[1] = $0; n = 1; next }
+    fm {
+      buf[++n] = $0
+      if (/^---[[:space:]]*$/) {
+        for (i = 1; i <= n; i++) print ""
+        fm = 0; n = 0
+      }
+      next
+    }
+    adapter_terms && (FILENAME == "README.md" || FILENAME == "README.zh-CN.md") && /^##? / {
+      acp = ($0 == "## Connect an ACP client" || $0 == "## 接入 ACP 客户端")
+    }
+    { print (acp ? "" : $0) }
+    END {
+      if (fm) {
+        for (i = 1; i <= n; i++) print buf[i]
+      }
+    }
+  ' "$1"
+}

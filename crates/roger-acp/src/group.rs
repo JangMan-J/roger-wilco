@@ -48,6 +48,7 @@ impl Group {
         if unsafe { libc::kill(-self.pgid, libc::SIGTERM) } != 0 {
             return;
         }
+        // no-poll: one grace period between SIGTERM and SIGKILL during teardown.
         std::thread::sleep(Duration::from_millis(100));
         if self.is_empty() == Some(false) {
             // SAFETY: as above.

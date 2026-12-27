@@ -16,13 +16,12 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::mpsc,
-    // no-poll: one-shot close deadline (see expire_closes)
-    time::{Instant, sleep_until},
+    // no-poll: bounded listener bind backoff and one-shot close or rewind deadlines
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 enum Out {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enforces harness and model independence across all project source, manifests,
+# Outside Roger ACP, enforce harness and model independence in source, manifests,
 # lockfiles, vendored crate names, scripts, and documentation (including design/).
 #
 # Escape hatch:
@@ -16,6 +16,7 @@ fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source scripts/check-acp-scope
 
 HARNESSES='pi|claude|claude-code|codex|gemini|aider|copilot|herdr|zellij|opencode|goose|cline|roo|amp|letta|windsurf'
 MODELS='anthropic|openai|fireworks|opus|sonnet|haiku|gpt|deepseek|llama|qwen|mistral|grok|kimi|glm'
@@ -48,24 +49,9 @@ status=0
 # not a model identifier.
 hits="$(
   for f in "${files[@]}"; do
+    is_acp_file "$f" && continue
     if [[ "$f" == *.md ]]; then
-      awk '
-        NR == 1 && /^---[[:space:]]*$/ { fm = 1; buf[1] = $0; n = 1; next }
-        fm {
-          buf[++n] = $0
-          if (/^---[[:space:]]*$/) {
-            for (i = 1; i <= n; i++) print ""
-            fm = 0; n = 0
-          }
-          next
-        }
-        { print }
-        END {
-          if (fm) {
-            for (i = 1; i <= n; i++) print buf[i]
-          }
-        }
-      ' "$f" | grep -HniIE --label="$f" "\b($HARNESSES|$MODELS)\b" || true
+      scan_markdown "$f" 1 | grep -HniIE --label="$f" "\b($HARNESSES|$MODELS)\b" || true
     else
       grep -HniIE "\b($HARNESSES|$MODELS)\b" -- "$f" || true
     fi

@@ -3,7 +3,7 @@
 # project source, manifests, scripts, and documentation (including design/).
 #
 # Blocked categories:
-#   1. Consumer activity words: wake/wakes/woke/woken/waking, turn/turns, idle, busy
+#   1. Consumer activity words outside Roger ACP: wake/wakes/woke/woken/waking, turn/turns, idle, busy
 #   2. Retired attempt01/02 terms: shim/shims, agent session(s), face adapter,
 #      X-Roger-Id, Mcp-Session-Id, Last-Event-ID
 #   3. Project banned phrases: golden set, source of truth, sanction, bless,
@@ -26,6 +26,7 @@ fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+source scripts/check-acp-scope
 
 ACTIVITY_WORDS='wake|wakes|woke|woken|waking|turn|turns|idle|busy'
 RETIRED_TERMS='shims?|agent[[:space:]]+sessions?|face[[:space:]]+adapter|x-roger-id|mcp-session-id|last-event-id'
@@ -55,27 +56,13 @@ if (( ${#files[@]} == 0 )); then
 fi
 
 scan_category() {
-  local pattern="$1"
+  local pattern="$1" adapter_terms=0
+  if [[ "$pattern" == "$ACTIVITY_WORDS" ]]; then adapter_terms=1; fi
   local f
   for f in "${files[@]}"; do
+    if (( adapter_terms )) && is_acp_file "$f"; then continue; fi
     if [[ "$f" == *.md ]]; then
-      awk '
-        NR == 1 && /^---[[:space:]]*$/ { fm = 1; buf[1] = $0; n = 1; next }
-        fm {
-          buf[++n] = $0
-          if (/^---[[:space:]]*$/) {
-            for (i = 1; i <= n; i++) print ""
-            fm = 0; n = 0
-          }
-          next
-        }
-        { print }
-        END {
-          if (fm) {
-            for (i = 1; i <= n; i++) print buf[i]
-          }
-        }
-      ' "$f" | grep -HniIE --label="$f" "\b($pattern)\b" || true
+      scan_markdown "$f" "$adapter_terms" | grep -HniIE --label="$f" "\b($pattern)\b" || true
     elif [[ "$f" == *.rs ]]; then
       ALLOW="$ALLOW_MARKER" awk '
         BEGIN { allow = ENVIRON["ALLOW"] }
