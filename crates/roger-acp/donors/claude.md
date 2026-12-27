@@ -156,3 +156,5 @@ same Claude session. A separate ACP Client matched the lent call to its
 `toolu_` ID, saved a title, checked status, archived and restored the session.
 After deletion neither list contained the test sessions. The trace checker
 observed 12 methods with no findings. This was a short run.
+
+[Pi-ACP coverage · R63](https://github.com/JangKLabs/pi-acp/commit/f81a608f7dcb044a5904af6d6fdfb8d4dbb9d3f4)

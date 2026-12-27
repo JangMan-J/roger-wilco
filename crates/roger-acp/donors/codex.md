@@ -203,3 +203,5 @@ separate ACP Client matched the lent call by ID, checked status and saw the
 saved title in both the archived and restored listings. Both test threads
 were absent from the lists after deletion. The trace checker observed 13
 methods with no findings. This was a short run.
+
+[Pi-ACP coverage · R62](https://github.com/JangKLabs/pi-acp/commit/7ade9be2ad9be56bad4a267dae7ff3495570d9f4)
