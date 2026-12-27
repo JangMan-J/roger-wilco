@@ -15,6 +15,7 @@ pub(super) fn counts(last: &Value) -> Value {
     if !last["totalTokens"].is_u64() {
         return Value::Null;
     }
+    // The native input count includes cache reads; Roger reports those separately.
     json!({"inputTokens":last["inputTokens"].as_u64().unwrap_or(0).saturating_sub(
             last["cachedInputTokens"].as_u64().unwrap_or(0)),
         "cachedReadTokens":last["cachedInputTokens"],
@@ -60,7 +61,7 @@ pub(super) fn cursor(activity: &str, message: &str, rewind: bool) -> Value {
 
 /// Replay retained messages and observations, without executing a tool again. The
 /// message that began the work is followed by its cursor.
-pub(super) fn history(thread: &Value, rewind: bool) -> Vec<Value> {
+pub(super) fn history(thread: &Value, rewind: bool, skills: bool) -> Vec<Value> {
     let streamed = HashSet::new();
     let mut updates = Vec::new();
     // vocab-allow: donor field
@@ -82,8 +83,18 @@ pub(super) fn history(thread: &Value, rewind: bool) -> Vec<Value> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|block| block["type"] == "text")
-                .map(|block| json!({"type":"text","text":block["text"]}))
+                .filter_map(|block| match block["type"].as_str()? {
+                    "text" => Some(json!({"type":"text","text":block["text"].as_str()?})),
+                    "skill" => {
+                        let name = block["name"].as_str()?;
+                        Some(if skills {
+                            json!({"type":"skill","name":name})
+                        } else {
+                            json!({"type":"text","text":format!("/{name}")})
+                        })
+                    }
+                    _ => None,
+                })
                 .collect();
             updates.push(json!({"sessionUpdate":"user_message","messageId":message,
                 "content":content}));

@@ -26,6 +26,7 @@ pub(crate) struct OpenPolicy {
     pub elicitation: Option<crate::catalog::ElicitationPolicy>,
     pub setup: SetupDefaults,
     pub msp_adapter: bool,
+    pub own_adapter: bool,
     pub default_model: Option<String>,
     pub model_prefix: Option<String>,
     pub model_aliases: BTreeMap<String, String>,

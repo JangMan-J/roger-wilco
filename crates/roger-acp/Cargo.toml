@@ -11,6 +11,7 @@ agent-client-protocol = { version = "=5.10.0", features = ["process", "stdio", "
 agent-client-protocol-conductor = { version = "=5.10.0", features = ["unstable_protocol_v2"] }
 agent-client-protocol-polyfill = { version = "=5.10.0", features = ["unstable_protocol_v2"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+base64.workspace = true
 blocking = "1.7"
 futures = { version = "0.3", default-features = false, features = ["std"] }
 getrandom.workspace = true

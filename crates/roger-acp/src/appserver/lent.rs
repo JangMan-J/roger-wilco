@@ -125,6 +125,10 @@ impl Opening {
         Ok(())
     }
 
+    pub fn has_tools(&self) -> bool {
+        self.servers.iter().any(|s| !s.tools.is_empty())
+    }
+
     /// One namespace of functions for each server that has tools.
     pub fn declared(&self) -> Value {
         self.servers

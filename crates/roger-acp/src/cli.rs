@@ -20,7 +20,7 @@ usage:
   roger acpx list --stream [--target ID] [--config PATH] [--cache PATH]
   roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--agent-default] <KEY>
   roger acpx msp -- PROGRAM [ARG]...    Translate an MSP stdio host to ACPv2
-  roger acpx appserver [--config JSON] -- PROGRAM [ARG]...
+  roger acpx appserver [--strip-workspace-tools] [--config JSON] -- PROGRAM [ARG]...
                                         Translate an app-server stdio donor to ACPv2
   roger acpx cascade -- PROGRAM [ARG]... Translate a cascade loopback host to ACPv2
   roger acpx proxy                      Forward ACPv2 as one proxy in a conductor's chain
@@ -766,7 +766,7 @@ async fn run_hook(args: &[String]) -> Result<(), String> {
         && flag == "--deny-reply"
     {
         // The donor only runs this command for the exact deny matcher. Do not
-        // turn a missing endpoint or an unresponsive broker into permission.
+        // convert a missing endpoint or an unresponsive broker into permission.
         let reply = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(reply)
             .map_err(|err| format!("invalid deny reply: {err}"))?;
         if reply.is_empty() {

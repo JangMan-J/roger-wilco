@@ -322,6 +322,7 @@ async fn ingest(
 ) -> Result<(), Error> {
     let mut state = Ingress::native(allow_subagents);
     state.msp_adapter = open_policy.msp_adapter;
+    state.own_adapter = open_policy.own_adapter;
     state.elicitation = open_policy.elicitation;
     let accepts_policy =
         open_policy.tool_policy.is_some() || spec.is_some_and(|s| s.deny_policy.is_some());
@@ -772,6 +773,7 @@ struct Ingress {
     forward_forms: bool,
     question_serial: u64,
     msp_adapter: bool,
+    own_adapter: bool,
     subagents: Subagents,
     version: Option<u64>,
     started: bool,
@@ -1092,9 +1094,9 @@ impl Ingress {
         }
         match (pending, reply) {
             (Pending::Initialize(offer), RawJsonRpcResponse::Result { result, .. }) => {
-                // Only our own MSP adapter addresses steering to the ACP receipt.
-                // Other native peers cannot opt into this contract via metadata.
-                if !self.msp_adapter
+                // Only Roger's own v2 adapters address steering to the ACP receipt.
+                // External native peers cannot opt into this contract via metadata.
+                if !self.own_adapter
                     && let Some(session) = result.pointer_mut("/capabilities/session")
                 {
                     steering::strip_steering_marker(session);

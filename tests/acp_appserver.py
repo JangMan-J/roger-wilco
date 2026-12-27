@@ -30,6 +30,7 @@ def donor(log):
     active = False
     compact_held = False
     pending_read = None
+    login = None
     # What the app-server keeps: activity in seconds, and whether it is loaded or archived.
     row = lambda sid, at, cwd="/w", **more: {"id": sid, "cwd": cwd, "name": None, "recencyAt": at, "updatedAt": at + 90,
                                              "loaded": False, "archived": False, **more}
@@ -40,7 +41,8 @@ def donor(log):
     quota = {"error": "account authentication required to read rate limits"}
     account = {"account": None, "requiresOpenaiAuth": True}
     # The turns of each thread by id, the client id each turn's user message arrived with, and unload delay.
-    history, client_ids, delay = {}, {}, {}
+    history, client_ids, delay, user_input = {}, {}, {}, {}
+    skill_enabled = True
 
     def native(t):
         status = {"type": "notLoaded"}
@@ -82,6 +84,7 @@ def donor(log):
     model = lambda name, hidden=False: {
         "id": name, "model": name, "displayName": name.upper(), "description": name, "hidden": hidden,
         "defaultReasoningEffort": "medium", "isDefault": name == "m",
+        "serviceTiers": [{"id": "priority", "name": "Fast"}] if name == "m" and log.endswith("skills.log") else [],
         "supportedReasoningEfforts": [{"reasoningEffort": e, "description": e}
                                       for e in (("low", "medium") if name == "n" else ("low", "medium", "high"))]}
     while True:
@@ -92,11 +95,44 @@ def donor(log):
             send(id=rid, result={})
         elif method == "model/list":
             send(id=rid, result={"data": [model("m"), model("n"), model("unseen", True)]})
+        elif method == "skills/list":
+            assert p["forceReload"] is True
+            def skill(name, enabled=True):
+                return {"name": name, "description": name, "enabled": enabled, "path": f"/{name}/SKILL.md"}
+            send(id=rid, result={"data": [{"cwd": "/different", "skills": [skill("other")]}, *[
+                {"cwd": cwd, "skills": [skill("probe", skill_enabled), skill("disabled", False),
+                    skill("duplicate"), skill("duplicate"), skill("  "), skill("compact")]}
+                for cwd in p["cwds"]]]})
+        elif method == "thread/settings/update":
+            if p.get("approvalPolicy") == "never" and log.endswith("skills.log"):
+                later.append(read())  # Wait for a read before acknowledging the settings.
+            send(id=rid, result={})
+            tell("thread/settings/updated", threadId=p["threadId"], threadSettings=p)
         elif method == "config/read":
             chosen = {"/w": ("n", "low"), "/plain": (None, None), "/stale": ("unlisted", "high")}.get(p["cwd"], ("m", "medium"))
             send(id=rid, result={"config": {"model": chosen[0], "model_reasoning_effort": chosen[1]}})
+        elif method == "account/login/start":
+            login = str(rid)
+            if p["type"] == "chatgpt":
+                send(id=rid, result={"type": "chatgpt", "loginId": login, "authUrl": "https://example.org/login"})
+            else:
+                assert p["type"] == "chatgptDeviceCode"
+                send(id=rid, result={"type": p["type"], "loginId": login,
+                                     "verificationUrl": "https://example.org/device", "userCode": "SAMPLE"})
+        elif method == "account/login/cancel":
+            assert p == {"loginId": login}
+            send(id=rid, result={"status": "canceled"})
+            send(method="account/login/completed", params={"loginId": login, "success": False})
+            login = None
+        elif method == "account/logout":
+            account = {"account": None, "requiresOpenaiAuth": True}
+            send(id=rid, result={})
         elif method == "account/read":
             assert p == {}
+            if login:
+                account = {"account": {"type": "chatgpt", "planType": "plus"}}
+                send(method="account/login/completed", params={"loginId": login, "success": True})
+                login = None
             if "error" in account:
                 refuse(rid, account["error"], -32603)
             else:
@@ -123,7 +159,8 @@ def donor(log):
             threads["child"] = {**threads[sid], "id": "child", "cwd": p["cwd"], "loaded": True}
             delay["child"] = p["config"].get("thread_unload_delay_secs")
             send(id=rid, result={"thread": native(threads["child"]), "model": p.get("model", "m"),
-                                 "reasoningEffort": p["config"].get("model_reasoning_effort")})
+                                 "reasoningEffort": p["config"].get("model_reasoning_effort"),
+                                 "approvalPolicy": p.get("approvalPolicy", "on-request"), "serviceTier": p.get("serviceTier")})
         elif method == "thread/revert":
             sid, before = p["threadId"], p["beforeTurnId"]
             if active:
@@ -163,6 +200,9 @@ def donor(log):
             send(id=rid, result={})
             tell("thread/name/updated", threadName=p["name"])
         elif method == "thread/read":
+            if p["threadId"] == "refresh-skill":
+                skill_enabled = False
+                send(method="skills/changed", params={})
             if p["threadId"] == "cancel-read":
                 pending_read = rid
                 continue
@@ -235,7 +275,9 @@ def donor(log):
             threads["th1"] = row("th1", 40, p["cwd"], loaded=True, model="m", reasoningEffort="high")
             history["th1"] = []
             delay["th1"] = p["config"].get("thread_unload_delay_secs")
-            send(id=rid, result={"thread": {"id": "th1"}, "model": "m", "reasoningEffort": "medium"})
+            send(id=rid, result={"thread": {"id": "th1"}, "model": p.get("model", "m"),
+                                 "reasoningEffort": p["config"].get("model_reasoning_effort", "medium"),
+                                 "approvalPolicy": p.get("approvalPolicy", "on-request"), "serviceTier": p.get("serviceTier")})
         elif method == "thread/resume":
             # Only thread/start takes dynamic tools: a thread keeps what it started with.
             sid = p["threadId"]
@@ -245,7 +287,8 @@ def donor(log):
             if sid == "gone" or sid in deleted:
                 send(id=rid, error={"code": -32600, "message": f"no rollout found for thread id {sid}"})
                 continue
-            items = [{"type": "userMessage", "id": "u0", "content": [{"type": "text", "text": "earlier"}]},
+            items = [{"type": "userMessage", "id": "u0", "content": [
+                         {"type": "skill", "name": "probe", "path": "/probe/SKILL.md"}, {"type": "text", "text": "earlier"}]},
                      {"type": "dynamicToolCall", "id": "old", "namespace": "workspace", "tool": "pi_mcp__files__read",
                       "arguments": {"path": "old"}, "status": "completed", "success": True},
                      {"type": "agentMessage", "id": "a0", "text": "answered"}]
@@ -254,14 +297,15 @@ def donor(log):
             if own:
                 turns = [{"id": name, "status": "completed", "items": [
                     {"type": "userMessage", "id": f"u-{name}", "clientId": client_ids.get((sid, name)),
-                     "content": [{"type": "text", "text": name}]}]} for name in own]
+                     "content": user_input.get((sid, name), [{"type": "text", "text": name}])}]} for name in own]
             if active:
                 turns.append({"items": [], "status": "inProgress", "id": "t1"})
             status = {"type": "active", "activeFlags": []} if active or sid == "missing-id" else {"type": "idle"}
             send(id=rid, result={"thread": {"id": sid, "path": rollout(sid), "status": status, "name": "Saved", "turns": turns},
-                                 "model": "n", "reasoningEffort": "low"})
+                                 "model": p.get("model", "n"), "reasoningEffort": p["config"].get("model_reasoning_effort", "low"),
+                                 "approvalPolicy": p.get("approvalPolicy", "on-request"), "serviceTier": p.get("serviceTier")})
         elif method == "turn/start":
-            text = p["input"][0]["text"]
+            text = next(b["text"] for b in p["input"] if b["type"] == "text")
             if text in ("slow", "refuse"):
                 # The next request overtakes the start of this turn.
                 later.append(read())
@@ -272,6 +316,8 @@ def donor(log):
             word, _, rest = text.partition(" ")
             turn = {"turn": rest, "tool": rest, "limits": "limits", "account": "account"}.get(word, "t1")
             history.setdefault(p["threadId"], []).append(turn)
+            if p["input"][0]["type"] == "skill":
+                user_input[(p["threadId"], turn)] = p["input"]
             if p.get("clientUserMessageId") is not None:
                 client_ids[(p["threadId"], turn)] = p["clientUserMessageId"]
             send(id=rid, result={"turn": {"id": turn, "status": "inProgress", "items": []}})
@@ -292,8 +338,27 @@ def donor(log):
                     for update in change.get("updates", []):
                         send(method="account/updated", params=update)
                 tell("turn/completed", threadId=p["threadId"], turn={"id": turn, "status": "completed", "items": []})
-            elif text.startswith("FIFO "):
+            elif text.startswith("FIFO ") or text == "/compact":
                 done()
+            elif word == "approval":
+                for key in ("cmd", "file"):
+                    method = "commandExecution" if key == "cmd" else "fileChange"
+                    detail = {"command": "pwd", "availableDecisions": ["accept", "cancel"]} if key == "cmd" else {"grantRoot": "/w"}
+                    send(method=f"item/{method}/requestApproval", id=key,
+                         params={"threadId": "th1", "turnId": turn, "itemId": key, **detail})
+                if rest == "resolve":
+                    tell("serverRequest/resolved", requestId="cmd")
+                    done()
+                elif rest == "cancel":
+                    active = True
+                elif rest == "refuse":
+                    assert read("file")["result"] == {"decision": "decline"}
+                    assert read("cmd")["result"] == {"decision": "cancel"}
+                    done()
+                else:
+                    assert read("file")["result"] == {"decision": "acceptForSession"}
+                    assert read("cmd")["result"] == {"decision": "accept"}
+                    done()
             elif text == "go":
                 silent = {"type": "reasoning", "id": "r0", "summary": []}
                 tell("item/started", item=silent, turnId="t1", startedAtMs=1)
@@ -330,10 +395,24 @@ def donor(log):
             elif text == "fail":
                 body = json.dumps({"error": {"message": "The model is overloaded."}})
                 done("failed", error={"message": body, "codexErrorInfo": "serverOverloaded"})
+            elif text == "terminals":
+                for pid in ("441", "442"):
+                    item = {"type": "commandExecution", "id": "cmd-" + pid, "processId": pid,
+                            "source": "unifiedExecStartup", "status": "inProgress", "command": "job", "cwd": "/w"}
+                    tell("item/started", item=item, turnId=turn, startedAtMs=0)
+                tell("item/commandExecution/outputDelta", itemId="cmd-441", turnId=turn, delta="hi\n")
+                done()
             elif text == "ask":
                 send(id="q1", method="item/tool/requestUserInput", params={"threadId": "th1", "turnId": "t1",
                      "itemId": "q", "isBlocking": True, "questions": [{"id": "c", "header": "Colour",
                      "question": "Red or blue?", "options": [{"label": "Red"}, {"label": "Blue"}]}]})
+        elif method == "thread/backgroundTerminals/terminate":
+            pid = p["processId"]
+            send(id=rid, result={"terminated": True})
+            item = {"type": "commandExecution", "id": "cmd-" + pid, "processId": pid,
+                    "source": "unifiedExecStartup", "status": "failed", "exitCode": -1,
+                    "aggregatedOutput": "hi\n" if pid == "441" else "ok"}
+            tell("item/completed", item=item, turnId="t1", completedAtMs=5)
         elif method == "turn/steer":
             assert p["expectedTurnId"] == "t1"
             send(id=rid, result={"turnId": "t1"})
@@ -354,6 +433,12 @@ def donor(log):
 
 class Face(unittest.TestCase):
     def test_one_session(self):
+        self.exercise(direct=False)
+
+    def test_direct_requests(self):
+        self.exercise(direct=True)
+
+    def exercise(self, direct):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = pathlib.Path(tmp.name)
@@ -363,7 +448,8 @@ class Face(unittest.TestCase):
         (root / "targets.json").write_text(json.dumps({"targets": [{
             "id": "local", "harness_label": "fixture", "acp_version": 2, "transport": "local",
             "command": command}]}))
-        child = subprocess.Popen([ROGER, "acp", "open", "--config", root / "targets.json", "local/m"],
+        outer = [ROGER, "acp", "open", "--config", root / "targets.json", "local/m"]
+        child = subprocess.Popen(command if direct else outer,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                  env={**os.environ, "XDG_STATE_HOME": str(root)})
         lines = queue.Queue()
@@ -419,7 +505,7 @@ class Face(unittest.TestCase):
             return [e.get("params") for e in map(json.loads, log.read_text().splitlines()) if e.get("method") == method]
 
         hello = request(1, "initialize", protocolVersion=2, info={"name": "t", "version": "1"},
-                        capabilities={"session": {"rewind": {}}})
+                        capabilities={"elicitation": {"url": {}}} if direct else {"session": {"rewind": {}}})
         self.assertIn("systemPrompt", hello["result"]["capabilities"]["session"])
         with self.subTest("capabilities"):
             offered = hello["result"]["capabilities"]
@@ -429,11 +515,89 @@ class Face(unittest.TestCase):
             # The client declares rewind and each cursor grants it; the agent has no field for it.
             self.assertNotIn("rewind", offered["session"])
         servers = [{"type": "acp", "name": "workspace", "serverId": "s1"}]
+        # Catalog opens settle tool permissions locally. Exercise the reverse RPC directly.
+        if direct:
+            with self.subTest("request-scoped sign-in"):
+                self.assertEqual({m["methodId"] for m in hello["result"].get("authMethods", [])},
+                                 {"chatgpt", "chatgpt_device_code"})
+                self.assertEqual(request(499, "auth/login", methodId="unknown")["error"]["code"], -32602)
+                for rid, method in [(501, "chatgpt_device_code"), (502, "chatgpt"), (503, "chatgpt")]:
+                    send(id=rid, method="auth/login", params={"methodId": method})
+                    question = until(lambda m: m.get("method") == "elicitation/create")[-1]
+                    self.assertEqual(question["params"]["requestId"], rid)
+                    if rid == 501:
+                        self.assertIn("SAMPLE", question["params"]["message"])
+                        self.assertEqual(request(500, "auth/login", methodId="chatgpt")["error"]["code"], -32600)
+                        send(method="$/cancel_request", params={"requestId": rid})
+                        frames = until(answer(rid))
+                        self.assertEqual(frames[-1]["error"]["code"], -32800)
+                        self.assertTrue(any(m.get("method") == "$/cancel_request" and
+                                            m["params"]["requestId"] == question["id"] for m in frames))
+                        send(id=question["id"], result={"action": "accept"})
+                    elif rid == 502:
+                        send(id=question["id"], result={"action": "decline"})
+                        self.assertEqual(until(answer(rid))[-1]["error"]["code"], -32000)
+                    else:
+                        send(id=question["id"], result={"action": "accept"})
+                        # Trigger the fixture's out-of-band completion.
+                        send(id=504, method="auth/status", params={})
+                        frames = until(answer(rid))
+                        self.assertEqual(frames[-1]["result"], {})
+                        self.assertTrue(any(m.get("method") == "elicitation/complete" and
+                                            m["params"]["elicitationId"] == question["params"]["elicitationId"] for m in frames))
+                        self.assertTrue(any(m.get("method") == "auth/status_update" and
+                                            m["params"]["state"] == "authenticated" for m in frames))
+                self.assertEqual(len(sent("account/login/cancel")), 2)
+                send(id=505, method="auth/logout", params={})
+                frames = until(answer(505))
+                self.assertEqual(frames[-1]["result"], {})
+                self.assertTrue(any(m.get("method") == "auth/status_update" and
+                                    m["params"]["state"] == "unauthenticated" for m in frames))
+
+            request(2, "session/new", cwd=tmp.name, mcpServers=servers)
+            def select_option(ask, kind):
+                opt = next(o for o in ask["params"]["options"] if o["kind"] == kind)
+                send(id=ask["id"], result={"outcome": {"outcome": "selected", "optionId": opt["optionId"]}})
+
+            for rid, action in enumerate(("choose", "refuse", "resolve", "cancel"), 510):
+                send(id=rid, method="session/prompt", params={"sessionId": "th1", "idempotencyKey": str(rid),
+                     "prompt": [{"type": "text", "text": "approval " + action}]})
+                cmd, file = [until(lambda m: m.get("method") == "session/request_permission")[-1] for _ in range(2)]
+                self.assertEqual(cmd["params"]["subject"]["toolCall"]["toolCallId"], "cmd")
+                self.assertNotIn("allow_always", [o["kind"] for o in cmd["params"]["options"]])
+                if action == "refuse":
+                    select_option(file, "reject_once")
+                    send(id=cmd["id"], result={"outcome": {"outcome": "cancelled"}})
+                    until(idle)
+                elif action == "choose":
+                    select_option(file, "allow_always")
+                    select_option(cmd, "allow_once")
+                    until(idle)
+                else:
+                    if action == "cancel":
+                        send(method="session/cancel", params={"sessionId": "th1"})
+                    withdrawn = {m["params"]["requestId"] for m in until(idle) if m.get("method") == "$/cancel_request"}
+                    self.assertEqual(withdrawn, {cmd["id"], file["id"]})
+                    select_option(cmd, "allow_once")
+                    select_option(file, "allow_always")
+
+            # A round trip flushes responses to withdrawn callbacks. No late grant.
+            request(515, "auth/status")
+            decisions = [(m["id"], m["result"]["decision"]) for m in map(json.loads, log.read_text().splitlines())
+                         if m.get("id") in ("cmd", "file") and "result" in m]
+            self.assertEqual(decisions[:4], [("file", "acceptForSession"), ("cmd", "accept"),
+                                              ("file", "decline"), ("cmd", "cancel")])
+            self.assertCountEqual(decisions[4:], [("file", "cancel"), ("file", "cancel"), ("cmd", "cancel")])
+            return
+
+        self.assertFalse(hello["result"].get("authMethods"))
         new = request(2, "session/new", cwd=tmp.name, mcpServers=servers,
                       systemPrompt={"mode": "append", "content": [{"type": "text", "text": "Be brief."}]})
         # The host sends a donor's own /compact only where the donor lists it.
         with self.subTest("initial commands"):
             self.assertEqual([c["name"] for c in new["result"].get("availableCommands", [])], ["compact"])
+            self.assertNotIn("skill", offered["session"]["prompt"])
+            self.assertEqual(sent("skills/list"), [])
         self.assertEqual(sent("thread/start")[0]["developerInstructions"], "Be brief.")
         options = {o["configId"]: o for o in new["result"]["configOptions"]}
         self.assertEqual([o["value"] for o in options["model"]["options"]], ["m", "n"])
@@ -442,6 +606,14 @@ class Face(unittest.TestCase):
         config = {"features": {"shell_tool": False}, "thread_unload_delay_secs": 0}
         with self.subTest("start config"):
             self.assertEqual(started["config"], config)
+        for rid, blocks in enumerate((
+            [{"type": "text", "text": "keep"}, {"type": "resource", "resource": {"uri": "file:///probe.pdf", "mimeType": "application/pdf", "blob": "eA=="}}],
+            [{"type": "text", "text": "/compact with guidance"}],
+            [{"type": "skill", "name": "probe"}, {"type": "text", "text": "keep"}],
+        ), 400):
+            bad = request(rid, "session/prompt", sessionId="th1", prompt=blocks)
+            self.assertEqual(bad.get("error", {}).get("code"), -32602, bad)
+        self.assertEqual(sent("turn/start"), [])
         [space] = started["dynamicTools"]
         self.assertEqual((space["type"], space["name"], [t["name"] for t in space["tools"]]),
                          ("namespace", "workspace", ["bash", "pi_mcp__files__read"]))
@@ -485,7 +657,7 @@ class Face(unittest.TestCase):
         self.assertNotIn("agent_message", by)
         self.assertEqual((by["usage_update"][-1]["used"], by["usage_update"][-1]["size"]), (9, 100))
         self.assertEqual(updates[-1]["stopReason"], "end_turn")
-        self.assertEqual(updates[-1]["usage"]["cachedReadTokens"], 3)
+        self.assertEqual((updates[-1]["usage"]["inputTokens"], updates[-1]["usage"]["cachedReadTokens"]), (4, 3))
 
         with self.subTest("rename"):
             rename = request(10, "session/set_title", sessionId="th1", title="  My title  ")
@@ -503,7 +675,7 @@ class Face(unittest.TestCase):
         selected = request(14, "session/set_config_option", sessionId="th1", configId="model", type="id", value="n")
         with self.subTest("model effort"):
             self.assertEqual({o["configId"]: o["currentValue"] for o in selected["result"]["configOptions"]},
-                             {"model": "n", "reasoning_effort": "medium"})
+                             {"model": "n", "reasoning_effort": "medium", "mode": "on-request"})
 
         # A failure is told in words, under the protocol's code.
         failed = work(5, "fail")[-1]
@@ -565,10 +737,13 @@ class Face(unittest.TestCase):
                                                                        {"configId": "reasoning_effort", "type": "id", "value": "high"}]})
         frames = until(answer(20))
         self.assertEqual({o["configId"]: o["currentValue"] for o in frames[-1]["result"]["configOptions"]},
-                         {"model": "m", "reasoning_effort": "high"})
+                         {"model": "m", "reasoning_effort": "high", "mode": "on-request"})
         replayed = [(u["sessionUpdate"], u["content"][0]["text"]) for f in frames
                     if (u := f.get("params", {}).get("update")) and "content" in u]
-        self.assertEqual(replayed, [("user_message", "earlier"), ("agent_message", "answered")])
+        self.assertEqual(replayed, [("user_message", "/probe"), ("agent_message", "answered")])
+        earlier = next(f["params"]["update"] for f in frames
+                       if f.get("params", {}).get("update", {}).get("sessionUpdate") == "user_message")
+        self.assertEqual(earlier["content"][1], {"type": "text", "text": "earlier"})
         updates = [f["params"]["update"]["sessionUpdate"] for f in frames if f.get("method") == "session/update"]
         with self.subTest("replay"):
             self.assertEqual(updates, ["user_message", "cursor_update", "tool_call_update", "agent_message",
@@ -599,6 +774,27 @@ class Face(unittest.TestCase):
 
         missing = request(28, "session/resume", sessionId="missing-id", cwd=tmp.name, mcpServers=servers)
         self.assertEqual(missing.get("error", {}).get("code"), -32603)
+
+        with self.subTest("selective cancellation after foreground completion"):
+            started = work(601, "terminals")
+            first, second = [u["terminalId"] for u in started if u["sessionUpdate"] == "terminal_update"]
+            self.assertNotEqual(first, second)
+            self.assertNotIn(first, ("441", "442"))
+            for rid, method, target, pid, terminal, status in [
+                (602, "terminal/cancel", {"terminalId": first}, "441", first, "failed"),
+                (603, "tool_call/cancel", {"toolCallId": "cmd-442"}, "442", second, "cancelled"),
+            ]:
+                send(id=rid, method=method, params={"sessionId": "th1", **target})
+                frames = until(lambda m: m.get("params", {}).get("update", {}).get("status") == status or "error" in m)
+                self.assertIn({"jsonrpc": "2.0", "id": rid, "result": {}}, frames)
+                self.assertEqual(sent("thread/backgroundTerminals/terminate")[-1], {"threadId": "th1", "processId": pid})
+                updates = [f["params"]["update"] for f in frames if f.get("method") == "session/update"]
+                self.assertEqual(updates[-1]["toolCallId"], "cmd-" + pid)
+                self.assertEqual(updates[-2]["exitStatus"], {})
+                self.assertEqual(updates[-2]["terminalId"], terminal)
+                started.extend(updates)
+            self.assertEqual([(u["terminalId"], u["data"]) for u in started if u["sessionUpdate"] == "terminal_output_chunk"],
+                             [(first, "aGkK"), (second, "b2s=")])
 
         # The donor's question reaches the person, and the work stops for the answer.
         asked = work(9, "ask")
@@ -795,11 +991,11 @@ class Face(unittest.TestCase):
         with self.subTest("options"):
             before = count()
             new = request(200, "session/options", cwd="/w")
-            self.assertEqual(current(new), {"model": "n", "reasoning_effort": "low"})
+            self.assertEqual(current(new), {"model": "n", "reasoning_effort": "low", "mode": "on-request"})
             self.assertEqual([c["name"] for c in new["result"]["availableCommands"]], ["compact"])
             self.assertEqual(sent("config/read")[-1], {"cwd": "/w"})
             # Nothing configured: the donor's default model, and no effort made up for it.
-            self.assertEqual(current(request(201, "session/options", cwd="/plain", sessionId=None)), {"model": "m"})
+            self.assertEqual(current(request(201, "session/options", cwd="/plain", sessionId=None)), {"model": "m", "mode": "on-request"})
             stale_opts = request(301, "session/options", cwd="/stale")["result"]["configOptions"]
             self.assertTrue(all(len(o["options"]) >= 1 for o in stale_opts))
             dup_mcp = request(302, "session/new", cwd=tmp.name, mcpServers=[
@@ -829,14 +1025,14 @@ class Face(unittest.TestCase):
             made = request(210, "session/new", cwd=tmp.name, mcpServers=servers, configOptions=[
                 pick("model", "n"), pick("reasoning_effort", "low"), pick("unheard", True, "boolean"),
                 pick("mode", "invalid"), pick("speed", "invalid")])
-            self.assertEqual(current(made), {"model": "n", "reasoning_effort": "low"})
+            self.assertEqual(current(made), {"model": "n", "reasoning_effort": "low", "mode": "on-request"})
             # An open session answers for itself, a saved one from what the donor kept.
             reads = len(sent("thread/read"))
             self.assertEqual(current(request(211, "session/options", cwd=tmp.name, sessionId="th1")), current(made))
             self.assertEqual(len(sent("thread/read")), reads)
             request(212, "session/close", sessionId="th1")
             self.assertEqual(current(request(213, "session/options", cwd=tmp.name, sessionId="th1")),
-                             {"model": "m", "reasoning_effort": "high"})
+                             {"model": "m", "reasoning_effort": "high", "mode": "on-request"})
             self.assertEqual(status(214, "th1").get("result"), {"status": "saved"})
             for method in ("new", "resume", "fork"):
                 before = count()
@@ -991,7 +1187,7 @@ class Face(unittest.TestCase):
             self.assertEqual((lost["error"]["code"], lost["error"].get("data")), (-32002, {"sessionId": "gone"}))
             self.assertEqual(sent("thread/fork"), [])
             fork = {"threadId": "th1", "cwd": tmp.name, "excludeTurns": True, "model": "n",
-                    "config": {**config, "model_reasoning_effort": "low"}}
+                    "approvalPolicy": "on-request", "serviceTier": None, "config": {**config, "model_reasoning_effort": "low"}}
             for rid, cut in ((256, {}), (260, {"cursorId": "d"})):
                 if cut:
                     request(2580, "session/set_config_option", sessionId="th1", configId="model", type="id", value="m")
@@ -1000,9 +1196,9 @@ class Face(unittest.TestCase):
                 branch = request(rid, "session/fork", sessionId="th1", cwd=tmp.name, mcpServers=servers, **cut)
                 self.assertEqual(branch.get("result", {}).get("sessionId"), "child")
                 expected_effort = "medium" if cut else "low"
-                self.assertEqual(current(branch), {"model": "n", "reasoning_effort": expected_effort})
+                self.assertEqual(current(branch), {"model": "n", "reasoning_effort": expected_effort, "mode": "on-request"})
                 self.assertEqual([c["name"] for c in branch["result"]["availableCommands"]], ["compact"])
-                native = {**fork, **({"beforeTurnId": "d", "model": "m", "config": {**config, "model_reasoning_effort": "high"}} if cut else {})}
+                native = {**fork, **({"beforeTurnId": "d", "config": {**config, "model_reasoning_effort": "medium"}} if cut else {})}
                 self.assertEqual(sent("thread/fork")[-1], native)
                 # A cursor belongs to the session it was announced on.
                 self.assertEqual(request(rid + 1, "session/rewind", sessionId="child", cursorId="a")
@@ -1051,6 +1247,87 @@ class Face(unittest.TestCase):
             branch = request(289, "session/fork", sessionId="th1", cwd=tmp.name, mcpServers=servers, cursorId="a")
             self.assertEqual(branch.get("result", {}).get("sessionId"), "child")
             self.assertEqual(sent("thread/fork")[-1]["beforeTurnId"], "a")
+
+        with self.subTest("negotiated skills and settings"):
+            child.stdin.close()
+            child.wait(5)
+            log = root / "skills.log"
+            child = subprocess.Popen([*command[:-1], str(log)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     text=True, env={**os.environ, "XDG_STATE_HOME": str(root)})
+            lines = queue.Queue()
+            threading.Thread(target=lambda: [lines.put(line) for line in child.stdout], daemon=True).start()
+            self.addCleanup(child.stdout.close)
+            self.addCleanup(child.wait, 5)
+            self.addCleanup(child.stdin.close)
+            init = request(500, "initialize", protocolVersion=2, info={"name": "t", "version": "1"},
+                           capabilities={"session": {"commands": {"skill": {}}}})
+            self.assertEqual(init["result"]["capabilities"]["session"]["prompt"]["skill"], {})
+            commands = lambda r: [(c["type"], c["name"]) for c in r["result"]["availableCommands"]]
+            expected = [("command", "compact"), ("skill", "probe")]
+            self.assertEqual(commands(request(501, "session/options", cwd=tmp.name)), expected)
+            made = request(502, "session/new", cwd=tmp.name, mcpServers=servers,
+                           configOptions=[pick("mode", "untrusted"), pick("speed", "priority")])
+            self.assertEqual(commands(made), expected)
+            self.assertEqual((current(made)["mode"], current(made)["speed"]), ("untrusted", "priority"))
+            self.assertEqual(sent("thread/start")[-1]["approvalPolicy"], "untrusted")
+            self.assertEqual(sent("thread/start")[-1]["serviceTier"], "priority")
+            self.assertTrue(all(q == {"cwds": [tmp.name], "forceReload": True} for q in sent("skills/list")))
+            skill = {"type": "skill", "name": "probe"}
+            text = {"type": "text", "text": "turn skill"}
+            image = {"type": "image", "mimeType": "image/png", "data": "eA=="}
+            blob = {"type": "resource", "resource": {"uri": "file:///ctx", "mimeType": "text/plain", "blob": "Y2Fmw6k="}}
+            link = {"type": "resource_link", "uri": "file:///unreadable", "name": "link"}
+            for rid, blocks in enumerate(([text, skill], [skill, skill], [text, {**image, "data": "bad!"}],
+                                         [text, {**blob, "resource": {**blob["resource"], "blob": "/w=="}}]), 503):
+                bad = request(rid, "session/prompt", sessionId="th1", prompt=blocks)
+                self.assertEqual(bad.get("error", {}).get("code"), -32602, bad)
+            self.assertEqual(sent("turn/start"), [])
+            receipt = request(507, "session/prompt", sessionId="th1", prompt=[skill, text, image, blob, link])
+            self.assertIn("messageId", receipt["result"])
+            until(idle)
+            [started] = [t for t in sent("turn/start") if t["threadId"] == "th1"]
+            self.assertEqual(started["serviceTier"], "priority")
+            self.assertEqual(started["input"], [{**skill, "path": "/probe/SKILL.md"}, text,
+                {"type": "image", "url": "data:image/png;base64,eA=="},
+                {"type": "text", "text": "café"}, {"type": "text", "text": "file:///unreadable"}])
+
+            send(id=508, method="session/resume", params={"sessionId": "th1", "cwd": tmp.name, "mcpServers": servers,
+                 "replayFrom": {"type": "start"}, "configOptions": [pick("model", "m")]})
+            replay = until(answer(508))
+            self.assertEqual(commands(replay[-1]), expected)
+            replayed = next(f["params"]["update"] for f in replay
+                            if f.get("params", {}).get("update", {}).get("messageId") == receipt["result"]["messageId"]
+                            and f["params"]["update"]["sessionUpdate"] == "user_message")
+            self.assertEqual(replayed["content"][0], skill)
+            send(id=509, method="session/set_config_option", params={"sessionId": "th1", **pick("mode", "never")})
+            prompt(510, "turn gated")
+            send(id=511, method="session/status", params={"sessionId": "th1"})
+            change = until(answer(509))
+            self.assertEqual(current(change[-1])["mode"], "never")
+            self.assertFalse(any(answer(510)(f) for f in change))
+            until(idle)
+            ledger = [f["method"] for f in map(json.loads, log.read_text().splitlines()) if f.get("method")]
+            change_at = max(i for i, name in enumerate(ledger) if name == "thread/settings/update")
+            self.assertEqual(ledger[change_at:change_at + 3], ["thread/settings/update", "thread/read", "turn/start"])
+            branch = request(512, "session/fork", sessionId="th1", cwd=tmp.name, mcpServers=servers)
+            self.assertEqual(commands(branch), expected)
+            switched = request(513, "session/set_config_option", sessionId="th1", **pick("model", "n"))
+            self.assertNotIn("speed", current(switched))
+            self.assertIsNone(sent("thread/settings/update")[-1]["serviceTier"])
+            self.assertEqual(request(514, "session/set_config_option", sessionId="th1", **pick("speed", "priority"))["error"]["code"], -32602)
+
+            request(515, "session/status", sessionId="refresh-skill")
+            refreshed = until(lambda f: f.get("params", {}).get("sessionId") == "th1" and
+                              f["params"].get("update", {}).get("sessionUpdate") == "available_commands_update")[-1]
+            self.assertEqual([c["name"] for c in refreshed["params"]["update"]["availableCommands"]], ["compact"])
+            before = len(sent("turn/start"))
+            self.assertEqual(request(516, "session/prompt", sessionId="th1", prompt=[skill, text])["error"]["code"], -32602)
+            self.assertEqual(len(sent("turn/start")), before)
+            embedded = {"type": "resource", "resource": {"uri": "file:///note", "text": "/compact"}}
+            self.assertIn("messageId", request(517, "session/prompt", sessionId="th1", prompt=[embedded])["result"])
+            until(idle)
+            self.assertEqual(sent("thread/compact/start"), [])
+            self.assertEqual(sent("turn/start")[-1]["input"], [{"type": "text", "text": "/compact"}])
 
 
 if __name__ == "__main__":

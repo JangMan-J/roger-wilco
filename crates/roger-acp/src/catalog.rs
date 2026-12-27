@@ -567,13 +567,9 @@ impl TargetSpec {
                 additional_directories: self.additional_directories.clone(),
                 default_config: self.default_config.clone(),
             },
-            // This adapter detaches forms and owns the steering receipts.
-            msp_adapter: self.acp_version == 2
-                && matches!(&self.route, TargetRoute::Local { command, .. }
-                    if matches!(command.as_slice(), [program, cli, adapter, rest @ ..]
-                        if matches!(cli.as_str(), "acp" | "acpx") && adapter == "msp"
-                        && rest.iter().any(|arg| arg == "--")
-                        && (program == "roger" || std::env::current_exe().is_ok_and(|exe| exe == Path::new(program))))),
+            // MSP detaches forms; Roger's own v2 adapters own steering receipts.
+            msp_adapter: self.is_roger_v2_adapter(&["msp"]),
+            own_adapter: self.is_roger_v2_adapter(&["msp", "cascade", "appserver", "streamjson"]),
             default_model,
             model_prefix: self.model_prefix.clone(),
             model_aliases: self.model_aliases.clone(),
@@ -588,6 +584,21 @@ impl TargetSpec {
             context_usage: self.context_usage.clone(),
             sidecar_client: None,
         }
+    }
+
+    fn is_roger_v2_adapter(&self, adapters: &[&str]) -> bool {
+        self.acp_version == 2
+            && matches!(
+                &self.route,
+                TargetRoute::Local { command, .. }
+                    if matches!(command.as_slice(), [program, cli, adapter, rest @ ..]
+                        if matches!(cli.as_str(), "acp" | "acpx")
+                            && adapters.contains(&adapter.as_str())
+                            && rest.iter().any(|arg| arg == "--")
+                            && (program == "roger"
+                                || std::env::current_exe()
+                                    .is_ok_and(|exe| exe == Path::new(program))))
+            )
     }
 }
 
@@ -1633,4 +1644,49 @@ async fn record_probe(
     }
     let _ = write_cache(path, &cache);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_adapter_recognizes_roger_v2_adapters_only() {
+        for (adapter, expect_own, expect_msp) in [
+            ("msp", true, true),
+            ("cascade", true, false),
+            ("appserver", true, false),
+            ("streamjson", true, false),
+        ] {
+            let cfg: TargetsConfig = serde_json::from_value(serde_json::json!({
+                "targets": [{
+                    "id": "t",
+                    "harness_label": "Test",
+                    "acp_version": 2,
+                    "transport": "local",
+                    "command": "roger",
+                    "args": ["acp", adapter, "--", "donor"],
+                }]
+            }))
+            .unwrap();
+            let policy = cfg.targets[0].open_policy(None, None);
+            assert_eq!(policy.own_adapter, expect_own, "adapter={adapter}");
+            assert_eq!(policy.msp_adapter, expect_msp, "adapter={adapter}");
+        }
+
+        let ext_cfg: TargetsConfig = serde_json::from_value(serde_json::json!({
+            "targets": [{
+                "id": "ext",
+                "harness_label": "External",
+                "acp_version": 2,
+                "transport": "local",
+                "command": "third-party-acp",
+                "args": ["acp", "cascade", "--", "donor"],
+            }]
+        }))
+        .unwrap();
+        let ext_policy = ext_cfg.targets[0].open_policy(None, None);
+        assert!(!ext_policy.own_adapter);
+        assert!(!ext_policy.msp_adapter);
+    }
 }

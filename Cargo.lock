@@ -2094,6 +2094,7 @@ dependencies = [
  "agent-client-protocol-conductor",
  "agent-client-protocol-polyfill",
  "axum",
+ "base64 0.22.1",
  "blocking",
  "futures",
  "getrandom 0.3.4",
