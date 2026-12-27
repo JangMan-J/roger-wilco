@@ -121,19 +121,40 @@ fn session_index_is_only_published_after_successful_resume() {
     let mut s = synth();
     s.state_dir = Some(tmp.path().into());
     let path = tmp.path().join("sessions/s1.json");
-    for (id, cwd) in [(1, "/missing"), (2, "/here")] {
-        s.on_client(request(
+    let resume = |id: i64, cwd: &str| {
+        request(
             json!(id),
             "session/resume",
             json!({"sessionId": S, "cwd": cwd}),
-        ));
+        )
+    };
+    let forward = |s: &mut Synth, id, cwd: &str| {
+        let out = s.on_client(resume(id, cwd));
+        assert!(
+            matches!(out.as_slice(), [Out::Agent(req)] if req["id"] == id),
+            "resume {id}: {out:?}"
+        );
         assert!(!path.exists());
-        if id == 1 {
-            s.on_agent(error(json!(id), -32002, "missing"));
-        } else {
-            s.on_agent(ok(json!(id), json!({})));
-        }
-    }
+    };
+
+    forward(&mut s, 1, "/missing");
+    let mut other = synth();
+    other.state_dir = s.state_dir.clone();
+    assert_eq!(
+        labels(&other.on_client(resume(3, "/other"))),
+        ["err3:-32603"]
+    );
+
+    // Hold a duplicate across the retry, just as a child can between fork and exec.
+    let journal = s.sessions[S].history.journal.as_ref().unwrap();
+    let _inherited = journal.file.try_clone().unwrap();
+    let failed = s.on_agent(error(json!(1), -32002, "missing"));
+    assert_eq!(labels(&failed), ["err1:-32002"]);
+    assert!(!path.exists());
+
+    forward(&mut s, 2, "/here");
+    let resumed = s.on_agent(ok(json!(2), json!({})));
+    assert_eq!(labels(&resumed), ["state:stopped", "ok2"]);
     let index: Value = serde_json::from_reader(File::open(path).unwrap()).unwrap();
     assert_eq!(index["cwd"], "/here");
 }

@@ -162,6 +162,14 @@ struct Journal {
     receipt_file: String,
 }
 
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // A concurrent spawn can inherit the descriptor until exec. Release the
+        // lock here so an immediate resume need not wait for that copy to close.
+        let _ = self.file.unlock();
+    }
+}
+
 #[derive(Debug, Default)]
 struct History {
     journal: Option<Journal>,
