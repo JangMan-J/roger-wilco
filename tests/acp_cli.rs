@@ -767,6 +767,19 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
 "#;
 
+// The setup reply introduces the session ID, then its queued updates follow.
+async fn setup_update(stdout: &mut BufReader<tokio::process::ChildStdout>) -> serde_json::Value {
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), stdout.read_line(&mut line))
+        .await
+        .expect("setup update deadline")
+        .unwrap();
+    let mut frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(frame["method"], "session/update");
+    assert_eq!(frame["params"]["sessionId"], "s1");
+    frame["params"]["update"].take()
+}
+
 // Send one request and collect notifications until its reply arrives.
 async fn exchange(
     stdin: &mut tokio::process::ChildStdin,
@@ -1012,13 +1025,10 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
     )
     .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    assert!(
-        updates.iter().any(
-            |m| m["params"]["update"]["sessionUpdate"] == "subagent_update"
-                && m["params"]["update"]["sessionId"] == "child"
-        ),
-        "{updates:?}"
-    );
+    assert!(updates.is_empty(), "updates before session ID: {updates:?}");
+    let first = setup_update(&mut stdout).await;
+    assert_eq!(first["sessionUpdate"], "subagent_update");
+    assert_eq!(first["sessionId"], "child");
     let (updates, prompt) = exchange(
         &mut stdin,
         &mut stdout,
@@ -1104,8 +1114,8 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
         new["result"]["_meta"],
         json!({"controls":{"enableSubagents":false}})
     );
-    assert_eq!(updates.len(), 1, "{updates:?}");
-    assert_eq!(updates[0]["params"]["update"]["severity"], "warning");
+    assert!(updates.is_empty(), "updates before session ID: {updates:?}");
+    assert_eq!(setup_update(&mut output).await["severity"], "warning");
     let _ = picker.kill().await;
     let _ = serve.kill().await;
 }
@@ -1149,13 +1159,10 @@ async fn agent_synthesize_flag_wraps_a_v1_peer_as_v2() {
     )
     .await;
     assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    assert!(
-        updates.iter().any(
-            |m| m["params"]["update"]["sessionUpdate"] == "subagent_update"
-                && m["params"]["update"]["sessionId"] == "child"
-        ),
-        "{updates:?}"
-    );
+    assert!(updates.is_empty(), "updates before session ID: {updates:?}");
+    let first = setup_update(&mut stdout).await;
+    assert_eq!(first["sessionUpdate"], "subagent_update");
+    assert_eq!(first["sessionId"], "child");
     let (_, prompt) = exchange(
         &mut stdin,
         &mut stdout,
@@ -1329,10 +1336,12 @@ for line in sys.stdin:
         print(json.dumps({"jsonrpc":"2.0","method":"mcp/message","params":{"serverId":"lent",
             "requestId":"r1","method":"notifications/progress","params":{}}}))
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1",
+            # // vocab-allow: ACP state_update wire value
             "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}}))
         r = {"messageId": "answer"}
     elif m == "session/cancel":
         print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{
+            # // vocab-allow: ACP state_update wire value
             "sessionId":"s1","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}}}),flush=True)
         continue
     else:

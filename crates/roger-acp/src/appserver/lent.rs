@@ -34,7 +34,7 @@ pub(super) struct Opening {
     pub cwd: String,
     /// The thread to resume, and whether the client asked for its history.
     pub resume: Option<(String, bool)>,
-    /// The thread to fork, and the turn before which to cut it.
+    /// The thread to fork, and its optional cut point.
     pub fork: Option<(String, Option<String>)>,
     /// Option values the client sent along.
     pub choices: Vec<(String, String)>,

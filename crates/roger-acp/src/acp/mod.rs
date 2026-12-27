@@ -29,12 +29,13 @@ struct Connection {
     initialized: bool,
     used: bool,
     host_closed: bool,
-    abort_on_malformed: bool,
+    direct_adapter: bool,
     account: account::Account,
     work: work::Work,
     // Retain even extension requests: an elicitation may refer to one.
     calls: HashMap<Id, Call>,
     pipelined: VecDeque<TransportFrame>,
+    early_updates: Vec<(SessionId, TransportFrame)>,
     reverse: reverse::Reverse,
     receipts: HashMap<(SessionId, IdempotencyKey), PromptResponse>,
 }
@@ -48,6 +49,15 @@ struct Call {
     after_cancel: Vec<Request>,
     sealed: bool,
     cancelled: HashSet<Id>,
+}
+
+impl Call {
+    fn opens_session(&self) -> bool {
+        matches!(
+            self.request,
+            Some(ClientRequest::NewSessionRequest(_) | ClientRequest::ForkSessionRequest(_))
+        )
+    }
 }
 
 fn params(input: &Option<Params>) -> Value {
@@ -380,7 +390,7 @@ impl Connection {
         frame: TransportFrame,
     ) -> Result<(), Error> {
         match frame {
-            Malformed { raw, error } if self.abort_on_malformed => peer
+            Malformed { raw, error } if self.direct_adapter => peer
                 .tx
                 .unbounded_send(Malformed { raw, error })
                 .map_err(crate::acp_error),
@@ -592,12 +602,25 @@ impl Connection {
                 }
             }
         }
+        let opening = call.opens_session();
         send(host, reply.clone())?;
         for id in call.retries {
             match &mut reply {
                 Reply::Result { id: next, .. } | Reply::Error { id: next, .. } => *next = id,
             }
             send(host, reply.clone())?;
+        }
+        if opening && !self.early_updates.is_empty() {
+            // Success has registered the new root. Replay in wire order so a
+            // subagent update can register its child before that child's output.
+            let pending = self.calls.values().any(Call::opens_session);
+            for (sid, frame) in std::mem::take(&mut self.early_updates) {
+                if self.work.known(&sid) {
+                    self.on_ingestion(host, peer, frame)?;
+                } else if pending {
+                    self.early_updates.push((sid, frame));
+                }
+            }
         }
         for queued in call.after_cancel {
             self.request(host, peer, queued)?;
@@ -644,6 +667,20 @@ impl Connection {
                 } else if let Ok(typed) = AgentNotification::from_method_and_params(method, &input)
                 {
                     if let AgentNotification::UpdateSessionNotification(event) = &typed {
+                        // Resume registers its root on request: replay belongs
+                        // before its reply. Prompt echoes may also precede receipts.
+                        // The direct adapter is also a donor-facing protocol
+                        // endpoint: keep its native pre-reply fork replay intact.
+                        if !self.direct_adapter
+                            && !self.work.known(&event.session_id)
+                            && self.calls.values().any(Call::opens_session)
+                        {
+                            self.early_updates.push((
+                                event.session_id.clone(),
+                                Single(Message::Notification(note)),
+                            ));
+                            return Ok(());
+                        }
                         if input["update"]["error"]["code"] == -32099 {
                             self.forget(&event.session_id);
                             self.work.disconnect(&event.session_id);
@@ -696,13 +733,13 @@ pub(super) async fn run_adapter<F: Future<Output = Result<(), Error>>>(
 
 async fn run_inner<F: Future<Output = Result<(), Error>>>(
     mut host: Channel,
-    abort_on_malformed: bool,
+    direct_adapter: bool,
     start: impl FnOnce(Channel) -> F,
 ) -> Result<(), Error> {
     let (mut peer, endpoint) = Channel::duplex();
     let pump = async move {
         let mut state = Connection {
-            abort_on_malformed,
+            direct_adapter,
             ..Connection::default()
         };
         let mut reading = true;

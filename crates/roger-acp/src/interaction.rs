@@ -11,10 +11,10 @@ use std::collections::BTreeSet;
 
 const KEY: &str = "roger.toolPolicy";
 
-#[derive(Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Policy {
-    deny: BTreeSet<String>,
+pub struct Policy {
+    pub deny: BTreeSet<String>,
 }
 
 impl Policy {
@@ -115,9 +115,28 @@ impl Ingress {
             // This is not a local policy boundary (e.g. a relay).
             return Ok(());
         }
-        if let Some(Object(params)) = &mut request.params
-            && let Some(next) = Policy::take(params, self.msp_adapter)
-                .map_err(|why| Error::invalid_params().data(why))?
+        let Some(Object(params)) = &mut request.params else {
+            return Ok(());
+        };
+        const MODE: &str = "roger.elicitation";
+        if let Some(mode) = self.elicitation
+            && let Some(caps) = params
+                .entry("capabilities")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+            && let Some(meta) = caps
+                .entry("_meta")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+        {
+            meta.entry(MODE).or_insert_with(|| json!(mode));
+        }
+        self.forward_forms = self.msp_adapter
+            || params
+                .get("capabilities")
+                .is_some_and(|caps| caps["_meta"][MODE] == "forward");
+        if let Some(next) = Policy::take(params, self.forward_forms)
+            .map_err(|why| Error::invalid_params().data(why))?
             && self.policy.as_ref() != Some(&next)
         {
             return Err(Error::invalid_params().data(if self.version.is_none() {
@@ -130,7 +149,7 @@ impl Ingress {
     }
 
     /// Read at the native boundary, including during negotiation and headless login.
-    /// Only an adapter that has ended the work behind a question may forward a form.
+    /// Detached forms and explicit forwarding stay on the reverse RPC path.
     pub(super) async fn next_agent(&mut self, agent: &mut Channel) -> Option<TransportFrame> {
         let Some(policy) = &self.policy else {
             return agent.rx.next().await;
@@ -149,7 +168,7 @@ impl Ingress {
             let result = match request.method.as_ref() {
                 "session/request_permission" => crate::acp::permission(policy.option(params, self)),
                 "elicitation/create"
-                    if !self.msp_adapter && !params.get("mode").is_some_and(|v| v == "url") =>
+                    if !self.forward_forms && !params.get("mode").is_some_and(|v| v == "url") =>
                 {
                     let text = question(params);
                     if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {

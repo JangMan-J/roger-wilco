@@ -156,6 +156,7 @@ impl Bridge {
             return vec![];
         };
         if !matches!(s.work, Work::Ready)
+            || s.updates.has_active_compaction()
             || s.held.is_empty()
             || self
                 .calls

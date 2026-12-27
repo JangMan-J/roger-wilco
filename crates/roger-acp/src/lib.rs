@@ -322,13 +322,16 @@ async fn ingest(
 ) -> Result<(), Error> {
     let mut state = Ingress::native(allow_subagents);
     state.msp_adapter = open_policy.msp_adapter;
+    state.elicitation = open_policy.elicitation;
+    let accepts_policy =
+        open_policy.tool_policy.is_some() || spec.is_some_and(|s| s.deny_policy.is_some());
     state.policy = open_policy
         .local_interactions
-        .then(interaction::Policy::default);
-    // Command hooks may be loaded at donor startup. Read the connection's
-    // immutable policy before launching any target that declares this gate.
+        .then(|| open_policy.tool_policy.take().unwrap_or_default());
+    // Resolve the client's override once, before staging any startup hook.
+    // Without an offer the configured permission policy remains in force.
     let mut initialize_id = None;
-    if state.policy.is_some() && spec.is_some_and(|s| s.deny_policy.is_some()) {
+    if state.policy.is_some() && accepts_policy {
         let Some(first) = host.rx.next().await else {
             return Ok(());
         };
@@ -765,6 +768,8 @@ impl Subagents {
 #[derive(Default)]
 struct Ingress {
     policy: Option<interaction::Policy>,
+    elicitation: Option<catalog::ElicitationPolicy>,
+    forward_forms: bool,
     question_serial: u64,
     msp_adapter: bool,
     subagents: Subagents,
@@ -1438,6 +1443,7 @@ async fn negotiate(
         let lend_at: Option<tokio::time::Instant> = None;
         let lend_timer = async {
             match lend_at {
+                // no-poll: expire pending MCP requests at the earliest call deadline.
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }

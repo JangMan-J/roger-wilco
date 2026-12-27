@@ -22,6 +22,9 @@ pub(crate) struct OpenPolicy {
     pub records: Option<crate::records::Records>,
     pub v1_steering: bool,
     pub local_interactions: bool,
+    pub tool_policy: Option<crate::interaction::Policy>,
+    pub elicitation: Option<crate::catalog::ElicitationPolicy>,
+    pub setup: SetupDefaults,
     pub msp_adapter: bool,
     pub default_model: Option<String>,
     pub model_prefix: Option<String>,
@@ -47,6 +50,59 @@ impl From<Option<String>> for OpenPolicy {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SetupDefaults {
+    pub system_prompt_append: Option<String>,
+    pub additional_directories: Vec<String>,
+    pub default_config: BTreeMap<String, Value>,
+}
+
+impl SetupDefaults {
+    fn enabled(&self) -> bool {
+        self.system_prompt_append.is_some()
+            || !self.additional_directories.is_empty()
+            || !self.default_config.is_empty()
+    }
+
+    fn apply(&self, session: &Value, params: &mut serde_json::Map<String, Value>) {
+        if session["systemPrompt"].is_object()
+            && let Some(text) = &self.system_prompt_append
+        {
+            params.entry("systemPrompt").or_insert_with(|| {
+                json!({
+                    "mode":"append", "content":[{"type":"text", "text":text}]
+                })
+            });
+        }
+        if session["additionalDirectories"].is_object()
+            && !self.additional_directories.is_empty()
+            && let Some(dirs) = params
+                .entry("additionalDirectories")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+        {
+            for path in &self.additional_directories {
+                if !dirs.iter().any(|d| d == path) {
+                    dirs.push(json!(path));
+                }
+            }
+        }
+        if !self.default_config.is_empty()
+            && let Some(options) = params
+                .entry("configOptions")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+        {
+            for (id, value) in &self.default_config {
+                if !options.iter().any(|o| o["configId"] == *id) {
+                    let kind = if value.is_boolean() { "boolean" } else { "id" };
+                    options.push(json!({"configId":id, "type":kind, "value":value}));
+                }
+            }
+        }
+    }
+}
+
 enum Pending {
     Initialize,
     New {
@@ -67,6 +123,7 @@ struct Choice {
 
 #[derive(Default)]
 pub(super) struct OpenModel {
+    setup: SetupDefaults,
     default_model: Option<String>,
     model_prefix: Option<String>,
     model_aliases: BTreeMap<String, String>,
@@ -85,6 +142,7 @@ pub(super) struct OpenModel {
 impl OpenModel {
     pub fn new(policy: OpenPolicy, detected_version: Option<Arc<AtomicU8>>) -> Self {
         Self {
+            setup: policy.setup,
             default_model: policy.default_model,
             model_prefix: policy.model_prefix,
             model_aliases: policy.model_aliases,
@@ -96,7 +154,8 @@ impl OpenModel {
     }
 
     pub fn enabled(&self) -> bool {
-        self.default_model.is_some()
+        self.setup.enabled()
+            || self.default_model.is_some()
             || self.model_prefix.is_some()
             || !self.model_aliases.is_empty()
             || self.live_cache.is_some()
@@ -117,6 +176,14 @@ impl OpenModel {
     pub fn request(&mut self, request: &mut Request) {
         if !self.enabled() {
             return;
+        }
+        if matches!(
+            request.method.as_ref(),
+            "session/new" | "session/resume" | "session/fork"
+        ) && let Some(Params::Object(params)) = &mut request.params
+        {
+            self.setup
+                .apply(&self.init_result["capabilities"]["session"], params);
         }
         match request.method.as_ref() {
             "initialize" => {

@@ -64,6 +64,12 @@ impl Updates {
             .is_some_and(|item| item.kind == Some(Kind::Compaction) && !item.done)
     }
 
+    pub(super) fn has_active_compaction(&self) -> bool {
+        self.items
+            .values()
+            .any(|item| item.kind == Some(Kind::Compaction) && !item.done)
+    }
+
     /// Retain in-flight compactions across a request completion while dropping
     /// request-scoped items and children.
     pub(super) fn finish_request(&mut self) {

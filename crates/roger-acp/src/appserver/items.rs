@@ -22,14 +22,14 @@ pub(super) fn counts(last: &Value) -> Value {
         "totalTokens":last["totalTokens"]})
 }
 
-/// The state after a turn, from how the donor says it ended.
-pub(super) fn ended(sid: &str, turn: &Value, usage: Value) -> Value {
-    let mut state = json!({"sessionUpdate":"state_update","state":"idle"});
-    match turn["status"].as_str() {
+/// The final state, from how the donor says the work ended.
+pub(super) fn ended(sid: &str, activity: &Value, usage: Value) -> Value {
+    let mut state = json!({"sessionUpdate":"state_update","state":"idle"}); // vocab-allow: ACP state value
+    match activity["status"].as_str() {
         Some("completed") => state["stopReason"] = json!("end_turn"),
         Some("interrupted") => state["stopReason"] = json!("cancelled"),
         _ => {
-            let error = &turn["error"];
+            let error = &activity["error"];
             // The protocol's own code for a refused sign-in; otherwise the receiver failed.
             let code = if error["codexErrorInfo"] == "unauthorized" {
                 -32000
@@ -47,24 +47,25 @@ pub(super) fn ended(sid: &str, turn: &Value, usage: Value) -> Value {
     state
 }
 
-/// A cursor before the user message that began a turn. It has the turn's id, which the
-/// donor keeps for good; a replay restores the client's message id when one was saved.
-pub(super) fn cursor(turn: &str, message: &str, rewind: bool) -> Value {
+/// A cursor before the user message that began the work, keyed by the donor's
+/// activity ID. A replay restores the client's message ID when one was saved.
+pub(super) fn cursor(activity: &str, message: &str, rewind: bool) -> Value {
     let mut capabilities = json!({"fork":{}});
     if rewind {
         capabilities["rewind"] = json!({});
     }
-    json!({"sessionUpdate":"cursor_update","cursorId":turn,"capabilities":capabilities,
+    json!({"sessionUpdate":"cursor_update","cursorId":activity,"capabilities":capabilities,
         "anchor":{"type":"user_message","messageId":message,"position":"before"}})
 }
 
 /// Replay retained messages and observations, without executing a tool again. The
-/// message that began a turn is followed by its cursor.
+/// message that began the work is followed by its cursor.
 pub(super) fn history(thread: &Value, rewind: bool) -> Vec<Value> {
     let streamed = HashSet::new();
     let mut updates = Vec::new();
-    for turn in thread["turns"].as_array().into_iter().flatten() {
-        let entries = turn["items"].as_array().into_iter().flatten();
+    // vocab-allow: donor field
+    for activity in thread["turns"].as_array().into_iter().flatten() {
+        let entries = activity["items"].as_array().into_iter().flatten();
         for (position, entry) in entries.enumerate() {
             if entry["type"] != "userMessage" {
                 updates.extend(item(entry, entry["status"] != "inProgress", &streamed));
@@ -86,7 +87,7 @@ pub(super) fn history(thread: &Value, rewind: bool) -> Vec<Value> {
                 .collect();
             updates.push(json!({"sessionUpdate":"user_message","messageId":message,
                 "content":content}));
-            if let (0, Some(cut)) = (position, turn["id"].as_str()) {
+            if let (0, Some(cut)) = (position, activity["id"].as_str()) {
                 updates.push(cursor(cut, message, rewind));
             }
         }

@@ -28,6 +28,8 @@ def donor(log):
     late_side = None
     delay_side = False
     active = False
+    compact_held = False
+    pending_read = None
     # What the app-server keeps: activity in seconds, and whether it is loaded or archived.
     row = lambda sid, at, cwd="/w", **more: {"id": sid, "cwd": cwd, "name": None, "recencyAt": at, "updatedAt": at + 90,
                                              "loaded": False, "archived": False, **more}
@@ -161,12 +163,22 @@ def donor(log):
             send(id=rid, result={})
             tell("thread/name/updated", threadName=p["name"])
         elif method == "thread/read":
+            if p["threadId"] == "cancel-read":
+                pending_read = rid
+                continue
+            if pending_read is not None:
+                send(id=pending_read, result={"thread": {"id": "cancel-read"}})
+                pending_read = None
             if p["threadId"] == "not-an-id":
                 refuse(rid, "invalid thread id: invalid character")
             elif p["threadId"] not in threads:
                 refuse(rid, f"thread not loaded: {p['threadId']}")
             else:
                 send(id=rid, result={"thread": native(threads[p["threadId"]])})
+                if compact_held:
+                    tell("item/completed", item={"type": "contextCompaction", "id": "c1"}, turnId="t1", completedAtMs=1)
+                    done()
+                    compact_held = False
         elif method == "thread/list":
             wanted = p.get("includedThreadIds")
             if wanted == ["not-an-id"]:
@@ -280,6 +292,8 @@ def donor(log):
                     for update in change.get("updates", []):
                         send(method="account/updated", params=update)
                 tell("turn/completed", threadId=p["threadId"], turn={"id": turn, "status": "completed", "items": []})
+            elif text.startswith("FIFO "):
+                done()
             elif text == "go":
                 silent = {"type": "reasoning", "id": "r0", "summary": []}
                 tell("item/started", item=silent, turnId="t1", startedAtMs=1)
@@ -332,8 +346,8 @@ def donor(log):
             tell("turn/started", turn={"id": "t1"})
             item = {"type": "contextCompaction", "id": "c1"}
             tell("item/started", item=item, turnId="t1", startedAtMs=0)
-            tell("item/completed", item=item, turnId="t1", completedAtMs=1)
-            done()
+            # Finish once a subsequent read gets to the donor.
+            compact_held = True
         elif rid is not None and method is not None:
             send(id=rid, result={})
 
@@ -495,29 +509,63 @@ class Face(unittest.TestCase):
         failed = work(5, "fail")[-1]
         self.assertEqual((failed["error"]["code"], failed["error"]["message"]), (-32603, "The model is overloaded."))
 
-        # A second prompt steers; a cancel interrupts.
-        send(id=6, method="session/prompt", params={"sessionId": "th1", "prompt": [{"type": "text", "text": "wait"}]})
+        # Only a prompt naming the active receipt can steer. A resume keeps the active receipt.
+        steering = "pi.sameTurnSteering"
+        def prompt(rid, text, **extra):
+            send(id=rid, method="session/prompt", params={"sessionId": "th1", "prompt": [{"type": "text", "text": text}], **extra})
+
+        prompt(6, "wait")
+        first = until(answer(6))[-1]["result"]["messageId"]
         until(lambda m: m.get("params", {}).get("update", {}).get("state") == "running")
         send(id=15, method="session/resume", params={"sessionId": "th1", "cwd": tmp.name, "mcpServers": servers})
         self.assertEqual(until(answer(15))[-2]["params"]["update"]["state"], "running")
-        steered = request(7, "session/prompt", sessionId="th1", prompt=[{"type": "text", "text": "also this"}])
+        prompt(16, "invalid", _meta={steering: True})
+        self.assertEqual(until(answer(16))[-1].get("error", {}).get("code"), -32602)
+        prompt(17, "not this turn", _meta={steering: "previous"})
+        self.assertEqual(until(answer(17))[-1]["error"]["code"], -32000)
+        prompt(7, "also this", _meta={steering: first})
+        steering_frames = until(answer(7))
+        self.assertFalse(any(f.get("params", {}).get("update", {}).get("state") == "running" for f in steering_frames))
+        steered = steering_frames[-1]
         self.assertEqual(sent("turn/steer"), [{"threadId": "th1", "expectedTurnId": "t1",
                                                "clientUserMessageId": steered["result"]["messageId"],
                                                "input": [{"type": "text", "text": "also this"}]}])
+        prompt(18, "turn dropped by session/cancel")
         send(method="session/cancel", params={"sessionId": "th1"})
-        self.assertEqual(until(idle)[-1]["params"]["update"]["stopReason"], "cancelled")
+        cancelled = until(idle)
+        self.assertEqual([f["error"]["code"] for f in cancelled if answer(18)(f)], [-32800])
+        self.assertEqual(cancelled[-1]["params"]["update"]["stopReason"], "cancelled")
         self.assertEqual(sent("turn/interrupt")[-1], {"threadId": "th1", "turnId": "t1"})
 
-        kinds = [(u["sessionUpdate"], u.get("status")) for u in work(8, "/compact")]
+        prompt(8, "/compact")
+        prompt(40, "turn dropped by request id")
+        prompt("40", "FIFO first")
+        prompt(41, "FIFO second")
+        send(method="$/cancel_request", params={"requestId": 40})
+        frames = until(answer(40))
+        self.assertEqual(frames[-1].get("error", {}).get("code"), -32800)
+        self.assertFalse(any(answer(i)(f) for i in ("40", 41) for f in frames))
+        self.assertEqual([t for t in sent("turn/start") if t["input"][0]["text"].startswith("FIFO ")], [])
+        send(id=42, method="session/status", params={"sessionId": "th1"})
+        frames += until(idle)  # The read releases the compaction, not either queued prompt.
+        kinds = [(u["sessionUpdate"], u.get("status")) for f in frames if (u := f.get("params", {}).get("update"))]
         self.assertIn(("compaction_update", "completed"), kinds)
+        self.assertEqual(sum(f.get("params", {}).get("update", {}).get("state") == "running" for f in frames), 1)
+        for queued in ("40", 41):
+            self.assertTrue(any(answer(queued)(f) for f in until(idle)))
+        self.assertEqual([t["input"][0]["text"] for t in sent("turn/start") if t["input"][0]["text"].startswith("FIFO ")],
+                         ["FIFO first", "FIFO second"])
         self.assertEqual(sent("thread/compact/start"), [{"threadId": "th1"}])
+
 
         # A saved session comes back with its history and the lent tools it began with.
         send(id=20, method="session/resume", params={"sessionId": "th1", "cwd": tmp.name, "mcpServers": servers,
-                                                     "replayFrom": {"type": "start"}})
+                                                     "replayFrom": {"type": "start"},
+                                                     "configOptions": [{"configId": "model", "type": "id", "value": "m"},
+                                                                       {"configId": "reasoning_effort", "type": "id", "value": "high"}]})
         frames = until(answer(20))
         self.assertEqual({o["configId"]: o["currentValue"] for o in frames[-1]["result"]["configOptions"]},
-                         {"model": "n", "reasoning_effort": "low"})
+                         {"model": "m", "reasoning_effort": "high"})
         replayed = [(u["sessionUpdate"], u["content"][0]["text"]) for f in frames
                     if (u := f.get("params", {}).get("update")) and "content" in u]
         self.assertEqual(replayed, [("user_message", "earlier"), ("agent_message", "answered")])
@@ -570,6 +618,7 @@ class Face(unittest.TestCase):
             return request(rid, "session/status", sessionId=sid)
         resumes = len(sent("thread/resume"))
         with self.subTest("status"):
+            reads = len(sent("thread/read"))
             self.assertEqual(status(40, "th1").get("result"), {"status": "open", "state": {"state": "idle"}})
             self.assertEqual(status(41, "w1").get("result"), {"status": "saved"})
             # Loaded, but what its foreground does is not reported: that is not idle.
@@ -578,7 +627,7 @@ class Face(unittest.TestCase):
                 lost = status(rid, sid)
                 self.assertEqual((lost.get("error", {}).get("code"), lost.get("error", {}).get("data")),
                                  (-32002, {"sessionId": sid}))
-            self.assertEqual(sent("thread/read")[:2], [{"threadId": "th1"}, {"threadId": "w1"}])
+            self.assertEqual(sent("thread/read")[reads:reads + 2], [{"threadId": "th1"}, {"threadId": "w1"}])
             self.assertEqual(len(sent("thread/resume")), resumes)
 
         def listed(rid, **params):
@@ -666,14 +715,18 @@ class Face(unittest.TestCase):
 
         with self.subTest("close active work"):
             held, at = hold(100), mark()
+            prompt(109, "queued until close")
             send(id=101, method="session/close", params={"sessionId": "th1"})
-            ended(until(answer(101)), held)
+            frames = until(answer(101))
+            self.assertEqual([f["error"]["code"] for f in frames if answer(109)(f)], [-32800])
+            ended(frames, held)
             self.assertEqual(since(at), ["turn/interrupt", "thread/unsubscribe"])
             self.assertEqual(status(102, "th1").get("result"), {"status": "saved"})
         with self.subTest("close before the turn starts"):
             reopen(103)
             at = mark()
-            send(id=104, method="session/prompt", params={"sessionId": "th1", "prompt": [{"type": "text", "text": "slow"}]})
+            prompt(104, "slow")
+            prompt(1090, "queued before donor admission")
             for rid in (105, 106):
                 send(id=rid, method="session/close", params={"sessionId": "th1"})
             send(id=107, method="session/prompt", params={"sessionId": "th1", "prompt": [{"type": "text", "text": "late"}]})
@@ -683,6 +736,7 @@ class Face(unittest.TestCase):
             answers = {f["id"]: f for f in frames if "method" not in f}
             self.assertEqual(answers[105].get("result"), {})
             self.assertIn("messageId", answers[104].get("result", {}))
+            self.assertEqual(answers[1090].get("error", {}).get("code"), -32800)
             self.assertEqual(answers[107].get("error", {}).get("code"), -32002)
             self.assertEqual(since(at), ["turn/interrupt", "thread/unsubscribe"])
         with self.subTest("close when the turn is refused"):
@@ -762,10 +816,19 @@ class Face(unittest.TestCase):
             self.assertEqual((lost["error"]["code"], lost["error"].get("data")), (-32002, {"sessionId": "gone"}))
             self.assertEqual(count(), before)
 
+            config_reads = len(sent("config/read"))
+            send(id=308, method="session/options", params={"cwd": "/w", "sessionId": "cancel-read"})
+            send(method="$/cancel_request", params={"requestId": 308})
+            self.assertEqual(until(answer(308))[-1].get("error", {}).get("code"), -32800)
+            send(id=309, method="session/status", params={"sessionId": "w1"})
+            self.assertFalse(any(answer(308)(f) for f in until(answer(309))))
+            self.assertEqual(len(sent("config/read")), config_reads)
+
         with self.subTest("initial options"):
             pick = lambda config, value, kind="id": {"configId": config, "type": kind, "value": value}
             made = request(210, "session/new", cwd=tmp.name, mcpServers=servers, configOptions=[
-                pick("model", "n"), pick("reasoning_effort", "low"), pick("unheard", "x")])
+                pick("model", "n"), pick("reasoning_effort", "low"), pick("unheard", True, "boolean"),
+                pick("mode", "invalid"), pick("speed", "invalid")])
             self.assertEqual(current(made), {"model": "n", "reasoning_effort": "low"})
             # An open session answers for itself, a saved one from what the donor kept.
             reads = len(sent("thread/read"))
@@ -775,9 +838,16 @@ class Face(unittest.TestCase):
             self.assertEqual(current(request(213, "session/options", cwd=tmp.name, sessionId="th1")),
                              {"model": "m", "reasoning_effort": "high"})
             self.assertEqual(status(214, "th1").get("result"), {"status": "saved"})
-            for rid, bad in enumerate(([pick("model", "n"), pick("model", "m")], [pick("other", True, "boolean")],
-                                       [{"type": "id", "value": "n"}]), 215):
-                self.assertEqual(request(rid, "session/new", cwd=tmp.name, configOptions=bad).get("error", {}).get("code"), -32602)
+            for method in ("new", "resume", "fork"):
+                before = count()
+                bad_inputs = ({}, [pick("model", "n"), pick("model", True, "boolean")], [pick("", "n")],
+                              [{"type": "id", "value": "n"}], [pick("model", True)],
+                              [pick("other", "true", "boolean")], [pick("other", "x", "select")])
+                for rid, bad in enumerate(bad_inputs, 320):
+                    params = {"sessionId": "th1"} if method != "new" else {}
+                    reply = request(rid, f"session/{method}", cwd=tmp.name, configOptions=bad, **params)
+                    self.assertEqual(reply.get("error", {}).get("code"), -32602, (method, bad))
+                self.assertEqual(count(), before)
 
         with self.subTest("auth and quota"):
             self.assertEqual(request(219, "auth/status").get("result"), {"state": "unauthenticated"})
@@ -886,7 +956,8 @@ class Face(unittest.TestCase):
                 self.assertEqual(cursors(frames), [(name, {"type": "user_message", "messageId": message,
                                                           "position": "before"}, grants)])
             held = hold(234)
-            send(id=235, method="session/prompt", params={"sessionId": "th1", "prompt": [{"type": "text", "text": "steer"}]})
+            primary = sent("turn/start")[-1]["clientUserMessageId"]
+            prompt(235, "steer", _meta={steering: primary})
             self.assertEqual(cursors(until(answer(235))), [])
 
         with self.subTest("rewind"):
@@ -921,17 +992,25 @@ class Face(unittest.TestCase):
             self.assertEqual(sent("thread/fork"), [])
             fork = {"threadId": "th1", "cwd": tmp.name, "excludeTurns": True, "model": "n",
                     "config": {**config, "model_reasoning_effort": "low"}}
-            for rid, cut, native in ((256, {}, {}), (260, {"cursorId": "d"}, {"beforeTurnId": "d"})):
+            for rid, cut in ((256, {}), (260, {"cursorId": "d"})):
+                if cut:
+                    request(2580, "session/set_config_option", sessionId="th1", configId="model", type="id", value="m")
+                    request(2581, "session/set_config_option", sessionId="th1", configId="reasoning_effort", type="id", value="high")
+                    cut["configOptions"] = [pick("model", "n"), pick("reasoning_effort", "bogus")]
                 branch = request(rid, "session/fork", sessionId="th1", cwd=tmp.name, mcpServers=servers, **cut)
                 self.assertEqual(branch.get("result", {}).get("sessionId"), "child")
-                self.assertEqual(current(branch), {"model": "n", "reasoning_effort": "low"})
+                expected_effort = "medium" if cut else "low"
+                self.assertEqual(current(branch), {"model": "n", "reasoning_effort": expected_effort})
                 self.assertEqual([c["name"] for c in branch["result"]["availableCommands"]], ["compact"])
-                self.assertEqual(sent("thread/fork")[-1], {**fork, **native})
+                native = {**fork, **({"beforeTurnId": "d", "model": "m", "config": {**config, "model_reasoning_effort": "high"}} if cut else {})}
+                self.assertEqual(sent("thread/fork")[-1], native)
                 # A cursor belongs to the session it was announced on.
                 self.assertEqual(request(rid + 1, "session/rewind", sessionId="child", cursorId="a")
                                  .get("error", {}).get("code"), -32602)
                 frames, _ = turn(rid + 2, "tool e", "child")
                 self.assertEqual(len(cursors(frames)), 1)
+                started = sent("turn/start")[-1]
+                self.assertEqual((started["model"], started["effort"]), ("n", expected_effort))
                 self.assertEqual((calls[-1]["sessionId"], calls[-1]["serverId"], calls[-1]["params"]["name"]), ("child", "s2", "bash"))
                 self.assertEqual(request(rid + 3, "session/close", sessionId="child").get("result"), {})
             self.assertEqual(status(270, "th1").get("result"), {"status": "open", "state": {"state": "idle"}})

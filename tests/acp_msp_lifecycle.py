@@ -134,6 +134,13 @@ def native(folder, case, caps):
         check(len(recap_cancels) == 1 and set(recap_cancels[0]) == {'sessionId', 'commandId'}, recap_cancels)
         cmp_req = [f['params'] for f in frames if f.get('method') == 'session/compact'][0]
         check(cmp_req.get('instructions') == 'keep architecture decisions', cmp_req)
+        raw = [json.loads(line) for line in (folder/'msp.jsonl').read_text().splitlines()]
+        i_list = next(i for i, (who, f) in enumerate(raw) if who == 'roger' and f.get('method') == 'session/list')
+        i_done = next(i for i, (who, f) in enumerate(raw)
+                      if who == 'host' and f.get('method') == 'item/completed' and f['params']['item']['itemId'] == uid(62))
+        i_skill = next(i for i, (who, f) in enumerate(raw)
+                       if who == 'roger' and f.get('method') == 'turn/start' and f['params']['input'][0].get('selector') == 'fix-issue')
+        check(i_list < i_done < i_skill, 'queued prompt bypassed active auto compaction', i_list, i_done, i_skill)
         return
     if case not in ('roots','developer','stdio','image','combined','resource'):
         return
@@ -333,23 +340,39 @@ async def exercise(proc, folder, case, log):
         ]))
         check(any(u['sessionUpdate'] == 'cursor_update' for u in rows1), 'compaction wiped cursor', rows1)
         check(any(u['sessionUpdate'] == 'compaction_update' and u.get('status') == 'in_progress' for u in rows1), rows1)
-        # Background compaction delta + completion arrive after idle!
-        post_compact = []
-        while len(post_compact) < 2:
-            f = json.loads(await proc.stdout.readline())
-            print(json.dumps(['roger', f]), file=log)
-            post_compact.append(f['params']['update'])
-        check([u['sessionUpdate'] for u in post_compact] == ['compaction_summary_chunk', 'compaction_update'], post_compact)
-
-        _, rows2 = await call('session/prompt', dict(sessionId=SRC, idempotencyKey='skill-1', prompt=[
+        # Send the next prompt BEFORE background compaction completes; Roger must hold it until uid(62) completes.
+        skill_req = request('session/prompt', dict(sessionId=SRC, idempotencyKey='skill-1', prompt=[
             dict(type='skill', name='fix-issue'),
             text('target bug 9'),
         ]))
-        if not any(u['sessionUpdate'] == 'available_commands_update' for u in rows2):
+        list_req = request('session/list', dict(cwd=setup['cwd']))
+        post_compact = []
+        rows2 = []
+        list_done = False
+        skill_res = None
+        skill_idle = False
+        while not (list_done and skill_res and skill_idle and any(u['sessionUpdate'] == 'available_commands_update' for u in rows2)):
             f = json.loads(await proc.stdout.readline())
             print(json.dumps(['roger', f]), file=log)
-            rows2.append(f['params']['update'])
-        check(any(u['sessionUpdate'] == 'available_commands_update' for u in rows2), rows2)
+            if f.get('id') == list_req:
+                check('result' in f, 'session/list failed', f)
+                list_done = True
+            elif f.get('id') == skill_req:
+                check('result' in f and post_compact == ['compaction_summary_chunk', 'compaction_update'],
+                      'skill prompt admitted before compaction finished', post_compact, f)
+                skill_res = f['result']
+            elif f.get('method') == 'session/update':
+                u = f['params']['update']
+                if skill_res is None and u['sessionUpdate'] in ('compaction_summary_chunk', 'compaction_update'):
+                    post_compact.append(u['sessionUpdate'])
+                    if u['sessionUpdate'] == 'compaction_update':
+                        check(u.get('status') == 'completed', u)
+                else:
+                    rows2.append(u)
+                    if skill_res is not None and u['sessionUpdate'] == 'state_update' and u.get('state') == 'idle':
+                        check(u.get('stopReason') == 'end_turn', u)
+                        skill_idle = True
+        check(post_compact == ['compaction_summary_chunk', 'compaction_update'], post_compact)
 
         # 6. /compact <guidance> forwards instructions under experimentalApi
         _, rows_c = await call('session/prompt', dict(sessionId=SRC, idempotencyKey='cmp-1', prompt=[

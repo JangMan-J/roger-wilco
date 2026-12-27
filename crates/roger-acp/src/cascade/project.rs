@@ -35,9 +35,17 @@ pub(super) struct Seen {
     cancel_requested: bool,
     terminal_error: Option<String>,
     pub(super) cursors: bool,
+    pub(super) rewind: bool,
     last_anchor: Option<(i64, String, bool)>,
     last_usage: Option<u64>,
-    pub(super) manual_compact: bool,
+    /// Step index of the admitted prompt's own echo. A new subscription replays
+    /// the whole conversation, so only later steps are charged to the prompt.
+    primary_index: Option<i64>,
+    charged: HashSet<i64>,
+    tokens: Tokens,
+    manual_compact: bool,
+    /// The admitted prompt is a local command that cannot take an insertion.
+    command: bool,
     compaction_id: Option<String>,
     compaction_done: HashSet<i64>,
     children_seen: HashSet<String>,
@@ -77,7 +85,7 @@ pub(super) struct PendingInteraction {
 
 impl Seen {
     /// One admitted prompt. The id is the receipt and the later `user_message`.
-    pub(super) fn admit(&mut self, id: String, text: String) {
+    pub(super) fn admit(&mut self, id: String, text: String, compact: bool) {
         self.text.clear();
         self.thinking.clear();
         self.planner_ids.clear();
@@ -93,25 +101,27 @@ impl Seen {
         self.cancel_requested = false;
         self.terminal_error = None;
         self.last_anchor = None;
-        self.manual_compact = false;
+        self.primary_index = None;
+        self.charged.clear();
+        self.tokens = Tokens::default();
+        self.manual_compact = compact;
+        self.command = compact;
         self.interactions.clear();
         self.blocked = false;
         self.waiting.clear();
     }
 
-    pub(super) fn check_target(&self, target: Option<&str>) -> Result<(), &'static str> {
-        match target {
-            Some(id)
-                if !self.active
-                    || self.cancel_requested
-                    || self.terminal_error.is_some()
-                    || id != self.primary =>
-            {
-                Err("No matching primary prompt for steering")
-            }
-            None if self.active => Err("A prompt is already running"),
-            _ => Ok(()),
-        }
+    pub(super) fn steerable(&self, target: &str) -> bool {
+        self.active
+            && !self.command
+            && !self.cancel_requested
+            && self.terminal_error.is_none()
+            && target == self.primary
+    }
+
+    /// Whether an admitted prompt, including its compaction, is unfinished.
+    pub(super) fn active(&self) -> bool {
+        self.active
     }
 
     pub(super) fn insert(&mut self, id: String, text: String) {
@@ -255,10 +265,13 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
         {
             // vocab-allow: existing Seen field name
             seen.saw_turn = true;
-            if let Some(mid) = message["messageId"].as_str()
-                && seen.last_anchor.is_none()
-            {
-                seen.last_anchor = Some((index, mid.to_owned(), false));
+            if let Some(mid) = message["messageId"].as_str() {
+                if mid == seen.primary {
+                    seen.primary_index = Some(index);
+                }
+                if seen.last_anchor.is_none() {
+                    seen.last_anchor = Some((index, mid.to_owned(), false));
+                }
             }
             out.push(update(sid, message));
         }
@@ -276,18 +289,35 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
                 seen.end_compaction(sid, status, summary, &mut out);
             }
         }
-        if let Some(used) = extract_step_usage(step)
-            && seen.last_usage != Some(used)
-        {
-            seen.last_usage = Some(used);
-            out.push(update(
-                sid,
-                json!({
-                    "sessionUpdate": "usage_update",
-                    "used": used,
-                    "size": CONTEXT_WINDOW_SIZE,
-                }),
-            ));
+        if let Some(call) = Tokens::of(step) {
+            let used = call.total();
+            if seen.last_usage != Some(used) {
+                seen.last_usage = Some(used);
+                out.push(update(
+                    sid,
+                    json!({
+                        "sessionUpdate": "usage_update",
+                        "used": used,
+                        "size": CONTEXT_WINDOW_SIZE,
+                    }),
+                ));
+            }
+            // A step is patched repeatedly; its counts are final once it is.
+            if seen.primary_index.is_some_and(|first| index > first)
+                && step["status"].as_str() != Some("CORTEX_STEP_STATUS_GENERATING")
+                && !matches!(step_status(step), "in_progress")
+                && seen.charged.insert(index)
+            {
+                seen.tokens.add(&call);
+                let mut body = json!({"sessionUpdate": "token_usage", "usage": call.counts()});
+                if let Some(model) = step
+                    .pointer("/metadata/modelUsage/model")
+                    .and_then(Value::as_str)
+                {
+                    body["model"] = json!(model);
+                }
+                out.push(update(sid, body));
+            }
         }
         if let Some(message) = terminal_error(step) {
             seen.saw_turn = true;
@@ -440,12 +470,16 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
                 "user_message"
             };
             let position = if is_agent { "after" } else { "before" };
+            let mut cursor_caps = json!({"fork": {}});
+            if seen.rewind {
+                cursor_caps["rewind"] = json!({});
+            }
             out.push(update(
                 sid,
                 json!({
                     "sessionUpdate": "cursor_update",
                     "cursorId": anchor_idx.to_string(),
-                    "capabilities": {"fork": {}, "rewind": {}},
+                    "capabilities": cursor_caps,
                     "anchor": {
                         "type": anchor_kind,
                         "messageId": anchor_mid,
@@ -463,6 +497,9 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
         if reason == "error" {
             body["error"] =
                 json!({"code": -32603, "message": seen.terminal_error.clone().unwrap_or_default()});
+        }
+        if seen.tokens.total() > 0 {
+            body["usage"] = seen.tokens.counts();
         }
         body["background"] = background(seen);
         // vocab-allow: ACP state and stop reason
@@ -1167,19 +1204,70 @@ fn json_u64(v: Option<&Value>) -> Option<u64> {
     v.and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
 }
 
-fn extract_step_usage(step: &Value) -> Option<u64> {
-    let usage = step.pointer("/metadata/modelUsage")?;
-    let input = json_u64(usage.get("inputTokens")).unwrap_or(0);
-    let cached = json_u64(usage.get("cacheReadTokens")).unwrap_or(0);
-    let output = json_u64(usage.get("outputTokens"))
-        .or_else(|| json_u64(usage.get("responseOutputTokens")))
-        .unwrap_or(0);
-    let total = input.saturating_add(cached).saturating_add(output);
-    (total > 0).then_some(total)
+/// Token counts of one or more model calls, from `metadata.modelUsage`. The
+/// donor reports uncached input apart from the cache counts, and reasoning as
+/// part of `outputTokens`; ACP counts cached input as part of the input.
+#[derive(Default)]
+struct Tokens {
+    uncached: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    thought: u64,
+}
+
+impl Tokens {
+    fn of(step: &Value) -> Option<Self> {
+        let usage = step.pointer("/metadata/modelUsage")?;
+        let count = |name: &str| json_u64(usage.get(name));
+        let thought = count("thinkingOutputTokens").unwrap_or(0);
+        let output = count("outputTokens").unwrap_or_else(|| {
+            count("responseOutputTokens")
+                .unwrap_or(0)
+                .saturating_add(thought)
+        });
+        let call = Self {
+            uncached: count("inputTokens").unwrap_or(0),
+            cache_read: count("cacheReadTokens").unwrap_or(0),
+            cache_write: count("cacheWriteTokens").unwrap_or(0),
+            output,
+            thought: thought.min(output),
+        };
+        (call.total() > 0).then_some(call)
+    }
+
+    fn add(&mut self, call: &Self) {
+        self.uncached = self.uncached.saturating_add(call.uncached);
+        self.cache_read = self.cache_read.saturating_add(call.cache_read);
+        self.cache_write = self.cache_write.saturating_add(call.cache_write);
+        self.output = self.output.saturating_add(call.output);
+        self.thought = self.thought.saturating_add(call.thought);
+    }
+
+    fn input(&self) -> u64 {
+        self.uncached
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    fn total(&self) -> u64 {
+        self.input().saturating_add(self.output)
+    }
+
+    fn counts(&self) -> Value {
+        json!({
+            "inputTokens": self.input(),
+            "outputTokens": self.output,
+            "totalTokens": self.total(),
+            "cachedReadTokens": self.cache_read,
+            "cachedWriteTokens": self.cache_write,
+            "thoughtTokens": self.thought,
+        })
+    }
 }
 
 /// Replay historical steps on `session/resume` with `replayFrom`, ending with `replay_complete`.
-pub(super) fn replay_steps(sid: &str, steps: &[Value]) -> Vec<Value> {
+pub(super) fn replay_steps(sid: &str, steps: &[Value], rewind: bool) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = Seen::default();
     for (idx, step) in steps.iter().enumerate() {
@@ -1244,12 +1332,16 @@ pub(super) fn replay_steps(sid: &str, steps: &[Value]) -> Vec<Value> {
                     "content": text_block(text),
                 }),
             ));
+            let mut cursor_caps = json!({"fork": {}});
+            if rewind {
+                cursor_caps["rewind"] = json!({});
+            }
             out.push(update(
                 sid,
                 json!({
                     "sessionUpdate": "cursor_update",
                     "cursorId": index.to_string(),
-                    "capabilities": {"fork": {}, "rewind": {}},
+                    "capabilities": cursor_caps,
                     "anchor": {
                         "type": "agent_message",
                         "messageId": mid,
@@ -1385,7 +1477,7 @@ mod tests {
     #[test]
     fn dispatch_publishes_the_child_once_and_announces_it() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         let out = reactive(
             "s",
             &frame(
@@ -1423,7 +1515,7 @@ mod tests {
     #[test]
     fn child_rows_land_on_the_parent_and_never_touch_its_lifecycle() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         reactive(
             "s",
             &frame(
@@ -1467,7 +1559,7 @@ mod tests {
     #[test]
     fn dispatch_stays_open_until_the_child_settles() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         let out = reactive(
             "s",
             &frame(
@@ -1509,7 +1601,7 @@ mod tests {
     #[test]
     fn child_prompt_echo_does_not_close_the_dispatch_row() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         reactive(
             "s",
             &frame(
@@ -1543,7 +1635,7 @@ mod tests {
     #[test]
     fn child_error_fails_the_dispatch_row() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         reactive(
             "s",
             &frame(
@@ -1578,7 +1670,7 @@ mod tests {
     #[test]
     fn question_park_queues_a_cancel_answer() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         let parked = json!({
             "type": "CORTEX_STEP_TYPE_GENERIC",
             "status": "CORTEX_STEP_STATUS_WAITING",
@@ -1598,7 +1690,7 @@ mod tests {
     #[test]
     fn elicitation_park_carries_the_full_payload_and_answers_round_trip() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         let parked = json!({
             "type": "CORTEX_STEP_TYPE_GENERIC",
             "status": "CORTEX_STEP_STATUS_WAITING",
@@ -1652,7 +1744,7 @@ mod tests {
     #[test]
     fn resumed_elicitation_step_reports_completion_once() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         seen.elicit_ids.insert("s:1".to_owned(), "e1".to_owned());
         let running = json!({"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_RUNNING", "generic": {"args": {}}});
         let mut f = frame("CASCADE_RUN_STATUS_RUNNING", false, json!([running]));
@@ -1669,7 +1761,7 @@ mod tests {
     #[test]
     fn permission_park_surfaces_once_and_queues_the_allow_once_answer() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         let parked = json!({
             "type": "CORTEX_STEP_TYPE_GENERIC",
             "status": "CORTEX_STEP_STATUS_WAITING",
@@ -1711,7 +1803,7 @@ mod tests {
     #[test]
     fn child_park_answers_the_child_conversation_without_parent_action_state() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         let parked = json!({
             "type": "CORTEX_STEP_TYPE_MCP_TOOL",
             "status": "CORTEX_STEP_STATUS_WAITING",
@@ -1738,7 +1830,7 @@ mod tests {
     #[test]
     fn unknown_payload_final_update_gains_a_readable_text_key() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into());
+        seen.admit("u".into(), "go".into(), false);
         let step = json!({
             "type": "CORTEX_STEP_TYPE_TELEPORT_WIDGET",
             "status": "CORTEX_STEP_STATUS_DONE",
@@ -1759,7 +1851,7 @@ mod tests {
     #[test]
     fn planner_text_is_forwarded_once_and_completion_closes_the_prompt() {
         let mut seen = Seen::default();
-        seen.admit("user-1".into(), "hi".into());
+        seen.admit("user-1".into(), "hi".into(), false);
         let first = reactive(
             "s",
             &frame(
@@ -1826,7 +1918,7 @@ mod tests {
     #[test]
     fn user_step_echoes_the_admitted_id_and_an_error_ends_idle() {
         let mut seen = Seen::default();
-        seen.admit("mid".into(), "prompt".into());
+        seen.admit("mid".into(), "prompt".into(), false);
         let frame = json!({
             "update": {
                 "status": "CASCADE_RUN_STATUS_IDLE",
@@ -1850,7 +1942,7 @@ mod tests {
     #[test]
     fn cancel_flag_closes_idle_as_cancelled() {
         let mut seen = Seen::default();
-        seen.admit("mid".into(), "count".into());
+        seen.admit("mid".into(), "count".into(), false);
         assert!(seen.request_cancel());
         let out = reactive(
             "s",
@@ -1881,7 +1973,7 @@ mod tests {
     #[test]
     fn command_steps_upsert_one_row_through_the_lifecycle() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "run it".into());
+        seen.admit("u".into(), "run it".into(), false);
         let pending = reactive(
             "s",
             &frame(
@@ -1955,7 +2047,7 @@ mod tests {
     #[test]
     fn background_notification_completes_the_original_row_after_idle() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "sleep".into());
+        seen.admit("u".into(), "sleep".into(), false);
         let mut pending_step = command_step(
             "CORTEX_STEP_STATUS_RUNNING",
             json!({"generic": {"args": {"CommandLine": "sleep 8; echo OBS_BG_71"}}}),
@@ -2021,7 +2113,7 @@ mod tests {
     #[test]
     fn write_and_read_steps_surface_paths_and_payloads() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "write".into());
+        seen.admit("u".into(), "write".into(), false);
         let write = json!({
             "type": "CORTEX_STEP_TYPE_CODE_ACTION",
             "status": "CORTEX_STEP_STATUS_DONE",
@@ -2055,7 +2147,7 @@ mod tests {
     #[test]
     fn unknown_execution_steps_still_surface() {
         let mut seen = Seen::default();
-        seen.admit("u".into(), "mcp".into());
+        seen.admit("u".into(), "mcp".into(), false);
         let step = json!({
             "type": "CORTEX_STEP_TYPE_MCP_TOOL",
             "status": "CORTEX_STEP_STATUS_RUNNING",

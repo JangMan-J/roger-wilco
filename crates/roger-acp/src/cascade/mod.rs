@@ -9,7 +9,13 @@ mod readiness;
 use crate::sidecar::{SidecarClient, SidecarRpcSpec};
 use crate::steering::{STEERING, STEERING_VERSION, steering_request};
 use serde_json::{Value, json};
-use std::{collections::HashMap, io, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::time::{sleep, timeout};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -182,6 +188,16 @@ struct ModelSelection {
     wire: Option<String>,
 }
 
+impl ModelSelection {
+    fn of(base: &BaseModel, variant: &Variant) -> Self {
+        Self {
+            base: Some(base.id.clone()),
+            effort: variant.effort.clone(),
+            wire: Some(variant.wire_model.clone()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct ModelCatalog {
     loaded: bool,
@@ -319,95 +335,99 @@ impl ModelCatalog {
         base.variants.first()
     }
 
-    fn default_selection(&self) -> Option<(String, Option<String>, String)> {
-        if let Some(def) = self.default_wire.as_deref() {
-            for base in &self.models {
-                if let Some(v) = base.variants.iter().find(|v| v.wire_model == def) {
-                    return Some((base.id.clone(), v.effort.clone(), v.wire_model.clone()));
-                }
-            }
+    fn default_selection(&self) -> Option<ModelSelection> {
+        if let Some(def) = self.default_wire.as_deref()
+            && let Some(sel) = self.variant_selection(|v| v.wire_model == def)
+        {
+            return Some(sel);
         }
         let base = self.models.first()?;
-        let v = self.pick_variant(base, None)?;
-        Some((base.id.clone(), v.effort.clone(), v.wire_model.clone()))
+        Some(ModelSelection::of(base, self.pick_variant(base, None)?))
     }
 
-    fn resolve(
+    fn variant_selection(&self, wanted: impl Fn(&Variant) -> bool) -> Option<ModelSelection> {
+        self.models.iter().find_map(|base| {
+            let variant = base.variants.iter().find(|v| wanted(v))?;
+            Some(ModelSelection::of(base, variant))
+        })
+    }
+
+    /// Apply one option value to the current selection. Another model keeps the
+    /// current effort when it offers it; a full variant id carries its own.
+    fn select(
         &self,
-        requested_model: Option<&str>,
-        requested_effort: Option<&str>,
-    ) -> Result<Option<(String, Option<String>, String)>, String> {
-        if self.models.is_empty() {
-            return Ok(None);
-        }
-        let Some(req) = requested_model.filter(|m| !m.is_empty()) else {
-            let (base_id, def_effort, _) = self
-                .default_selection()
-                .ok_or_else(|| "No models in catalog".to_owned())?;
-            let base = self
-                .models
-                .iter()
-                .find(|m| m.id == base_id)
-                .ok_or_else(|| "Unknown default model".to_owned())?;
-            let chosen = if requested_effort.is_some() {
-                self.pick_variant(base, requested_effort)
-                    .ok_or_else(|| format!("Unsupported thought_level for {base_id}"))?
-            } else {
-                self.pick_variant(base, def_effort.as_deref())
-                    .ok_or_else(|| "No model variant".to_owned())?
-            };
-            return Ok(Some((
-                base.id.clone(),
-                chosen.effort.clone(),
-                chosen.wire_model.clone(),
-            )));
-        };
-        if let Some(base) = self.models.iter().find(|m| m.id == req) {
-            let v = self
-                .pick_variant(base, requested_effort)
-                .or_else(|| {
-                    // When switching models, clamp a previous model's effort if unsupported.
-                    self.pick_variant(base, None)
+        current: &ModelSelection,
+        config_id: &str,
+        value: &str,
+    ) -> Result<ModelSelection, String> {
+        let base = |id: &str| self.models.iter().find(|m| m.id == id);
+        match config_id {
+            "model" => match base(value) {
+                Some(base) => self
+                    .pick_variant(base, current.effort.as_deref())
+                    .or_else(|| self.pick_variant(base, None))
+                    .map(|v| ModelSelection::of(base, v)),
+                None => self.variant_selection(|v| v.raw_id == value || v.wire_model == value),
+            }
+            .ok_or_else(|| format!("Unknown model {value:?}")),
+            "thought_level" => current
+                .base
+                .as_deref()
+                .and_then(base)
+                .and_then(|base| {
+                    let variant = self.pick_variant(base, Some(value))?;
+                    Some(ModelSelection::of(base, variant))
                 })
-                .ok_or_else(|| format!("No variant for model {req}"))?;
-            if let Some(explicit) = requested_effort
-                && v.effort.as_deref() != Some(explicit)
-                && base.variants.iter().any(|cand| cand.effort.is_some())
-            {
-                return Err(format!("Unsupported thought_level {explicit:?} for {req}"));
-            }
-            return Ok(Some((
-                base.id.clone(),
-                v.effort.clone(),
-                v.wire_model.clone(),
-            )));
+                .ok_or_else(|| format!("Unsupported thought_level {value:?}")),
+            _ => Err(format!("Unknown configId {config_id:?}")),
         }
-        for base in &self.models {
-            if let Some(v) = base
-                .variants
-                .iter()
-                .find(|v| v.raw_id == req || v.wire_model == req)
-            {
-                let chosen = if let Some(explicit) = requested_effort {
-                    self.pick_variant(base, Some(explicit))
-                        .ok_or_else(|| format!("Unsupported thought_level {explicit:?}"))?
-                } else {
-                    v
-                };
-                return Ok(Some((
-                    base.id.clone(),
-                    chosen.effort.clone(),
-                    chosen.wire_model.clone(),
-                )));
-            }
-        }
-        Err(format!("Unknown model {req:?}"))
     }
 
-    fn config_options(&self, base_id: &str, effort: Option<&str>) -> Vec<Value> {
-        if self.models.is_empty() {
-            return Vec::new();
+    /// The selection a new, resumed or forked session starts with. Entries
+    /// apply in order; one that is unknown or not offered is ignored.
+    fn initial(&self, p: &Value, current: ModelSelection) -> ModelSelection {
+        let named = p["model"].as_str().filter(|s| !s.is_empty());
+        let entries = p["configOptions"].as_array().into_iter().flatten();
+        let requested = named.map(|model| ("model", model)).into_iter().chain(
+            entries
+                .filter(|entry| entry["type"] == "id")
+                .filter_map(|entry| Some((entry["configId"].as_str()?, entry["value"].as_str()?)))
+                .filter(|(config_id, _)| named.is_none() || *config_id != "model"),
+        );
+        if self.is_empty() {
+            // Nothing to check against: the donor resolves the name itself.
+            let wire = requested
+                .filter(|(config_id, value)| *config_id == "model" && !value.is_empty())
+                .map(|(_, value)| value.to_owned())
+                .next();
+            return ModelSelection {
+                wire: wire.or(current.wire),
+                ..Default::default()
+            };
         }
+        let start = if current.base.is_some() {
+            current
+        } else {
+            self.default_selection().unwrap_or_default()
+        };
+        requested.fold(start, |sel, (config_id, value)| {
+            self.select(&sel, config_id, value).unwrap_or(sel)
+        })
+    }
+
+    /// The donor's model id for a wire enum it reports usage under.
+    fn model_id(&self, wire: &str) -> Option<&str> {
+        self.models
+            .iter()
+            .flat_map(|m| &m.variants)
+            .find(|v| v.wire_model == wire)
+            .map(|v| v.raw_id.as_str())
+    }
+
+    fn config_options(&self, sel: &ModelSelection) -> Vec<Value> {
+        let Some(base_id) = sel.base.as_deref().filter(|_| !self.is_empty()) else {
+            return Vec::new();
+        };
         let model_choices: Vec<Value> = self
             .models
             .iter()
@@ -428,7 +448,9 @@ impl ModelCatalog {
                 .filter_map(|v| v.effort.as_deref())
                 .collect();
             if !efforts.is_empty() {
-                let current = effort
+                let current = sel
+                    .effort
+                    .as_deref()
                     .filter(|e| efforts.contains(e))
                     .or_else(|| efforts.first().copied())
                     .unwrap_or("high");
@@ -450,50 +472,50 @@ impl ModelCatalog {
     }
 }
 
-fn requested_setup_options(p: &Value) -> (Option<String>, Option<String>) {
-    let mut model = p["model"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let mut effort = None;
-    if let Some(list) = p["configOptions"].as_array() {
-        for item in list {
-            let id = item["configId"]
-                .as_str()
-                .or_else(|| item["category"].as_str());
-            let val = item["value"].as_str().filter(|s| !s.is_empty());
-            match (id, val) {
-                (Some("model"), Some(v)) if model.is_none() => model = Some(v.to_owned()),
-                (Some("thought_level"), Some(v)) => effort = Some(v.to_owned()),
-                _ => {}
-            }
+/// Malformed initial options fail the whole setup request before the donor is
+/// touched, even for an unknown `configId`.
+fn validate_initial_options(p: &Value) -> Result<(), &'static str> {
+    let Some(raw) = p.get("configOptions").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let mut seen = HashSet::new();
+    for entry in raw.as_array().ok_or("Invalid configOptions")? {
+        let Some(id) = entry["configId"].as_str().filter(|s| !s.is_empty()) else {
+            return Err("Missing configId in configOptions");
+        };
+        if !seen.insert(id) {
+            return Err("Duplicate configId in configOptions");
         }
-    } else if let Some(map) = p["configOptions"].as_object() {
-        if model.is_none()
-            && let Some(v) = map
-                .get("model")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        {
-            model = Some(v.to_owned());
-        }
-        if let Some(v) = map
-            .get("thought_level")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            effort = Some(v.to_owned());
+        match entry["type"].as_str() {
+            Some("id") if entry["value"].is_string() => {}
+            Some("boolean") if entry["value"].is_boolean() => {}
+            Some("id" | "boolean") => return Err("Invalid config option value"),
+            _ => return Err("Unsupported config option type"),
         }
     }
-    (model, effort)
+    Ok(())
+}
+
+/// A validated prompt the donor has not received. The ACP layer already joins
+/// retries of one idempotency key, so each has exactly one request.
+struct Submission {
+    id: Value,
+    request: Value,
+    model: Option<String>,
+}
+
+impl Submission {
+    fn withdraw(self) -> Out {
+        error(self.id, -32800, "Request cancelled")
+    }
 }
 
 #[derive(Default)]
 struct Session {
-    model: Option<String>,
-    base_model: Option<String>,
-    thought_level: Option<String>,
+    selection: ModelSelection,
     system_prompt_append: Option<String>,
+    /// Prompts waiting for the active one to finish, in arrival order.
+    held: VecDeque<Submission>,
     seen: project::Seen,
     streaming: bool,
     closing: bool,
@@ -503,6 +525,12 @@ struct Session {
     close_reply: Option<(Value, Instant)>,
     /// Followed subagent conversations; aborted when the session closes.
     children: HashMap<String, tokio::task::JoinHandle<()>>,
+}
+
+impl Session {
+    fn drop_held(&mut self) -> Vec<Out> {
+        self.held.drain(..).map(Submission::withdraw).collect()
+    }
 }
 
 struct Bridge {
@@ -519,6 +547,7 @@ struct Bridge {
     quota: Option<Value>,
     client_auth_status: bool,
     client_quota: bool,
+    client_rewind: bool,
     updates: mpsc::UnboundedSender<Value>,
     /// Default: render elicitation parks as text and cancel them; forwarding
     /// is a per-target opt-in.
@@ -808,6 +837,7 @@ impl Bridge {
         }
         self.client_auth_status = true;
         self.client_quota = true;
+        self.client_rewind = p["capabilities"]["session"]["rewind"].is_object();
         self.seed_quota().await;
         vec![result(
             id,
@@ -856,13 +886,9 @@ impl Bridge {
     }
 
     fn attach_setup_surface(&self, body: &mut Value, session: &Session, include_commands: bool) {
-        if let Some(base_id) = session.base_model.as_deref() {
-            let opts = self
-                .catalog
-                .config_options(base_id, session.thought_level.as_deref());
-            if !opts.is_empty() {
-                body["configOptions"] = Value::Array(opts);
-            }
+        let opts = self.catalog.config_options(&session.selection);
+        if !opts.is_empty() {
+            body["configOptions"] = Value::Array(opts);
         }
         if include_commands && (!self.catalog.is_empty() || self.server_mode) {
             body["availableCommands"] = Self::available_commands();
@@ -881,34 +907,78 @@ impl Bridge {
         }
     }
 
-    fn configure_session_model(
-        &self,
-        p: &Value,
-        fallback_base: Option<&str>,
-        fallback_effort: Option<&str>,
-        fallback_wire: Option<&str>,
-    ) -> Result<ModelSelection, String> {
-        let (req_model, req_effort) = requested_setup_options(p);
-        if self.catalog.is_empty() {
-            let wire = req_model.or_else(|| fallback_wire.map(str::to_owned));
-            return Ok(ModelSelection {
-                base: None,
-                effort: None,
-                wire,
-            });
+    /// Send held prompts in order until one is admitted. One the donor refuses
+    /// answers its own request and does not block the rest.
+    async fn next_prompt(&mut self, sid: &str) -> Vec<Out> {
+        let mut out = Vec::new();
+        while let Some(session) = self.sessions.get_mut(sid)
+            && !session.closing
+            && !session.closed
+            && !session.seen.active()
+            && let Some(prompt) = session.held.pop_front()
+        {
+            out.extend(self.submit(sid, prompt, false).await);
         }
-        let chosen = self.catalog.resolve(
-            req_model.as_deref().or(fallback_base),
-            req_effort.as_deref().or(fallback_effort),
-        )?;
-        Ok(match chosen {
-            Some((base, effort, wire)) => ModelSelection {
-                base: Some(base),
-                effort,
-                wire: Some(wire),
-            },
-            None => ModelSelection::default(),
-        })
+        out
+    }
+
+    async fn submit(&mut self, sid: &str, prompt: Submission, steering: bool) -> Vec<Out> {
+        let session = &self.sessions[sid];
+        let mut params = prompt.request;
+        params["cascadeConfig"] = lifecycle::planner_config_with_prompt(
+            session
+                .selection
+                .wire
+                .as_deref()
+                .or(prompt.model.as_deref()),
+            session.system_prompt_append.as_deref(),
+            self.agent_script.as_ref(),
+        );
+        let mid = uuid::Uuid::now_v7().to_string();
+        params["clientMessageId"] = json!(mid);
+        let admitted = params["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let compact = params
+            .pointer("/items/0/item/slashCommand/info/name")
+            .and_then(Value::as_str)
+            == Some("compact");
+        self.first_send_gate().await;
+        self.open_stream(sid);
+        // Stream frames queue while this RPC runs. Commit the receipt before
+        // projecting them, but leave the original request untouched on rejection.
+        if let Err(e) = self.call("SendUserCascadeMessage", params).await {
+            return vec![error(prompt.id, -32603, &e)];
+        }
+        let session = self.sessions.get_mut(sid).expect("open session");
+        let mut out = vec![result(prompt.id, crate::acp::receipt(&mid))];
+        if steering {
+            session.seen.insert(mid, admitted);
+        } else {
+            session.seen.admit(mid, admitted, compact);
+            out.push(update(
+                sid,
+                json!({"sessionUpdate":"state_update","state":"running","background":[]}),
+            ));
+        }
+        out
+    }
+
+    /// Withdraw a held prompt by request id. An inserted one is not affected.
+    fn withdraw_held(&mut self, target: &Value) -> Vec<Out> {
+        self.sessions
+            .values_mut()
+            .find_map(|s| {
+                let at = s.held.iter().position(|h| h.id == *target)?;
+                s.held.remove(at)
+            })
+            .map(Submission::withdraw)
+            .into_iter()
+            .collect()
     }
 
     async fn seed_quota(&mut self) {
@@ -947,7 +1017,7 @@ impl Bridge {
         };
         let has_id = f.get("id").is_some_and(|v| !v.is_null());
         if method == "$/cancel_request" {
-            return vec![];
+            return self.withdraw_held(&p["requestId"]);
         }
         if method == "initialize" {
             return self.initialize(id, p).await;
@@ -959,6 +1029,11 @@ impl Bridge {
                 vec![]
             };
         }
+        if matches!(method, "session/new" | "session/resume" | "session/fork")
+            && let Err(why) = validate_initial_options(p)
+        {
+            return vec![error(id, -32602, why)];
+        }
         match method {
             "session/options" => {
                 if let Some(reply) = self.ensure_bootstrapped(id.clone()).await {
@@ -968,25 +1043,11 @@ impl Bridge {
                     let Some(session) = self.sessions.get(&sid).filter(|s| !s.closed) else {
                         return vec![missing(id, &sid)];
                     };
-                    let opts = session
-                        .base_model
-                        .as_deref()
-                        .map(|b| {
-                            self.catalog
-                                .config_options(b, session.thought_level.as_deref())
-                        })
-                        .unwrap_or_default();
+                    let opts = self.catalog.config_options(&session.selection);
                     return vec![result(id, json!({"configOptions": opts}))];
                 }
-                let sel = match self.configure_session_model(p, None, None, None) {
-                    Ok(v) => v,
-                    Err(why) => return vec![error(id, -32602, &why)],
-                };
-                let opts = sel
-                    .base
-                    .as_deref()
-                    .map(|b| self.catalog.config_options(b, sel.effort.as_deref()))
-                    .unwrap_or_default();
+                let sel = self.catalog.initial(p, ModelSelection::default());
+                let opts = self.catalog.config_options(&sel);
                 vec![result(id, json!({"configOptions": opts}))]
             }
             "session/set_config_option" => {
@@ -999,38 +1060,21 @@ impl Bridge {
                 let Some(val) = p["value"].as_str().filter(|s| !s.is_empty()) else {
                     return vec![error(id, -32602, "Expected string option value")];
                 };
-                if !self.sessions.get(&sid).is_some_and(|s| !s.closed) {
+                let Some(session) = self.sessions.get_mut(&sid).filter(|s| !s.closed) else {
                     return vec![missing(id, &sid)];
-                }
+                };
                 if self.catalog.is_empty() {
-                    if config_id == "model"
-                        && let Some(session) = self.sessions.get_mut(&sid)
-                    {
-                        session.model = Some(val.to_owned());
+                    if config_id == "model" {
+                        session.selection.wire = Some(val.to_owned());
                         return vec![result(id, json!({"configOptions": []}))];
                     }
                     return vec![error(id, -32602, "Unknown configId")];
                 }
-                let (cur_base, cur_effort) = {
-                    let s = &self.sessions[&sid];
-                    (s.base_model.clone(), s.thought_level.clone())
-                };
-                let resolved = match config_id {
-                    "model" => self.catalog.resolve(Some(val), cur_effort.as_deref()),
-                    "thought_level" => self.catalog.resolve(cur_base.as_deref(), Some(val)),
-                    _ => Err(format!("Unknown configId {config_id:?}")),
-                };
-                let (base, effort, wire) = match resolved {
-                    Ok(Some(found)) => found,
-                    Ok(None) => return vec![error(id, -32602, "No options available")],
+                match self.catalog.select(&session.selection, config_id, val) {
+                    Ok(sel) => session.selection = sel,
                     Err(why) => return vec![error(id, -32602, &why)],
-                };
-                let opts = self.catalog.config_options(&base, effort.as_deref());
-                if let Some(session) = self.sessions.get_mut(&sid) {
-                    session.base_model = Some(base);
-                    session.thought_level = effort;
-                    session.model = Some(wire);
                 }
+                let opts = self.catalog.config_options(&session.selection);
                 vec![result(id, json!({"configOptions": opts}))]
             }
             "session/new" => {
@@ -1062,10 +1106,7 @@ impl Bridge {
                         return vec![error(id, -32603, &e)];
                     }
                 }
-                let sel = match self.configure_session_model(p, None, None, None) {
-                    Ok(v) => v,
-                    Err(why) => return vec![error(id, -32602, &why)],
-                };
+                let sel = self.catalog.initial(p, ModelSelection::default());
                 let Ok(mut params) = lifecycle::start(p, self.agent_script.as_ref()) else {
                     return vec![error(id, -32602, "Invalid session start")];
                 };
@@ -1081,10 +1122,9 @@ impl Bridge {
                         };
                         let mut seen = project::Seen::default();
                         seen.cursors = true;
+                        seen.rewind = self.client_rewind;
                         let session = Session {
-                            model: sel.wire,
-                            base_model: sel.base,
-                            thought_level: sel.effort,
+                            selection: sel,
                             system_prompt_append: lifecycle::extract_system_prompt_append(p),
                             seen,
                             ..Default::default()
@@ -1101,10 +1141,13 @@ impl Bridge {
                 }
             }
             "session/prompt" => {
-                let Ok(mut params) = lifecycle::prompt(&sid, p) else {
+                let Ok(request) = lifecycle::prompt(&sid, p) else {
                     return vec![error(id, -32602, "Expected a nonempty text prompt")];
                 };
-                let Some(session) = self.sessions.get(&sid).filter(|s| !s.closed && !s.closing)
+                let Some(session) = self
+                    .sessions
+                    .get_mut(&sid)
+                    .filter(|s| !s.closed && !s.closing)
                 else {
                     return vec![missing(id, &sid)];
                 };
@@ -1112,47 +1155,25 @@ impl Bridge {
                     Ok(target) => target,
                     Err(reason) => return vec![error(id, -32602, reason)],
                 };
-                if let Err(reason) = session.seen.check_target(target) {
-                    return vec![error(id, -32000, reason)];
+                let prompt = Submission {
+                    id,
+                    request,
+                    model: p["model"].as_str().map(str::to_owned),
+                };
+                match target {
+                    Some(target) if session.seen.steerable(target) => {
+                        self.submit(&sid, prompt, true).await
+                    }
+                    Some(_) => vec![error(
+                        prompt.id,
+                        -32000,
+                        "No matching primary prompt for steering",
+                    )],
+                    None => {
+                        session.held.push_back(prompt);
+                        self.next_prompt(&sid).await
+                    }
                 }
-                let prompt_model = session.model.as_deref().or_else(|| p["model"].as_str());
-                params["cascadeConfig"] = lifecycle::planner_config_with_prompt(
-                    prompt_model,
-                    session.system_prompt_append.as_deref(),
-                );
-                let mid = uuid::Uuid::now_v7().to_string();
-                params["clientMessageId"] = json!(mid);
-                let admitted = params["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|item| item["text"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let manual_compact = params
-                    .pointer("/items/0/item/slashCommand/info/name")
-                    .and_then(Value::as_str)
-                    == Some("compact");
-                self.first_send_gate().await;
-                self.open_stream(&sid);
-                // Stream frames queue while this RPC runs. Commit the receipt before
-                // projecting them, but leave the original request untouched on rejection.
-                if let Err(e) = self.call("SendUserCascadeMessage", params).await {
-                    return vec![error(id, -32603, &e)];
-                }
-                let seen = &mut self.sessions.get_mut(&sid).expect("open session").seen;
-                let mut out = vec![result(id, crate::acp::receipt(&mid))];
-                if target.is_some() {
-                    seen.insert(mid, admitted);
-                } else {
-                    seen.admit(mid, admitted);
-                    seen.manual_compact = manual_compact;
-                    out.push(update(
-                        &sid,
-                        json!({"sessionUpdate":"state_update","state":"running","background":[]}),
-                    ));
-                }
-                out
             }
             "session/list" => {
                 let archive_filter = match p.get("archived").and_then(Value::as_str) {
@@ -1253,47 +1274,25 @@ impl Bridge {
                 };
                 match self.call("LoadTrajectory", params).await {
                     Ok(_) => {
-                        let (prev_base, prev_effort, prev_wire) = self
+                        let current = self
                             .sessions
                             .get(&sid)
-                            .map(|s| {
-                                (
-                                    s.base_model.clone(),
-                                    s.thought_level.clone(),
-                                    s.model.clone(),
-                                )
-                            })
-                            .unwrap_or((None, None, None));
-                        let sel = match self.configure_session_model(
-                            p,
-                            prev_base.as_deref(),
-                            prev_effort.as_deref(),
-                            prev_wire.as_deref(),
-                        ) {
-                            Ok(v) => v,
-                            Err(why) => return vec![error(id, -32602, &why)],
-                        };
+                            .map(|s| s.selection.clone())
+                            .unwrap_or_default();
+                        let sel = self.catalog.initial(p, current);
                         let append = lifecycle::extract_system_prompt_append(p);
                         let session = self.sessions.entry(sid.clone()).or_default();
                         session.seen.cursors = true;
+                        session.seen.rewind = self.client_rewind;
                         session.closing = false;
                         session.closed = false;
                         session.close_reply = None;
-                        if sel.base.is_some() || sel.wire.is_some() {
-                            session.base_model = sel.base;
-                            session.thought_level = sel.effort;
-                            session.model = sel.wire;
-                        }
+                        session.selection = sel;
                         if append.is_some() {
                             session.system_prompt_append = append;
                         }
                         let mut body = json!({"sessionId": sid});
-                        let snapshot_session = Session {
-                            base_model: session.base_model.clone(),
-                            thought_level: session.thought_level.clone(),
-                            ..Default::default()
-                        };
-                        self.attach_setup_surface(&mut body, &snapshot_session, true);
+                        self.attach_setup_surface(&mut body, &self.sessions[&sid], true);
                         let mut out = Vec::new();
                         if p.get("replayFrom").is_some_and(|v| !v.is_null()) {
                             let steps = self
@@ -1306,7 +1305,7 @@ impl Bridge {
                                 .and_then(|v| v["steps"].as_array().cloned())
                                 .unwrap_or_default();
                             out.extend(
-                                project::replay_steps(&sid, &steps)
+                                project::replay_steps(&sid, &steps, self.client_rewind)
                                     .into_iter()
                                     .map(Out::Client),
                             );
@@ -1347,33 +1346,17 @@ impl Bridge {
                         let Some(child) = v["newCascadeId"].as_str().map(str::to_owned) else {
                             return vec![error(id, -32603, "Fork returned no child")];
                         };
-                        let (src_base, src_effort, src_wire, src_append) = self
+                        let (current, src_append) = self
                             .sessions
                             .get(&sid)
-                            .map(|s| {
-                                (
-                                    s.base_model.clone(),
-                                    s.thought_level.clone(),
-                                    s.model.clone(),
-                                    s.system_prompt_append.clone(),
-                                )
-                            })
-                            .unwrap_or((None, None, None, None));
-                        let sel = match self.configure_session_model(
-                            p,
-                            src_base.as_deref(),
-                            src_effort.as_deref(),
-                            src_wire.as_deref(),
-                        ) {
-                            Ok(v) => v,
-                            Err(why) => return vec![error(id, -32602, &why)],
-                        };
+                            .map(|s| (s.selection.clone(), s.system_prompt_append.clone()))
+                            .unwrap_or_default();
+                        let sel = self.catalog.initial(p, current);
                         let mut seen = project::Seen::default();
                         seen.cursors = true;
+                        seen.rewind = self.client_rewind;
                         let child_session = Session {
-                            model: sel.wire,
-                            base_model: sel.base,
-                            thought_level: sel.effort,
+                            selection: sel,
                             system_prompt_append: lifecycle::extract_system_prompt_append(p)
                                 .or(src_append),
                             seen,
@@ -1393,6 +1376,9 @@ impl Bridge {
                 }
             }
             "session/rewind" => {
+                if !self.client_rewind {
+                    return vec![error(id, -32602, "Rewind was not negotiated")];
+                }
                 let Ok(params) = lifecycle::rewind(p) else {
                     return vec![error(id, -32602, "Expected a numeric step cursor")];
                 };
@@ -1408,11 +1394,12 @@ impl Bridge {
                 }
             }
             "session/cancel" => {
-                let armed = self
-                    .sessions
-                    .get_mut(&sid)
-                    .is_some_and(|s| s.seen.request_cancel());
                 let mut out = Vec::new();
+                let mut armed = false;
+                if let Some(session) = self.sessions.get_mut(&sid) {
+                    out = session.drop_held();
+                    armed = session.seen.request_cancel();
+                }
                 self.abort_elicitations(&sid, &mut out).await;
                 if armed {
                     let _ = self
@@ -1517,6 +1504,7 @@ impl Bridge {
                 if archive && is_open {
                     let mut child_ids = Vec::new();
                     if let Some(session) = self.sessions.get_mut(&sid) {
+                        prelude.extend(session.drop_held());
                         child_ids.extend(session.children.keys().cloned());
                         for (_, handle) in session.children.drain() {
                             handle.abort();
@@ -1543,14 +1531,14 @@ impl Bridge {
                     )
                     .await
                 {
-                    Ok((200..300, _)) => {
-                        prelude.push(result(id, json!({})));
-                        prelude
+                    Ok((200..300, _)) => prelude.push(result(id, json!({}))),
+                    Ok((404, _)) => prelude.push(missing(id, &sid)),
+                    Ok((code, _)) => {
+                        prelude.push(error(id, -32603, &format!("sidecar HTTP {code}")));
                     }
-                    Ok((404, _)) => vec![missing(id, &sid)],
-                    Ok((code, _)) => vec![error(id, -32603, &format!("sidecar HTTP {code}"))],
-                    Err(e) => vec![error(id, -32603, &e)],
+                    Err(e) => prelude.push(error(id, -32603, &e)),
                 }
+                prelude
             }
             "session/close" => {
                 let already_settled = self
@@ -1560,6 +1548,7 @@ impl Bridge {
                 let mut prelude = Vec::new();
                 let mut child_ids = Vec::new();
                 if let Some(session) = self.sessions.get_mut(&sid) {
+                    prelude.extend(session.drop_held());
                     child_ids.extend(session.children.keys().cloned());
                     for (_, handle) in session.children.drain() {
                         handle.abort();
@@ -1748,6 +1737,7 @@ impl Bridge {
                 let mut prelude = Vec::new();
                 let mut child_ids = Vec::new();
                 if let Some(session) = self.sessions.get_mut(&sid) {
+                    prelude.extend(session.drop_held());
                     child_ids.extend(session.children.keys().cloned());
                     for (_, handle) in session.children.drain() {
                         handle.abort();
@@ -1778,16 +1768,17 @@ impl Bridge {
                     Ok((200..300, _)) => {
                         self.sessions.remove(&sid);
                         prelude.push(result(id, json!({})));
-                        prelude
                     }
                     Ok((404, v)) if v.get("code").and_then(Value::as_str) == Some("not_found") => {
                         self.sessions.remove(&sid);
                         prelude.push(result(id, json!({})));
-                        prelude
                     }
-                    Ok((code, _)) => vec![error(id, -32603, &format!("sidecar HTTP {code}"))],
-                    Err(e) => vec![error(id, -32603, &e)],
+                    Ok((code, _)) => {
+                        prelude.push(error(id, -32603, &format!("sidecar HTTP {code}")));
+                    }
+                    Err(e) => prelude.push(error(id, -32603, &e)),
                 }
+                prelude
             }
             _ => vec![error(id, -32601, "Method not found")],
         }
@@ -1883,7 +1874,20 @@ impl Bridge {
         } else {
             project::reactive(&sid, &envelope["frame"], &mut session.seen)
         };
-        let mut out: Vec<Out> = updates.into_iter().map(Out::Client).collect();
+        let mut out: Vec<Out> = updates
+            .into_iter()
+            .map(|mut frame| {
+                let body = &mut frame["params"]["update"];
+                if body["sessionUpdate"] == "token_usage"
+                    && let Some(model) = body["model"]
+                        .as_str()
+                        .and_then(|wire| self.catalog.model_id(wire))
+                {
+                    body["model"] = json!(model);
+                }
+                Out::Client(frame)
+            })
+            .collect();
         if session.closing && session.seen.settled() {
             out.extend(Self::flush_close(session));
         }
@@ -1956,6 +1960,7 @@ impl Bridge {
                 ));
             }
         }
+        out.extend(self.next_prompt(&sid).await);
         out
     }
 
@@ -2161,6 +2166,7 @@ async fn serve(
         quota: None,
         client_auth_status: false,
         client_quota: false,
+        client_rewind: false,
         updates: tx,
         elicit_text: false,
         client_form: false,

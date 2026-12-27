@@ -185,6 +185,8 @@ class Handler(BaseHTTPRequestHandler):
                 title = body["annotations"]["title"]
                 ann["title"] = title
                 self.server.titles.append((cid, title))
+                if title == "compact seen":
+                    self.server.compact_seen.set()
             if "archived" in body.get("annotations", {}):
                 ann["archived"] = bool(body["annotations"]["archived"])
             self._record_server()
@@ -333,10 +335,43 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
             self.wfile.flush()
 
+        def echo_of(body, index):
+            return {"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE",
+                    "userInput": {"clientMessageId": body["clientMessageId"], "items": [
+                        i for i in body["items"] if "text" in i]}}
+
+        answered = {
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "status": "CORTEX_STEP_STATUS_DONE",
+            "plannerResponse": {"thinking": "pondering...", "response": "SERVER_MODE_OK"},
+            # Counts are strings; input excludes the cache and output includes thinking.
+            "metadata": {"modelUsage": {"model": "M_HELIUM_LOW", "inputTokens": "4000", "cacheReadTokens": "1000",
+                                        "outputTokens": "50", "thinkingOutputTokens": "20",
+                                        "responseOutputTokens": "30"}},
+        }
         while True:
-            assert self.server.sent.wait(5), "no message arrived on server-mode stream"
+            if not self.server.sent.wait(5):
+                break
             self.server.sent.clear()
             last = self.server.send_bodies[-1]
+            said = last["items"][0].get("text")
+            if said == "next":
+                # A new subscription replays old steps; they are not this prompt's usage.
+                planner = {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE",
+                           "plannerResponse": {"response": "NEXT_OK"},
+                           "metadata": {"modelUsage": {"model": "M_HELIUM_LOW", "inputTokens": "7",
+                                                       "outputTokens": "3"}}}
+                emit({"update": {"status": "CASCADE_RUN_STATUS_RUNNING", "mainTrajectoryUpdate": {"stepsUpdate": {
+                    "indices": [2, 8, 9], "steps": [answered, echo_of(last, 8), planner]}}}})
+                emit({"update": {"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True}})
+                continue
+            if said == "hold":
+                self.server.cancelled.clear()
+                emit({"update": {"status": "CASCADE_RUN_STATUS_RUNNING", "mainTrajectoryUpdate": {"stepsUpdate": {
+                    "indices": [20], "steps": [echo_of(last, 20)]}}}})
+                assert self.server.cancelled.wait(5), "held work was never cancelled"
+                emit({"update": {"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True}})
+                continue
             is_compact = any(
                 item.get("item", {}).get("slashCommand", {}).get("info", {}).get("name") == "compact"
                 for item in last.get("items", [])
@@ -346,15 +381,16 @@ class Handler(BaseHTTPRequestHandler):
                     "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
                     "activeHook": {"hookName": "context_summary"},
                     "contextWindowUsage": {"estimatedTokensUsed": 1800, "estimatedAfterCompaction": True},
-                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [7], "steps": [{
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [10, 11], "steps": [echo_of(last, 10), {
                         "type": "CORTEX_STEP_TYPE_CHECKPOINT",
                         "status": "CORTEX_STEP_STATUS_RUNNING",
                     }]}},
                 }})
+                assert self.server.compact_seen.wait(5), "client never saw the compaction start"
                 emit({"update": {
                     "status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True,
                     "contextWindowUsage": {"estimatedTokensUsed": 1800, "estimatedAfterCompaction": True},
-                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [7], "steps": [{
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [11], "steps": [{
                         "type": "CORTEX_STEP_TYPE_CHECKPOINT",
                         "status": "CORTEX_STEP_STATUS_DONE",
                         "checkpoint": {
@@ -365,7 +401,7 @@ class Handler(BaseHTTPRequestHandler):
                         "metadata": {"modelUsage": {"inputTokens": 4200, "cacheReadTokens": 800, "responseOutputTokens": 220}},
                     }]}},
                 }})
-                break
+                continue
             cid = last["clientMessageId"]
             user_step = {"type": "CORTEX_STEP_TYPE_USER_INPUT",
                          "userInput": {"clientMessageId": cid, "items": [{"text": "go"}]}}
@@ -384,12 +420,7 @@ class Handler(BaseHTTPRequestHandler):
             assert self.server.step_cancel_event.wait(5), "tool_call/cancel never reached donor"
             tool_done = dict(tool_running)
             tool_done["status"] = "CORTEX_STEP_STATUS_CANCELED"
-            planner = {
-                "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
-                "status": "CORTEX_STEP_STATUS_DONE",
-                "plannerResponse": {"thinking": "pondering...", "response": "SERVER_MODE_OK"},
-                "metadata": {"modelUsage": {"inputTokens": 4000, "cacheReadTokens": 1000, "outputTokens": 50}},
-            }
+            planner = answered
             # A stale quiet frame can race the insertion's own user echo.
             assert self.server.sent.wait(5), "missing steering submission"
             self.server.sent.clear()
@@ -420,6 +451,11 @@ class Handler(BaseHTTPRequestHandler):
             emit({"update": {
                 "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
                 "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [1, 2], "steps": [tool_done, planner]}},
+            }})
+            # The same step patched again is the same model call.
+            emit({"update": {
+                "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
+                "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [2], "steps": [planner]}},
             }})
             emit({"update": {
                 "status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True,
@@ -470,6 +506,7 @@ def serve():
     server.answered_elicit = threading.Event()
     server.answered_question = threading.Event()
     server.cancelled = threading.Event()
+    server.compact_seen = threading.Event()
     server.subscribed = False
     server.ready_at = None
     server.send_at = None
@@ -1025,11 +1062,36 @@ if __name__ == "__main__":
             model_opt = [o for o in opts["result"]["configOptions"] if o["configId"] == "model"][0]
             assert [m["value"] for m in model_opt["options"]] == ["gemini-4-neon", "gemini-helium"], model_opt
 
+            def current(frame):
+                return {o["configId"]: o["currentValue"] for o in frame["result"]["configOptions"]}
+
+            # Malformed initial options fail setup before the donor hears of it.
+            helium = {"configId": "model", "type": "id", "value": "gemini-helium"}
+            for method, extra in [("session/new", {}), ("session/resume", {"sessionId": CASCADE}),
+                                  ("session/fork", {"sessionId": CASCADE})]:
+                for bad in [{"model": "gemini-helium"}, [{"type": "id", "value": "x"}], [helium, helium],
+                            [{"configId": "x", "type": "_x", "value": "y"}],
+                            [{"configId": "x", "type": "boolean", "value": "true"}],
+                            [{"configId": "x", "type": "id", "value": True}]]:
+                    call(30, method, cwd="/work", mcpServers=[], configOptions=bad, **extra)
+                    assert recv(30)[0]["error"]["code"] == -32602, (method, bad)
+            assert not os.path.exists(record_file), "malformed setup reached the donor"
+
+            # Values that are not offered are ignored; the rest apply in order.
             call(3, "session/new", cwd="/work",
                  mcpServers=[{"type": "stdio", "name": "pi", "command": "/bin/true", "args": []}],
-                 systemPrompt={"mode": "append", "content": [{"type": "text", "text": "Keep concise"}]})
-            created, _ = recv(3)
+                 systemPrompt={"mode": "append", "content": [{"type": "text", "text": "Keep concise"}]},
+                 configOptions=[{"configId": "unknown", "type": "id", "value": "x"},
+                                {"configId": "mode", "type": "boolean", "value": True},
+                                {"configId": "thought_level", "type": "id", "value": "low"},
+                                {"configId": "model", "type": "id", "value": "no-such-model"}])
+            created, notes = recv(3)
             assert created["result"]["sessionId"] == CASCADE, created
+            assert not notes, notes
+            assert current(created) == {"model": "gemini-4-neon", "thought_level": "high"}, created
+            for config_id, value in [("unknown", "x"), ("model", "no-such-model"), ("thought_level", "low")]:
+                call(31, "session/set_config_option", sessionId=CASCADE, configId=config_id, type="id", value=value)
+                assert recv(31)[0]["error"]["code"] == -32602, config_id
             assert created["result"]["availableCommands"] == [
                 {"type": "command", "name": "compact", "description": "Summarize conversation context"}
             ], created
@@ -1048,16 +1110,11 @@ if __name__ == "__main__":
 
             # Second session/new with updated mcpServers succeeds dynamically via RefreshMcpServers.
             call(6, "session/new", cwd="/work",
-                 mcpServers=[{"type": "stdio", "name": "pi", "command": "/bin/echo", "args": ["v2"]}])
+                 mcpServers=[{"type": "stdio", "name": "pi", "command": "/bin/echo", "args": ["v2"]}],
+                 configOptions=[helium, {"configId": "thought_level", "type": "id", "value": "low"}])
             created2, _ = recv(6)
             assert created2["result"]["sessionId"] == CASCADE, created2
-            # Re-apply model selection on the fresh session state.
-            call(61, "session/set_config_option", sessionId=CASCADE, configId="model",
-                 type="select", value="gemini-helium")
-            recv(61)
-            call(62, "session/set_config_option", sessionId=CASCADE, configId="thought_level",
-                 type="select", value="low")
-            recv(62)
+            assert current(created2) == {"model": "gemini-helium", "thought_level": "low"}, created2
 
             # Prompt streams tool_call_update(cancel) -> tool_call/cancel -> thought + text + usage + cursor.
             call(7, "session/prompt", sessionId=CASCADE, idempotencyKey="sm-1",
@@ -1065,6 +1122,7 @@ if __name__ == "__main__":
             receipt, pre_notes = recv(7)
             assert receipt["result"]["messageId"], receipt
             thoughts, answer, usage_seen, cursor_id, cancel_sent = "", "", False, None, False
+            charged = []
             auto, echoes, running = [], [], 0
             primary = receipt["result"]["messageId"]
             insertion = None
@@ -1092,6 +1150,24 @@ if __name__ == "__main__":
                             else:
                                 insertion = reply["result"]["messageId"]
                                 assert insertion != primary
+                        # Ordinary prompts wait. A retry of a held key joins it; once
+                        # every waiter cancels, the prompt never reaches the donor.
+                        call(74, "session/prompt", sessionId=CASCADE, prompt=[])
+                        reply, extra = recv(74)
+                        assert reply["error"]["code"] == -32602, reply
+                        all_notes.extend(extra)
+                        for rid, key, text in [(80, "dropped", "dropped"), (81, "held", "next"),
+                                               (82, "dropped", "dropped"), ("81", "held", "next")]:
+                            call(rid, "session/prompt", sessionId=CASCADE, idempotencyKey=key,
+                                 prompt=[{"type": "text", "text": text}])
+                        for rid in (80, 82):
+                            child.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "$/cancel_request",
+                                                          "params": {"requestId": rid}}) + "\n")
+                        child.stdin.flush()
+                        for rid in (80, 82):
+                            reply, extra = recv(rid)
+                            assert reply["error"]["code"] == -32800, reply
+                            all_notes.extend(extra)
                         call(8, "tool_call/cancel", sessionId=CASCADE, toolCallId="call_live")
                         cancel_sent = True
                     elif kind == "agent_thought_chunk":
@@ -1102,6 +1178,8 @@ if __name__ == "__main__":
                         if u.get("used") == 5300:
                             assert not auto, "context_summary check started a phantom compaction"
                         usage_seen = u.get("used", 0) > 0
+                    elif kind == "token_usage":
+                        charged.append(u)
                     elif kind == "cursor_update":
                         if u.get("capabilities", {}).get("rewind") == {}:
                             cursor_id = u["cursorId"]
@@ -1115,6 +1193,33 @@ if __name__ == "__main__":
                     if "method" in frame:
                         all_notes.append(frame)
             assert echoes == [primary, insertion] and running == 1, (echoes, running)
+            assert settled["usage"] == {"inputTokens": 5000, "outputTokens": 50, "totalTokens": 5050,
+                                        "cachedReadTokens": 1000, "cachedWriteTokens": 0,
+                                        "thoughtTokens": 20}, settled
+            assert charged == [{"sessionUpdate": "token_usage", "usage": settled["usage"],
+                                "model": "gemini-helium-low"}], charged
+
+            def until_settled(notes=()):
+                seen = list(notes)
+                while not any(n.get("params", {}).get("update", {}).get("stopReason") for n in seen):
+                    line = child.stdout.readline()
+                    assert line, "closed before the prompt settled"
+                    seen.append(json.loads(line))
+                return seen
+
+            # The surviving held prompt runs next, once, with its own usage.
+            first, pre = recv(81)
+            joined, more = recv("81")
+            assert first["result"] == joined["result"], (first, joined)
+            seen = until_settled(pre + more)
+            states = [u for u in (n["params"]["update"] for n in seen if n.get("method") == "session/update")
+                      if u["sessionUpdate"] == "state_update"]
+            assert [u["state"] for u in states] == ["running", os.environ["ACP_STOP_STATE"]], states
+            assert states[-1]["usage"]["totalTokens"] == 10, states
+            call(83, "session/prompt", sessionId=CASCADE, idempotencyKey="held",
+                 prompt=[{"type": "text", "text": "next"}])
+            again, _ = recv(83)
+            assert again["result"] == first["result"], again
             call(73, "session/prompt", sessionId=CASCADE, idempotencyKey="sm-late",
                  prompt=[{"type": "text", "text": "late"}], _meta={steering: primary})
             assert recv(73)[0]["error"]["code"] == -32000
@@ -1131,8 +1236,11 @@ if __name__ == "__main__":
                 assert start["compactionId"] == end["compactionId"]
 
             # Rewind and Fork at step cursor.
-            call(9, "session/fork", sessionId=CASCADE, cwd="/work", mcpServers=[], cursorId=cursor_id)
+            call(9, "session/fork", sessionId=CASCADE, cwd="/work", mcpServers=[], cursorId=cursor_id,
+                 configOptions=[{"configId": "model", "type": "id", "value": "no-such-model"},
+                                {"configId": "thought_level", "type": "id", "value": "high"}])
             forked, _ = recv(9)
+            assert current(forked) == {"model": "gemini-helium", "thought_level": "high"}, forked
             assert forked["result"]["sessionId"] == "22222222-3333-4444-5555-666666666666", forked
             assert "availableCommands" not in forked["result"], forked
 
@@ -1152,7 +1260,16 @@ if __name__ == "__main__":
             # /compact slash command -> compaction_update(in_progress -> completed + summary).
             call(11, "session/prompt", sessionId=CASCADE, idempotencyKey="sm-compact",
                  prompt=[{"type": "text", "text": "/compact"}])
-            _, c_pre = recv(11)
+            c_receipt, c_pre = recv(11)
+            # Compaction takes no insertion, and an ordinary prompt waits behind it.
+            call(84, "session/prompt", sessionId=CASCADE, prompt=[{"type": "text", "text": "steer"}],
+                 _meta={steering: c_receipt["result"]["messageId"]})
+            reply, extra = recv(84)
+            assert reply["error"]["code"] == -32000, reply
+            c_pre.extend(extra)
+            call(85, "session/prompt", sessionId=CASCADE, prompt=[{"type": "text", "text": "hold"}])
+            call(86, "session/set_title", sessionId=CASCADE, title="compact seen")
+            c_pre.extend(recv(86)[1])
             compactions = []
             c_settled = None
             buf = list(c_pre)
@@ -1173,6 +1290,25 @@ if __name__ == "__main__":
             assert [c["status"] for c in compactions] == ["in_progress", "completed"], compactions
             assert compactions[0]["compactionId"] == compactions[1]["compactionId"]
             assert compactions[1]["summary"]
+            assert c_settled["usage"]["totalTokens"] == 5220, c_settled
+
+            # Cancel and close both stop the work and drop what waits behind it.
+            reply, pre = recv(85)
+            assert reply["result"]["messageId"], reply
+            call(87, "session/prompt", sessionId=CASCADE, prompt=[{"type": "text", "text": "never"}])
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "session/cancel",
+                                          "params": {"sessionId": CASCADE}}) + "\n")
+            child.stdin.flush()
+            reply, more = recv(87)
+            assert reply["error"]["code"] == -32800, reply
+            ended = until_settled(pre + more)[-1]["params"]["update"]
+            assert ended["stopReason"] == "cancelled" and "usage" not in ended, ended
+            call(88, "session/prompt", sessionId=CASCADE, prompt=[{"type": "text", "text": "hold"}])
+            recv(88)
+            call(89, "session/prompt", sessionId=CASCADE, prompt=[{"type": "text", "text": "never"}])
+            call(90, "session/close", sessionId=CASCADE)
+            assert recv(89)[0]["error"]["code"] == -32800
+            assert recv(90)[0]["result"] == {}
 
             # Archive / list filters / pagination / unarchive / replay / delete.
             call(12, "session/archive", sessionId=CASCADE)
@@ -1190,18 +1326,27 @@ if __name__ == "__main__":
             assert CASCADE in [s["sessionId"] for s in recv(17)[0]["result"]["sessions"]]
 
             call(18, "session/resume", sessionId=CASCADE, cwd="/work", mcpServers=[],
-                 replayFrom={"type": "start"})
+                 replayFrom={"type": "start"},
+                 configOptions=[{"configId": "thought_level", "type": "id", "value": "bogus-tier"}])
             resumed, replay_notes = recv(18)
+            assert current(resumed) == {"model": "gemini-helium", "thought_level": "low"}, resumed
+            assert not any(n.get("params", {}).get("update", {}).get("sessionUpdate") == "token_usage"
+                           for n in replay_notes), replay_notes
             assert resumed["result"]["sessionId"] == CASCADE, resumed
             assert any(n.get("params", {}).get("update", {}).get("sessionUpdate") == "replay_complete"
                        for n in replay_notes), replay_notes
 
+            call(91, "session/prompt", sessionId=CASCADE, prompt=[{"type": "text", "text": "hold"}])
+            recv(91)
+            call(92, "session/prompt", sessionId=CASCADE, prompt=[{"type": "text", "text": "never"}])
             call(19, "session/delete", sessionId=CASCADE)
+            assert recv(92)[0]["error"]["code"] == -32800
             assert recv(19)[0]["result"] == {}
 
             with open(record_file) as rec_in:
                 recorded = json.load(rec_in)
-            assert len(recorded["sends"]) == 3, recorded["sends"]
+            said = [i.get("text", "/compact") for body in recorded["sends"] for i in body["items"]]
+            assert said == ["go", "steer", "next", "/compact", "hold", "hold", "hold"], said
             assert recorded["started"][0]["agentScriptItem"]["name"] == "bridge", recorded["started"]
             assert recorded["sends"][0]["cascadeConfig"]["plannerConfig"]["planModel"] == "M_HELIUM_LOW", recorded["sends"]
             assert recorded["mcp_servers"] == {"pi": {"command": "/bin/echo", "args": ["v2"]}}, recorded

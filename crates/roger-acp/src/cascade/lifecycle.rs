@@ -63,7 +63,7 @@ pub(super) fn extract_system_prompt_append(p: &Value) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Prompt sections the donor can populate between turns (`featured_plugins`
+/// Prompt sections the donor can populate between prompts (`featured_plugins`
 /// fills in when its marketplace warmup lands), which moves every later byte of
 /// the system instruction and busts the provider prefix cache. Titles are
 /// matched verbatim against the donor's section registry.
@@ -77,12 +77,31 @@ const REMOVED_PROMPT_SECTIONS: [&str; 1] = ["featured_plugins"];
 /// Key order is insertion order (`preserve_order` is on workspace-wide) and is
 /// part of the wire bytes; keep the removal slot ahead of `planModel`.
 pub(super) fn planner_config(model: Option<&str>) -> Value {
-    planner_config_with_prompt(model, None)
+    planner_config_with_prompt(model, None, None)
+}
+
+pub(super) fn prompt_section_anchor(agent_script: Option<&Value>) -> &str {
+    agent_script
+        .and_then(|script| {
+            script["config"]["agentConfig"]["mixinConfig"]["promptSections"].as_array()
+        })
+        .and_then(|sections| {
+            sections.iter().rev().find_map(|entry| {
+                entry["custom"]["title"]
+                    .as_str()
+                    .or_else(|| entry["builtin"]["name"].as_str())
+                    .or_else(|| entry["title"].as_str())
+                    .or_else(|| entry["name"].as_str())
+                    .filter(|name| !name.is_empty())
+            })
+        })
+        .unwrap_or("conversation_transcript")
 }
 
 pub(super) fn planner_config_with_prompt(
     model: Option<&str>,
     append_prompt: Option<&str>,
+    agent_script: Option<&Value>,
 ) -> Value {
     let mut sections = json!({
         "removePromptSections": REMOVED_PROMPT_SECTIONS,
@@ -92,7 +111,8 @@ pub(super) fn planner_config_with_prompt(
             "promptSection": {
                 "title": "client_instructions",
                 "content": text,
-            }
+            },
+            "insertAfterSection": prompt_section_anchor(agent_script),
         }]);
     }
     let mut planner = json!({
@@ -431,5 +451,39 @@ mod tests {
             json!({"cascadeId": "s1", "annotations": {"title": "Renamed"}, "mergeAnnotations": true})
         );
         assert_eq!(auth_status(), json!({}));
+    }
+
+    #[test]
+    fn appended_prompt_anchors_after_custom_agent_or_default_section() {
+        let default_cfg = planner_config_with_prompt(Some("m"), Some("extra rules"), None);
+        assert_eq!(
+            default_cfg["plannerConfig"]["promptSectionCustomizationConfig"]["addPromptSections"],
+            json!([{
+                "promptSection": {
+                    "title": "client_instructions",
+                    "content": "extra rules",
+                },
+                "insertAfterSection": "conversation_transcript",
+            }])
+        );
+
+        let bridge = json!({
+            "name": "bridge",
+            "config": {
+                "agentConfig": {
+                    "mixinConfig": {
+                        "promptSections": [
+                            {"custom": {"title": "System Prompt", "content": "base"}}
+                        ]
+                    }
+                }
+            }
+        });
+        let custom_cfg = planner_config_with_prompt(Some("m"), Some("extra rules"), Some(&bridge));
+        assert_eq!(
+            custom_cfg["plannerConfig"]["promptSectionCustomizationConfig"]["addPromptSections"][0]
+                ["insertAfterSection"],
+            "System Prompt"
+        );
     }
 }

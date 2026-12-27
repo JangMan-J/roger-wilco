@@ -1746,9 +1746,11 @@ for line in sys.stdin:
                 "params":{"cwd":"/tmp","mcpServers":[]}}))
                 .await;
             let setup = peer.until(|v| v["id"] == 8).await;
-            assert_eq!(setup.last().unwrap()["result"]["sessionId"], "parent");
+            assert_eq!(setup.len(), 1);
+            assert_eq!(setup[0]["result"]["sessionId"], "parent");
+            let early = peer.until(|v| v["method"] == "session/update").await;
             assert_eq!(
-                setup[0]["params"]["update"]["sessionUpdate"],
+                early[0]["params"]["update"]["sessionUpdate"],
                 if policy == Some(true) {
                     "subagent_update"
                 } else {

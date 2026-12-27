@@ -359,12 +359,29 @@ def ingress_peer(native_status):
             result = handshake("native")
             caps = result["capabilities"]["session"]
             caps.update(fork={}, title={}, delete={})
+            offer = p["capabilities"]
+            assert offer["_meta"]["roger.elicitation"] == ("text" if native_status else "forward"), offer
+            assert ("form" in offer.get("elicitation", {})) == (not native_status), offer
+            assert "roger.toolPolicy" not in offer["_meta"], offer
             if native_status:
                 caps["status"] = {}
             else:
-                caps["archive"] = {}
+                caps.update(archive={}, systemPrompt={}, additionalDirectories={})
+        elif method == "session/new" and p["cwd"] == "/delayed":
+            # Keep another opening pending through resume and fork.
+            delayed = msg["id"]
+            emit(method="session/update", params={"sessionId": "delayed", "update": {
+                "sessionUpdate": "state_update", "state": "running"}})
+            continue
         elif method == "session/new":
             result = {"sessionId": "fresh"}
+            emit(id="permission", method="session/request_permission", params={
+                "sessionId": "fresh", "toolCall": {"toolCallId": "one", "name": "write"},
+                "options": [{"optionId": "yes", "kind": "allow_once", "name": "Yes"},
+                            {"optionId": "no", "kind": "reject_once", "name": "No"}]})
+            assert json.loads(sys.stdin.readline())["result"]["outcome"]["optionId"] == ("yes" if native_status else "no")
+            emit(method="session/update", params={"sessionId": "orphan", "update": {
+                "sessionUpdate": "state_update", "state": "running"}})
         elif method == "session/list":
             if p.get("cursor") == "bad":
                 emit(id=msg["id"], error={"code": -32603, "message": "Internal error",
@@ -383,6 +400,8 @@ def ingress_peer(native_status):
             continue
         elif method == "session/fork":
             result = {"sessionId": "branch"}
+            emit(method="session/update", params={"sessionId": p["sessionId"], "update": {
+                "sessionUpdate": "state_update", "state": STOP_STATE}})
         elif method == "session/set_title":
             result = {"title": p["title"].strip()}
         elif method == "session/resume":
@@ -407,7 +426,23 @@ def ingress_peer(native_status):
             result = {"items": resumes}
         else:
             result = {}
+        if method in ("session/new", "session/resume", "session/fork") and not native_status:
+            custom = method == "session/fork"
+            assert p["systemPrompt"] == {"mode": "append", "content": [
+                {"type": "text", "text": "client" if custom else "target"}]}, p
+            assert p["additionalDirectories"] == (["/mine", "/shared", "/extra"] if custom else ["/shared", "/extra"]), p
+            assert p["configOptions"] == [
+                {"type": "id", "configId": "mode", "value": "manual" if custom else "auto"},
+                {"type": "boolean", "configId": "speed", "value": True}], p
+        if method == "session/new" and native_status:
+            assert "systemPrompt" not in p and not p.get("additionalDirectories"), p
+        if method in ("session/new", "session/fork"):
+            for state in ("running", STOP_STATE):
+                emit(method="session/update", params={"sessionId": result["sessionId"],
+                     "update": {"sessionUpdate": "state_update", "state": state}})
         emit(id=msg["id"], result=result)
+        if method == "session/fork":
+            emit(id=delayed, error={"code": -32603, "message": "declined"})
 
 
 STOPPED = {"code": -32603, "message": "The session worker stopped."}
@@ -590,7 +625,11 @@ class Forward(unittest.TestCase):
         config.write_text(json.dumps({"targets": [{
             "id": name, "harness_label": name, "transport": "local", "acp_version": 1 if name == "reports1" else version,
             "command": [sys.executable, "-I", __file__, "--peer", name],
-            **({"worker_stopped": STOPPED} if name == "recover" else {})}]}))
+            **({"worker_stopped": STOPPED} if name == "recover" else {}),
+            **({"tool_policy": {"deny": ["write"]}, "elicitation": "forward",
+                "system_prompt_append": "target", "additional_directories": ["/shared", "/extra"],
+                "default_config": {"mode": "auto", "speed": True}}
+               if name in ("tracked", "declared") else {})}]}))
         # Exercise permission hydration on the relay. Catalog opens now answer
         # locally, so there is no client-facing permission payload to inspect.
         if name in ("reports", "reports1"):
@@ -609,6 +648,9 @@ class Forward(unittest.TestCase):
         self.pipe = child
         params = {"info": INFO, "capabilities": FORM} if version == 2 else {
             "clientInfo": INFO, "clientCapabilities": FORM}
+        if name == "declared":
+            params["capabilities"] = {**FORM, "_meta": {
+                "roger.elicitation": "text", "roger.toolPolicy": {"deny": []}}}
         self.send(id="init", method="initialize", params={"protocolVersion": version, **params})
         return self.recv()
 
@@ -1175,8 +1217,15 @@ class Forward(unittest.TestCase):
                             for tag in ("user_message", "cursor_update", "replay_complete", "session_info_update"):
                                 self.assertEqual(self.recv()["params"]["update"]["sessionUpdate"], tag)
                         self.assertEqual(self.recv()["params"]["update"]["state"], STOP_STATE)
+                    if method == "session/fork":
+                        self.assertEqual(self.recv()["params"]["sessionId"], params["sessionId"])
                     reply = self.recv()
                     self.assertEqual(reply["id"], method)
+                    if method in ("session/new", "session/fork"):
+                        for state in ("running", STOP_STATE):
+                            note = self.recv()["params"]
+                            self.assertEqual(note["sessionId"], reply["result"]["sessionId"])
+                            self.assertEqual(note["update"]["state"], state)
                     return reply["result"]
 
                 def listed(**params):
@@ -1220,11 +1269,19 @@ class Forward(unittest.TestCase):
                     self.assertEqual(self.recv()["error"]["code"], -32002)
                     self.assertEqual(call("session/status", sessionId="z"), {"status": "saved"})
 
+                self.send(id="delayed", method="session/new", params={"cwd": "/delayed", "mcpServers": []})
                 call("session/resume", sessionId="source", cwd="/a", replayFrom={"type": "start"})
                 source = {"sessionId": "source", "cwd": "/a", "title": "Source", **extra}
                 self.assertEqual(listed(), [source])
-                branch = call("session/fork", sessionId="source", cwd="/c", cursorId="cut")
+                overrides = {"systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "client"}]},
+                             "additionalDirectories": ["/mine", "/shared"],
+                             "configOptions": [{"type": "id", "configId": "mode", "value": "manual"}]}
+                branch = call("session/fork", sessionId="source", cwd="/c", cursorId="cut",
+                              **(overrides if name == "tracked" else {}))
                 self.assertEqual(branch, {"sessionId": "branch"})
+                refused = self.recv()
+                self.assertEqual(refused["id"], "delayed")
+                self.assertIn("error", refused)
                 row = {**branch, "cwd": "/c", **extra}
                 self.assertEqual(listed(cwd="/c"), [row])
                 self.assertEqual(call("session/set_title", **branch, title="  Stored  "), {"title": "Stored"})
@@ -1267,7 +1324,9 @@ class Forward(unittest.TestCase):
                     self.assertEqual(call("session/status", **branch), {"status": "saved"})
                     self.assertEqual(call("_resumes")["items"], [])
                     call("session/set_config_option", **branch, configId="x", type="id", value="y")
-                    self.assertEqual(call("_resumes")["items"], [{**branch, "cwd": "/c"}])
+                    self.assertEqual(call("_resumes")["items"], [{**branch, "cwd": "/c", "configOptions": [
+                        {"type": "id", "configId": "mode", "value": "auto"},
+                        {"type": "boolean", "configId": "speed", "value": True}]}])
 
     def test_native_cancel_request_acknowledges_without_peer_reply(self):
         self.start("declared", 2)
@@ -1295,7 +1354,7 @@ class Forward(unittest.TestCase):
         self.assertEqual(updates[2]["content"]["text"], "answer")
         self.assertEqual(updates[3], {"sessionUpdate": "state_update", "state": STOP_STATE, "stopReason": "end_turn"})
 
-        # This peer would insert again. A retry is a receipt, not another turn.
+        # This peer would insert again. A retry only returns the receipt.
         self.send(id="3", method="session/prompt", params={"sessionId": "s", "idempotencyKey": "key",
                   "prompt": [{"type": "text", "text": "local"}]})
         self.assertEqual(self.recv(), {"jsonrpc": "2.0", "id": "3", "result": {"messageId": "u"}})
@@ -1420,7 +1479,7 @@ class Forward(unittest.TestCase):
         self.assertEqual(reports[4]["error"]["data"]["poolId"], "plan")
         self.assertEqual(reports[-1]["error"]["message"], raw)
 
-        # Codex emits the same failure as a whole paragraph and an idle error.
+        # The peer reports the failure both as a paragraph and as a terminal error.
         notice = ("You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), "
                   "visit https://chatgpt.com/settings/usage to purchase more credits or try again at 7:19 PM.")
         echo = report("agent_message_chunk", messageId="a", content={"type": "text", "text": notice + "\n\n"})

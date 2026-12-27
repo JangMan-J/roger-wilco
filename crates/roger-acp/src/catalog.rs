@@ -162,6 +162,15 @@ pub struct WorkerStopped {
     pub message: String,
 }
 
+pub use crate::interaction::Policy as TargetToolPolicy;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ElicitationPolicy {
+    Text,
+    Forward,
+}
+
 /// One explicit target entry in the catalog configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetSpec {
@@ -195,6 +204,17 @@ pub struct TargetSpec {
     /// Allow child sessions. Defaults off for `open`, on for `agent` and `serve`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagents: Option<bool>,
+    /// Local permission decisions and, when declared, the startup deny hook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy: Option<TargetToolPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elicitation: Option<ElicitationPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_append: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_directories: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub default_config: BTreeMap<String, Json>,
     /// Optional declarative target hooks served over a private loopback sideband.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HookSpec>,
@@ -308,6 +328,24 @@ impl TargetSpec {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self
+            .tool_policy
+            .as_ref()
+            .is_some_and(|p| p.denied().iter().any(|s| s.trim().is_empty()))
+        {
+            return Err(format!(
+                "target {:?}: empty tool name in tool_policy",
+                self.id
+            ));
+        }
+        for (id, value) in &self.default_config {
+            if id.trim().is_empty() || !(value.is_string() || value.is_boolean()) {
+                return Err(format!(
+                    "target {:?}: default_config requires nonempty IDs and string or boolean values ({id:?})",
+                    self.id
+                ));
+            }
+        }
         if self.v1_steering
             && (self.acp_version != 1
                 || !matches!(
@@ -522,6 +560,13 @@ impl TargetSpec {
             records: None,
             v1_steering: self.v1_steering,
             local_interactions: matches!(self.route, TargetRoute::Local { .. }),
+            tool_policy: self.tool_policy.clone(),
+            elicitation: self.elicitation,
+            setup: crate::open_model::SetupDefaults {
+                system_prompt_append: self.system_prompt_append.clone(),
+                additional_directories: self.additional_directories.clone(),
+                default_config: self.default_config.clone(),
+            },
             // This adapter detaches forms and owns the steering receipts.
             msp_adapter: self.acp_version == 2
                 && matches!(&self.route, TargetRoute::Local { command, .. }
@@ -1561,8 +1606,7 @@ async fn record_probe(
     let key = cache_key(&probe.target);
     let old = cache.entries.get(&key);
     if probed.agent_default || !probed.models.is_empty() {
-        // A picker refresh must not turn a saved agent choice into a
-        // literal model selection. Keep that history off the model list.
+        // Keep saved agent choices off the model list during picker refresh.
         probed.restore_agent_default = probe.target.models.is_none()
             && !probed.agent_default
             && old.is_some_and(|old| {

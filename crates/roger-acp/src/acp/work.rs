@@ -54,6 +54,10 @@ struct Cursor {
 }
 
 impl Work {
+    pub(super) fn known(&self, id: &SessionId) -> bool {
+        self.sessions.contains_key(id)
+    }
+
     // A child session and its individual tools have independent grants.
     pub(super) fn can_cancel(&self, id: &SessionId) -> bool {
         // A root can already report live work while its resume reply is

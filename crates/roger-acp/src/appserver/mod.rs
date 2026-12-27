@@ -8,8 +8,14 @@ mod quota;
 mod stored;
 mod title;
 
+use crate::steering::{STEERING, STEERING_VERSION, steering_request};
 use serde_json::{Map, Value, json};
-use std::{collections::HashMap, io, process::Stdio, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
@@ -36,8 +42,10 @@ enum Asked {
     Quota(Value),
     /// Client request, thread id and cursor.
     Rewind(Value, String, String),
-    /// `turn/start` or `turn/steer` for one client prompt.
+    /// The donor's primary prompt admission.
     Prompt(String, Value, String, Value),
+    /// Admission of a prompt explicitly joining the primary.
+    Steer(String, Value, String, Value),
     Compact(String, Value, String, Value),
     /// The side thread that will name a session.
     Side(title::Title),
@@ -50,7 +58,7 @@ enum Asked {
     /// The donor found nothing to do for an `Archive`: was it done before?
     Already(Value, String, bool),
     Delete(Value, String),
-    /// `turn/interrupt` for a thread.
+    /// An interruption requested for a thread.
     Stop(String),
     /// `thread/unsubscribe` for a session the client is closing.
     Unload(String),
@@ -64,16 +72,38 @@ enum Lent {
     Call(Value, String),
 }
 
+impl Asked {
+    fn read_client(&self) -> Option<&Value> {
+        match self {
+            Self::Status(id, _) | Self::Auth(Some(id)) | Self::Quota(id) => Some(id),
+            Self::List(listing) => Some(&listing.client),
+            Self::PreviewThread(preview)
+            | Self::PreviewConfig(preview)
+            | Self::PreviewModels(preview) => Some(&preview.client),
+            _ => None,
+        }
+    }
+}
+
+struct QueuedPrompt {
+    id: Value,
+    prompt: Value,
+    input: Vec<Value>,
+}
+
 #[derive(Default)]
 struct Session {
     model: String,
     effort: Option<String>,
-    turn: Option<String>,
-    /// Work was asked for and the donor has not named its turn yet.
+    activity: Option<String>,
+    /// Work was asked for and the donor has not named it yet.
     starting: bool,
+    primary_receipt: Option<String>,
+    compacting: bool,
+    held: VecDeque<QueuedPrompt>,
     /// `session/close` requests, answered once the work has ended.
     closing: Vec<Value>,
-    /// The client cancelled before the donor named the turn.
+    /// The client asked to interrupt the active work.
     cancel: bool,
     /// Namespace of the lent tools to the server that holds them.
     servers: HashMap<String, String>,
@@ -84,6 +114,16 @@ struct Session {
     unnamed: Option<String>,
     /// A manual rename supersedes both a pending and a running title thread.
     naming: bool,
+}
+
+impl Session {
+    fn working(&self) -> bool {
+        self.starting || self.activity.is_some() || self.compacting
+    }
+
+    fn cancel_held(&mut self) -> Vec<Out> {
+        self.held.drain(..).map(|q| cancelled(q.id)).collect()
+    }
 }
 
 #[derive(Default)]
@@ -98,7 +138,7 @@ struct Bridge {
     titles: HashMap<String, title::Title>,
     auth: Option<Value>,
     quota: quota::Quota,
-    /// The cursors announced for each thread, oldest first, by the turn each stands
+    /// The cursors announced for each thread, oldest first, by the activity each stands
     /// before. Closing or resuming a session does not invalidate them.
     cursors: HashMap<String, Vec<String>>,
     /// The client can take a rewind.
@@ -113,6 +153,10 @@ fn result(id: Value, body: Value) -> Out {
 
 fn error(id: Value, code: i64, message: &str) -> Out {
     Out::Client(crate::acp::error(id, code, message))
+}
+
+fn cancelled(id: Value) -> Out {
+    error(id, -32800, "Request cancelled")
 }
 
 /// A session the client cannot use again, in the protocol's words.
@@ -242,6 +286,7 @@ impl Bridge {
             }
             "session/close" => self.close(id, &sid),
             "session/cancel" => self.cancel(&sid),
+            "$/cancel_request" if id.is_null() => self.cancel_request(&p["requestId"]),
             _ if id.is_null() => Vec::new(),
             "session/prompt" => self.prompt(id, &sid, p),
             "session/set_config_option" => self.select(id, &sid, p),
@@ -281,12 +326,15 @@ impl Bridge {
                 if !open.is_some_and(|s| s.closing.is_empty()) {
                     return vec![unknown(id, &sid)];
                 }
-                // The donor stops the work before it looks for the turn.
+                // The donor stops the work before it looks for the cut point.
                 let cursor = p["cursorId"].as_str().unwrap_or_default().to_owned();
                 if !self.rewind || !self.holds(&sid, &cursor) {
                     return vec![error(id, -32602, "Unknown cursorId")];
                 }
                 let mut out = self.withdraw(&sid);
+                if let Some(session) = self.sessions.get_mut(&sid) {
+                    out.extend(session.cancel_held());
+                }
                 let params = json!({"threadId":sid,"beforeTurnId":cursor});
                 out.push(self.ask(Asked::Rewind(id, sid, cursor), "thread/revert", params));
                 out
@@ -302,7 +350,7 @@ impl Bridge {
             }
             "session/delete" => {
                 let mut out = Vec::new();
-                if self.sessions.get(&sid).is_some_and(|s| s.turn.is_some()) {
+                if self.sessions.get(&sid).is_some_and(Session::working) {
                     out = self.cancel(&sid);
                     out.extend(self.withdraw(&sid));
                 }
@@ -347,7 +395,7 @@ impl Bridge {
         }
         // A call the donor makes from here on is refused.
         session.servers.clear();
-        if session.turn.is_none() && !session.starting {
+        if !session.working() {
             return vec![self.unload(sid)];
         }
         let mut out = self.cancel(sid);
@@ -376,13 +424,10 @@ impl Bridge {
     /// The donor no longer has the thread open: drop the session and answer its closes.
     fn release(&mut self, sid: &str) -> Vec<Out> {
         let mut out = self.withdraw(sid);
-        let closing = self.sessions.remove(sid).map(|s| s.closing);
-        out.extend(
-            closing
-                .into_iter()
-                .flatten()
-                .map(|id| result(id, json!({}))),
-        );
+        if let Some(mut session) = self.sessions.remove(sid) {
+            out.extend(session.cancel_held());
+            out.extend(session.closing.into_iter().map(|id| result(id, json!({}))));
+        }
         out
     }
 
@@ -496,7 +541,7 @@ impl Bridge {
         };
         let path = source["path"].as_str().unwrap_or_default();
         if !std::path::Path::new(path).exists() {
-            // The donor saves a thread with its first turn.
+            // The donor saves a thread with its first prompt.
             let message = "The session has no history to fork yet";
             return vec![error(opening.client, -32603, message)];
         }
@@ -506,8 +551,8 @@ impl Bridge {
             return vec![error(opening.client, -32602, message)];
         }
         let mut params = json!({"threadId":sid,"cwd":opening.cwd,"excludeTurns":true});
-        if let Some(turn) = before {
-            params["beforeTurnId"] = json!(turn);
+        if let Some(activity) = before {
+            params["beforeTurnId"] = json!(activity);
         }
         // Left out, the fork would go back to the configured model.
         let (model, effort) = match self.sessions.get(sid) {
@@ -529,19 +574,51 @@ impl Bridge {
         let Some(session) = open.filter(|s| s.closing.is_empty()) else {
             return vec![unknown(id, sid)];
         };
+        let steering = match steering_request(p) {
+            Ok(steering) => steering,
+            Err(message) => return vec![error(id, -32602, message)],
+        };
         let Some(input) = input(&p["prompt"]) else {
             return vec![error(id, -32602, "Expected a prompt")];
         };
         let prompt = p["prompt"].clone();
-        let message = uuid::Uuid::now_v7().to_string();
-        if let Some(turn) = session.turn.clone() {
-            let steer = json!({"threadId":sid,"expectedTurnId":turn,"clientUserMessageId":message,"input":input});
+        if let Some(target) = steering {
+            let Some(activity) = session.activity.as_deref().filter(|_| {
+                !session.cancel
+                    && !session.compacting
+                    && session.primary_receipt.as_deref() == Some(target)
+            }) else {
+                return vec![error(id, -32000, "No matching primary prompt for steering")];
+            };
+            let message = uuid::Uuid::now_v7().to_string();
+            let steer = json!({"threadId":sid,"expectedTurnId":activity,"clientUserMessageId":message,"input":input});
             return vec![self.ask(
-                Asked::Prompt(sid.into(), id, message, prompt),
-                "turn/steer",
+                Asked::Steer(sid.into(), id, message, prompt),
+                "turn/steer", // vocab-allow: donor method
                 steer,
             )];
         }
+        session.held.push_back(QueuedPrompt { id, prompt, input });
+        self.dispatch(sid)
+    }
+
+    fn dispatch(&mut self, sid: &str) -> Vec<Out> {
+        let Some(session) = self.sessions.get_mut(sid) else {
+            return Vec::new();
+        };
+        if session.working()
+            || !session.closing.is_empty()
+            || self
+                .asked
+                .values()
+                .any(|step| matches!(step, Asked::Rewind(_, thread, _) if thread == sid))
+        {
+            return Vec::new();
+        }
+        let Some(QueuedPrompt { id, prompt, input }) = session.held.pop_front() else {
+            return Vec::new();
+        };
+        let message = uuid::Uuid::now_v7().to_string();
         session.cancel = false;
         session.starting = true;
         // The donor's own command for it; as text the model would only read the word.
@@ -551,25 +628,24 @@ impl Bridge {
                 .is_some_and(|t| t.trim() == "/compact")
         {
             let params = json!({"threadId":sid});
-            return vec![self.ask(
-                Asked::Compact(sid.into(), id, message, prompt),
-                "thread/compact/start",
-                params,
-            )];
+            session.compacting = true;
+            return vec![
+                running(sid),
+                self.ask(
+                    Asked::Compact(sid.into(), id, message, prompt),
+                    "thread/compact/start",
+                    params,
+                ),
+            ];
         }
+        session.primary_receipt = Some(message.clone());
         let mut start = json!({"threadId":sid,"clientUserMessageId":message,"input":input,"model":session.model,"summary":"auto"});
         if let Some(effort) = &session.effort {
             start["effort"] = json!(effort);
         }
         let words = input.iter().find_map(|block| block["text"].as_str());
         let side = match (words, session.unnamed.take()) {
-            (Some(words), Some(cwd)) => Some(title::Title::new(
-                sid,
-                &cwd,
-                words,
-                &session.model,
-                &self.models,
-            )),
+            (Some(words), Some(cwd)) => Some(title::Title::new(sid, &cwd, words, &session.model)),
             _ => None,
         };
         if side.is_some() {
@@ -577,7 +653,7 @@ impl Bridge {
         }
         let mut out = vec![self.ask(
             Asked::Prompt(sid.into(), id, message, prompt),
-            "turn/start",
+            "turn/start", // vocab-allow: donor field or method
             start,
         )];
         if let Some(side) = side {
@@ -589,36 +665,43 @@ impl Bridge {
 
     /// Set one option. `false` where it is not offered.
     fn choose(&self, session: &mut Session, config: &str, value: &str) -> bool {
-        let selectors = self.selectors(&session.model, session.effort.as_deref());
-        let offered = selectors
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|s| s["configId"] == config)
-            .flat_map(|s| s["options"].as_array().into_iter().flatten())
-            .any(|o| o["value"] == value);
-        if !offered {
-            return false;
+        match config {
+            "model"
+                if self
+                    .models
+                    .iter()
+                    .any(|m| m["hidden"] != true && m["model"] == value) =>
+            {
+                session.model = value.into();
+                self.clamp_effort(session);
+                true
+            }
+            "reasoning_effort"
+                if self
+                    .models
+                    .iter()
+                    .any(|m| m["model"] == session.model && options::offers_effort(m, value)) =>
+            {
+                session.effort = Some(value.into());
+                true
+            }
+            _ => false,
         }
-        if config != "model" {
-            session.effort = Some(value.into());
-            return true;
+    }
+
+    fn clamp_effort(&self, session: &mut Session) {
+        if let Some(model) = self.models.iter().find(|m| m["model"] == session.model) {
+            session.effort = session
+                .effort
+                .take()
+                .filter(|e| options::offers_effort(model, e))
+                .or_else(|| {
+                    model["defaultReasoningEffort"]
+                        .as_str()
+                        .filter(|e| options::offers_effort(model, e))
+                        .map(str::to_owned)
+                });
         }
-        let model = self.models.iter().find(|m| m["model"] == value);
-        let model = model.expect("offered above");
-        session.model = value.into();
-        session.effort = session
-            .effort
-            .take()
-            .filter(|effort| {
-                model["supportedReasoningEfforts"]
-                    .as_array()
-                    .is_some_and(|list| {
-                        list.iter().any(|e| e["reasoningEffort"] == effort.as_str())
-                    })
-            })
-            .or_else(|| model["defaultReasoningEffort"].as_str().map(str::to_owned));
-        true
     }
 
     fn select(&mut self, id: Value, sid: &str, p: &Value) -> Vec<Out> {
@@ -627,7 +710,7 @@ impl Bridge {
         let Some(mut session) = self.sessions.remove(sid) else {
             return vec![unknown(id, sid)];
         };
-        let chosen = self.choose(&mut session, config, value);
+        let chosen = p["type"] == "id" && self.choose(&mut session, config, value);
         let selectors = self.selectors(&session.model, session.effort.as_deref());
         self.sessions.insert(sid.into(), session);
         if !chosen {
@@ -640,15 +723,44 @@ impl Bridge {
         let Some(session) = self.sessions.get_mut(sid) else {
             return Vec::new();
         };
-        session.cancel = true;
-        match session.turn.clone() {
-            Some(turn) => vec![self.ask(
-                Asked::Stop(sid.into()),
-                "turn/interrupt",
-                json!({"threadId":sid,"turnId":turn}),
-            )],
-            None => Vec::new(),
+        let mut out = session.cancel_held();
+        if session.working()
+            && !std::mem::replace(&mut session.cancel, true)
+            && let Some(activity) = session.activity.clone()
+        {
+            out.push(self.interrupt(sid, &activity));
         }
+        out
+    }
+
+    fn interrupt(&mut self, sid: &str, activity: &str) -> Out {
+        self.ask(
+            Asked::Stop(sid.into()),
+            "turn/interrupt", // vocab-allow: donor method
+            json!({"threadId":sid,"turnId":activity}),
+        )
+    }
+
+    fn cancel_request(&mut self, target: &Value) -> Vec<Out> {
+        if !target.is_string() && !target.is_i64() && !target.is_u64() {
+            return Vec::new();
+        }
+        for session in self.sessions.values_mut() {
+            if let Some(i) = session.held.iter().position(|q| &q.id == target) {
+                session.held.remove(i);
+                return vec![cancelled(target.clone())];
+            }
+        }
+        let native = self
+            .asked
+            .iter()
+            .find_map(|(id, step)| (step.read_client() == Some(target)).then_some(*id));
+        if let Some(id) = native {
+            // No cancellation handshake is needed: a late read result has no pending action.
+            self.asked.remove(&id);
+            return vec![cancelled(target.clone())];
+        }
+        Vec::new()
     }
 
     fn answered_by_client(&mut self, frame: &Value) -> Vec<Out> {
@@ -688,19 +800,28 @@ impl Bridge {
             let missing = stored::missing(said);
             return match step {
                 Asked::Init(id) => vec![failed(id)],
+                Asked::Steer(_, id, _, _) => vec![failed(id)],
                 Asked::Prompt(sid, id, _, _) | Asked::Compact(sid, id, _, _) => {
                     let mut out = vec![failed(id)];
                     if let Some(session) = self.sessions.get_mut(&sid)
-                        && std::mem::take(&mut session.starting)
-                        && !session.closing.is_empty()
+                        && session.starting
                     {
-                        out.push(self.unload(&sid));
+                        session.starting = false;
+                        session.primary_receipt = None;
+                        session.cancel = false;
+                        if std::mem::take(&mut session.compacting) {
+                            out.push(update(
+                                &sid,
+                                items::ended(&sid, &json!({"error":said}), Value::Null),
+                            ));
+                        }
+                        out.extend(self.after_work(&sid));
                     }
                     out
                 }
-                // Nothing was running, so no end of a turn will follow.
+                // Nothing was running, so no terminal update will follow.
                 Asked::Stop(sid) => {
-                    let waiting = |s: &Session| s.turn.is_some() && !s.closing.is_empty();
+                    let waiting = |s: &Session| s.activity.is_some() && !s.closing.is_empty();
                     if self.sessions.get(&sid).is_some_and(waiting) {
                         vec![self.unload(&sid)]
                     } else {
@@ -712,11 +833,19 @@ impl Bridge {
                     let (method, params) = stored::already(&sid, archive);
                     vec![self.ask(Asked::Already(id, sid, archive), method, params)]
                 }
+                Asked::Rewind(id, sid, _) => {
+                    let mut out = vec![if missing {
+                        unknown(id, &sid)
+                    } else {
+                        failed(id)
+                    }];
+                    out.extend(self.dispatch(&sid));
+                    out
+                }
                 Asked::Rename(id, sid, _)
                 | Asked::Status(id, sid)
                 | Asked::Already(id, sid, _)
                 | Asked::Delete(id, sid)
-                | Asked::Rewind(id, sid, _)
                     if missing =>
                 {
                     vec![unknown(id, &sid)]
@@ -725,7 +854,6 @@ impl Bridge {
                 | Asked::Status(id, _)
                 | Asked::Archive(id, _, _)
                 | Asked::Delete(id, _)
-                | Asked::Rewind(id, _, _)
                 | Asked::Already(id, _, _) => vec![failed(id)],
                 Asked::List(listing) => {
                     let message = said["message"].as_str().unwrap_or("The donor failed");
@@ -778,7 +906,7 @@ impl Bridge {
                                 "session":{"prompt":{"image":{},"embeddedContext":{}},
                                     "mcp":{"acp":{}},"title":{},"systemPrompt":{},
                                     "list":{},"status":{},"archive":{},"delete":{},
-                                    "options":{},"fork":{}}}}),
+                                    "options":{},"fork":{},"_meta":{(STEERING):STEERING_VERSION}}}}),
                     ),
                 ]
             }
@@ -811,27 +939,47 @@ impl Bridge {
                         .then(|| opening.cwd.clone()),
                     ..Session::default()
                 };
-                if opening.resume.is_some() && status["type"] == "active" {
-                    // Steering and interruption both require the donor's current turn id.
-                    session.turn = thread["turns"]
+                let already_working = opening.resume.is_some()
+                    && self.sessions.get(sid).is_some_and(Session::working);
+                if opening.resume.is_some() && status["type"] == "active" && !already_working {
+                    // Interruption requires the donor's current activity ID.
+                    session.activity = thread["turns"] // vocab-allow: donor field or method
                         .as_array()
-                        .and_then(|turns| turns.iter().rev().find(|t| t["status"] == "inProgress"))
-                        .and_then(|turn| turn["id"].as_str())
+                        .and_then(|activities| {
+                            activities
+                                .iter()
+                                .rev()
+                                .find(|t| t["status"] == "inProgress")
+                        })
+                        .and_then(|activity| activity["id"].as_str())
                         .filter(|id| !id.is_empty())
                         .map(str::to_owned);
-                    if session.turn.is_none() {
+                    if session.activity.is_none() {
                         return vec![error(
                             opening.client,
                             -32603,
-                            "Missing active turn id on resume",
+                            "Missing active work ID on resume",
                         )];
                     }
                 }
                 for (config, value) in &opening.choices {
                     self.choose(&mut session, config, value);
                 }
+                self.clamp_effort(&mut session);
                 let selectors = self.selectors(&session.model, session.effort.as_deref());
-                self.sessions.insert(sid.into(), session);
+                if opening.resume.is_some()
+                    && let Some(open) = self.sessions.get_mut(sid)
+                {
+                    // Resuming an open session changes its setup, not its in-flight work.
+                    open.model = session.model;
+                    open.effort = session.effort;
+                    open.servers = session.servers;
+                    if !already_working {
+                        open.activity = session.activity;
+                    }
+                } else {
+                    self.sessions.insert(sid.into(), session);
+                }
                 let mut out = Vec::new();
                 let mut body = json!({"configOptions":selectors,
                     "availableCommands":options::commands()});
@@ -863,14 +1011,20 @@ impl Bridge {
                 out.push(result(opening.client, body));
                 out
             }
-            // A steered prompt joins a turn that has its cursor; its reply names no `turn`.
             Asked::Prompt(sid, id, message, prompt) => {
-                self.inserted(&sid, id, message, prompt, v["turn"]["id"].as_str())
-            }
-            Asked::Compact(sid, id, message, prompt) => {
-                let mut out = self.inserted(&sid, id, message, prompt, None);
-                out.push(running(&sid));
+                let current = self
+                    .sessions
+                    .get(&sid)
+                    .is_some_and(|s| s.primary_receipt.as_ref() == Some(&message));
+                let activity = v["turn"]["id"].as_str(); // vocab-allow: donor response field
+                let mut out = self.inserted(&sid, id, message, prompt, activity);
+                if current && let Some(activity) = activity {
+                    out.extend(self.began(&sid, activity));
+                }
                 out
+            }
+            Asked::Steer(sid, id, message, prompt) | Asked::Compact(sid, id, message, prompt) => {
+                self.inserted(&sid, id, message, prompt, None)
             }
             Asked::Rename(id, _, title) => vec![result(id, json!({"title":title}))],
             Asked::Status(id, sid) => match stored::status(&v["thread"]) {
@@ -902,13 +1056,15 @@ impl Bridge {
                     let later = held.iter().position(|c| *c == cursor);
                     held.truncate(later.unwrap_or(0));
                 }
-                vec![
+                let mut out = vec![
                     update(
                         &sid,
                         json!({"sessionUpdate":"session_rewound","cursorId":cursor}),
                     ),
                     result(id, json!({})),
-                ]
+                ];
+                out.extend(self.dispatch(&sid));
+                out
             }
             Asked::Auth(client) => self.deliver_auth(client, quota::auth_status(v)),
             Asked::Quota(id) => vec![result(id, self.quota.read(v))],
@@ -948,7 +1104,7 @@ impl Bridge {
                 }
                 let params = side.ask(thread);
                 self.titles.insert(thread.into(), side);
-                vec![self.ask(Asked::Quiet, "turn/start", params)]
+                vec![self.ask(Asked::Quiet, "turn/start", params)] // vocab-allow: donor field or method
             }
             Asked::Stop(_) | Asked::Quiet => Vec::new(),
         }
@@ -968,20 +1124,20 @@ impl Bridge {
         }
     }
 
-    /// The donor took a prompt in; `turn` is the one it began.
+    /// The donor accepted a prompt; the optional activity ID anchors its cursor.
     fn inserted(
         &mut self,
         sid: &str,
         id: Value,
         message: String,
         prompt: Value,
-        turn: Option<&str>,
+        activity: Option<&str>,
     ) -> Vec<Out> {
         let mut out = vec![update(sid, crate::acp::user(&message, prompt))];
-        if let Some(turn) = turn {
+        if let Some(activity) = activity {
             let held = self.cursors.entry(sid.into()).or_default();
-            held.push(turn.into());
-            out.push(update(sid, items::cursor(turn, &message, self.rewind)));
+            held.push(activity.into());
+            out.push(update(sid, items::cursor(activity, &message, self.rewind)));
         }
         out.push(result(id, crate::acp::receipt(&message)));
         out
@@ -1029,6 +1185,53 @@ impl Bridge {
         }
     }
 
+    fn began(&mut self, sid: &str, activity: &str) -> Vec<Out> {
+        let Some(session) = self.sessions.get_mut(sid) else {
+            return Vec::new();
+        };
+        if session.activity.as_deref() == Some(activity) {
+            return Vec::new();
+        }
+        session.activity = Some(activity.into());
+        session.starting = false;
+        let mut out = if session.compacting {
+            Vec::new()
+        } else {
+            vec![running(sid)]
+        };
+        if session.cancel {
+            out.push(self.interrupt(sid, activity));
+        }
+        out
+    }
+
+    fn after_work(&mut self, sid: &str) -> Vec<Out> {
+        if self
+            .sessions
+            .get(sid)
+            .is_some_and(|s| !s.closing.is_empty())
+        {
+            vec![self.unload(sid)]
+        } else {
+            self.dispatch(sid)
+        }
+    }
+
+    fn donor_closed(&mut self) -> Vec<Out> {
+        let mut out: Vec<Out> = self
+            .sessions
+            .values_mut()
+            .flat_map(Session::cancel_held)
+            .collect();
+        out.extend(self.asked.drain().filter_map(|(_, step)| match step {
+            Asked::Prompt(_, id, _, _)
+            | Asked::Steer(_, id, _, _)
+            | Asked::Compact(_, id, _, _) => Some(error(id, -32603, "The donor disconnected")),
+            _ => None,
+        }));
+        out
+    }
+
     fn notice(&mut self, method: &str, p: &Value) -> Vec<Out> {
         let sid = p["threadId"].as_str().unwrap_or_default().to_owned();
         if let Some(side) = self.titles.get_mut(&sid) {
@@ -1037,7 +1240,7 @@ impl Bridge {
                     side.answered(&p["item"]);
                     Vec::new()
                 }
-                "turn/completed" => self.name(&sid),
+                "turn/completed" => self.name(&sid), // vocab-allow: donor field or method
                 _ => Vec::new(),
             };
         }
@@ -1062,27 +1265,24 @@ impl Bridge {
             return Vec::new();
         };
         match method {
-            "thread/closed" if !session.closing.is_empty() => self.release(&sid),
-            "turn/started" => {
-                session.turn = p["turn"]["id"].as_str().map(str::to_owned);
-                session.starting = false;
-                let mut out = vec![running(&sid)];
-                if session.cancel {
-                    out.extend(self.cancel(&sid));
-                }
-                out
-            }
+            "thread/closed" => self.release(&sid),
+            // vocab-allow: donor notification and field
+            "turn/started" => p["turn"]["id"]
+                .as_str()
+                .map_or_else(Vec::new, |activity| self.began(&sid, activity)),
+            // vocab-allow: donor notification
             "turn/completed" => {
-                session.turn = None;
+                session.activity = None;
+                session.primary_receipt = None;
+                session.starting = false;
+                session.compacting = false;
                 session.cancel = false;
                 session.streamed.clear();
+                // vocab-allow: donor field
                 let state = items::ended(&sid, &p["turn"], session.usage.take());
-                let closing = !session.closing.is_empty();
                 let mut out = self.withdraw(&sid);
                 out.push(update(&sid, state));
-                if closing {
-                    out.push(self.unload(&sid));
-                }
+                out.extend(self.after_work(&sid));
                 out
             }
             "item/agentMessage/delta"
@@ -1105,10 +1305,28 @@ impl Bridge {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
-                items::item(&p["item"], done, &session.streamed)
+                let items: Vec<_> = items::item(&p["item"], done, &session.streamed)
                     .into_iter()
                     .map(|body| update(&sid, body))
-                    .collect()
+                    .collect();
+                if p["item"]["type"] != "contextCompaction" {
+                    return items;
+                }
+                let activity = p["turnId"].as_str();
+                if session
+                    .activity
+                    .as_deref()
+                    .is_some_and(|id| Some(id) != activity)
+                {
+                    return Vec::new();
+                }
+                session.compacting = !done;
+                let mut out = Vec::new();
+                if !done && let Some(activity) = activity {
+                    out.extend(self.began(&sid, activity));
+                }
+                out.extend(items);
+                out
             }
             "thread/tokenUsage/updated" => {
                 let usage = &p["tokenUsage"];
@@ -1193,7 +1411,14 @@ async fn serve(
                 bridge.client(frame)
             }
             line = reader.next_line() => {
-                let Some(line) = line? else { break };
+                let Some(line) = line? else {
+                    for frame in bridge.donor_closed() {
+                        if let Out::Client(frame) = frame {
+                            acp.emit(frame)?;
+                        }
+                    }
+                    break;
+                };
                 bridge.donor(serde_json::from_str(&line)?)
             }
         };

@@ -123,7 +123,7 @@ impl Listing {
 /// The foreground state of a loaded thread, where the donor reports one.
 pub(super) fn state(status: &Value) -> Option<&'static str> {
     match status["type"].as_str()? {
-        "idle" => Some("idle"),
+        "idle" => Some("idle"), // vocab-allow: donor and ACP state
         "active"
             if status["activeFlags"]
                 .as_array()
@@ -141,6 +141,7 @@ pub(super) fn status(thread: &Value) -> Option<Value> {
     let status = &thread["status"];
     match status["type"].as_str()? {
         "notLoaded" => Some(json!({"status":"saved"})),
+        // vocab-allow: donor state
         "idle" | "active" | "systemError" => {
             let mut body = json!({"status":"open"});
             if let Some(state) = state(status) {

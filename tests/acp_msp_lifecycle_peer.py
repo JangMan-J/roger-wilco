@@ -34,6 +34,7 @@ def host(case, folder):
     admission = None
     held_once = False
     held_resume = None
+    held_compaction = None
     resumes = 0
     loaded = set()
 
@@ -208,6 +209,10 @@ def host(case, folder):
             if case == 'replay-early' and held_resume:
                 emit(id=held_resume[0], result=held_resume[1])
                 held_resume = None
+            if case == 'deepen' and held_compaction:
+                event('item/delta', itemId=uid(62), field='text', delta='bg summary')
+                event('item/completed', item=dict(kind='compaction', turnId=held_compaction, itemId=uid(62), trigger='auto', status='completed', outcome='compacted', revision=2, text='bg summary'))
+                held_compaction = None
         elif method in ('session/start', 'session/resume', 'session/fork', 'turn/start'):
             cmd = p['commandId']
             assert UUID(cmd).version == 7 and cmd not in commands, f
@@ -256,10 +261,10 @@ def host(case, folder):
                                 event='preToolUse', input=dict(tool=tname, input={}), timeoutMs=5000))
                         ev_sid('item/completed', item=dict(kind='agentMessage', turnId=cmd, itemId=uid(61), status='completed', revision=1, text='Rich ok'))
                         # Start background auto-compaction BEFORE turn/completed: must NOT wipe last_answer cursor!
+                        # Hold delta + completion until session/list arrives so we prove Roger gates the queued prompt.
                         ev_sid('item/started', item=dict(kind='compaction', turnId=cmd, itemId=uid(62), trigger='auto', status='inProgress', revision=1))
                         ev_sid('turn/completed', turnId=cmd, terminal='completed')
-                        ev_sid('item/delta', itemId=uid(62), field='text', delta='bg summary')
-                        ev_sid('item/completed', item=dict(kind='compaction', turnId=cmd, itemId=uid(62), trigger='auto', status='completed', outcome='compacted', revision=2, text='bg summary'))
+                        held_compaction = cmd
                     elif target_sid == SOURCE and inp[0].get('type') == 'skill':
                         assert inp == [dict(type='skill', selector='fix-issue', arguments='target bug 9')], inp
                         host.extra_skill = True
