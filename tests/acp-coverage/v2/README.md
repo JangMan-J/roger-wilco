@@ -1,6 +1,7 @@
 # Measuring ACPv2
 
-[The 35 methods and what to demonstrate](criteria.md) apply to any host, bridge or donor.
+Use the [plain-language tests and ACP quotations](criteria.md) to judge an effect.
+The examples apply to any host, bridge or donor.
 Count a method name once. Of the 37 request and notification forms, two pairs
 share a name: `mcp/message` and `proxy/successor`. A response, error, direction,
 capability or `session/update` variant does not add a method. Extensions and
@@ -54,7 +55,8 @@ line numbers, not prompt text, tool output, credentials or request IDs.
 - **Observation is not a pass.** Neither a schema match nor the SDK accepting a
   message proves an effect. A missing optional grant does not violate ACP by itself.
   For example, a successful `tool_call/cancel` response proves acceptance. Look for
-  the final item update, the process stopping and unrelated work continuing.
+  the final tool update and check that unrelated work can continue. A tool
+  need not be a process. An exit status belongs to the separate terminal test.
   A trace alone cannot prove persistence, process lifetime, correct handling of
   malformed input by a receiver, or behavior across a disconnect.
 

@@ -22,7 +22,7 @@ The way that works often looks wrong. A donor's question reaches the person beca
 
 An entry never says that something is not possible. If you have run out of ideas, say what you tried and leave the next line to the next person.
 
-A capability becomes *implemented*, and so a pass, when the host gets the ACP event and it has the result ACP describes, in the middle of a long session and not only in a fresh one. Then the code and its test go in with the entry.
+A capability passes when Roger delivers the [effect ACP describes](../../../tests/acp-coverage/v2/criteria.md) on that route. A short test can show it. A long session tests endurance. A missing UI control, an optional event that did not occur or a race that ended too soon is not proof that the donor cannot do the job. Record what worked, what remains unknown and the next test.
 
 ## An entry
 
