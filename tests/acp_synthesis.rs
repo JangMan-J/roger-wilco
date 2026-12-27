@@ -2450,7 +2450,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             frames.put(("CASCADE_RUN_STATUS_CANCELING", {}))
             frames.put((idle, dict(fullyIdle=True, executorMetadata=dict(
                 terminationReason="EXECUTOR_TERMINATION_REASON_USER_CANCELED"))))
-        elif self.path == "/rpc/UpdateAnnotations" and body.get("cascadeId") == sid:
+        elif self.path == "/rpc/UpdateAnnotations":
+            if body.get("cascadeId") != sid:
+                # A bare 404 means a different listener, not a missing conversation.
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"code":"not_found"}')
+                return
             if not body.get("mergeAnnotations"):
                 annotations.clear()
             annotations.update(body["annotations"])
@@ -2747,12 +2754,12 @@ for line in sys.stdin:
     peer.until(|v| v["id"] == 82).await;
 
     peer.send(json!({"jsonrpc":"2.0","id":83,"method":"session/set_title",
-        "params":{"sessionId":"not-on-this-connection","title":"Do not send"}}))
+        "params":{"sessionId":"missing-session","title":"Missing"}}))
         .await;
-    assert_eq!(
-        peer.until(|v| v["id"] == 83).await.last().unwrap()["error"]["code"],
-        -32002
-    );
+    let missing = peer.until(|v| v["id"] == 83).await;
+    let error = &missing.last().unwrap()["error"];
+    assert_eq!(error["code"], -32002);
+    assert_eq!(error["data"]["sessionId"], "missing-session");
     peer.send(json!({"jsonrpc":"2.0","id":84,"method":"session/set_title",
         "params":{"sessionId":"s-sidecar-1","title":"N1 — native"}}))
         .await;
