@@ -40,8 +40,8 @@ received the valid notification, not the wrong-server or stale-request probes.
 The [Cascade stream test](../../../tests/acp_cascade.py) sent a running step
 with progress 1/3, 1/3 and 2/3. Roger formerly showed only the final payload.
 It now emits both distinct readings and the message on the same tool row
-before the final result. This test supplies the intermediate donor events;
-the three live runs above do not establish when the donor sends them.
+before the final result. The [two-timer check](#antigravity-selective-tool-cancellation)
+also demonstrated live intermediate 3/5 updates on the original IDs.
 
 **Permission.** Run the same file-creating command twice with Codex approval
 required. Roger answered locally. Allow produced a marker, output and exit 0.
@@ -65,7 +65,7 @@ A disposable ACPv2 host opened Neon via the [local Cascade target](agy.md#target
 
 ## Interrupt work and then continue
 
-- **Antigravity and Kimi.** Park the loan and queue string ID `"404"` and number ID `404`. Withdrawing the string returned -32800 once. Repeating it left the number pending. `session/cancel` withdrew the number, stopped active work and left the session usable. Neither queued message appeared. A new prompt answered normally. In separate runs `session/close` withdrew the loan and left saved history. Both resumed with state for the original session. Kimi returned options without repeating the ID in the reply. A separate Antigravity tool stop ended the row cancelled, allowed the prompt to finish and rejected a repeat with -32602. No sibling was present.
+- **Antigravity and Kimi.** Park the loan and queue string ID `"404"` and number ID `404`. Withdrawing the string returned -32800 once. Repeating it left the number pending. `session/cancel` withdrew the number, stopped active work and left the session usable. Neither queued message appeared. A new prompt answered normally. In separate runs `session/close` withdrew the loan and left saved history. Both resumed with state for the original session. Kimi returned options without repeating the ID in the reply. The [two-timer check](#antigravity-selective-tool-cancellation) separately tested stopping one tool without stopping the prompt.
 - **Codex.** Cancellation ended the provider stream and withdrew queued work. An independent command emitted another chunk after foreground work stopped. A separate active close stopped owned work before deletion. Replay restored the previous answer without the dropped input. After deletion both lists omitted the session and resume failed with -32002. In an earlier selective stop one command ended cancelled and its sibling exited 0; attempts against settled calls returned -32602.
 - **Claude.** A queued request withdrawn by ID did not displace another. Session cancellation dropped a waiting prompt and stopped a foreground command while independent background output continued. Close stopped that command. Stopping one of two background commands separately left its sibling writing and rejected a repeat. Rewind stopped work and emitted `session_rewound` before success; recall omitted the cut prompt, its file remained and cursor reuse failed. Restarting for rewind also stopped older background work.
 - **Grok.** Active close withdrew the parked reverse RPC and ended the foreground work cancelled. No terminal tool result arrived. The probe host omitted the final response to the withdrawn RPC. This run does not establish standalone session cancellation.
@@ -89,3 +89,23 @@ The [pinned checker](../../../tests/acp-coverage/v2/README.md) observed 17
 names and 18 forms with no findings in 16 positive traces. That sample excludes
 deliberately unadvertised requests, late retries flagged by the checker and
 the incomplete Grok close exchange. A clean trace is not an effect count.
+
+## Antigravity: selective tool cancellation
+
+On 26 December 2026 a disposable ACPv2 host opened Neon through the
+installed Cascade target (1.6.4, Roger `e068d6c`). The host lent two
+five-second timers, One and Two. Each reported 3/5 progress and returned a
+random receipt if allowed to finish. Neon announced both IDs up front but
+started the loans sequentially, even when asked to run them in parallel.
+
+- **Before the fix.** On `f63c8c3`, Roger offered cancellation on queued Two. The request returned `{}`, but Two started 4.4 seconds later and both tools completed. The final rows still advertised cancellation.
+- **Stop running One.** Roger accepted the request, withdrew only One's loan and reported One `cancelled`. Two started on its original ID, reported 3/5 while running and completed. Its receipt matched the row and the model's answer. The prompt ended with `end_turn`.
+- **Wait for Two.** A deliberate request while Two was pending returned `-32602`. One continued and returned its receipt. Two then advertised cancellation on the same ID. Stopping it withdrew its loan and ended it `cancelled`. Retrying either settled ID or using an unknown ID returned `-32602`.
+- **Race a result.** The host sent One's result and then requested cancellation, once immediately and once 7 ms later. Both times agy marked One `cancelled` but retained its receipt in `rawOutput`. Two completed normally. A cancelled status does not undo work the host already performed. The [controlled peer](../../../tests/acp_cascade.py) exercised the other outcome: `{}` followed by `completed` with the original result.
+
+Across the four fixed runs the eight loans matched their session, server,
+request, call, name and arguments. Each had one final patch with
+`capabilities: null`. The pinned checker found no issues in the three
+positive traces. It flagged the four deliberate requests without a current
+offer in the separate rejection trace. The host deleted the test sessions.
+These runs show a queued sibling surviving a stop, not two simultaneous loans.

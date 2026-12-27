@@ -164,6 +164,12 @@ On 26 December 2026 a disposable ACPv2 host opened the same Neon model through t
 
 See the [effect checks](effects.md#antigravity-164-questions-urls-and-rewind) for the live traces and the controlled background case.
 
+### Cancelling a single tool
+
+On the native Cascade route, use `tool_call/cancel` only when the latest merged `tool_call_update` for that session and call advertises `capabilities.cancel: {}`. A queued ID is visible but has no offer. In agy 1.6.4, `CancelCascadeSteps` acknowledged a queued stop and still dispatched the tool. Roger now sends only the active step mapped to the advertised ID. It rejects unknown, unoffered and settled calls with `-32602`.
+
+An empty reply acknowledges the request. Read the final status from the tool update: completion can beat cancellation. Roger sends `capabilities: null` to clear the offer, since omitting the field would leave it in place. See the [two-timer check](effects.md#antigravity-selective-tool-cancellation).
+
 ## Secondary route: `agy acp` with `sidecar_rpc`
 
 The table compares what each route offered. An advertised difference is not a reason to run a second process.
