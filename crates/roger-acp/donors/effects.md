@@ -1,4 +1,4 @@
-# Tool and interruption checks · 26 December 2026
+# Tool and interruption checks · 26–27 December 2026
 
 A disposable ACPv2 host opened each installed route through `roger acp open`.
 The first runs used Roger `f1f42a5` (runtime `ae85179`). The Codex app server
@@ -30,12 +30,27 @@ inner MCP result and check the visible result and terminal status.
 `method: "notifications/progress"`, `progress: 1` and `total: 2` in `params`.
 On three Antigravity calls the same step returned `rawOutput.progress: 1` and
 `progressTotal: 2` with its original call ID. These were terminal patches;
-they do not demonstrate intermediate rendering. No such effect was established
+they do not demonstrate intermediate rendering. The first checks found no progress
 for Codex, Claude or Kimi. None offered the host a token on the checked calls.
-Those attempts do not test valid progress. In a separate native stream-json
-capture (2.1.358), `mcp_message` carried `tools/call` with
-`_meta.progressToken: 2`. [The stream adapter](../src/streamjson/mcp_bridge.rs)
-removes that field. A host trace alone cannot tell whether a donor supplied it.
+A native stream-json capture showed that the donor had supplied
+`_meta.progressToken: 2`, but the adapter removed it.
+
+On 27 December a disposable ACPv2 host tested the changes in `e55ec84`
+through `roger acp open` against the first two donors:
+
+- **App server 0.180.0.** [Roger](../src/appserver/lent.rs) offered a token for
+  the dynamic tool call. The host saw three progress updates on that call’s
+  ACP row before releasing the result. The donor received the result, not
+  the notifications. In two overlapping sessions, stopping one withdrew its
+  loan before its failed row appeared. The other session finished normally.
+- **Stream-json 2.1.358.** The [stream adapter](../src/streamjson/mcp_bridge.rs)
+  preserved the donor’s token and routed progress back to the waiting process.
+  The donor acknowledged four reports before the host returned the tool result.
+  This check did not establish visible progress on the host.
+
+After a restart, both sessions replayed the completed call and its result
+without running the tool again. The pinned ACP checker reported no findings
+on the five traces.
 
 [The stdio relay test](../../../tests/acp_lend.py) exposed a routing error:
 a notification for another server with a matching request ID reached the
