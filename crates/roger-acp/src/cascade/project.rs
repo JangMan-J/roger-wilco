@@ -12,6 +12,7 @@ fn text_block(text: &str) -> Value {
 #[derive(Default)]
 struct ToolState {
     status: String,
+    cancel_index: Option<i64>,
     output: String,
     input: Option<Value>,
     input_sent: bool,
@@ -27,7 +28,6 @@ pub(super) struct Seen {
     finished_planners: HashMap<i64, String>,
     tools: HashMap<String, ToolState>,
     pub(super) daemon_dir: Option<std::path::PathBuf>,
-    pub(super) tool_indices: HashMap<String, i64>,
     primary: String,
     pending_user: VecDeque<(String, String)>,
     active: bool,
@@ -92,8 +92,8 @@ impl Seen {
     pub(super) fn admit(&mut self, id: String, text: String, compact: bool) {
         self.text.clear();
         self.thinking.clear();
-        self.tools.clear();
-        self.tool_indices.clear();
+        // An outstanding background call keeps its grant across prompt admission.
+        self.tools.retain(|_, tool| tool.cancel_index.is_some());
         self.pending_user.clear();
         self.primary = id.clone();
         self.pending_user.push_back((id, text));
@@ -124,6 +124,10 @@ impl Seen {
     /// Whether an admitted prompt, including its compaction, is unfinished.
     pub(super) fn active(&self) -> bool {
         self.active
+    }
+
+    pub(super) fn cancel_index(&self, id: &str) -> Option<i64> {
+        self.tools.get(id)?.cancel_index
     }
 
     pub(super) fn has_open_tools(&self) -> bool {
@@ -588,12 +592,13 @@ pub(super) fn child_settled(sid: &str, conv: &str, seen: &mut Seen) -> Vec<Value
             .get_mut(dispatch)
             .map(|state| {
                 let skip = state.status == status;
+                state.cancel_index = None;
                 state.status = status.to_owned();
                 skip
             })
             .unwrap_or(false);
         if !already {
-            let mut body = json!({"sessionUpdate": "tool_call_update", "toolCallId": dispatch, "status": status});
+            let mut body = json!({"sessionUpdate": "tool_call_update", "toolCallId": dispatch, "status": status, "capabilities": null});
             if let Some(message) = error {
                 body["rawOutput"] = json!({"error": message});
             }
@@ -1097,6 +1102,10 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     } else {
         step_status(step)
     };
+    // agy acknowledges CancelCascadeSteps for queued work but still runs it.
+    // Grant only an active native step, not a dispatch already handed off.
+    let cancel_index =
+        (scope.is_empty() && status == "in_progress" && name != "ask_question").then_some(index);
     let status = if step_type == "CORTEX_STEP_TYPE_INVOKE_SUBAGENT"
         && status == "completed"
         && step
@@ -1150,9 +1159,6 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     let output_text = output.as_ref().map(Value::to_string).unwrap_or_default();
 
     let state = seen.tools.entry(id.clone()).or_default();
-    if scope.is_empty() {
-        seen.tool_indices.insert(id.clone(), index);
-    }
     state.scope = scope.to_owned();
     let first = state.status.is_empty();
     if state.input.is_none() {
@@ -1198,15 +1204,25 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     };
     let new_input = state.input.is_some() && !state.input_sent;
     let new_title = !state.titled && title.is_some();
-    if !first && state.status == status && state.output == output_text && !new_input && !new_title {
+    if !first
+        && state.status == status
+        && state.cancel_index == cancel_index
+        && state.output == output_text
+        && !new_input
+        && !new_title
+    {
         return Vec::new();
     }
 
     // vocab-allow: ACP tool update wire vocabulary
     let mut body = json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": status});
-    if scope.is_empty() && matches!(status, "pending" | "in_progress") && name != "ask_question" {
+    if cancel_index.is_some() {
         body["capabilities"] = json!({"cancel": {}});
+    } else if state.cancel_index.is_some() {
+        // An omitted patch would preserve the previous offer.
+        body["capabilities"] = Value::Null;
     }
+    state.cancel_index = cancel_index;
     if first {
         body["name"] = json!(name);
         body["kind"] = json!(tool_kind(&name, step_type));

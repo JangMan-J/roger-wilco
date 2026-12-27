@@ -506,10 +506,13 @@ class Handler(BaseHTTPRequestHandler):
                                           "argumentsJson": "{\"ServerName\":\"pi\",\"ToolName\":\"read\"}"}},
                 "mcpTool": {"serverName": "pi"},
             }
+            sibling = dict(tool_running, status="CORTEX_STEP_STATUS_QUEUED", mcpTool=tool_running["mcpTool"].copy(),
+                           metadata={"toolCall": dict(tool_running["metadata"]["toolCall"], id="call_race")})
             emit({"update": {
                 "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
                 "contextWindowUsage": {"estimatedTokensUsed": 5000},
-                "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [0, 1], "steps": [user_step, tool_running]}},
+                "mainTrajectoryUpdate": {"stepsUpdate": {
+                    "indices": [0, 7, 1], "steps": [user_step, sibling, tool_running]}},
             }})
             for done in (1, 1, 2):
                 tool_running["mcpTool"].update(progress=done, progressTotal=3, progressMessage="reading")
@@ -547,10 +550,18 @@ class Handler(BaseHTTPRequestHandler):
                         "type": "CORTEX_STEP_TYPE_CHECKPOINT", "status": "CORTEX_STEP_STATUS_" + status,
                     }]}},
                 }})
+            self.server.step_cancel_event.clear()
+            sibling["status"] = "CORTEX_STEP_STATUS_RUNNING"
+            emit({"update": {"status": "CASCADE_RUN_STATUS_RUNNING", "mainTrajectoryUpdate": {
+                "stepsUpdate": {"indices": [1, 7], "steps": [tool_done, sibling]}}}})
+            assert self.server.step_cancel_event.wait(5), "sibling did not receive its own cancel"
+            # Native acceptance can race a result already on its way.
+            sibling["status"] = "CORTEX_STEP_STATUS_DONE"
+            sibling["mcpTool"]["resultString"] = "Two"
             self.server.steps[CASCADE] = [user_step, tool_done, planner]
             emit({"update": {
                 "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
-                "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [1, 2], "steps": [tool_done, planner]}},
+                "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [7, 2], "steps": [sibling, planner]}},
             }})
             # The same step patched again is the same model call.
             emit({"update": {
@@ -1420,7 +1431,7 @@ if __name__ == "__main__":
             thoughts, answer, usage_seen, cursor_id, cancel_sent = "", "", False, None, False
             charged = []
             auto, echoes, running = [], [], 0
-            tool_outputs = []
+            tool_outputs, sibling_states = [], []
             primary = receipt["result"]["messageId"]
             insertion = None
             all_notes = list(pre_notes)
@@ -1435,7 +1446,25 @@ if __name__ == "__main__":
                         running += 1
                     if kind == "compaction_update":
                         auto.append(u)
+                    if kind == "tool_call_update" and u["toolCallId"] == "call_race":
+                        sibling_states.append(u["status"])
+                        if u["status"] == "pending":
+                            assert (u.get("capabilities") or {}).get("cancel") is None, u
+                            call(75, "tool_call/cancel", sessionId=CASCADE, toolCallId="call_race")
+                            reply, extra = recv(75)
+                            assert reply["error"]["code"] == -32602, reply
+                            all_notes.extend(extra)
+                        elif u["status"] == "in_progress":
+                            assert u["capabilities"]["cancel"] == {}, u
+                            call(76, "tool_call/cancel", sessionId=CASCADE, toolCallId="call_race")
+                            reply, extra = recv(76)
+                            assert reply["result"] == {}, reply
+                            all_notes.extend(extra)
+                        else:
+                            assert u["capabilities"] is None and u["rawOutput"]["resultString"] == "Two", u
                     if kind == "tool_call_update" and u.get("toolCallId") == "call_live" and "rawOutput" in u:
+                        if u["status"] == "cancelled":
+                            assert u["capabilities"] is None, u
                         tool_outputs.append((u["status"], u["rawOutput"]))
                     if kind == "tool_call_update" and u.get("toolCallId") == "call_live" and not cancel_sent:
                         assert u.get("capabilities", {}).get("cancel") == {}, u
@@ -1467,7 +1496,11 @@ if __name__ == "__main__":
                             reply, extra = recv(rid)
                             assert reply["error"]["code"] == -32800, reply
                             all_notes.extend(extra)
-                        call(8, "tool_call/cancel", sessionId=CASCADE, toolCallId="call_live")
+                        # A caller-supplied native index cannot redirect the request.
+                        call(8, "tool_call/cancel", sessionId=CASCADE, toolCallId="call_live", stepIndices=[7])
+                        reply, extra = recv(8)
+                        assert reply["result"] == {}, reply
+                        all_notes.extend(extra)
                         cancel_sent = True
                     elif kind == "agent_thought_chunk":
                         thoughts += u["content"]["text"]
@@ -1492,6 +1525,7 @@ if __name__ == "__main__":
                     if "method" in frame:
                         all_notes.append(frame)
             assert echoes == [primary, insertion] and running == 1, (echoes, running)
+            assert sibling_states == ["pending", "in_progress", "completed"], sibling_states
             assert tool_outputs[:-1] == [
                 ("in_progress", {"progress": n, "progressTotal": 3, "progressMessage": "reading"})
                 for n in (1, 2)
@@ -1552,6 +1586,9 @@ if __name__ == "__main__":
             assert recv(73)[0]["error"]["code"] == -32000
             assert thoughts == "pondering...", thoughts
             assert answer == "SERVER_MODE_OK", answer
+            for rid, tool in enumerate(("call_live", "call_race", "unknown"), 77):
+                call(rid, "tool_call/cancel", sessionId=CASCADE, toolCallId=tool)
+                assert recv(rid)[0]["error"]["code"] == -32602, tool
             assert usage_seen, "expected usage_update"
             assert cursor_id is not None, "expected rewindable cursor_update"
             assert settled["state"] == os.environ["ACP_STOP_STATE"], settled
@@ -1691,7 +1728,7 @@ if __name__ == "__main__":
             assert recorded["sends"][0]["cascadeConfig"]["plannerConfig"]["planModel"] == "M_HELIUM_LOW", recorded["sends"]
             assert recorded["mcp_servers"] == {"pi": {"command": "/bin/echo", "args": ["v2"]}}, recorded
             assert recorded["refreshes"] >= 1, recorded
-            assert recorded["cancelled_steps"] == [[CASCADE, [1]]], recorded
+            assert recorded["cancelled_steps"] == [[CASCADE, [1]], [CASCADE, [7]]], recorded
             assert recorded["deleted"] == [CASCADE], recorded
             assert recorded["summary_deleted"] == [CASCADE], recorded
         finally:

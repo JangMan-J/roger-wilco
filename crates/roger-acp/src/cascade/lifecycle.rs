@@ -239,9 +239,9 @@ pub(super) fn close(sid: &str) -> Value {
     json!({"cascadeId": sid, "killBackgroundTasks": true})
 }
 
-/// `tool_call/cancel` -> CancelCascadeSteps for the selected step indices.
-pub(super) fn cancel_steps(sid: &str, indices: &[i64]) -> Value {
-    json!({"cascadeId": sid, "stepIndices": indices})
+/// `tool_call/cancel` targets one advertised step.
+pub(super) fn cancel_step(sid: &str, index: i64) -> Value {
+    json!({"cascadeId": sid, "stepIndices": [index]})
 }
 
 /// `session/cancel` -> CancelCascadeInvocation for the whole invocation.

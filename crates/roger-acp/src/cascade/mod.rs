@@ -1532,51 +1532,16 @@ impl Bridge {
                 out
             }
             "tool_call/cancel" => {
-                if sid.is_empty() {
-                    return vec![error(id, -32602, "Missing sessionId")];
-                }
-                let mut indices: Vec<i64> = p["stepIndices"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_i64)
-                    .collect();
-                if indices.is_empty() {
-                    let Some(tool_id) = p["toolCallId"].as_str().filter(|s| !s.is_empty()) else {
-                        return vec![error(id, -32602, "Missing toolCallId")];
-                    };
-                    if let Some(idx) = self
-                        .sessions
-                        .get(&sid)
-                        .and_then(|s| s.seen.tool_indices.get(tool_id).copied())
-                    {
-                        indices.push(idx);
-                    } else if let Ok(v) = self
-                        .call(
-                            "GetCascadeTrajectorySteps",
-                            lifecycle::trajectory_steps(&sid),
-                        )
-                        .await
-                    {
-                        for (idx, step) in v["steps"].as_array().into_iter().flatten().enumerate() {
-                            if step
-                                .pointer("/metadata/toolCall/id")
-                                .and_then(Value::as_str)
-                                == Some(tool_id)
-                            {
-                                indices.push(idx as i64);
-                            }
-                        }
-                    }
-                    if indices.is_empty() {
-                        return vec![error(id, -32602, "Unknown toolCallId")];
-                    }
-                }
+                let Some(index) = self
+                    .sessions
+                    .get(&sid)
+                    .filter(|s| !s.closed && !s.closing)
+                    .and_then(|s| s.seen.cancel_index(p["toolCallId"].as_str()?))
+                else {
+                    return vec![error(id, -32602, "Tool call is not cancellable")];
+                };
                 match self
-                    .call(
-                        "CancelCascadeSteps",
-                        lifecycle::cancel_steps(&sid, &indices),
-                    )
+                    .call("CancelCascadeSteps", lifecycle::cancel_step(&sid, index))
                     .await
                 {
                     Ok(_) => vec![result(id, json!({}))],
