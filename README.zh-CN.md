@@ -33,7 +33,7 @@ cargo binstall --git https://github.com/JangMan-J/roger-wilco roger-wilco
 roger-wilco = { version = "0.1.9", bins = ["roger", "wilco"], locked = true }
 ```
 
-[Roger-Wilco v0.1.11](https://crates.io/crates/roger-wilco/0.1.11) 同时提供两个二进制：`wilco` 运行本地节点，`roger` 提供 [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) 和 [MCP 服务器](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface)。Rust 程序可以直接嵌入[同一个客户端库](crates/roger)。
+[Roger-Wilco v0.1.12](https://crates.io/crates/roger-wilco/0.1.12) 同时提供两个二进制：`wilco` 运行本地节点，`roger` 提供 [CLI](design/implementation.md#41-daemon-and-client-cli-grammar) 和 [MCP 服务器](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface)。Rust 程序可以直接嵌入[同一个客户端库](crates/roger)。
 
 ## 投递比发送者更持久
 
