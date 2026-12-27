@@ -5,7 +5,7 @@
 [How to continue the search](README.md) · [Terms](../design/glossary.md) · [35 ACPv2 names, 37 forms](../../../tests/acp-coverage/v2/criteria.md)
 
 - **Inspectable**: a lead in a schema, document, binary or trace. **Accessible**: the donor performed the operation. A returned ID alone does not show what a fork retained.
-- **Implemented** requires the effect in the host during sustained work. Short controls, observations on a different build and Roger’s fixtures are identified separately.
+- **Implemented** means Roger demonstrated the specified ACP effect. The [tool and interruption checks](effects.md) use the same criterion for short controls and longer sessions. Earlier host-specific ratings below describe the runs that produced them.
 - The two proxy methods belong to [Roger’s proxy role](../src/proxy.rs), not to these six donors. Older wire names below describe alternate routes only. An empty capability offer and a refused method are different observations.
 
 ## Muse Code

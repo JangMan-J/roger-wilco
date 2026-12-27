@@ -1334,11 +1334,10 @@ pub(super) fn replay_updates(
                             && let Some(call_id) = block["tool_use_id"].as_str()
                         {
                             emitted_tool = true;
-                            let is_err = block["is_error"].as_bool() == Some(true);
                             let mut upd = json!({
                                 "sessionUpdate": "tool_call_update",
                                 "toolCallId": call_id,
-                                "status": if is_err { "failed" } else { "completed" },
+                                "status": super::events::tool_status(block),
                             });
                             let raw_out = &block["content"];
                             if !raw_out.is_null() {

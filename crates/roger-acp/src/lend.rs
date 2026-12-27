@@ -513,6 +513,8 @@ impl Relay {
                 }
                 if p.get("method").and_then(Value::as_str) == Some("notifications/progress")
                     && let Some(call) = self.calls.get(id)
+                    && let Some(loan) = self.loans.get(&call.loan)
+                    && p.get("serverId").and_then(Value::as_str) == Some(loan.server.as_str())
                 {
                     let _ = call.output.send(json!({"jsonrpc":"2.0","method":"notifications/progress","params":p.get("params")}));
                 }

@@ -1,0 +1,77 @@
+# Tool and interruption checks · 26 December 2026
+
+A disposable ACPv2 host opened each installed route through `roger acp open`.
+The first runs used Roger `f1f42a5` (runtime `ae85179`). The Codex app server
+used a loopback Responses provider so the requested commands were repeatable.
+The other five donors used their normal services. The checks below distinguish
+a donor result from a reply to the host's request.
+
+## Match a host tool to its visible row
+
+Offer a marker tool through `mcpServers` with `type: "acp"`. Answer discovery
+and listing. Save the session, server, request and tool-call IDs on
+`mcp/message` → `tools/call`. Merge `tool_call_update` patches by session and
+tool-call ID. Check the tool name and arguments, then compare
+`_meta["roger/mcp"]` with the live request. The first patch can precede the
+request ID. A replay is not a second request. Return a fresh marker in the
+inner MCP result and check the visible result and terminal status.
+
+- **Antigravity 1.6.4.** The lent marker and native image generator ran in the same prompt. Only the loan carried the host request identity. The generator returned JPEG bytes on its own completed row.
+- **Codex 0.180.0.** Two reads, one after resume, had distinct request and tool-call IDs. Both completed rows and both subsequent model requests contained the marker. Replay retained the old result without reopening the loan.
+- **Claude Code 2.1.358.** A successful read ended completed. After a cold resume with a newly offered tool, an MCP error reached the model verbatim and the matching row ended failed. Native Bash rows had their own command, result and status, not an MCP claim.
+- **Grok Build 2.0.25.** The completed row matched the loan, including its argument object, and the model repeated the marker. A fresh process recalled it without a tool. Explicit replay restored the tool history, then emitted `replay_complete` and state before success.
+- **Kimi 2.11.0.** The tool loader completed first. The actual read showed a server, name and arguments. Its reverse request lacked a tool-call ID, and its row lacked a request ID. Matching by order or name could misattribute simultaneous calls. An interrupted read reported MCP error -32800 and a failed tool row while the session ended cancelled.
+- **Muse 1.5.5-R11585.1.** The cancellation run stopped before a tool started. It adds no loan evidence. See the [earlier host-tool checks](muse.md).
+
+## Check progress and permission separately
+
+**Progress.** Hold a call open. Echo its offered progress token in a Client
+`mcp/message` notification with the original `serverId` and `requestId`,
+`method: "notifications/progress"`, `progress: 1` and `total: 2` in `params`.
+On three Antigravity calls the same step returned `rawOutput.progress: 1` and
+`progressTotal: 2` with its original call ID. These were terminal patches;
+they do not demonstrate intermediate rendering. No such effect was established
+for Codex, Claude or Kimi. Kimi and Claude offered no token on these calls.
+
+[The stdio relay test](../../../tests/acp_lend.py) exposed a routing error:
+a notification for another server with a matching request ID reached the
+donor. Roger now checks both IDs against the live loan. The controlled donor
+received the valid notification, not the wrong-server or stale-request probes.
+The [Cascade stream test](../../../tests/acp_cascade.py) sent a running step
+with progress 1/3, 1/3 and 2/3. Roger formerly showed only the final payload.
+It now emits both distinct readings and the message on the same tool row
+before the final result. This test supplies the intermediate donor events;
+the three live runs above do not establish when the donor sends them.
+
+**Permission.** Run the same file-creating command twice with Codex approval
+required. Roger answered locally. Allow produced a marker, output and exit 0.
+Deny produced native `declined`, no process ID, no exit code and no file.
+This proves enforcement without a prompt in the outer host. It does not
+establish late-reply handling. Antigravity's allow-once path is not denial proof.
+
+## Interrupt work and then continue
+
+- **Antigravity and Kimi.** Park the loan and queue string ID `"404"` and number ID `404`. Withdrawing the string returned -32800 once. Repeating it left the number pending. `session/cancel` withdrew the number, stopped active work and left the session usable. Neither queued message appeared. A new prompt answered normally. In separate runs `session/close` withdrew the loan and left saved history. Both resumed with state for the original session. Kimi returned options without repeating the ID in the reply. A separate Antigravity tool stop ended the row cancelled, allowed the prompt to finish and rejected a repeat with -32602. No sibling was present.
+- **Codex.** Cancellation ended the provider stream and withdrew queued work. An independent command emitted another chunk after foreground work stopped. A separate active close stopped owned work before deletion. Replay restored the previous answer without the dropped input. After deletion both lists omitted the session and resume failed with -32002. In an earlier selective stop one command ended cancelled and its sibling exited 0; attempts against settled calls returned -32602.
+- **Claude.** A queued request withdrawn by ID did not displace another. Session cancellation dropped a waiting prompt and stopped a foreground command while independent background output continued. Close stopped that command. Stopping one of two background commands separately left its sibling writing and rejected a repeat. Rewind stopped work and emitted `session_rewound` before success; recall omitted the cut prompt, its file remained and cursor reuse failed. Restarting for rewind also stopped older background work.
+- **Grok.** Active close withdrew the parked reverse RPC and ended the foreground work cancelled. No terminal tool result arrived. The probe host omitted the final response to the withdrawn RPC. This run does not establish standalone session cancellation.
+- **Muse.** After `session/cancel` the first admitted prompt stopped with reason `cancelled`. A later request was admitted despite a withdrawal, and close preceded its final state. That trace does not isolate the second cancellation. Both disposable sessions were closed or already detached; their private files were moved out of the store and a fresh workspace list was empty.
+
+Claude marked an interrupted command as an error with an explicit correction
+that the call was stopped while running, not refused. Roger now recognizes
+that correction on live and replayed rows, keeping the raw output. Both
+captured messages passed through the [installed adapter with a controlled
+peer](../../../tests/acp_streamjson.py). An ordinary denial still ends failed.
+The corrected build was not retested with paid inference.
+
+## Read back changes
+
+- **Claude:** after an invalid model was rejected, changing Haiku to Sonnet affected the next model call inside ongoing work and the following queued prompt. Usage identified the model. Low effort was reported, not independently measured.
+- **Codex:** invalid effort left low effort and priority service effective. After resume, high effort and default service changed the provider payload to high with the service tier omitted.
+- **Grok and Kimi:** Grok effort changed from high to medium and Kimi thinking from high to low. Both rejected invalid values and retained the selected value across a fresh process. Kimi emitted the replay delimiter and current state before success on an empty history. Neither readback measures model reasoning. Both offered a bound options read but not an unbound preview on the installed targets. Grok's installed target refused deletion; native cleanup and a fresh host index confirmed removal.
+- **Accounts:** Claude returned unauthenticated with an empty profile and authenticated on the signed-in profile. Muse pushed the same two quota pools that the explicit read returned. Kimi advertised quota but reported -32603, no snapshot, before a session, after opening it and after cold resume. None of the six installed routes advertised provider management; all returned -32601 to `providers/list`. No provider writes were attempted.
+
+The [pinned checker](../../../tests/acp-coverage/v2/README.md) observed 17
+names and 18 forms with no findings in 16 positive traces. That sample excludes
+deliberately unadvertised requests, late retries flagged by the checker and
+the incomplete Grok close exchange. A clean trace is not an effect count.

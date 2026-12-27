@@ -134,6 +134,21 @@ fn describe(tool: &str, input: &Value) -> Value {
     row
 }
 
+/// The donor marks both refusals and interrupted calls as errors. Only the
+/// latter carry its explicit correction, including in stored tool results.
+pub(super) fn tool_status(block: &Value) -> &'static str {
+    if block["is_error"] != true {
+        return "completed";
+    }
+    if block["content"].as_str().is_some_and(|s| {
+        s.starts_with("The user doesn't want to proceed with this tool use.")
+            && s.contains("this call was stopped while running, not refused before it ran.")
+    }) {
+        return "cancelled";
+    }
+    "failed"
+}
+
 fn output(content: &Value) -> Vec<Value> {
     let block = |inner: Value| json!({"type":"content","content":inner});
     match content {
@@ -329,8 +344,7 @@ impl Live {
                 "content":output(&block["content"]),"rawOutput":block["content"]});
             // A command sent to the background answers at once and goes on.
             if self.task(call).is_none_or(|id| !self.tasks[id].background) {
-                let failed = block["is_error"] == true;
-                row["status"] = json!(if failed { "failed" } else { "completed" });
+                row["status"] = json!(tool_status(block));
                 self.tools.remove(call);
                 if self.task(call).is_some() {
                     row["capabilities"] = Value::Null;

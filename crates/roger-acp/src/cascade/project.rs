@@ -850,6 +850,22 @@ fn terminal_output(blocks: &Value) -> Option<String> {
 /// Tool payload -> (rawOutput, locations); rawOutput keys match what the client renders.
 fn tool_output(step: &Value) -> (Option<Value>, Vec<Value>) {
     let mut locations = Vec::new();
+    if let Some(mcp) = step.get("mcpTool")
+        && step_status(step) == "in_progress"
+    {
+        // Changes on the same running step need a patch. Leave the complete
+        // donor payload to the terminal update, including its result or error.
+        let mut progress = serde_json::Map::new();
+        for key in ["progress", "progressTotal", "progressMessage"] {
+            if let Some(value) = mcp.get(key) {
+                progress.insert(key.to_owned(), value.clone());
+            }
+        }
+        return (
+            (!progress.is_empty()).then_some(Value::Object(progress)),
+            locations,
+        );
+    }
     if let Some(path) = step
         .pointer("/viewFile/absolutePathUri")
         .and_then(Value::as_str)

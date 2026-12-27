@@ -445,6 +445,12 @@ class Handler(BaseHTTPRequestHandler):
                 "contextWindowUsage": {"estimatedTokensUsed": 5000},
                 "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [0, 1], "steps": [user_step, tool_running]}},
             }})
+            for done in (1, 1, 2):
+                tool_running["mcpTool"].update(progress=done, progressTotal=3, progressMessage="reading")
+                emit({"update": {
+                    "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [1], "steps": [tool_running]}},
+                }})
             assert self.server.step_cancel_event.wait(5), "tool_call/cancel never reached donor"
             tool_done = dict(tool_running)
             tool_done["status"] = "CORTEX_STEP_STATUS_CANCELED"
@@ -1300,6 +1306,7 @@ if __name__ == "__main__":
             thoughts, answer, usage_seen, cursor_id, cancel_sent = "", "", False, None, False
             charged = []
             auto, echoes, running = [], [], 0
+            tool_outputs = []
             primary = receipt["result"]["messageId"]
             insertion = None
             all_notes = list(pre_notes)
@@ -1314,6 +1321,8 @@ if __name__ == "__main__":
                         running += 1
                     if kind == "compaction_update":
                         auto.append(u)
+                    if kind == "tool_call_update" and u.get("toolCallId") == "call_live" and "rawOutput" in u:
+                        tool_outputs.append((u["status"], u["rawOutput"]))
                     if kind == "tool_call_update" and u.get("toolCallId") == "call_live" and not cancel_sent:
                         assert u.get("capabilities", {}).get("cancel") == {}, u
                         for rid, target, code in [(70, "", -32602), (71, "stale", -32000), (72, primary, None)]:
@@ -1369,6 +1378,11 @@ if __name__ == "__main__":
                     if "method" in frame:
                         all_notes.append(frame)
             assert echoes == [primary, insertion] and running == 1, (echoes, running)
+            assert tool_outputs[:-1] == [
+                ("in_progress", {"progress": n, "progressTotal": 3, "progressMessage": "reading"})
+                for n in (1, 2)
+            ], tool_outputs
+            assert tool_outputs[-1][0] == "cancelled" and tool_outputs[-1][1]["serverName"] == "pi", tool_outputs
             assert settled["usage"] == {"inputTokens": 5000, "outputTokens": 50, "totalTokens": 5050,
                                         "cachedReadTokens": 1000, "cachedWriteTokens": 0,
                                         "thoughtTokens": 20}, settled

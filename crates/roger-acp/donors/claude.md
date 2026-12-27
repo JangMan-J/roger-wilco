@@ -80,9 +80,9 @@ idempotency key keep the prompt alive while a requester remains.
 `session/cancel` clears held work and sends `interrupt` with `cancel_queued:true`.
 For a tracked task, `tool_call/cancel` maps the tool ID to the native task ID
 and calls `stop_task`. An unknown mapping returns `-32602`. This matters
-because the native control can return `{}` for an unknown task. Steering,
-withdrawal, immediate cancellation and background task stops were scripted
-checks, not tests of a general terminal API.
+because the native control can return `{}` for an unknown task. Later
+[live checks](effects.md) covered withdrawal, foreground interruption and
+independent background tasks. These controls are not a general terminal API.
 
 **Settings.** Roger applies model, effort and permission mode after
 `initialize`, once it knows the offered choices. It sends

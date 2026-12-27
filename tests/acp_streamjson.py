@@ -233,7 +233,12 @@ class Donor:
             self.tool_result("call_bg", "Running in the background")
             self.say({"type": "text", "text": "started"})
         elif says == "slow":
+            self.say({**tool("Bash", command="sleep 9"), "id": "call_slow"})
             assert self.stopped.wait(10)
+            # The donor appends this correction to its ordinary rejection text.
+            self.tool_result("call_slow", "The user doesn't want to proceed with this tool use. "
+                             "Correction to the text above: this call was stopped while running, not refused before it ran.",
+                             is_error=True)
             return {"subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_streaming"}
         elif says == "fail":
             return {"is_error": True, "api_error_status": 401, "result": "Sign in again"}
@@ -430,7 +435,10 @@ def drive(roger):
     waits = c.prompt(sid, "never")
     c.notify("session/cancel", sessionId=sid)
     assert c.reply(waits)["error"]["code"] == -32800
-    assert c.settled(since)[-1]["stopReason"] == "cancelled"
+    rows = c.settled(since)
+    assert rows[-1]["stopReason"] == "cancelled"
+    stopped_call = of(rows, "tool_call_update")[-1]
+    assert stopped_call["toolCallId"] == "call_slow" and stopped_call["status"] == "cancelled", stopped_call
     failed = c.run(sid, "fail")[-1]
     assert failed["error"] == {"code": -32000, "message": "Sign in again"}, failed
     assert c.call("session/set_title", sessionId=sid, title=" Named ")["result"] == {"title": "Named"}
@@ -444,6 +452,7 @@ def drive(roger):
     rows = c.updates(since)
     kinds = [u["sessionUpdate"] for u in rows]
     assert kinds[-2:] == ["replay_complete", "state_update"] and "tool_call" not in kinds, kinds
+    assert of(rows, "tool_call_update")[-1]["status"] == "cancelled", rows
     said = {u["content"][0]["text"]: u["messageId"] for u in of(rows, "user_message")}
     cursors = [u["cursorId"] for u in of(rows, "cursor_update")]
     assert said["waits"] in cursors and said["lent"] not in cursors, (said, cursors)

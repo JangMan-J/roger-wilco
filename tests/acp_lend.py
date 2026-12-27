@@ -114,7 +114,13 @@ def host(roger):
                         if argument=='question':
                             put(child.stdin,id=f['id'],result={'result':{'resultType':'input_required','inputRequests':{'x':{'kind':'form'}}}})
                             continue
-                        put(child.stdin,method='mcp/message',params={'requestId':q['requestId'],'method':'notifications/progress','params':{'progressToken':'held','progress':1}})
+                        # Only the active (serverId, requestId) pair owns this progress stream.
+                        for server, request, token in [('other', q['requestId'], 'wrong-server'),
+                                                       (q['serverId'], 'stale', 'stale-request'),
+                                                       (q['serverId'], q['requestId'], 'held')]:
+                            put(child.stdin, method='mcp/message', params={
+                                'serverId':server, 'requestId':request, 'method':'notifications/progress',
+                                'params':{'progressToken':token, 'progress':1}})
                         if argument=='cancel':
                             cancelled.append(f['id'])
                             continue
