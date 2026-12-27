@@ -23,8 +23,8 @@ struct ToolState {
 pub(super) struct Seen {
     text: HashMap<i64, String>,
     thinking: HashMap<i64, String>,
-    planner_ids: HashMap<i64, String>,
-    thought_ids: HashMap<i64, String>,
+    /// Keep only native identities across admissions, not old response text.
+    finished_planners: HashMap<i64, String>,
     tools: HashMap<String, ToolState>,
     pub(super) daemon_dir: Option<std::path::PathBuf>,
     pub(super) tool_indices: HashMap<String, i64>,
@@ -33,6 +33,8 @@ pub(super) struct Seen {
     active: bool,
     saw_turn: bool,
     settled: bool,
+    /// Native work can resume without a new foreground prompt.
+    pub(super) native_running: bool,
     cancel_requested: bool,
     terminal_error: Option<String>,
     pub(super) cursors: bool,
@@ -58,13 +60,13 @@ pub(super) struct Seen {
     pub(super) child_errors: HashMap<String, String>,
     /// Parent step indices currently parked for permission.
     waiting: HashSet<i64>,
-    /// Forwarded elicitations by owning step, awaiting the donor's resume.
+    /// Accepted URL interactions, keyed by the owning native call.
     pub(super) elicit_ids: HashMap<String, String>,
-    /// Elicitations whose step resumed; the client is told they completed.
+    /// Accepted URLs whose server has returned the final result.
     pub(super) completed_elicits: Vec<String>,
     /// Subagent conversations published since the last drain.
     pub(super) new_children: Vec<String>,
-    /// Permission parks waiting for the allow-once answer.
+    /// Native requests waiting for a decision.
     pub(super) interactions: Vec<PendingInteraction>,
     answered: HashSet<String>,
     /// A requires_action state update is outstanding for a parent park.
@@ -77,7 +79,8 @@ pub(super) struct PendingInteraction {
     pub trajectory_id: String,
     pub step_index: i64,
     pub kind: String,
-    pub path: Option<String>,
+    pub spec: Value,
+    pub tool: Value,
     pub parent: bool,
     pub message: Option<String>,
     pub schema: Option<Value>,
@@ -89,8 +92,6 @@ impl Seen {
     pub(super) fn admit(&mut self, id: String, text: String, compact: bool) {
         self.text.clear();
         self.thinking.clear();
-        self.planner_ids.clear();
-        self.thought_ids.clear();
         self.tools.clear();
         self.tool_indices.clear();
         self.pending_user.clear();
@@ -123,6 +124,12 @@ impl Seen {
     /// Whether an admitted prompt, including its compaction, is unfinished.
     pub(super) fn active(&self) -> bool {
         self.active
+    }
+
+    pub(super) fn has_open_tools(&self) -> bool {
+        self.tools
+            .values()
+            .any(|t| matches!(t.status.as_str(), "pending" | "in_progress"))
     }
 
     pub(super) fn insert(&mut self, id: String, text: String) {
@@ -327,12 +334,7 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
         out.extend(tool_updates(sid, "", index, step, seen));
         discover_children(step, seen);
         surface_interaction(sid, frame_update, index, step, seen, true, &mut out);
-        elicit_exit(
-            frame_update["conversationId"].as_str().unwrap_or(sid),
-            index,
-            step,
-            seen,
-        );
+
         let waiting_now = step["status"].as_str() == Some("CORTEX_STEP_STATUS_WAITING");
         if waiting_now {
             seen.waiting.insert(index);
@@ -350,6 +352,23 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
                 json!({"sessionUpdate": "state_update", "state": "running", "background": background(seen)}),
             ));
         }
+        // A new admission or RevertToCascadeStep can resend retained
+        // planner steps. Their text is already on the client.
+        let native_id = step["plannerResponse"]["messageId"]
+            .as_str()
+            .filter(|id| !id.is_empty());
+        if let Some(id) = native_id
+            && step["status"] == "CORTEX_STEP_STATUS_DONE"
+        {
+            if seen
+                .finished_planners
+                .get(&index)
+                .is_some_and(|old| old == id)
+            {
+                continue;
+            }
+            seen.finished_planners.insert(index, id.to_owned());
+        }
         if let Some(thought) = step["plannerResponse"]["thinking"]
             .as_str()
             .filter(|t| !t.is_empty())
@@ -358,16 +377,9 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             let delta = thought.strip_prefix(prior).unwrap_or(thought);
             if !delta.is_empty() {
                 seen.thinking.insert(index, thought.to_owned());
-                let thought_id = step["plannerResponse"]["messageId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
+                let thought_id = native_id
                     .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        seen.thought_ids
-                            .entry(index)
-                            .or_insert_with(|| format!("th{index}"))
-                            .clone()
-                    });
+                    .unwrap_or_else(|| format!("th{index}"));
                 out.push(update(
                     sid,
                     json!({
@@ -390,16 +402,9 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
             continue;
         }
         seen.text.insert(index, text.to_owned());
-        let message_id = step["plannerResponse"]["messageId"]
-            .as_str()
-            .filter(|id| !id.is_empty())
+        let message_id = native_id
             .map(str::to_owned)
-            .unwrap_or_else(|| {
-                seen.planner_ids
-                    .entry(index)
-                    .or_insert_with(|| format!("a{index}"))
-                    .clone()
-            });
+            .unwrap_or_else(|| format!("a{index}"));
         seen.last_anchor = Some((index, message_id.clone(), true));
         out.push(update(
             sid,
@@ -426,12 +431,16 @@ pub(super) fn reactive(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<Value> 
     }
     let running = frame_update["status"].as_str() == Some("CASCADE_RUN_STATUS_RUNNING");
     if running {
+        seen.native_running = true;
         // vocab-allow: existing Seen field name
         seen.saw_turn = true;
     }
     let quiet = !running
         && (frame_update["fullyIdle"].as_bool() == Some(true)
             || frame_update["status"].as_str() == Some("CASCADE_RUN_STATUS_IDLE"));
+    if quiet {
+        seen.native_running = false;
+    }
     // An old quiet frame can race the insertion. Wait for its clientMessageId
     // unless the request failed or was cancelled.
     let pending_insert = seen.pending_user.iter().any(|(id, _)| id != &seen.primary);
@@ -533,12 +542,7 @@ pub(super) fn reactive_child(sid: &str, frame: &Value, seen: &mut Seen) -> Vec<V
         out.extend(tool_updates(sid, &scope, index, step, seen));
         discover_children(step, seen);
         surface_interaction(sid, frame_update, index, step, seen, false, &mut out);
-        elicit_exit(
-            frame_update["conversationId"].as_str().unwrap_or_default(),
-            index,
-            step,
-            seen,
-        );
+
         if let Some(message) = step
             .pointer("/errorMessage/error/userErrorMessage")
             .and_then(Value::as_str)
@@ -660,8 +664,40 @@ pub(super) fn child_announcement(sid: &str, conv: &str, seen: &Seen) -> Value {
     update(sid, body)
 }
 
-/// A permission park is surfaced once and queued for the allow-once answer.
-/// Questions and elicitations are not permission parks and stay untouched.
+/// Native choice IDs are opaque. The host sees their labels and sends IDs
+/// back, so duplicate labels and translated text do not change the answer.
+fn question_form(questions: &Value) -> Option<(String, Value)> {
+    let mut prompts = Vec::new();
+    let mut fields = serde_json::Map::new();
+    for (i, q) in questions.as_array()?.iter().enumerate() {
+        let prompt = q["question"].as_str()?;
+        prompts.push(prompt);
+        let mut field = json!({"title":prompt,"type":"string"});
+        let mut options = Vec::new();
+        for option in q["options"].as_array().into_iter().flatten() {
+            options.push(json!({"const":option["id"].as_str()?, "title":option["text"].as_str()?}));
+        }
+        if !options.is_empty() {
+            if q["isMultiSelect"] == true {
+                field["type"] = json!("array");
+                field["items"] = json!({"anyOf":options});
+            } else {
+                field["oneOf"] = json!(options);
+            }
+        }
+        fields.insert(format!("q{i}"), field);
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let required: Vec<_> = fields.keys().collect();
+    Some((
+        prompts.join("\n"),
+        json!({"type":"object","properties":fields,"required":required}),
+    ))
+}
+
+/// Surface a waiting step once, addressed to its originating conversation.
 fn surface_interaction(
     sid: &str,
     frame_update: &Value,
@@ -674,9 +710,10 @@ fn surface_interaction(
     if step["status"].as_str() != Some("CORTEX_STEP_STATUS_WAITING") {
         return;
     }
-    // No parks surface or get answered before admission or after a cancel;
-    // a replayed park re-arms on the next admission.
-    if !seen.active || seen.cancel_requested || seen.settled {
+    // A live background task can ask for its own decision after foreground
+    // settlement. Ignore replay, quiet snapshots and work being cancelled.
+    let background_call = seen.settled && frame_update["status"] == "CASCADE_RUN_STATUS_RUNNING";
+    if (!seen.active && !background_call) || seen.cancel_requested {
         return;
     }
     let Some(req) = step.get("requestedInteraction") else {
@@ -698,10 +735,6 @@ fn surface_interaction(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let key = format!("{trajectory_id}:{index}:{kind}");
-    if !seen.answered.insert(key) {
-        return;
-    }
     let cascade_id = if parent {
         sid.to_owned()
     } else {
@@ -710,24 +743,42 @@ fn surface_interaction(
             .unwrap_or(sid)
             .to_owned()
     };
+    let scope = if parent {
+        String::new()
+    } else {
+        format!("{cascade_id}:")
+    };
+    let (call_id, name) = tool_identity(
+        step.pointer("/metadata/toolCall"),
+        step["type"].as_str().unwrap_or(""),
+        &scope,
+        index,
+    );
+    let key = format!("{cascade_id}:{trajectory_id}:{index}:{kind}:{call_id}");
+    if !seen.answered.insert(key) {
+        return;
+    }
+    let input = seen.tools.get(&call_id).and_then(|t| t.input.as_ref());
+    let (message, schema) = if kind == "askQuestion" {
+        question_form(&req[kind]["questions"]).unzip()
+    } else {
+        (
+            req[kind]["message"].as_str().map(str::to_owned),
+            req[kind]["requestedSchemaJson"]
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok()),
+        )
+    };
     seen.interactions.push(PendingInteraction {
         cascade_id,
         trajectory_id,
         step_index: index,
         kind: kind.to_owned(),
-        path: req
-            .pointer("/filePermission/absolutePathUri")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        spec: req[kind].clone(),
+        tool: json!({"toolCallId":call_id,"name":name,"title":name,"rawInput":input}),
         parent,
-        message: req
-            .pointer("/elicitation/message")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        schema: req
-            .pointer("/elicitation/requestedSchemaJson")
-            .and_then(Value::as_str)
-            .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+        message,
+        schema,
         url: req
             .pointer("/elicitation/url")
             .and_then(Value::as_str)
@@ -743,22 +794,29 @@ fn surface_interaction(
     }
 }
 
-/// A resumed step releases its forwarded elicitation, if any.
-fn elicit_exit(conv: &str, index: i64, step: &Value, seen: &mut Seen) {
-    if step["status"].as_str() == Some("CORTEX_STEP_STATUS_WAITING") {
-        return;
-    }
-    if let Some(id) = seen.elicit_ids.remove(&format!("{conv}:{index}")) {
-        seen.completed_elicits.push(id);
-    }
-}
-
 /// The legacy text rendering of an elicitation: message plus field names.
 pub(super) fn elicitation_text(parked: &PendingInteraction) -> String {
     let mut text = parked
         .message
         .clone()
         .unwrap_or_else(|| "The agent requests input.".to_owned());
+    if parked.kind == "askQuestion" {
+        return parked.spec["questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|q| {
+                let mut lines = vec![q["question"].as_str().unwrap_or_default().to_owned()];
+                for option in q["options"].as_array().into_iter().flatten() {
+                    if let Some(label) = option["text"].as_str() {
+                        lines.push(format!("- {label}"));
+                    }
+                }
+                lines.join("\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     if let Some(url) = &parked.url {
         text.push_str(&format!("\n{url}"));
     }
@@ -977,6 +1035,29 @@ pub(super) fn background(seen: &Seen) -> Value {
     Value::Array(rows)
 }
 
+fn tool_identity(
+    call: Option<&Value>,
+    step_type: &str,
+    scope: &str,
+    index: i64,
+) -> (String, String) {
+    let id = call
+        .and_then(|c| c["id"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("t{scope}{index}"));
+    let name = call
+        .and_then(|c| c["name"].as_str())
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            step_type
+                .trim_start_matches("CORTEX_STEP_TYPE_")
+                .to_ascii_lowercase()
+        });
+    (id, name)
+}
+
 /// Project one executing step as an ACPv2 `tool_call_update` upsert.
 /// Identity is the donor's own `metadata.toolCall.id`; task notifications carry
 /// the originating id in `agentMessage.sourceMetadata.tool.toolCall.id`, so background
@@ -1003,26 +1084,13 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     if step_type == "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" && call.is_none() {
         return Vec::new();
     }
-    let id = call
-        .and_then(|c| c["id"].as_str())
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("t{scope}{index}"));
+    let (id, name) = tool_identity(call, step_type, scope, index);
     if source_call.is_some() && meta_call.is_none() && seen.dispatch_for.values().any(|d| *d == id)
     {
         // The child's received-prompt echo reuses the dispatch call id; it is
         // not the dispatch's outcome and must not close its row.
         return Vec::new();
     }
-    let name = call
-        .and_then(|c| c["name"].as_str())
-        .filter(|n| !n.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            step_type
-                .trim_start_matches("CORTEX_STEP_TYPE_")
-                .to_ascii_lowercase()
-        });
     let status = if source_call.is_some() && meta_call.is_none() {
         // A task notification reports the finished background result.
         "completed" // vocab-allow: ACP tool status
@@ -1041,6 +1109,17 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     } else {
         status
     };
+    // In MCP 2026-07-28, URL consent retries tools/call. The retry can
+    // still be waiting on the external action until the server returns.
+    if matches!(status, "completed" | "failed" | "cancelled")
+        && let Some(elicitation) = seen.elicit_ids.remove(&id)
+        && status == "completed"
+        && let Some(mcp) = step.get("mcpTool")
+        && mcp["userRejected"] != true
+        && (mcp["resultString"].is_string() || mcp["resultUri"].is_string())
+    {
+        seen.completed_elicits.push(elicitation);
+    }
     let (mut output, locations) = tool_output(step);
     if output.is_none() && matches!(status, "completed" | "failed" | "cancelled") {
         // Unknown payload kinds still surface their body on the final update.
@@ -1774,7 +1853,7 @@ mod tests {
         f["update"]["trajectoryId"] = json!("traj-main");
         reactive("s", &f, &mut seen);
         assert_eq!(seen.interactions.len(), 1);
-        let answer = super::super::lifecycle::answer(&seen.interactions[0]);
+        let answer = super::super::lifecycle::answer(&seen.interactions[0], &Value::Null);
         assert_eq!(answer["interaction"]["askQuestion"]["cancelled"], true);
         assert!(seen.blocked);
     }
@@ -1810,10 +1889,9 @@ mod tests {
         assert!(text.contains("Which account?"));
         assert!(text.contains("account"));
         // The client's accept goes back with the content as JSON text.
-        let answer = super::super::lifecycle::elicitation_answer(
+        let answer = super::super::lifecycle::answer(
             pending,
-            "accept",
-            Some(&json!({"account": "main"})),
+            &json!({"action":"accept","content":{"account":"main"}}),
         );
         assert_eq!(answer["interaction"]["elicitation"]["action"], "accept");
         let content: Value = serde_json::from_str(
@@ -1824,30 +1902,13 @@ mod tests {
         .unwrap();
         assert_eq!(content["account"], "main");
         // The legacy text option answers cancel with no content.
-        let legacy = super::super::lifecycle::answer(pending);
+        let legacy = super::super::lifecycle::answer(pending, &Value::Null);
         assert_eq!(legacy["interaction"]["elicitation"]["action"], "cancel");
         assert!(
             legacy["interaction"]["elicitation"]
                 .get("contentJson")
                 .is_none()
         );
-    }
-
-    #[test]
-    fn resumed_elicitation_step_reports_completion_once() {
-        let mut seen = Seen::default();
-        seen.admit("u".into(), "go".into(), false);
-        seen.elicit_ids.insert("s:1".to_owned(), "e1".to_owned());
-        let running = json!({"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_RUNNING", "generic": {"args": {}}});
-        let mut f = frame("CASCADE_RUN_STATUS_RUNNING", false, json!([running]));
-        f["update"]["conversationId"] = json!("s");
-        f["update"]["stepsUpdate"] = json!({});
-        f["update"]["mainTrajectoryUpdate"]["stepsUpdate"]["indices"] = json!([1]);
-        reactive("s", &f, &mut seen);
-        assert_eq!(seen.completed_elicits, vec!["e1"]);
-        seen.completed_elicits.clear();
-        reactive("s", &f, &mut seen);
-        assert!(seen.completed_elicits.is_empty());
     }
 
     #[test]
@@ -1873,7 +1934,10 @@ mod tests {
         assert_eq!(states[0]["state"], "requires_action");
         assert!(seen.blocked);
         assert_eq!(seen.interactions.len(), 1);
-        let answer = super::super::lifecycle::answer(&seen.interactions[0]);
+        let answer = super::super::lifecycle::answer(
+            &seen.interactions[0],
+            &crate::acp::permission(Some("allow")),
+        );
         assert_eq!(answer["cascadeId"], "s");
         assert_eq!(answer["interaction"]["trajectoryId"], "traj-main");
         assert_eq!(answer["interaction"]["stepIndex"], 0);
@@ -1914,7 +1978,10 @@ mod tests {
         );
         assert!(!seen.blocked);
         assert_eq!(seen.interactions.len(), 1);
-        let answer = super::super::lifecycle::answer(&seen.interactions[0]);
+        let answer = super::super::lifecycle::answer(
+            &seen.interactions[0],
+            &crate::acp::permission(Some("allow")),
+        );
         assert_eq!(answer["cascadeId"], "conv-9");
         assert_eq!(answer["interaction"]["mcp"]["confirm"], true);
     }

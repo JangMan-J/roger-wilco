@@ -18,6 +18,8 @@ fn native_cascade_elicitation_forward_opt_in_and_question_cancel() {
         .args(["-I", "tests/acp_cascade.py", env!("CARGO_BIN_EXE_roger")])
         .env("ACP_SCENARIO", "interactions")
         .env("ACP_ELICIT_MODE", "forward")
+        // vocab-allow: ACP state_update wire value
+        .env("ACP_STOP_STATE", "idle")
         .status()
         .expect("Python required for stdio integration tests");
     assert!(status.success(), "tests/acp_cascade.py exited {status}");

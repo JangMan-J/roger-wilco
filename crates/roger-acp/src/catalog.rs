@@ -164,6 +164,16 @@ pub struct WorkerStopped {
 
 pub use crate::interaction::Policy as TargetToolPolicy;
 
+/// How a local open answers a donor approval request. This does not gate
+/// operations that the donor executes without asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionPolicy {
+    #[default]
+    Allow,
+    Deny,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ElicitationPolicy {
@@ -207,6 +217,8 @@ pub struct TargetSpec {
     /// Local permission decisions and, when declared, the startup deny hook.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_policy: Option<TargetToolPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<PermissionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elicitation: Option<ElicitationPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,6 +340,12 @@ impl TargetSpec {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.permission_policy.is_some() && !matches!(self.route, TargetRoute::Local { .. }) {
+            return Err(format!(
+                "target {:?}: permission_policy requires a local target",
+                self.id
+            ));
+        }
         if self
             .tool_policy
             .as_ref()
@@ -564,6 +582,7 @@ impl TargetSpec {
             v1_steering: self.v1_steering,
             local_interactions: matches!(self.route, TargetRoute::Local { .. }),
             tool_policy: self.tool_policy.clone(),
+            permission_policy: self.permission_policy.unwrap_or_default(),
             elicitation: self.elicitation,
             setup: crate::open_model::SetupDefaults {
                 system_prompt_append: self.system_prompt_append.clone(),

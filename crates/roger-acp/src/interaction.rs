@@ -99,7 +99,8 @@ impl Policy {
         let name = call
             .and_then(|c| c["name"].as_str())
             .or_else(|| id.and_then(|id| ingress.tools.observed_name(session, id)));
-        let denied = name.is_some_and(|name| self.deny.contains(name));
+        let denied = ingress.permission_policy == crate::catalog::PermissionPolicy::Deny
+            || name.is_some_and(|name| self.deny.contains(name));
         // Persistent choices would outlive this connection's policy.
         let kind = if denied { "reject_once" } else { "allow_once" };
         let options = params.get("options")?.as_array()?;
@@ -119,17 +120,29 @@ impl Ingress {
             return Ok(());
         };
         const MODE: &str = "roger.elicitation";
-        if let Some(mode) = self.elicitation
-            && let Some(caps) = params
+        // A local adapter can be invoked through an alias or wrapper. Its
+        // approval request still belongs to this connection in that case.
+        let request_permissions =
+            self.own_adapter || self.permission_policy == crate::catalog::PermissionPolicy::Deny;
+        if self.elicitation.is_some() || request_permissions {
+            let caps = params
                 .entry("capabilities")
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
-            && let Some(meta) = caps
+                .ok_or_else(Error::invalid_params)?;
+            let meta = caps
                 .entry("_meta")
                 .or_insert_with(|| json!({}))
                 .as_object_mut()
-        {
-            meta.entry(MODE).or_insert_with(|| json!(mode));
+                .ok_or_else(Error::invalid_params)?;
+            if let Some(mode) = self.elicitation {
+                meta.entry(MODE).or_insert_with(|| json!(mode));
+            }
+            // The outer Roger owns the decision. Ask our adapter to send the
+            // request here; do not pass the policy or a client override down.
+            if request_permissions {
+                meta.insert("roger.requestPermissions".into(), json!(true));
+            }
         }
         self.forward_forms = self.msp_adapter
             || params

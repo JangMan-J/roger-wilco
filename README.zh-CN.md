@@ -78,6 +78,8 @@ roger-wilco = { version = "0.1.9", bins = ["roger", "wilco"], locked = true }
 
 对本地目标，把可执行文件放在 `command` 里，每个参数单独占一个 `args` 条目。Roger 直接传递这些字符串，不做 shell 拆分。
 
+本地目标设置 `"permission_policy": "deny"` 后，Roger 会拒绝工具的单次授权请求。默认值 `"allow"` 表示仅允许本次操作。Roger 在本地作答，不弹出提示。工具如果不请求授权就能执行，此配置无法拦截。有关 Antigravity 的授权设置和交互式提问，参见[原生接口验证记录](crates/roger-acp/donors/agy.md#native-questions-and-approvals)。
+
 客户端可在 `initialize` 中发送 `capabilities._meta["roger.toolPolicy"] = {"deny":["tool_name"]}`。配置了 `hooks.deny_policy` 的本地目标可以通过可选的 `aliases` 映射精确工具名，提供原生拒绝响应 `reply`，并声明失败时阻止执行的 `on_failure`，或独立的 `native_settings` 拒绝规则。Roger 会在启动目标前配置门禁。无法执行请求的禁令时，初始化会被拒绝；空列表不增加门禁。这是按工具名执行的策略，不是对其他工具的沙箱。
 
 ```json

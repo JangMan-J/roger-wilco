@@ -510,6 +510,13 @@ impl Submission {
     }
 }
 
+struct Rewind {
+    id: Value,
+    cursor: Value,
+    params: Value,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 struct Session {
     selection: ModelSelection,
@@ -517,19 +524,29 @@ struct Session {
     /// Prompts waiting for the active one to finish, in arrival order.
     held: VecDeque<Submission>,
     seen: project::Seen,
+    /// Present this only after the native invocation has ended.
+    question: Option<project::PendingInteraction>,
+    /// A selection made during background work waits for native quiescence.
+    answer: Option<String>,
     streaming: bool,
     closing: bool,
     /// Set once the close reply went out; the session then stays silent.
     closed: bool,
     /// The close request waiting for cancellation to settle on the stream.
     close_reply: Option<(Value, Instant)>,
+    /// Applying the cut before the terminal native frame leaks removed rows.
+    rewind: Option<Rewind>,
     /// Followed subagent conversations; aborted when the session closes.
     children: HashMap<String, tokio::task::JoinHandle<()>>,
 }
 
 impl Session {
     fn drop_held(&mut self) -> Vec<Out> {
-        self.held.drain(..).map(Submission::withdraw).collect()
+        let mut out: Vec<_> = self.held.drain(..).map(Submission::withdraw).collect();
+        if let Some(rewind) = self.rewind.take() {
+            out.push(error(rewind.id, -32800, "Request cancelled"));
+        }
+        out
     }
 }
 
@@ -553,9 +570,10 @@ struct Bridge {
     elicit_text: bool,
     client_form: bool,
     client_url: bool,
-    /// Outstanding elicitation/create requests, by request id, with their session.
-    pending_elicits: HashMap<String, (String, project::PendingInteraction)>,
-    elicit_seq: u64,
+    /// A local Roger catalog open resolves approvals on the outer connection.
+    request_permissions: bool,
+    pending_interactions: HashMap<String, (String, project::PendingInteraction)>,
+    interaction_seq: u64,
     /// Servers the managed registry declares; the first send waits for them.
     mcp_expected: Vec<String>,
     mcp_wait: Duration,
@@ -815,6 +833,7 @@ impl Bridge {
         let elicitation = &p["capabilities"]["elicitation"];
         self.client_form = elicitation.get("form").is_some();
         self.client_url = elicitation.get("url").is_some();
+        self.request_permissions = p["capabilities"]["_meta"]["roger.requestPermissions"] == true;
         // Server tools do not get to interview the user: parks are cancelled
         // and rendered as text unless a target explicitly opts into forwarding.
         self.elicit_text =
@@ -912,14 +931,49 @@ impl Bridge {
         }
     }
 
+    async fn apply_rewind(&mut self, sid: &str, rewind: Rewind) -> Vec<Out> {
+        match self.call("RevertToCascadeStep", rewind.params).await {
+            Ok(_) => vec![
+                update(
+                    sid,
+                    json!({"sessionUpdate":"session_rewound","cursorId":rewind.cursor}),
+                ),
+                result(rewind.id, json!({})),
+            ],
+            Err(e) => vec![error(rewind.id, -32603, &e)],
+        }
+    }
+
     /// Send held prompts in order until one is admitted. One the donor refuses
     /// answers its own request and does not block the rest.
     async fn next_prompt(&mut self, sid: &str) -> Vec<Out> {
         let mut out = Vec::new();
+        if let Some(session) = self.sessions.get_mut(sid)
+            && !session.closing
+            && !session.closed
+            && session.seen.settled()
+            && !session.seen.native_running
+            && let Some(text) = session.answer.take()
+        {
+            let request = lifecycle::prompt(sid, &json!({"prompt":[{"type":"text","text":text}]}))
+                .expect("non-empty question answer");
+            return self
+                .submit(
+                    sid,
+                    Submission {
+                        id: Value::Null,
+                        request,
+                        model: None,
+                    },
+                    false,
+                )
+                .await;
+        }
         while let Some(session) = self.sessions.get_mut(sid)
             && !session.closing
             && !session.closed
             && !session.seen.active()
+            && session.rewind.is_none()
             && let Some(prompt) = session.held.pop_front()
         {
             out.extend(self.submit(sid, prompt, false).await);
@@ -957,10 +1011,20 @@ impl Bridge {
         // Stream frames queue while this RPC runs. Commit the receipt before
         // projecting them, but leave the original request untouched on rejection.
         if let Err(e) = self.call("SendUserCascadeMessage", params).await {
+            if prompt.id.is_null() {
+                return vec![update(
+                    sid,
+                    json!({"sessionUpdate":"agent_message_chunk","messageId":mid,
+                    "content":{"type":"text","text":format!("Could not send the selected answer: {e}")}}),
+                )];
+            }
             return vec![error(prompt.id, -32603, &e)];
         }
         let session = self.sessions.get_mut(sid).expect("open session");
-        let mut out = vec![result(prompt.id, crate::acp::receipt(&mid))];
+        let mut out = Vec::new();
+        if !prompt.id.is_null() {
+            out.push(result(prompt.id, crate::acp::receipt(&mid)));
+        }
         if steering {
             session.seen.insert(mid, admitted);
         } else {
@@ -1000,23 +1064,48 @@ impl Bridge {
         let p = &f["params"];
         let sid = p["sessionId"].as_str().unwrap_or_default().to_owned();
         let Some(method) = f["method"].as_str() else {
-            // A response to a forwarded elicitation goes back to the donor.
+            // An absent or invalid reply grants no permission.
             if let Some(rid) = id.as_str()
-                && let Some((_, parked)) = self.pending_elicits.remove(rid)
+                && let Some((sid, parked)) = self.pending_interactions.remove(rid)
             {
-                let (action, content) = match f.get("result") {
-                    Some(r) => (
-                        r["action"].as_str().unwrap_or("cancel").to_owned(),
-                        r.get("content").cloned(),
-                    ),
-                    None => ("cancel".to_owned(), None),
-                };
-                let _ = self
-                    .call(
-                        "HandleCascadeUserInteraction",
-                        lifecycle::elicitation_answer(&parked, &action, content.as_ref()),
-                    )
-                    .await;
+                if parked.kind == "askQuestion" {
+                    let Some(text) =
+                        lifecycle::answer_text(&parked.spec["questions"], &f["result"])
+                    else {
+                        return vec![];
+                    };
+                    if let Some(session) = self.sessions.get_mut(&sid)
+                        && !session.closed
+                        && !session.closing
+                        && session.seen.settled()
+                    {
+                        session.answer = Some(text);
+                        return self.next_prompt(&sid).await;
+                    }
+                    return vec![];
+                }
+                let reply = lifecycle::answer(&parked, &f["result"]);
+                if self
+                    .call("HandleCascadeUserInteraction", reply)
+                    .await
+                    .is_err()
+                {
+                    let _ = self
+                        .call(
+                            "CancelCascadeInvocation",
+                            lifecycle::cancel_turn(&parked.cascade_id),
+                        )
+                        .await;
+                } else if parked.url.is_some()
+                    && f["result"]["action"] == "accept"
+                    && let Some(session) = self.sessions.get_mut(&sid)
+                    && let Some(tool_id) = parked.tool["toolCallId"].as_str()
+                {
+                    session
+                        .seen
+                        .elicit_ids
+                        .insert(tool_id.to_owned(), rid.to_owned());
+                }
             }
             return vec![];
         };
@@ -1176,7 +1265,9 @@ impl Bridge {
                     )],
                     None => {
                         session.held.push_back(prompt);
-                        self.next_prompt(&sid).await
+                        let mut out = self.withdraw_questions(&sid);
+                        out.extend(self.next_prompt(&sid).await);
+                        out
                     }
                 }
             }
@@ -1392,16 +1483,35 @@ impl Bridge {
                 let Ok(params) = lifecycle::rewind(p) else {
                     return vec![error(id, -32602, "Expected a numeric step cursor")];
                 };
-                match self.call("RevertToCascadeStep", params).await {
-                    Ok(_) => vec![
-                        update(
-                            &sid,
-                            json!({"sessionUpdate":"session_rewound","cursorId":p["cursorId"]}),
-                        ),
-                        result(id, json!({})),
-                    ],
-                    Err(e) => vec![error(id, -32603, &e)],
+                let Some(session) = self
+                    .sessions
+                    .get_mut(&sid)
+                    .filter(|s| !s.closed && !s.closing)
+                else {
+                    return vec![missing(id, &sid)];
+                };
+                let mut out = session.drop_held();
+                let stopping = session.seen.request_cancel()
+                    || session.seen.native_running
+                    || session.seen.has_open_tools();
+                self.abort_interactions(&sid, &mut out).await;
+                let rewind = Rewind {
+                    id,
+                    cursor: p["cursorId"].clone(),
+                    params,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                };
+                if !stopping {
+                    out.extend(self.apply_rewind(&sid, rewind).await);
+                } else if let Err(e) = self
+                    .call("CancelCascadeInvocation", lifecycle::close(&sid))
+                    .await
+                {
+                    out.push(error(rewind.id, -32603, &e));
+                } else {
+                    self.sessions.get_mut(&sid).expect("open session").rewind = Some(rewind);
                 }
+                out
             }
             "session/cancel" => {
                 let mut out = Vec::new();
@@ -1410,7 +1520,7 @@ impl Bridge {
                     out = session.drop_held();
                     armed = session.seen.request_cancel();
                 }
-                self.abort_elicitations(&sid, &mut out).await;
+                self.abort_interactions(&sid, &mut out).await;
                 if armed {
                     let _ = self
                         .call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid))
@@ -1527,7 +1637,7 @@ impl Bridge {
                     let _ = self
                         .call("CancelCascadeInvocation", lifecycle::close(&sid))
                         .await;
-                    self.abort_elicitations(&sid, &mut prelude).await;
+                    self.abort_interactions(&sid, &mut prelude).await;
                     for conv in child_ids {
                         let _ = self
                             .call("CancelCascadeInvocation", lifecycle::close(&conv))
@@ -1583,7 +1693,7 @@ impl Bridge {
                 let _ = self
                     .call("CancelCascadeInvocation", lifecycle::close(&sid))
                     .await;
-                self.abort_elicitations(&sid, &mut prelude).await;
+                self.abort_interactions(&sid, &mut prelude).await;
                 // Cancelling the parent leaves child work running; each child
                 // cascade is stopped on its own conversation id.
                 for conv in child_ids {
@@ -1761,7 +1871,7 @@ impl Bridge {
                     let _ = self
                         .call("CancelCascadeInvocation", lifecycle::close(&sid))
                         .await;
-                    self.abort_elicitations(&sid, &mut prelude).await;
+                    self.abort_interactions(&sid, &mut prelude).await;
                     for conv in child_ids {
                         let _ = self
                             .call("CancelCascadeInvocation", lifecycle::close(&conv))
@@ -1889,6 +1999,10 @@ impl Bridge {
             .into_iter()
             .map(|mut frame| {
                 let body = &mut frame["params"]["update"];
+                // Releasing a question for the host is not a user abort.
+                if session.question.is_some() && body["stopReason"] == "cancelled" {
+                    body["stopReason"] = json!("end_turn");
+                }
                 if body["sessionUpdate"] == "token_usage"
                     && let Some(model) = body["model"]
                         .as_str()
@@ -1927,11 +2041,28 @@ impl Bridge {
                     // Cancel the question and its prompt: the donor tends to
                     // start a fresh one after a cancelled question.
                     let _ = self
-                        .call("HandleCascadeUserInteraction", lifecycle::answer(&parked))
+                        .call(
+                            "HandleCascadeUserInteraction",
+                            lifecycle::answer(&parked, &Value::Null),
+                        )
                         .await;
                     if parked.parent {
                         if let Some(session) = self.sessions.get_mut(&sid) {
                             session.seen.request_cancel();
+                            if parked.schema.is_some()
+                                && session.held.is_empty()
+                                && !session.closing
+                            {
+                                if !self.elicit_text && self.client_form {
+                                    session.question = Some(parked);
+                                } else {
+                                    out.push(update(&sid, json!({
+                                        "sessionUpdate":"agent_message_chunk",
+                                        "messageId":format!("q{}", parked.step_index),
+                                        "content":{"type":"text","text":project::elicitation_text(&parked)}
+                                    })));
+                                }
+                            }
                         }
                         let _ = self
                             .call("CancelCascadeInvocation", lifecycle::cancel_turn(&sid))
@@ -1950,11 +2081,34 @@ impl Bridge {
                     self.forward_elicitation(&sid, parked, &mut out).await;
                     continue;
                 }
+                _ if self.request_permissions => {
+                    self.interaction_seq += 1;
+                    let rid = format!("p{}", self.interaction_seq);
+                    let params = json!({
+                        "sessionId":sid,"title":parked.tool["title"],
+                        "subject":{"type":"tool_call","toolCall":parked.tool},
+                        "options":[
+                            {"optionId":"allow","kind":"allow_once","name":"Allow once"},
+                            {"optionId":"deny","kind":"reject_once","name":"Deny once"}
+                        ]
+                    });
+                    out.push(Out::Client(crate::acp::request(
+                        json!(rid),
+                        "session/request_permission",
+                        params,
+                    )));
+                    self.pending_interactions.insert(rid, (sid.clone(), parked));
+                    continue;
+                }
                 _ => {}
             }
             let parent_park = parked.parent;
+            // Standalone adapter without the catalog responder.
             let answered = self
-                .call("HandleCascadeUserInteraction", lifecycle::answer(&parked))
+                .call(
+                    "HandleCascadeUserInteraction",
+                    lifecycle::answer(&parked, &crate::acp::permission(Some("allow"))),
+                )
                 .await
                 .is_ok();
             if answered
@@ -1970,6 +2124,22 @@ impl Bridge {
                     json!({"sessionUpdate":"state_update","state":"running","background":project::background(&session.seen)}),
                 ));
             }
+        }
+        if let Some(session) = self.sessions.get_mut(&sid)
+            && !session.seen.active()
+            && !session.seen.native_running
+            && !session.seen.has_open_tools()
+            && let Some(rewind) = session.rewind.take()
+        {
+            out.extend(self.apply_rewind(&sid, rewind).await);
+        }
+        if let Some(session) = self.sessions.get_mut(&sid)
+            && session.seen.settled()
+            && !session.seen.native_running
+            && let Some(question) = session.question.take()
+        {
+            out.extend(self.withdraw_questions(&sid));
+            self.forward_elicitation(&sid, question, &mut out).await;
         }
         out.extend(self.next_prompt(&sid).await);
         out
@@ -2002,17 +2172,23 @@ impl Bridge {
                 ));
             }
             let _ = self
-                .call("HandleCascadeUserInteraction", lifecycle::answer(&parked))
+                .call(
+                    "HandleCascadeUserInteraction",
+                    lifecycle::answer(&parked, &Value::Null),
+                )
                 .await;
             return;
         }
-        self.elicit_seq += 1;
-        let rid = format!("e{}", self.elicit_seq);
+        self.interaction_seq += 1;
+        let rid = format!("e{}", self.interaction_seq);
         let mut request = json!({
             "message": parked.message.clone().unwrap_or_default(),
             "mode": if url_mode {"url"} else {"form"},
             "sessionId": sid,
         });
+        if parked.kind == "askQuestion" {
+            request["toolCallId"] = parked.tool["toolCallId"].clone();
+        }
         if url_mode {
             request["url"] = json!(parked.url);
             request["elicitationId"] = json!(rid);
@@ -2025,31 +2201,48 @@ impl Bridge {
         out.push(Out::Client(
             json!({"jsonrpc":"2.0","id":rid,"method":"elicitation/create","params":request}),
         ));
-        if url_mode && let Some(session) = self.sessions.get_mut(sid) {
-            session.seen.elicit_ids.insert(
-                format!("{}:{}", parked.cascade_id, parked.step_index),
-                rid.clone(),
-            );
-        }
-        self.pending_elicits.insert(rid, (sid.to_owned(), parked));
+        self.pending_interactions
+            .insert(rid, (sid.to_owned(), parked));
     }
 
-    /// Cancel forwarded elicitations when their session's work is cancelled:
+    /// A newer prompt supersedes an unanswered question. Its native step has
+    /// already ended, so withdraw only the host request, not the step again.
+    fn withdraw_questions(&mut self, sid: &str) -> Vec<Out> {
+        if let Some(session) = self.sessions.get_mut(sid) {
+            session.question = None;
+            session.answer = None;
+        }
+        let mut out = Vec::new();
+        self.pending_interactions.retain(|id, (owner, p)| {
+            if owner == sid && p.kind == "askQuestion" {
+                out.push(Out::Client(crate::acp::cancel(id.clone())));
+                return false;
+            }
+            true
+        });
+        out
+    }
+
+    /// Withdraw outstanding interactions when their session's work is cancelled:
     /// the client request is withdrawn and the donor park is released.
-    async fn abort_elicitations(&mut self, sid: &str, out: &mut Vec<Out>) {
+    async fn abort_interactions(&mut self, sid: &str, out: &mut Vec<Out>) {
+        out.extend(self.withdraw_questions(sid));
+        if let Some(session) = self.sessions.get_mut(sid) {
+            session.seen.elicit_ids.clear();
+        }
         let rids: Vec<String> = self
-            .pending_elicits
+            .pending_interactions
             .iter()
             .filter(|(_, (session, _))| session == sid)
             .map(|(rid, _)| rid.clone())
             .collect();
         for rid in rids {
-            if let Some((_, parked)) = self.pending_elicits.remove(&rid) {
+            if let Some((_, parked)) = self.pending_interactions.remove(&rid) {
                 out.push(Out::Client(crate::acp::cancel(rid)));
                 let _ = self
                     .call(
                         "HandleCascadeUserInteraction",
-                        lifecycle::elicitation_answer(&parked, "cancel", None),
+                        lifecycle::answer(&parked, &Value::Null),
                     )
                     .await;
             }
@@ -2067,16 +2260,30 @@ impl Bridge {
         }
     }
 
-    fn next_close_deadline(&self) -> Option<Instant> {
+    fn next_stop_deadline(&self) -> Option<Instant> {
         self.sessions
             .values()
-            .filter_map(|s| s.close_reply.as_ref().map(|(_, d)| *d))
+            .filter_map(|s| {
+                s.close_reply
+                    .as_ref()
+                    .map(|(_, d)| *d)
+                    .or_else(|| s.rewind.as_ref().map(|r| r.deadline))
+            })
             .min()
     }
 
-    fn expire_closes(&mut self, now: Instant) -> Vec<Out> {
+    fn expire_stops(&mut self, now: Instant) -> Vec<Out> {
         let mut out = Vec::new();
         for session in self.sessions.values_mut() {
+            if session.rewind.as_ref().is_some_and(|r| r.deadline <= now) {
+                let rewind = session.rewind.take().unwrap();
+                out.push(error(
+                    rewind.id,
+                    -32603,
+                    "Native work did not stop before rewind",
+                ));
+                out.extend(session.drop_held());
+            }
             if session.close_reply.as_ref().is_some_and(|(_, d)| *d <= now) {
                 let (id, _) = session.close_reply.take().unwrap();
                 session.closed = true;
@@ -2181,8 +2388,9 @@ async fn serve(
         elicit_text: false,
         client_form: false,
         client_url: false,
-        pending_elicits: HashMap::new(),
-        elicit_seq: 0,
+        request_permissions: false,
+        pending_interactions: HashMap::new(),
+        interaction_seq: 0,
         mcp_expected,
         mcp_wait,
         gated: false,
@@ -2209,7 +2417,7 @@ async fn serve(
         }
     });
     loop {
-        let deadline = bridge.next_close_deadline();
+        let deadline = bridge.next_stop_deadline();
         let frames = tokio::select! {
             line = acp.next() => {
                 let Some(frame) = line? else { break };
@@ -2221,11 +2429,11 @@ async fn serve(
             }
             () = async {
                 match deadline {
-                    // no-poll: close deadline; fires once per pending close
+                    // no-poll: one deadline per pending close or rewind
                     Some(d) => sleep_until(d).await,
                     None => std::future::pending().await,
                 }
-            } => bridge.expire_closes(Instant::now()),
+            } => bridge.expire_stops(Instant::now()),
         };
         for out in frames {
             let Out::Client(v) = out;

@@ -23,6 +23,7 @@ pub(crate) struct OpenPolicy {
     pub v1_steering: bool,
     pub local_interactions: bool,
     pub tool_policy: Option<crate::interaction::Policy>,
+    pub permission_policy: crate::catalog::PermissionPolicy,
     pub elicitation: Option<crate::catalog::ElicitationPolicy>,
     pub setup: SetupDefaults,
     pub msp_adapter: bool,

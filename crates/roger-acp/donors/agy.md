@@ -154,6 +154,16 @@ The installed build (`ae85179`) then ran all three checks together on the normal
 
 For file-backed output Roger reads only a regular file in the session's own `brain/<id>` directory on Unix, not arbitrary paths supplied by a tool. It recognizes JPEG, PNG and WebP signatures up to 8 MiB. Missing or unsupported images leave the raw tool result intact.
 
+### Native questions and approvals
+
+On 26 December 2026 a disposable ACPv2 host opened the same Neon model through the local Cascade target. The following additions were confined to private target copies. The normal bridge still lists only `generate_image` and keeps `excludeDefaultComponents: true`.
+
+- **Approvals.** The test added `write_file` to the bridge and staged `{"toolPermission":"request-review","permissions":{"ask":["write_file(*)"]}}` in a private `settings.json` beside the [daemon directory](#how-it-is-started). Both writes reached `requires_action`. Roger answered the internal `session/request_permission` locally: `"permission_policy":"allow"` created a file containing `VERIFIED`; `"deny"` left no file. This setting controls requests for approval, not which tools the model can use. An exact-name `tool_policy` still needs a matching enforcement hook.
+- **Questions.** Add `ask_question` alongside `generate_image`, set `"elicitation":"forward"`, and offer `capabilities.elicitation.form: {}`. Roger cancels the question and its invocation, waits for native work to stop, then sends the choices with their native IDs in a session-scoped `elicitation/create`. A selection starts a new prompt in that conversation. While the host is silent, Roger continues handling donor calls. A newer prompt, cancellation or close withdraws the outstanding request. Without form forwarding Roger shows the choices as text.
+- **MCP URLs.** Offer `capabilities.elicitation.url: {}` and forwarding. On 1.6.4 an independent MCP request on the older protocol received an immediate donor cancellation. With MCP 2026-07-28, the server returned `input_required` inside `tools/call`. The donor retried with the selected action and the original `requestState`. Roger tracks an accepted URL until that call returns a successful result. Consent and a running step do not establish completion.
+
+See the [effect checks](effects.md#antigravity-164-questions-urls-and-rewind) for the live traces and the controlled background case.
+
 ## Secondary route: `agy acp` with `sidecar_rpc`
 
 The table compares what each route offered. An advertised difference is not a reason to run a second process.

@@ -314,55 +314,75 @@ pub(super) fn stream(sid: &str) -> Value {
     json!({"conversationId": sid, "subscriberId": uuid::Uuid::now_v7().to_string()})
 }
 
-/// Permit-by-default: answer a parked permission step allow-once, no prompts.
-pub(super) fn answer(parked: &super::project::PendingInteraction) -> Value {
+/// Only an explicit allow-once grants a parked operation.
+pub(super) fn answer(parked: &super::project::PendingInteraction, result: &Value) -> Value {
+    let choice = &result["outcome"];
+    let allow = choice["outcome"] == "selected" && choice["optionId"] == "allow";
     let mut interaction =
         json!({"trajectoryId": parked.trajectory_id, "stepIndex": parked.step_index});
-    match parked.kind.as_str() {
-        "mcp" | "runCommand" => {
-            interaction[parked.kind.as_str()] = json!({"confirm": true});
-        }
-        "filePermission" => {
-            interaction["filePermission"] = json!({
-                "allow": true,
-                "scope": "PERMISSION_SCOPE_ONCE",
-                "absolutePathUri": parked.path.clone().unwrap_or_default(),
-            });
-        }
-        // Questions are cancelled outright; the caller also stops the prompt,
-        // because the donor tends to start a fresh one after a cancel.
-        "askQuestion" => {
-            interaction["askQuestion"] = json!({"cancelled": true});
-        }
+    let kind = parked.kind.as_str();
+    interaction[kind] = match kind {
+        "mcp" | "runCommand" => json!({"confirm": allow}),
+        "filePermission" => json!({
+            "allow": allow, "scope": "PERMISSION_SCOPE_ONCE",
+            "absolutePathUri": parked.spec["absolutePathUri"],
+        }),
+        "askQuestion" => json!({"cancelled":true}),
         "elicitation" => {
-            interaction["elicitation"] = json!({"action": "cancel"});
+            let action = result["action"]
+                .as_str()
+                .filter(|action| matches!(*action, "accept" | "decline"))
+                .unwrap_or("cancel");
+            let mut response = json!({"action":action});
+            if action == "accept"
+                && let Some(content) = result.get("content")
+            {
+                response["contentJson"] = json!(content.to_string());
+            }
+            response
         }
-        _ => {
-            interaction["permission"] = json!({"allow": true, "scope": "PERMISSION_SCOPE_ONCE"});
-        }
-    }
+        _ => json!({"allow": allow, "scope":"PERMISSION_SCOPE_ONCE"}),
+    };
     json!({"cascadeId": parked.cascade_id, "interaction": interaction})
 }
 
-/// Return the client's elicitation answer to the donor so its work continues
-/// with the requested information.
-pub(super) fn elicitation_answer(
-    parked: &super::project::PendingInteraction,
-    action: &str,
-    content: Option<&Value>,
-) -> Value {
-    let mut alternative = json!({"action": action});
-    if let Some(content) = content {
-        alternative["contentJson"] = json!(content.to_string());
+/// The question was released before presentation. An accepted answer is new
+/// conversational input, not a second native interaction on the old step.
+pub(super) fn answer_text(questions: &Value, result: &Value) -> Option<String> {
+    if result["action"] != "accept" {
+        return None;
     }
-    json!({
-        "cascadeId": parked.cascade_id,
-        "interaction": {
-            "trajectoryId": parked.trajectory_id,
-            "stepIndex": parked.step_index,
-            "elicitation": alternative,
-        },
-    })
+    let mut text = String::from("You asked:\n");
+    for (i, q) in questions.as_array()?.iter().enumerate() {
+        let answer = &result["content"][format!("q{i}")];
+        let selected =
+            if let Some(options) = q["options"].as_array().filter(|opts| !opts.is_empty()) {
+                let ids = if q["isMultiSelect"] == true {
+                    answer.as_array()?.as_slice()
+                } else {
+                    std::slice::from_ref(answer)
+                };
+                if ids.is_empty() || ids.len() > options.len() {
+                    return None;
+                }
+                let mut labels = Vec::new();
+                for (index, id) in ids.iter().enumerate() {
+                    if !id.is_string() || ids[..index].contains(id) {
+                        return None;
+                    }
+                    let option = options.iter().find(|o| o["id"] == *id)?;
+                    labels.push(option["text"].as_str()?);
+                }
+                labels.join(", ")
+            } else {
+                answer.as_str()?.to_owned()
+            };
+        text.push_str(&format!(
+            "{}\nMy answer: {selected}\n",
+            q["question"].as_str()?
+        ));
+    }
+    Some(text)
 }
 
 #[cfg(test)]

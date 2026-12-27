@@ -120,17 +120,26 @@ class Handler(BaseHTTPRequestHandler):
             interaction = body["interaction"]
             assert body["cascadeId"] == CASCADE, body
             assert interaction["trajectoryId"] == "traj-a6", body
-            if "elicitation" in interaction:
-                assert interaction["stepIndex"] == 0, body
-                if os.environ.get("ACP_ELICIT_MODE") != "forward":
+            if "permission" in interaction:
+                assert interaction["stepIndex"] == (4 if self.server.answered_question.is_set() else 0), body
+                assert interaction["permission"] == {
+                    "scope": "PERMISSION_SCOPE_ONCE",
+                    "allow": os.environ.get("ACP_ELICIT_MODE") != "forward",
+                }, body
+                self.server.answered_permission.set()
+            elif "elicitation" in interaction:
+                if interaction["stepIndex"] == 2:
+                    assert interaction["elicitation"] == {"action": "accept"}, body
+                    self.server.answered_url.set()
+                elif os.environ.get("ACP_ELICIT_MODE") != "forward":
                     assert interaction["elicitation"]["action"] == "cancel", body
                 else:
                     assert interaction["elicitation"]["action"] == "accept", body
                     assert json.loads(interaction["elicitation"]["contentJson"]) == {"color": "green"}, body
                 self.server.answered_elicit.set()
             elif "askQuestion" in interaction:
-                assert interaction["stepIndex"] == 1, body
-                assert interaction["askQuestion"]["cancelled"] is True, body
+                assert interaction["stepIndex"] == (3 if self.server.answered_url.is_set() else 2), body
+                assert interaction["askQuestion"] == {"cancelled": True}, body
                 self.server.answered_question.set()
             else:
                 raise AssertionError(body)
@@ -166,6 +175,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.server.finished.set()
         elif method == "RetrieveUserQuotaSummary":
+            if self.server.answered_question.is_set():
+                self.server.host_has_form.set()
             self._json(200, {"response": {"groups": [{
                 "displayName": "Plan",
                 "buckets": [{"bucketId": "weekly", "displayName": "Weekly", "remainingFraction": 0.5}],
@@ -300,6 +311,14 @@ class Handler(BaseHTTPRequestHandler):
             return {"update": {"status": status, "fullyIdle": quiet, "trajectoryId": "traj-a6",
                                "mainTrajectoryUpdate": {"stepsUpdate": {"steps": steps}}}}
 
+        write = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_WAITING",
+                 "metadata": {"toolCall": {"id": "call_write", "name": "write_file"}},
+                 "generic": {"args": {"Path": "/work/marker"}},
+                 "requestedInteraction": {"permission": {"resource": {"action": "write_file", "target": "/work/marker"}}}}
+        emit(frame("CASCADE_RUN_STATUS_RUNNING", False, [write]))
+        assert self.server.answered_permission.wait(5), "missing permission decision"
+        write.pop("requestedInteraction")
+        write["status"] = "CORTEX_STEP_STATUS_DONE"
         park_elicit = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_WAITING",
                        "metadata": {"toolCall": {"id": "call_e", "name": "call_mcp_tool"}},
                        "generic": {"args": {"ServerName": "a6_fixture"}},
@@ -312,13 +331,60 @@ class Handler(BaseHTTPRequestHandler):
         park_question = {"type": "CORTEX_STEP_TYPE_ASK_QUESTION", "status": "CORTEX_STEP_STATUS_WAITING",
                          "metadata": {"toolCall": {"id": "call_q", "name": "ask_question"}},
                          "requestedInteraction": {"askQuestion": {"questions": [
-                             {"question": "Color?", "options": [{"id": "r", "text": "Red"}]}]}}}
-        emit(frame("CASCADE_RUN_STATUS_RUNNING", False, [park_elicit]))
+                             {"question": "Color?", "options": [{"id": "r", "text": "Red"}]},
+                             {"question": "Others?", "isMultiSelect": True,
+                              "options": [{"id": "b", "text": "Blue"}, {"id": "g", "text": "Green"}]}]}}}
+        emit(frame("CASCADE_RUN_STATUS_RUNNING", False, [write, park_elicit]))
         assert self.server.answered_elicit.wait(5), "elicitation was never answered"
-        emit(frame("CASCADE_RUN_STATUS_RUNNING", False, [done_elicit, park_question]))
-        assert self.server.answered_question.wait(5), "question was never cancelled"
+        steps = [write, done_elicit]
+        if os.environ.get("ACP_ELICIT_MODE") == "forward":
+            url = {"type": "CORTEX_STEP_TYPE_MCP_TOOL", "status": "CORTEX_STEP_STATUS_WAITING",
+                   "metadata": {"toolCall": {"id": "call_url", "name": "call_mcp_tool"}},
+                   "requestedInteraction": {"elicitation": {
+                       "mode": "url", "message": "Choose color", "url": "https://example.invalid/color"}},
+                   "mcpTool": {"serverName": "color"}}
+            steps.append(url)
+            emit(frame("CASCADE_RUN_STATUS_RUNNING", False, steps))
+            assert self.server.answered_url.wait(5)
+            url.pop("requestedInteraction")
+            url["status"] = "CORTEX_STEP_STATUS_RUNNING"
+            emit(frame("CASCADE_RUN_STATUS_RUNNING", False, steps))
+            url["status"] = "CORTEX_STEP_STATUS_DONE"
+            url["mcpTool"]["resultString"] = "green"
+            emit(frame("CASCADE_RUN_STATUS_RUNNING", False, steps))
+            emit(frame("CASCADE_RUN_STATUS_RUNNING", False, steps))
+        steps.append(park_question)
+        emit(frame("CASCADE_RUN_STATUS_RUNNING", False, steps))
+        assert self.server.answered_question.wait(5), "missing question response"
         assert self.server.cancelled.wait(5), "question cancel did not stop the invocation"
-        emit(frame("CASCADE_RUN_STATUS_IDLE", True, []))
+        self.server.sent.clear()
+        park_question.pop("requestedInteraction")
+        park_question["status"] = "CORTEX_STEP_STATUS_CANCELED"
+        emit(frame("CASCADE_RUN_STATUS_IDLE", True, steps))
+        if os.environ.get("ACP_ELICIT_MODE") == "forward":
+            # A background task requests its own decision after the host
+            # received (but has not answered) the question.
+            assert self.server.host_has_form.wait(5)
+            self.server.answered_permission.clear()
+            background = {"type": "CORTEX_STEP_TYPE_GENERIC", "status": "CORTEX_STEP_STATUS_WAITING",
+                    "metadata": {"toolCall": {"id": "call_wake", "name": "write_file"}},
+                    "requestedInteraction": {"permission": {"resource": {"action": "write_file"}}}}
+            steps.append(background)
+            emit(frame("CASCADE_RUN_STATUS_RUNNING", False, steps))
+            answered = self.server.answered_permission.wait(4)
+            assert not self.server.sent.is_set(), "unexpected continuation"
+            background.pop("requestedInteraction")
+            background["status"] = "CORTEX_STEP_STATUS_ERROR" if answered else "CORTEX_STEP_STATUS_DONE"
+            emit(frame("CASCADE_RUN_STATUS_IDLE", True, steps))
+            assert answered, "waiting for a host answer blocked the next donor call"
+            assert self.server.sent.wait(6), "accepted answer did not resume"
+            assert len(self.server.send_bodies) == 2
+            again = self.server.send_bodies[-1]
+            assert again["items"] == [{"text": "You asked:\nColor?\nMy answer: Red\nOthers?\nMy answer: Blue, Green\n"}], again
+            echo = {"type": "CORTEX_STEP_TYPE_USER_INPUT",
+                    "userInput": {"clientMessageId": again["clientMessageId"], "items": again["items"]}}
+            emit(frame("CASCADE_RUN_STATUS_RUNNING", False, steps + [echo]))
+            emit(frame("CASCADE_RUN_STATUS_IDLE", True, []))
         self.wfile.write(b"0\r\n\r\n")
         self.server.finished.set()
 
@@ -367,7 +433,7 @@ class Handler(BaseHTTPRequestHandler):
         answered = {
             "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
             "status": "CORTEX_STEP_STATUS_DONE",
-            "plannerResponse": {"thinking": "pondering...", "response": "SERVER_MODE_OK"},
+            "plannerResponse": {"messageId": "retained", "thinking": "pondering...", "response": "SERVER_MODE_OK"},
             # Counts are strings; input excludes the cache and output includes thinking.
             "metadata": {"modelUsage": {"model": "M_HELIUM_LOW", "inputTokens": "4000", "cacheReadTokens": "1000",
                                         "outputTokens": "50", "thinkingOutputTokens": "20",
@@ -537,8 +603,11 @@ def serve():
     server.stream_owner = threading.Lock()
     server.step_cancel_event = threading.Event()
     server.answers = []
+    server.answered_permission = threading.Event()
     server.answered_elicit = threading.Event()
+    server.answered_url = threading.Event()
     server.answered_question = threading.Event()
+    server.host_has_form = threading.Event()
     server.cancelled = threading.Event()
     server.compact_seen = threading.Event()
     server.subscribed = False
@@ -695,11 +764,26 @@ def drive(binary):
 
 
 def drive_interactions(binary):
-    """Elicitation parks cancel by default; forwarding is opt-in; questions cancel the invocation."""
+    """Local approval and forwarded forms are independent decisions on a catalog open."""
     text_mode = os.environ.get("ACP_ELICIT_MODE") != "forward"
+    root = tempfile.TemporaryDirectory()
+    config = os.path.join(root.name, "targets.json")
+    # Exercise a launcher alias with a configured denial.
+    launcher = binary
+    if not text_mode and os.name == "posix":
+        launcher = os.path.join(root.name, "alias")
+        os.symlink(os.path.abspath(binary), launcher)
+    with open(config, "w") as f:
+        json.dump({"targets": [{
+            "id": "fixture", "harness_label": "Fixture", "transport": "local", "acp_version": 2,
+            "command": launcher, "args": ["acp", "cascade", "--", sys.executable, "-I", __file__, "--donor"],
+            "permission_policy": "allow" if text_mode else "deny", "unlisted_models": True,
+            "elicitation": "text" if text_mode else "forward",
+        }]}, f)
     child = subprocess.Popen(
-        [binary, "acp", "cascade", "--", sys.executable, "-I", __file__, "--donor"],
+        [binary, "acp", "open", "--config", config, "fixture/session-model"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "XDG_STATE_HOME": root.name},
     )
 
     def call(i, method, **params):
@@ -717,7 +801,7 @@ def drive_interactions(binary):
 
     caps = {"elicitation": {"form": {}, "url": {}}}
     if not text_mode:
-        caps["_meta"] = {"roger.elicitation": "forward"}
+        caps["_meta"] = {"roger.toolPolicy": {"deny": []}, "roger.requestPermissions": False}
     call(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"}, capabilities=caps)
     read_until(lambda f: f.get("id") == 1 and "method" not in f)
     call(2, "session/new", cwd="/work", mcpServers=[])
@@ -726,37 +810,67 @@ def drive_interactions(binary):
          prompt=[{"type": "text", "text": "ask the fixture"}])
     read_until(lambda f: f.get("id") == 3 and "method" not in f)
 
-    text, settled, completed, elicited = "", None, [], False
-    while settled is None:
+    text, stops, completed, elicited = "", [], [], []
+    url_id, url_done = None, False
+    while len(stops) < (1 if text_mode else 2):
         line = child.stdout.readline()
         assert line, "adapter closed before settle"
         frame = json.loads(line)
+        assert frame.get("method") != "session/request_permission", frame
+        assert frame.get("method"), "unexpected prompt receipt for a form answer"
         if frame.get("method") == "elicitation/create":
             assert not text_mode, "text mode still forwarded a form"
-            elicited = True
+            if frame["params"]["mode"] == "url":
+                url_id = frame["params"]["elicitationId"]
+                child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": frame["id"],
+                                              "result": {"action": "accept"}}) + "\n")
+                child.stdin.flush()
+                continue
+            elicited.append(frame["params"]["message"])
             assert frame["params"]["mode"] == "form", frame
-            assert frame["params"]["requestedSchema"]["properties"]["color"], frame
-            assert frame["params"]["message"] == "A6 which color?", frame
+            props = frame["params"]["requestedSchema"]["properties"]
+            if "color" in props:
+                content = {"color": "green"}
+            else:
+                assert props["q0"]["oneOf"] == [{"const": "r", "title": "Red"}], props
+                assert props["q1"]["items"]["anyOf"][1] == {"const": "g", "title": "Green"}, props
+                assert stops == ["end_turn"], "asked before the donor stopped"
+                assert frame["params"]["toolCallId"] == "call_q", frame
+                # Hold the form unanswered. The donor and session are free.
+                call(4, "session/status", sessionId=CASCADE)
+                status = read_until(lambda f: f.get("id") == 4)
+                assert status["result"]["state"]["state"] == os.environ["ACP_STOP_STATE"], status
+                call(5, "quota/status")
+                background = read_until(lambda f: f.get("params", {}).get("update", {}).get("toolCallId") == "call_wake"
+                                  and f["params"]["update"].get("status") in ("completed", "failed"))
+                assert background["params"]["update"]["status"] == "failed", "unanswered form blocked a donor approval"
+                content = {"q0": "r", "q1": ["b", "g"]}
             assert frame["params"]["sessionId"] == CASCADE, frame
             child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": {
-                "action": "accept", "content": {"color": "green"}}}) + "\n")
+                "action": "accept", "content": content}}) + "\n")
             child.stdin.flush()
             continue
         if frame.get("method") == "elicitation/complete":
+            assert url_done, "announced URL completion at consent"
             completed.append(frame["params"]["elicitationId"])
             continue
         update = frame.get("params", {}).get("update", {})
+        if update.get("toolCallId") == "call_url" and update.get("status") == "completed":
+            url_done = True
         if update.get("sessionUpdate") == "agent_message_chunk":
             text += update["content"]["text"]
         if update.get("stopReason"):
-            settled = update
-    assert settled["stopReason"] == "cancelled", settled
+            stops.append(update["stopReason"])
+    assert stops == (["cancelled"] if text_mode else ["end_turn", "end_turn"]), stops
     if text_mode:
         assert not elicited and not completed
         assert "A6 which color?" in text and "color" in text, text
+        assert "Color?\n- Red\nOthers?\n- Blue\n- Green" in text, text
     else:
-        assert elicited and not completed, "only URL interactions send completion"
-    child.kill()
+        assert elicited == ["A6 which color?", "Color?\nOthers?"] and completed == [url_id], (elicited, completed)
+    child.stdin.close()
+    child.wait(timeout=8)
+    root.cleanup()
     print("ok")
 
 
@@ -1402,6 +1516,7 @@ if __name__ == "__main__":
             joined, more = recv("81")
             assert first["result"] == joined["result"], (first, joined)
             seen = until_settled(pre + more)
+            assert all(n.get("params", {}).get("update", {}).get("messageId") != "retained" for n in seen), seen
             states = [u for u in (n["params"]["update"] for n in seen if n.get("method") == "session/update")
                       if u["sessionUpdate"] == "state_update"]
             assert [u["state"] for u in states] == ["running", os.environ["ACP_STOP_STATE"]], states
@@ -1456,8 +1571,20 @@ if __name__ == "__main__":
             assert forked["result"]["sessionId"] == "22222222-3333-4444-5555-666666666666", forked
             assert "availableCommands" not in forked["result"], forked
 
+            # Rewinding active work cancels it before cutting history.
+            call(95, "session/prompt", sessionId=CASCADE, prompt=[{"type": "text", "text": "hold"}])
+            admitted, r_notes = recv(95)
+            assert admitted["result"]["messageId"]
+            while not any(n.get("params", {}).get("update", {}).get("messageId") == admitted["result"]["messageId"]
+                          for n in r_notes):
+                r_notes.append(json.loads(child.stdout.readline()))
             call(10, "session/rewind", sessionId=CASCADE, cursorId=cursor_id)
-            rewound, r_notes = recv(10)
+            rewound, more = recv(10)
+            r_notes.extend(more)
+            changes = [f.get("params", {}).get("update", {}) for f in r_notes]
+            assert [u.get("stopReason") or u["sessionUpdate"] for u in changes
+                    if u.get("stopReason") or u.get("sessionUpdate") == "session_rewound"] == [
+                        "cancelled", "session_rewound"], changes
             assert rewound["result"] == {}, rewound
             assert any(
                 n.get("params", {}).get("update", {}).get("sessionUpdate") == "available_commands_update"
@@ -1558,7 +1685,7 @@ if __name__ == "__main__":
             with open(record_file) as rec_in:
                 recorded = json.load(rec_in)
             said = [i.get("text", "/compact") for body in recorded["sends"] for i in body["items"]]
-            assert said == ["go", "steer", "next", "/compact", "hold", "hold", "hold"], said
+            assert said == ["go", "steer", "next", "hold", "/compact", "hold", "hold", "hold"], said
             assert recorded["started"][0]["agentScriptItem"]["name"] == "bridge", recorded["started"]
             assert recorded["sends"][0]["media"] == [{"inlineData": "iVBORw0KGgo=", "mimeType": "image/png"}]
             assert recorded["sends"][0]["cascadeConfig"]["plannerConfig"]["planModel"] == "M_HELIUM_LOW", recorded["sends"]

@@ -47,7 +47,21 @@ the three live runs above do not establish when the donor sends them.
 required. Roger answered locally. Allow produced a marker, output and exit 0.
 Deny produced native `declined`, no process ID, no exit code and no file.
 This proves enforcement without a prompt in the outer host. It does not
-establish late-reply handling. Antigravity's allow-once path is not denial proof.
+establish late-reply handling.
+
+On Antigravity 1.6.4 both native `write_file` calls requested permission with
+the [private approval settings](agy.md#native-questions-and-approvals).
+The allowed file contained `VERIFIED`. The denied tool failed and the file
+was absent. No outer host prompt was needed.
+
+## Antigravity 1.6.4: questions, URLs and rewind
+
+A disposable ACPv2 host opened Neon via the [local Cascade target](agy.md#target) on 26 December 2026.
+
+- **Single and multiple choice.** With `ask_question` enabled, the native tool ended cancelled and the invocation stopped before Roger offered the form. Two status reads while the host withheld its answer confirmed no active work. Selecting ID `2` produced `Pear`; selecting `2` and `3` on another form produced `Pear, Plum`. The answers appeared as new user messages in the original sessions. Closing an unanswered session withdrew the form. A late answer left the session saved.
+- **Background request.** The [controlled Cascade peer](../../../tests/acp_cascade.py) waited for the host to receive the form and then requested approval for another write. Roger denied the new call and the host saw the failed row before answering the form. This ordering came from the peer, not a live background task.
+- **URL.** A local MCP 2026-07-28 stdio server returned `input_required` and a loopback URL. After consent the server received a second call with the original state and waited for a separate HTTP POST. The old adapter announced completion before the POST. With the fix, the host saw no completion until the server received `green` and returned the result. Roger then sent one `elicitation/complete` with the original ID. Declining produced no completion. The older standalone MCP `elicitation/create` received an immediate donor cancellation, not an ACP request.
+- **Active rewind.** Save the first reply's `after` cursor. Hold a lent call during the second prompt and write a workspace receipt. The earlier adapter emitted the rewind before cancelled rows. Now the loan is withdrawn, the tool ends cancelled and the host sees `stopReason: "cancelled"` before `session_rewound` and success. Reusing the cursor returns `-32602`. Cold replay kept the first exchange and omitted the second. The receipt survived.
 
 ## Interrupt work and then continue
 

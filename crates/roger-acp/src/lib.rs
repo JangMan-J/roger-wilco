@@ -325,6 +325,7 @@ async fn ingest(
     state.msp_adapter = open_policy.msp_adapter;
     state.own_adapter = open_policy.own_adapter;
     state.elicitation = open_policy.elicitation;
+    state.permission_policy = open_policy.permission_policy;
     let accepts_policy =
         open_policy.tool_policy.is_some() || spec.is_some_and(|s| s.deny_policy.is_some());
     state.policy = open_policy
@@ -770,6 +771,7 @@ impl Subagents {
 #[derive(Default)]
 struct Ingress {
     policy: Option<interaction::Policy>,
+    permission_policy: catalog::PermissionPolicy,
     elicitation: Option<catalog::ElicitationPolicy>,
     forward_forms: bool,
     question_serial: u64,
