@@ -90,6 +90,8 @@ description: Antigravity agent for coding and file management
 mainAgent: true
 subagent: false
 excludeDefaultComponents: true
+tools:
+  - generate_image
 ---
 
 # System Prompt
@@ -144,14 +146,11 @@ The host supplies its own skills on Cascade. Leaving donor skill and command men
 
 **Recognition.** Send a text instruction and an ACP image block in `session/prompt`. Roger sends the base64 bytes as `media[].inlineData` with `mimeType`. The older nested `imageData` shape was accepted but arrived empty. Through `roger acp open agy/gemini-4-neon`, Neon read eight random digits and their color from a PNG and called a lent host tool in the same response.
 
-**Generation is opt-in.** Add just this list to the staged bridge frontmatter, keeping `excludeDefaultComponents: true`, `mainAgent: true` and `subagent: false`:
+**Generation.** The bridge above explicitly adds `generate_image`. It does not restore the default tool set. Remove that two-line `tools` list to disable native generation without losing image input. The tool can spend image quota independently of text requests.
 
-```yaml
-tools:
-  - generate_image
-```
+The first test used the same bridge in a private target copy, with delegation off by default in `open`. The native tool named `gemini-nano-banana-3` and returned a generated file. Roger sent the image as `tool_call_update.content[].content` on completion. The decoded 1024 × 1024 JPEG matched the generated file byte for byte. One attempt returned HTTP 503 for model capacity; the failed call had no image. This verifies the direct tool, not how the vendor runs it internally.
 
-The test used a private target copy, with delegation off by default in `open`. The native tool named `gemini-nano-banana-3` and returned a generated file. Roger sent the image as `tool_call_update.content[].content` on completion. The decoded 1024 × 1024 JPEG matched the generated file byte for byte. One attempt returned HTTP 503 for model capacity; the failed call had no image. With the same tool enabled, a second recognition check returned the fresh digits, color and the exact value from a lent tool. This verifies the direct tool, not how the vendor runs it internally.
+The installed build (`ae85179`) then ran all three checks together on the normal `agy` target. A bare ACPv2 host sent a new PNG and lent a marker tool. In one request Neon returned the exact digits, color and marker, plus a 381,302-byte JPEG matching the generated file. The host read the bytes from the tool update before the disposable session was deleted. A path in the text reply can expire with the private overlay; use the image block instead.
 
 For file-backed output Roger reads only a regular file in the session's own `brain/<id>` directory on Unix, not arbitrary paths supplied by a tool. It recognizes JPEG, PNG and WebP signatures up to 8 MiB. Missing or unsupported images leave the raw tool result intact.
 
