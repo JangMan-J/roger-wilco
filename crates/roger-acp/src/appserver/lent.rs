@@ -206,7 +206,8 @@ impl Opening {
 /// The donor's `item/tool/call` as the client's `tools/call`.
 pub(super) fn call(next: u64, server: &str, sid: &str, p: &Value) -> (String, Value) {
     let key = format!("roger:call:{next}");
-    let params = json!({"name":host_name(p["tool"].as_str().unwrap_or_default()),"arguments":p["arguments"],"_meta":meta()});
+    let mut params = json!({"name":host_name(p["tool"].as_str().unwrap_or_default()),"arguments":p["arguments"],"_meta":meta()});
+    params["_meta"]["progressToken"] = json!(key);
     let mut request = message(&key, server, "tools/call", params);
     request["params"]["sessionId"] = json!(sid);
     request["params"]["toolCallId"] = p["callId"].clone();

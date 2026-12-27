@@ -432,6 +432,10 @@ impl Bridge {
                 }
                 out
             }
+            "mcp/message" if id.is_null() => {
+                self.progress(p);
+                Vec::new()
+            }
             _ if id.is_null() => Vec::new(),
             "session/new" => self.new_session(id, p),
             "session/resume" => self.resume(id, &sid, p),
@@ -1665,6 +1669,22 @@ impl Bridge {
         }
         let kind = LentKind::Elicitation;
         self.put(number, sid, request, "elicitation/create", body, kind)
+    }
+
+    /// Pass on the client's progress while the donor still waits for that call. The shared
+    /// layer has matched the request to its server. An answered or withdrawn call is no
+    /// longer held, so late progress ends here.
+    fn progress(&mut self, note: &Value) {
+        let held = note["requestId"]
+            .as_str()
+            .and_then(|key| self.lent.get(key));
+        let Some(lent) = held else { return };
+        let LentKind::Mcp(ask, _) = &lent.kind else {
+            return;
+        };
+        if let Some(body) = mcp_bridge::progress(ask, note) {
+            self.ask(lent.donor, Asked::Quiet, "mcp_message", body);
+        }
     }
 
     fn answered_by_client(&mut self, frame: &Value) -> Vec<Value> {

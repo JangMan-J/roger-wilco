@@ -70,8 +70,6 @@ pub(super) fn route(name: &str, message: &Value) -> Route {
         Some(Value::Object(meta)) => meta,
         _ => Map::new(),
     };
-    // Progress would be reported to a token of the donor's, on a channel it does not have.
-    meta.remove("progressToken");
     let call = meta.get(CALL_ID).and_then(Value::as_str).map(str::to_owned);
     for (key, value) in [
         ("protocolVersion", json!(VERSION)),
@@ -126,6 +124,23 @@ pub(super) fn answered(message: &Value, frame: &Value) -> Value {
         Some(error) => reply(message, Err(error.clone())),
         None => reply(message, Ok(inner["result"].clone())),
     }
+}
+
+/// The client's progress on a call, as the donor's MCP client takes it. `None` unless the
+/// donor offered a token with that very call, a string or an integer, and this names it.
+/// Tokens repeat between donors, so the token never selects the call.
+pub(super) fn progress(ask: &Value, note: &Value) -> Option<Value> {
+    let offered = ask
+        .pointer("/message/params/_meta/progressToken")
+        .filter(|t| t.is_string() || t.is_i64() || t.is_u64())?;
+    if note["method"] != "notifications/progress"
+        || note.pointer("/params/progressToken") != Some(offered)
+    {
+        return None;
+    }
+    let message =
+        json!({"jsonrpc":"2.0","method":"notifications/progress","params":note["params"]});
+    Some(json!({"server_name":ask["server_name"],"message":message}))
 }
 
 /// The bare tool behind the donor's name for one the client lends.

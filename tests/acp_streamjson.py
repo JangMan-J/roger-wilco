@@ -394,7 +394,9 @@ def drive(roger):
     c.until(lambda f: c.calls, since)
     call = c.calls[0]["params"]
     assert (call["serverId"], call["sessionId"], call["toolCallId"]) == ("srv", sid, "call_lent"), call
-    assert call["params"]["_meta"]["claudecode/toolUseId"] == "call_lent" and "progressToken" not in call["params"]["_meta"]
+    # The token goes along as the donor offered it. It is not the request's own id.
+    assert call["params"]["_meta"]["claudecode/toolUseId"] == "call_lent" and call["params"]["_meta"]["progressToken"] == 2
+    assert call["requestId"] not in (2, "2"), call
     [mark] = c.hello["capabilities"]["session"]["_meta"]
     steer = lambda target: {"_meta": {mark: target}}
     assert c.reply(c.prompt(sid, "x", **steer("stale")))["error"]["code"] == -32000

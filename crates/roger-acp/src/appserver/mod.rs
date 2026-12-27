@@ -87,8 +87,12 @@ enum Asked {
 /// A request to the client that has not been answered.
 enum Lent {
     List(Box<lent::Opening>),
-    /// The donor's request id, to be answered with the tool's result, and its thread.
-    Call(Value, String),
+    /// The donor request awaiting a tool result, and the row it belongs to.
+    Call {
+        donor: Value,
+        thread: String,
+        tool: String,
+    },
 }
 
 impl Asked {
@@ -328,6 +332,7 @@ impl Bridge {
             "session/close" => self.close(id, &sid),
             "session/cancel" => self.cancel(&sid),
             "$/cancel_request" if id.is_null() => self.cancel_request(&p["requestId"]),
+            "mcp/message" if id.is_null() => self.progress(p).into_iter().collect(),
             _ if id.is_null() => Vec::new(),
             "session/prompt" => self.prompt(id, &sid, p),
             "session/set_config_option" => self.select(id, &sid, p),
@@ -481,8 +486,15 @@ impl Bridge {
     /// Take back the lent tool calls the client still holds for a thread.
     fn withdraw(&mut self, sid: &str) -> Vec<Out> {
         let mut out = self.permissions.withdraw(sid, None);
+        out.extend(self.withdraw_lent(sid, None));
+        out
+    }
+
+    fn withdraw_lent(&mut self, sid: &str, item: Option<&str>) -> Vec<Out> {
+        let mut out = Vec::new();
         self.lent.retain(|key, step| {
-            let held = matches!(step, Lent::Call(_, thread) if thread == sid);
+            let held = matches!(step, Lent::Call { thread, tool, .. }
+                if thread == sid && item.is_none_or(|id| id == tool));
             if held {
                 out.push(Out::Client(crate::acp::cancel(key.clone())));
             }
@@ -988,6 +1000,34 @@ impl Bridge {
         Vec::new()
     }
 
+    // The ACP boundary checked the live (serverId, requestId) pair. The
+    // adapter is the MCP consumer for a lent tool, not the native MCP client.
+    fn progress(&self, note: &Value) -> Option<Out> {
+        let key = note["requestId"].as_str()?;
+        let Lent::Call { thread, tool, .. } = self.lent.get(key)? else {
+            return None;
+        };
+        let params = &note["params"];
+        if note["method"] != "notifications/progress"
+            || params["progressToken"] != key
+            || !params["progress"].is_number()
+        {
+            return None;
+        }
+        let mut output = json!({"progress":params["progress"]});
+        if params["total"].is_number() {
+            output["progressTotal"] = params["total"].clone();
+        }
+        if params["message"].is_string() {
+            output["progressMessage"] = params["message"].clone();
+        }
+        Some(update(
+            thread,
+            json!({"sessionUpdate":"tool_call_update",
+            "toolCallId":tool,"rawOutput":output}),
+        ))
+    }
+
     fn answered_by_client(&mut self, frame: &Value) -> Vec<Out> {
         if let Some(out) = self.login_reply(frame) {
             return out;
@@ -1003,7 +1043,7 @@ impl Bridge {
                 Ok(()) => self.list_or_start(opening),
                 Err(message) => vec![error(opening.client, -32603, message)],
             },
-            Lent::Call(donor, _) => vec![donor_reply(donor, lent::outcome(frame))],
+            Lent::Call { donor, .. } => vec![donor_reply(donor, lent::outcome(frame))],
         }
     }
 
@@ -1630,9 +1670,19 @@ impl Bridge {
                 else {
                     return vec![donor_reply(id, lent::failed("No such lent tool"))];
                 };
+                let Some(tool) = p["callId"].as_str().filter(|s| !s.is_empty()) else {
+                    return vec![donor_reply(id, lent::failed("Missing tool call ID"))];
+                };
                 self.next += 1;
                 let (key, request) = lent::call(self.next, server, sid, p);
-                self.lent.insert(key, Lent::Call(id, sid.into()));
+                self.lent.insert(
+                    key,
+                    Lent::Call {
+                        donor: id,
+                        thread: sid.into(),
+                        tool: tool.into(),
+                    },
+                );
                 vec![Out::Client(request)]
             }
             // A donor's question is not held: it goes to the person as it came, the
@@ -1834,6 +1884,16 @@ impl Bridge {
                     .into_iter()
                     .map(|body| update(&sid, body))
                     .collect();
+                // An interrupted item can finish before the prompt does.
+                // Retire its loan before publishing the final row.
+                if done
+                    && p["item"]["type"] == "dynamicToolCall"
+                    && let Some(id) = p["item"]["id"].as_str()
+                {
+                    let mut out = self.withdraw_lent(&sid, Some(id));
+                    out.extend(items);
+                    return out;
+                }
                 if p["item"]["type"] != "contextCompaction" {
                     return items;
                 }

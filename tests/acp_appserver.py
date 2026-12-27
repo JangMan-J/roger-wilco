@@ -474,7 +474,18 @@ class Face(unittest.TestCase):
                     pass
                 else:
                     calls.append(p)
+                    token = p["params"]["_meta"]["progressToken"]
+
+                    def progress(server, offered, n):
+                        send(method="mcp/message", params={
+                            "method": "notifications/progress", "serverId": server, "requestId": p["requestId"],
+                            "params": {"progressToken": offered, "progress": n, "total": 5, "message": "Reading"}})
+
+                    progress("other", token, 1)
+                    progress(p["serverId"], "wrong", 2)
+                    progress(p["serverId"], token, 3)
                     send(id=message["id"], result={"result": {"content": [{"type": "text", "text": "X"}]}})
+                    progress(p["serverId"], token, 4)
             return message
 
         def until(done):
@@ -639,6 +650,9 @@ class Face(unittest.TestCase):
             by.setdefault(u["sessionUpdate"], []).append(u)
         calls_seen = [u for u in by["tool_call_update"] if u.get("status")]
         self.assertEqual((calls_seen[0]["status"], calls_seen[-1]["status"]), ("in_progress", "completed"))
+        self.assertEqual([(u["toolCallId"], u["rawOutput"]) for u in by["tool_call_update"]
+                          if "progress" in (u.get("rawOutput") or {})],
+                         [("call1", {"progress": 3, "progressTotal": 5, "progressMessage": "Reading"})])
         # Roger's own attribution names the lent server on the donor's row.
         self.assertTrue(any(u.get("_meta", {}).get("roger/mcp") == {
             "scope": "tool", "serverId": "s1", "serverName": "workspace", "toolName": "mcp__files__read",
