@@ -22,6 +22,8 @@ usage:
   roger acpx msp -- PROGRAM [ARG]...    Translate an MSP stdio host to ACPv2
   roger acpx appserver [--strip-workspace-tools] [--config JSON] -- PROGRAM [ARG]...
                                         Translate an app-server stdio donor to ACPv2
+  roger acpx streamjson [--config-dir DIR] -- PROGRAM [ARG]...
+                                        Translate a stream-json stdio donor to ACPv2
   roger acpx cascade -- PROGRAM [ARG]... Translate a cascade loopback host to ACPv2
   roger acpx proxy                      Forward ACPv2 as one proxy in a conductor's chain
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
@@ -875,6 +877,7 @@ async fn dispatch(args: &[String]) -> Result<(), String> {
         "agent" => until_shutdown(run_agent(rest)).await,
         "msp" => until_shutdown(crate::msp::run(rest)).await,
         "appserver" => until_shutdown(crate::appserver::run(rest)).await,
+        "streamjson" => until_shutdown(crate::streamjson::run(rest)).await,
         "cascade" => until_shutdown(crate::cascade::run(rest)).await,
         "proxy" => until_shutdown(crate::proxy::run(rest)).await,
         "serve" => run_serve(rest).await,
@@ -901,7 +904,7 @@ pub fn run(args: &[String]) -> i32 {
     if args.first().is_some_and(|command| {
         matches!(
             command.as_str(),
-            "open" | "msp" | "cascade" | "lend" | "appserver" | "proxy"
+            "open" | "msp" | "cascade" | "lend" | "appserver" | "streamjson" | "proxy"
         )
     }) {
         // One process per connection: do not multiply host CPU count by N.
@@ -917,7 +920,15 @@ pub fn run(args: &[String]) -> i32 {
     let connecting = args.first().is_some_and(|arg| {
         matches!(
             arg.as_str(),
-            "connect" | "open" | "agent" | "msp" | "cascade" | "lend" | "appserver" | "proxy"
+            "connect"
+                | "open"
+                | "agent"
+                | "msp"
+                | "cascade"
+                | "lend"
+                | "appserver"
+                | "streamjson"
+                | "proxy"
         )
     });
     let result = rt.block_on(dispatch(args));

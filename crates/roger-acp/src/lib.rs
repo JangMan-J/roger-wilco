@@ -30,6 +30,7 @@ mod recovery;
 pub mod sidecar;
 mod state;
 mod steering;
+mod streamjson;
 mod synthesis;
 mod target;
 mod vendor;
