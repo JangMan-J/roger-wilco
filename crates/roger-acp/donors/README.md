@@ -10,11 +10,13 @@ You have not been here before, and whoever comes next has not either. Take one e
 
 [Routes tried for six donors](equivalence.md) records native requests, alternate interfaces, refusals, effect checks and the next untested approach. Per-donor launch configurations and live session findings: [Antigravity (`agy`)](agy.md), [Claude Code](claude.md), [Codex](codex.md), [Grok Build](grok.md), [Kimi Code](kimi.md), and [Muse Code](muse.md).
 
+[Wire a new harness](wiring.md) covers route selection, private discovery, tool lending, cold resume and installation.
+
 ## One step
 
 1. Read the entry. What it says was tried, do not try again on the same version.
-2. Try the next way in. The donor's own documents first, then what it sends and receives, then its binary.
-3. If the donor refuses, write down what it said and try anyway. Send what would have come next, as if it had not refused. See whether the thing happened in spite of the error. Then try the donor's other ways of speaking. An error is a record of what the donor said. What it does is the answer.
+2. Read the donor documents and retained traffic. For an opaque build, trace the relevant symbols and disassembly or bundled handler before making a new live call. Prefer a focused live check to building a synthetic peer.
+3. If the donor refuses, record the request, reply and any effect. Identify the layer that refused. Check prerequisites and compare one documented alternative at a time in a disposable workspace. Respect permission and account boundaries.
 4. Look at what happened: the file, the process, the answer that streamed back. Not at what was reported.
 5. Change the entry to what is now true, with the version, the exact message sent and the exact reply, or, if nothing was sent yet, the name found and where. Put in the next way in.
 

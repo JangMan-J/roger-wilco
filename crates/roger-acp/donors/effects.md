@@ -31,7 +31,11 @@ inner MCP result and check the visible result and terminal status.
 On three Antigravity calls the same step returned `rawOutput.progress: 1` and
 `progressTotal: 2` with its original call ID. These were terminal patches;
 they do not demonstrate intermediate rendering. No such effect was established
-for Codex, Claude or Kimi. Kimi and Claude offered no token on these calls.
+for Codex, Claude or Kimi. None offered the host a token on the checked calls.
+Those attempts do not test valid progress. In a separate native stream-json
+capture (2.1.358), `mcp_message` carried `tools/call` with
+`_meta.progressToken: 2`. [The stream adapter](../src/streamjson/mcp_bridge.rs)
+removes that field. A host trace alone cannot tell whether a donor supplied it.
 
 [The stdio relay test](../../../tests/acp_lend.py) exposed a routing error:
 a notification for another server with a matching request ID reached the
