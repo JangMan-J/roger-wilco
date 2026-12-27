@@ -540,7 +540,6 @@ struct Bridge {
     daemon_info: Option<std::path::PathBuf>,
     agent_name: Option<String>,
     agent_script: Option<Value>,
-    agent_script_checked: bool,
     catalog: ModelCatalog,
     host: Option<Arc<SidecarClient>>,
     sessions: HashMap<String, Session>,
@@ -705,8 +704,17 @@ impl Bridge {
                 profile::wait_daemon_endpoint(daemon_dir, daemon_info, self.bootstrap_timeout)
                     .await?;
             host.set_endpoint(port, token);
-            self.bootstrapped = true;
             self.load_catalog_and_agent().await;
+            // A named agent can be the only thing keeping workspace tools off a
+            // loan-bearing session. Do not start with defaults or cache a miss.
+            if let Some(name) = &self.agent_name
+                && self.agent_script.is_none()
+            {
+                return Err(format!(
+                    "GetAgentScripts did not resolve configured agent {name:?}"
+                ));
+            }
+            self.bootstrapped = true;
             return Ok(());
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
@@ -746,18 +754,15 @@ impl Bridge {
         {
             self.catalog = ModelCatalog::from_donor(&v);
         }
-        if !self.agent_script_checked {
-            self.agent_script_checked = true;
-            if let Some(wanted) = self.agent_name.clone()
-                && let Ok((200..300, v)) = self.call_status("GetAgentScripts", json!({})).await
-            {
-                self.agent_script = v["agentScripts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|item| item["name"].as_str() == Some(wanted.as_str()))
-                    .cloned();
-            }
+        if let Some(wanted) = &self.agent_name
+            && let Ok((200..300, v)) = self.call_status("GetAgentScripts", json!({})).await
+        {
+            self.agent_script = v["agentScripts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|item| item["name"].as_str() == Some(wanted.as_str()))
+                .cloned();
         }
     }
 
@@ -1305,9 +1310,14 @@ impl Bridge {
                                 .and_then(|v| v["steps"].as_array().cloned())
                                 .unwrap_or_default();
                             out.extend(
-                                project::replay_steps(&sid, &steps, self.client_rewind)
-                                    .into_iter()
-                                    .map(Out::Client),
+                                project::replay_steps(
+                                    &sid,
+                                    &steps,
+                                    self.client_rewind,
+                                    self.daemon_dir.as_deref(),
+                                )
+                                .into_iter()
+                                .map(Out::Client),
                             );
                         }
                         self.open_stream(&sid);
@@ -1792,6 +1802,7 @@ impl Bridge {
         if session.streaming {
             return;
         }
+        session.seen.daemon_dir.clone_from(&self.daemon_dir);
         session.streaming = true;
         let Some(host) = self.host.clone() else {
             return;
@@ -2159,7 +2170,6 @@ async fn serve(
         daemon_info,
         agent_name,
         agent_script: None,
-        agent_script_checked: false,
         catalog: ModelCatalog::default(),
         host: Some(host),
         sessions: HashMap::new(),

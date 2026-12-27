@@ -84,20 +84,21 @@ roger-wilco = { version = "0.1.9", bins = ["roger", "wilco"], locked = true }
 {
   "targets": [
     {
-      "id": "agy",
-      "harness_label": "Antigravity",
+      "id": "my-agent",
+      "harness_label": "My Agent",
       "transport": "local",
-      "command": "agy",
-      "args": ["acp", "--process-per-session"],
-      "hook_args": []
+      "command": "my-agent",
+      "args": ["acp"]
     }
   ]
 }
 ```
 
-如果目标定义了 `hooks`，Roger 只在实时会话中追加 `hook_args`，并把 `{overlay}` 替换为该会话的叠加目录。模型发现只使用 `args`。旧式的 `command` 数组和 `hooks.extra_args` 仍然可用。每份参数列表只放在一处，避免重复。
+对于 Antigravity，请复制[完整的 `agy` 目标配置](crates/roger-acp/donors/agy.md#target)。它通过 `roger acp cascade` 运行 `agy server run`。同一页还提供备选的 `agy acp` 目标；只有在你配置后，Roger 才会使用它。该配置会放置一个 `bridge` 智能体，使 Antigravity 自带的工作区工具不进入会话。如果 Antigravity 没有报告这个智能体，Roger 会返回错误，而不会打开会话。请保留 ID `agy`，工具出借依赖它。
 
-要直接运行智能体，使用 `roger acp agent -- PROGRAM [ARG]...`。在 `wilco` 运行时，`roger acp serve -- PROGRAM [ARG]...` 会让它可供 `roger acp connect --local` 或 `roger acp connect --peer ID32` 使用。
+如果目标定义了 `hooks`，Roger 只在实时会话中追加 `hook_args`，并把 `{overlay}` 替换为该会话的叠加目录。模型发现不追加 `hook_args`。使用 `--home-overlay` 和 `--agent-name` 的 Cascade 目标在发现模型时也会暂存静态文件，但不会启动钩子服务。旧式的 `command` 数组和 `hooks.extra_args` 仍然可用。每份参数列表只放在一处，避免重复。
+
+要直接运行智能体，使用 `roger acp agent -- PROGRAM [ARG]...`。在 `wilco` 运行时，`roger acp serve -- PROGRAM [ARG]...` 会让它可供 `roger acp connect --local` 或 `roger acp connect --peer ID32` 使用。两者也接受 `--target ID`。既没有指定目标也没有指定程序时，它们使用 `ROGER_ACP_AGENT`；如果该变量也未设置，则报错退出。
 
 ### 接入 MSP 宿主
 
@@ -111,10 +112,18 @@ roger-wilco = { version = "0.1.9", bins = ["roger", "wilco"], locked = true }
   "transport": "local",
   "acp_version": 2,
   "command": "roger",
-  "args": ["acp", "msp", "--", "muse", "serve"],
-  "subagents": true
+  "args": ["acp", "msp", "--client-hooks", "--", "muse", "serve",
+           "--trust-workspace", "--disable-write", "--disable-shell",
+           "-c", "agents.execution_capacity=1", "-c", "run.workflow_trigger_mode=\"off\"",
+           "-c", "run.subagent_delegation_mode=\"off\"", "-c", "tools.web_search.mode=\"off\"",
+           "-c", "tools.web_fetch.enabled=false", "-c", "run.reminder_roster=[]"],
+  "env": {"MUSE_NO_AUTO_UPDATE": "1"},
+  "subagents": false,
+  "elicitation": "forward"
 }
 ```
+
+此示例只适用于可信工作区。`--client-hooks` 要求 Muse 授予实验性 API 并确认工具钩子注册，否则 Roger 会拒绝初始化。未开启钩子的 MSP 和直接运行 `muse acp` 的方式仍然可用，但不提供这层保护。
 
 这条路由用于文本提示词、实时的模型与推理强度选择、流式回复和原生工具控制。当工具可以手动转入后台、或已经在后台时，Roger 提供取消操作。它会等待宿主接受停止请求，并报告恰好那个条目已取消。转入后台和停止是两个独立操作：如果停止失败，工具可能仍在运行。Roger 不会以中断整个会话作为兜底。
 
@@ -126,7 +135,7 @@ roger-wilco = { version = "0.1.9", bins = ["roger", "wilco"], locked = true }
 
 对于能同时处理两条 v1 提示词的本地智能体，在目标配置中设置 `"v1_steering": true`。Roger 通过 `roger acp open <key>` 启动智能体。只有智能体选择 v1 且客户端也启用此功能时，才能在进行中的回合里插入一条文本指令。Pi-ACP 会在 `/acpx-options` 中显示是否可以插入。
 
-在 `initialize` 时把 `capabilities._meta["pi.sameTurnSteering"]` 设为 `"messageId/1"`，并检查回复中 `capabilities.session._meta` 里的同一个值。发送额外的 `session/prompt` 时，使用新的 `idempotencyKey`、一个文本块，并把 `_meta["pi.sameTurnSteering"]` 设为**主**回执的 `messageId`。迟到的指令无法引导下一个回合。确认插入的指令有自己的回执，但共享主回合的最终空闲状态。有些智能体（包括 Antigravity）会在被引导的回答仍在流式输出时就结束第一个请求。在那个 `end_turn` 之后，同一会话的前台输出会重新启动十秒等待，等第二个回复。模型目录和用量更新不会重启等待，取消之后的输出也不会。等待超时后，Roger 断开连接。不要把这条指令当作新提示词重发。
+在 `initialize` 时把 `capabilities._meta["pi.sameTurnSteering"]` 设为 `"messageId/1"`，并检查回复中 `capabilities.session._meta` 里的同一个值。发送额外的 `session/prompt` 时，使用新的 `idempotencyKey`、一个文本块，并把 `_meta["pi.sameTurnSteering"]` 设为**主**回执的 `messageId`。迟到的指令无法引导下一个回合。确认插入的指令有自己的回执，但共享主回合的最终空闲状态。有些智能体（包括通过 `agy acp` 运行的 Antigravity）会在被引导的回答仍在流式输出时就结束第一个请求。在那个 `end_turn` 之后，同一会话的前台输出会重新启动十秒等待，等第二个回复。模型目录和用量更新不会重启等待，取消之后的输出也不会。等待超时后，Roger 断开连接。不要把这条指令当作新提示词重发。
 
 最终空闲状态只携带一组词元计数。主结果完整时 Roger 采用主结果，否则在引导结果完整时采用引导结果。它不会把可能重叠的计数相加。如果主请求已经返回 `end_turn`，而剩余请求确认了一次会话级取消，空闲状态报告 `cancelled`。只取消指令本身，则主结果保持完整。
 

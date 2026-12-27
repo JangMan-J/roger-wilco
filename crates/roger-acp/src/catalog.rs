@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::{
     AcpAgentConfig,
-    hooks::HookSpec,
+    hooks::{HookSpec, OverlaySpec},
     outcome::{DiagnosticRule, OutcomeSpec},
     probe,
     sidecar::{SetupMetaSpec, SidecarRpcSpec},
@@ -534,6 +534,9 @@ impl TargetSpec {
             "bin_mtime_ns": mtime_ns,
         });
         if let Some(obj) = payload.as_object_mut() {
+            if let Some(overlay) = self.discovery_overlay() {
+                obj.insert("discovery_overlay".into(), json!(overlay));
+            }
             if let Some(prefix) = &self.model_prefix {
                 obj.insert("model_prefix".into(), json!(prefix));
             }
@@ -584,6 +587,30 @@ impl TargetSpec {
             context_usage: self.context_usage.clone(),
             sidecar_client: None,
         }
+    }
+
+    /// Native Cascade resolves an explicitly selected agent before replying to
+    /// session/new. Discovery needs the same staged files, not the hook broker.
+    fn discovery_overlay(&self) -> Option<&OverlaySpec> {
+        let TargetRoute::Local { command, .. } = &self.route else {
+            return None;
+        };
+        if !self.is_roger_v2_adapter(&["cascade"]) {
+            return None;
+        }
+        let mut options = command
+            .iter()
+            .skip(3)
+            .take_while(|arg| arg.as_str() != "--");
+        if !options.clone().any(|arg| arg == "--home-overlay")
+            || !options.any(|arg| arg == "--agent-name")
+        {
+            return None;
+        }
+        self.hooks
+            .as_ref()
+            .map(|hooks| &hooks.overlay)
+            .filter(|overlay| !overlay.staged_files.is_empty())
     }
 
     fn is_roger_v2_adapter(&self, adapters: &[&str]) -> bool {
@@ -1177,6 +1204,19 @@ pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<C
 async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Probed, String> {
     let Some((LocalAdapter::Acp, config)) = target.local_config() else {
         return Err("catalog probe requires a local target".into());
+    };
+    let overlay = target
+        .discovery_overlay()
+        .map(|spec| {
+            let dir = tempfile::tempdir().map_err(|e| format!("catalog overlay: {e}"))?;
+            spec.stage_files(dir.path())
+                .map_err(|e| format!("catalog overlay: {e}"))?;
+            Ok::<_, String>((dir, &spec.env_key))
+        })
+        .transpose()?;
+    let config = match &overlay {
+        Some((dir, key)) => config.env(*key, dir.path().to_string_lossy().into_owned()),
+        None => config,
     };
     let auth = target.auth_request();
     let result = probe::catalog(&config, target.acp_version, &target.id, refresh, auth).await?;

@@ -19,12 +19,14 @@ usage:
   roger acpx list [--json] [--target ID [--candidate MODEL]] [--refresh] [--no-probe] [--config PATH] [--cache PATH]
   roger acpx list --stream [--target ID] [--config PATH] [--cache PATH]
   roger acpx open [--config PATH] [--data-dir DIR] [--socket PATH] [--id CLIENT_ID] [--agent-default] <KEY>
-  roger acpx msp -- PROGRAM [ARG]...    Translate an MSP stdio host to ACPv2
+  roger acpx msp [--client-hooks] -- PROGRAM [ARG]...
+                                        Translate an MSP stdio host to ACPv2
   roger acpx appserver [--strip-workspace-tools] [--config JSON] -- PROGRAM [ARG]...
                                         Translate an app-server stdio donor to ACPv2
   roger acpx streamjson [--config-dir DIR] -- PROGRAM [ARG]...
                                         Translate a stream-json stdio donor to ACPv2
-  roger acpx cascade -- PROGRAM [ARG]... Translate a cascade loopback host to ACPv2
+  roger acpx cascade [--home-overlay] [--agent-name NAME] -- PROGRAM [ARG]...
+                                        Translate a cascade loopback host to ACPv2
   roger acpx proxy                      Forward ACPv2 as one proxy in a conductor's chain
   roger acpx agent [--env KEY=VALUE]... [--program PROGRAM] [--arg ARG]...
                   [--synthesize] [-- PROGRAM [ARG]...]
@@ -42,8 +44,8 @@ Use <target>/<model> or acpx/<target>/<model> for open.
 For a local row with agent_default:true, open --agent-default <target>/default leaves model selection to the agent.
 The subagents setting defaults to false for open and true for agent and serve.
 --local routes to roger acpx serve on this peer.sock without pairing.
-agent and serve default to the local peer and `ROGER_ACP_AGENT`.
-Use --target ID [--config PATH] instead of a program to launch a configured local target.
+agent and serve launch --target ID [--config PATH], a named program or `ROGER_ACP_AGENT`.
+With none of these they stop with an error. serve defaults to the local peer.
 --discoverable advertises ACPx in lfg.acpx for 5m, using native v2 or adapting a v1 agent.
 --discover-group or ROGER_ACP_DISCOVERY_GROUP overrides the group.";
 
@@ -79,37 +81,13 @@ fn parse_env_kv(text: &str) -> Result<(String, String), String> {
     Ok((name.to_string(), value.to_string()))
 }
 
-fn default_agent() -> (String, Vec<String>) {
-    if let Ok(spec) = std::env::var("ROGER_ACP_AGENT") {
-        let mut parts = spec.split_whitespace();
-        if let Some(program) = parts.next() {
-            return (
-                program.to_string(),
-                parts.map(str::to_string).collect::<Vec<_>>(),
-            );
-        }
-    }
-    (
-        "agy".to_string(),
-        vec!["acp".to_string(), "--process-per-session".to_string()],
-    )
-}
-
-#[test]
-fn default_agent_isolates_sessions() {
-    if std::env::var_os("ROGER_ACP_AGENT").is_some() {
-        // Isolate the override without mutating the other tests' environment.
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .env_remove("ROGER_ACP_AGENT")
-            .arg("default_agent_isolates_sessions")
-            .status()
-            .unwrap();
-        assert!(status.success());
-    } else {
-        let (program, args) = default_agent();
-        assert_eq!(program, "agy");
-        assert_eq!(args, ["acp", "--process-per-session"]);
-    }
+fn env_agent() -> Result<(String, Vec<String>), String> {
+    let spec = std::env::var("ROGER_ACP_AGENT").unwrap_or_default();
+    let mut parts = spec.split_whitespace().map(str::to_string);
+    let program = parts.next().ok_or(
+        "no agent selected: pass --target ID or -- PROGRAM [ARG]..., or set ROGER_ACP_AGENT",
+    )?;
+    Ok((program, parts.collect()))
 }
 
 struct Launch {
@@ -180,7 +158,7 @@ fn parse_agent(args: &[String]) -> Result<(Launch, bool), String> {
     }
     let (program, default_args) = match program {
         Some(program) => (program, Vec::new()),
-        None => default_agent(),
+        None => env_agent()?,
     };
     if cmd_args.is_empty() {
         cmd_args = default_args;
@@ -952,26 +930,24 @@ mod tests {
 
     use roger::parse_json_value;
 
+    /// Parse `serve` flags for a named program.
+    fn serve(flags: &[&str]) -> Result<ServeArgs, String> {
+        let args = flags.iter().chain(&["--", "worker"]);
+        parse_serve(&args.map(|arg| arg.to_string()).collect::<Vec<_>>())
+    }
+
     #[test]
     fn discovery_rejects_retired_faces() {
         for value in ["acp1", "acp2", "1", "v1", "v2"] {
             assert!(
-                parse_serve(&[format!("--discoverable={value}")]).is_err(),
+                serve(&[&format!("--discoverable={value}")]).is_err(),
                 "{value}"
             );
-            assert!(
-                parse_serve(&["--discoverable".into(), value.into()]).is_err(),
-                "{value}"
-            );
+            assert!(serve(&["--discoverable", value]).is_err(), "{value}");
         }
         for value in ["acp1", "acp2", "1"] {
             assert!(
-                parse_serve(&[
-                    "--discoverable".into(),
-                    "--acp-version".into(),
-                    value.into()
-                ])
-                .is_err(),
+                serve(&["--discoverable", "--acp-version", value]).is_err(),
                 "{value}"
             );
         }
@@ -993,13 +969,12 @@ mod tests {
                 true,
             ),
         ] {
-            let args: Vec<_> = args.into_iter().map(String::from).collect();
-            let serve = parse_serve(&args).unwrap();
+            let serve = serve(&args).unwrap();
             assert_eq!(serve.mode, mode, "{args:?}");
             assert!(serve.launch.allow_subagents);
             assert_eq!(serve.discover_group.is_some(), advertised, "{args:?}");
         }
-        let custom = parse_serve(&["--discover-group".into(), "custom".into()]).unwrap();
+        let custom = serve(&["--discover-group", "custom"]).unwrap();
         assert_eq!(custom.discover_group.as_deref(), Some("custom"));
         assert_eq!(custom.mode, ServeMode::AdaptiveV2);
     }

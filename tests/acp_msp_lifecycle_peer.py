@@ -1,5 +1,6 @@
 """Synthetic MSP host. No subprocesses, MCP connections, provider calls or filesystem tools."""
 import json
+import os
 import sys
 from pathlib import Path
 from uuid import UUID
@@ -89,12 +90,16 @@ def host(case, folder):
                 grants = []
             emit(id=rid, result=dict(serverInfo=dict(name='fixture', version='1'), userAgent='fixture',
                  museHome=str(folder), platformFamily='unix', platformOs='linux', grantedCapabilities=grants,
-                 experimentalApi=(case == 'deepen'),
+                 experimentalApi=(case in ('deepen', 'hook-refused')),
                  schema=dict(version=1, compatibilityEpoch=2, fingerprint='sha256:'+'0'*64)))
         elif method == 'initialized':
             continue
         elif method == 'hook/declare':
-            emit(id=rid, result={})
+            assert os.environ['MUSE_EXPERIMENTAL_MSP_CLIENT_HOOKS'] == '1'
+            if case == 'hook-refused':
+                emit(id=rid, error=dict(code=-32601, message='hook not available'))
+            else:
+                emit(id=rid, result={})
         elif method == 'account/loginStart':
             assert p == dict(type='deviceCode'), p
             login_count = getattr(host, 'logins', 0) + 1

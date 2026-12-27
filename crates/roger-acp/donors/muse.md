@@ -10,6 +10,10 @@ coverage: https://github.com/JangKLabs/pi-acp/blob/1d15d677d76f1d7163e6a8847cfe0
 
 ## Native MSP · Muse Code 1.5.5 R11585.1
 
+Use the [guarded MSP target](../../../README.md#connect-an-msp-host) for host tools. With `--client-hooks`, Roger waits for Muse to grant `experimentalApi` and acknowledge `hook/declare` before replying to ACP initialization. A refusal returns `-32603`; Roger does not retry without hooks. Keep the donor launch restrictions too: the hook only acts on events Muse sends for sessions with a tool loan.
+
+Plain MSP and direct `muse acp` remain explicit alternatives. The older CLI negotiated ACPv1. That does not establish equivalent tool isolation or show that a saved session can move between routes.
+
 25 December 2026 UTC. [Roger 90dfa74df](https://github.com/JangMan-J/roger-wilco/commit/90dfa74df5658489ad2e8e9cf253540a985961c4) ran as a scratch release with `muse serve --provider meta --preset empty --trust-workspace`. The host used private workspaces, session files and target definitions. The [caller map](muse-msp-callers.md) separates registration, execution and output. [Pi-ACP 0392db22d](https://github.com/JangKLabs/pi-acp/commit/0392db22df1aa0213c2367d16c28d1791fbf0005) links a callback to its later report when their IDs differ. Neither installation changed.
 
 ### Submission and replay · 25 December 2026 UTC

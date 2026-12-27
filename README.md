@@ -84,20 +84,21 @@ A client can send `capabilities._meta["roger.toolPolicy"] = {"deny":["tool_name"
 {
   "targets": [
     {
-      "id": "agy",
-      "harness_label": "Antigravity",
+      "id": "my-agent",
+      "harness_label": "My Agent",
       "transport": "local",
-      "command": "agy",
-      "args": ["acp", "--process-per-session"],
-      "hook_args": []
+      "command": "my-agent",
+      "args": ["acp"]
     }
   ]
 }
 ```
 
-If the target defines `hooks`, Roger appends `hook_args` only for live sessions, replacing `{overlay}` with the session’s overlay directory. Model discovery uses `args` alone. Older `command` arrays and `hooks.extra_args` still work. Put each argument list in one place to avoid duplicates.
+For Antigravity, copy the [complete `agy` target](crates/roger-acp/donors/agy.md#target). It runs `agy server run` through `roger acp cascade`. The same page has a secondary `agy acp` target; Roger uses it only if you configure it. The target stages a `bridge` agent that keeps Antigravity’s own workspace tools out of the session. If Antigravity does not report that agent, Roger returns an error instead of opening the session. Keep the ID `agy`, because tool lending depends on it.
 
-To run an agent directly, use `roger acp agent -- PROGRAM [ARG]...`. With `wilco` running, `roger acp serve -- PROGRAM [ARG]...` makes it available to `roger acp connect --local` or `roger acp connect --peer ID32`.
+If the target defines `hooks`, Roger appends `hook_args` only for live sessions, replacing `{overlay}` with the session’s overlay directory. Discovery omits `hook_args`. For Cascade with `--home-overlay` and `--agent-name`, it stages the same static files without starting the hook service. Older `command` arrays and `hooks.extra_args` still work. Put each argument list in one place to avoid duplicates.
+
+To run an agent directly, use `roger acp agent -- PROGRAM [ARG]...`. With `wilco` running, `roger acp serve -- PROGRAM [ARG]...` makes it available to `roger acp connect --local` or `roger acp connect --peer ID32`. Both also accept `--target ID`. With neither a target nor a program they use `ROGER_ACP_AGENT`, and stop with an error if it is not set.
 
 ### Connect an MSP host
 
@@ -111,10 +112,18 @@ To run an agent directly, use `roger acp agent -- PROGRAM [ARG]...`. With `wilco
   "transport": "local",
   "acp_version": 2,
   "command": "roger",
-  "args": ["acp", "msp", "--", "muse", "serve"],
-  "subagents": true
+  "args": ["acp", "msp", "--client-hooks", "--", "muse", "serve",
+           "--trust-workspace", "--disable-write", "--disable-shell",
+           "-c", "agents.execution_capacity=1", "-c", "run.workflow_trigger_mode=\"off\"",
+           "-c", "run.subagent_delegation_mode=\"off\"", "-c", "tools.web_search.mode=\"off\"",
+           "-c", "tools.web_fetch.enabled=false", "-c", "run.reminder_roster=[]"],
+  "env": {"MUSE_NO_AUTO_UPDATE": "1"},
+  "subagents": false,
+  "elicitation": "forward"
 }
 ```
+
+Use this example only in a trusted workspace. With `--client-hooks`, Roger rejects initialization unless Muse grants the experimental API and acknowledges the tool hook. Plain MSP and direct `muse acp` are still available explicitly, without this guard.
 
 Use this route for text, images and resource links. Roger passes a link as a text reference without opening its URI. Setup accepts extra workspace directories, a developer prompt, and HTTP or stdio MCP servers when the host grants session MCP support. Local catalog opens apply the usual one-time permission policy.
 
@@ -132,7 +141,7 @@ Roger offers tool cancellation while a tool can be manually backgrounded or is a
 
 For a local agent that accepts overlapping v1 prompts, set `"v1_steering": true` on its target. Use `roger acp open <key>` as usual. If the agent selects v1 and the client opts in, the client can insert one text instruction during a running turn. In Pi-ACP, check `/acpx-options` for the steering line.
 
-Set `capabilities._meta["pi.sameTurnSteering"]` to `"messageId/1"` on `initialize` and check for the same value in `capabilities.session._meta` on the reply. Send the extra `session/prompt` with a new `idempotencyKey`, one text block and `_meta["pi.sameTurnSteering"]` set to the **primary** receipt's `messageId`. A late instruction cannot steer the next turn. A confirmed insertion gets its own receipt but shares the primary turn's final idle. Some agents, including Antigravity, finish the first request while the steered answer is still streaming. After that `end_turn`, foreground output for the same session restarts a ten-second wait for the second reply. Catalog and usage updates do not restart it, nor does output after cancellation. If the wait expires, Roger disconnects. Do not resend the instruction as a fresh prompt.
+Set `capabilities._meta["pi.sameTurnSteering"]` to `"messageId/1"` on `initialize` and check for the same value in `capabilities.session._meta` on the reply. Send the extra `session/prompt` with a new `idempotencyKey`, one text block and `_meta["pi.sameTurnSteering"]` set to the **primary** receipt's `messageId`. A late instruction cannot steer the next turn. A confirmed insertion gets its own receipt but shares the primary turn's final idle. Some agents, including Antigravity over `agy acp`, finish the first request while the steered answer is still streaming. After that `end_turn`, foreground output for the same session restarts a ten-second wait for the second reply. Catalog and usage updates do not restart it, nor does output after cancellation. If the wait expires, Roger disconnects. Do not resend the instruction as a fresh prompt.
 
 The final idle carries one set of token counts. Roger uses the primary result when complete, otherwise the steering result if complete. It does not add potentially overlapping counts. If the primary already returned `end_turn` and the remaining request confirms a session-wide cancellation, the idle reports `cancelled`. Cancelling only the instruction leaves the primary result intact.
 

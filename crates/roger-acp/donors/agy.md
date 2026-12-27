@@ -2,11 +2,21 @@
 
 [How to use these pages](README.md) · [Words](../design/glossary.md) · [Settled](../design/defense-ledger.md)
 
-**Settled by the operator, 25 December 2026.** `agy` 1.6.4 runs as a native ACPv2 target via `roger acp cascade --home-overlay --agent-name bridge -- agy server run` (with `agy acp --process-per-session` + `sidecar_rpc` retained as an alternate v1-adaptive route; companion Pi-ACP coverage table commit [`b695d115b`](https://github.com/JangKLabs/pi-acp/commit/b695d115ba3dcf6fc3dda413c7ede0caefeaef01)). Each connection isolates `daemon/cli-server.json`, `log/`, `plugins/`, and `mcp_config.json` inside a `HOME` overlay that preserves cached Google sign-in and stored trajectories/summaries, denies built-in workspace tools through `GetAgentScripts` (`agentScriptItem: bridge`), lends Pi-ACP tools over stdio MCP (`lend.rs` + `RefreshMcpServers`), and speaks Connect-RPC directly over `daemon/cli-server.json`.
+Use `agy server run` for Antigravity. [`agy acp`](#secondary-route-agy-acp-with-sidecar_rpc) remains an explicit alternative. Roger does not start it alongside Cascade or fall back to it.
 
-## How it is started (`agy server run` via `roger acp cascade`)
+`roger acp cascade --home-overlay --agent-name bridge -- agy server run` speaks ACPv2 to the Client and Connect-RPC to agy. Each connection gets a private `HOME` overlay with its own `daemon/`, `log/`, `plugins/` and `mcp_config.json`. Google sign-in and saved conversations stay linked to the real ones, so an archive, rewind or delete changes the user's history.
 
-`agy server run` starts `LanguageServerService` and `product.v1.ConversationService` in the foreground, acquires `<HOME>/.gemini/antigravity-cli/daemon/cli-server.lock`, and writes `{pid, port, csrfToken}` atomically to `daemon/cli-server.json` (inspectable with `agy server status`). `roger acp cascade --home-overlay --agent-name bridge` watches `daemon/` via `inotify` (no fake `agy acp` bootstrap trajectory or `/proc/net/tcp` port scan), stages `pi` stdio MCP loans dynamically with `RefreshMcpServers`, loads `GetCascadeModelConfigData` (`23` variants → `8` base models + `thought_level` `[low, medium, high, xhigh]`), and passes the `"bridge"` entry from `GetAgentScripts` as `StartCascadeRequest.agentScriptItem`:
+## How it is started
+
+`agy server run` starts `LanguageServerService` and `product.v1.ConversationService` in the foreground, acquires `<HOME>/.gemini/antigravity-cli/daemon/cli-server.lock`, and writes `{pid, port, csrfToken}` atomically to `daemon/cli-server.json` (inspectable with `agy server status`). Roger watches `daemon/` for that file, loads the models from `GetCascadeModelConfigData` (`23` variants → `8` base models + `thought_level` `[low, medium, high, xhigh]`), and passes the `"bridge"` entry from `GetAgentScripts` as `StartCascadeRequest.agentScriptItem`. Tools lent by the Client go into `mcp_config.json`; `RefreshMcpServers` reloads them for later sessions.
+
+### Target
+
+Save this as `agy.json` and the [bridge agent](#staged-geminiconfigagentsbridgemd) below as `bridge.md`. Then fill in the staged content and add the result to `targets` in `targets.json`:
+
+```sh
+jq --rawfile bridge bridge.md '.hooks.overlay.staged_files[0].content = $bridge' agy.json
+```
 
 ```json
 {
@@ -65,7 +75,100 @@
 }
 ```
 
-### Alternate v1-adaptive route (`agy acp --process-per-session` + `sidecar_rpc`)
+**Keep `--agent-name bridge`.** The bridge agent is what keeps agy's own workspace tools out of the session. If `GetAgentScripts` fails or does not list that name, setup returns `-32603` with `GetAgentScripts did not resolve configured agent "bridge"`, and Roger does not start a conversation with agy's default tools. A miss is not remembered: the next request looks again. The check is by name only. It does not read whether the file excludes the default tools, and without `--agent-name` there is no check.
+
+**Keep the ID `agy`.** It selects agy's settings in [lend.rs](../src/lend.rs), including the 170 s limit on a lent call, which ends before agy's own 180 s deadline. Under another ID Roger does not lend the Client's tools unless the target's `env` sets `ROGER_ACP_LEND_STDIO` to `agy`.
+
+### Staged `.gemini/config/agents/bridge.md`
+
+`excludeDefaultComponents: true` strips default built-in tools and subagent delegation (`manage_task` remains a fundamental component in `core.addFundamentalComponents`, so `bridge.md` explicitly instructs the model not to treat `manage_task` or `list_resources`/`read_resource` as workspace execution tools). The file names the lending MCP server `pi` and lists its tools; change both to match the Client that lends them:
+
+````markdown
+---
+name: bridge
+description: Antigravity agent for coding and file management
+mainAgent: true
+subagent: false
+excludeDefaultComponents: true
+---
+
+# System Prompt
+<identity>
+You are an Antigravity agent. You help the user write code and manage files.
+</identity>
+
+<tools>
+Workspace tools are available through the MCP server `pi`. They can be lazy-loaded. Use `call_mcp_tool` directly with these case-sensitive fields and an object for Arguments:
+{"ServerName":"pi","ToolName":"read","Arguments":{"path":"README.md"}}
+{"ServerName":"pi","ToolName":"bash","Arguments":{"command":"pwd"}}
+If a tool has a direct declaration such as `mcp_pi_read`, use that declaration with just its arguments. `list_resources` and `read_resource` access MCP resources, not tools. `manage_task` tracks work; it does not execute commands.
+
+Tool names and arguments (optional fields marked ?):
+- read(path, offset?, limit?): text or images; line numbers start at 1.
+- bash(command, timeout?, background?): shell in the workspace; timeout in seconds.
+- bash_jobs(action, job_id?): list jobs, or use status or cancel with a job ID.
+- edit(path, edits): exact replacements using [{"oldText":"...","newText":"..."}]. Each match needs to be unique and non-overlapping.
+- write(path, content): create or replace a file.
+- ast_search(pattern, path?, lang?): find code by syntax.
+- ast_rewrite(pattern, replacement, path, lang?, dryRun?): preview first; dryRun:false applies the rewrite.
+- web_search(objective, search_queries): ranked sources and excerpts; give 1–3 short search phrases.
+- web_fetch(urls, objective?, full_content?): read known URLs.
+- web_check(state, questions): check claims about one public topic.
+- web_answer(question, effort?): request a cited answer asynchronously.
+- web_research(input, output_description?): request a background investigation.
+- web_recall(query?, reference?, handle?): retrieve prior results or stored evidence.
+
+The session controls which tools are enabled. For detailed arguments, use `read` on `~/.gemini/antigravity-cli/mcp/pi/<tool>.json`. Cached schemas do not grant access.
+</tools>
+
+<rules>
+- Follow the user's request and applicable project instructions. Read referenced skill files with `read`.
+- Use `bash` for ls, rg, fd, builds and tests. Inspect files with `read`, use `edit` for targeted changes and `write` for new files or complete rewrites.
+- Check results before reporting success. A job ID means work started, not that it finished. If a call fails, report the specific failure rather than assuming all tools are missing.
+- Answer directly and concisely. Show relevant file paths and verification results.
+</rules>
+````
+
+## Live `roger acp cascade` (`agy server run`, `1.6.4`)
+
+Verified on 25 December 2026 against signed-in `agy` 1.6.4 and Pi-ACP `584b79c9c` (`0` `tests/acp-coverage/v2/measure.py` issues across live ACPv2 traces):
+
+- **Zero-inference catalog and options (`session/options`, `session/new`, `session/set_config_option`).** `roger acp list --stream --target agy` and `pi-acp --list-models agy` discovered `agy/gemini-4-neon`, `agy/gemini-4-carbon`, `agy/gemini-helium`, `agy/gemini-4-hydrogen`, `agy/claude-opus-5-5`, and `agy/claude-sonnet-5-5` (filtering `gemini-pro-orchestrator*`) from `GetCascadeModelConfigData`, projecting per-model `thought_level` (`[low, medium, high, xhigh]`) onto `plannerConfig.planModel`.
+- **Lent Pi tools with built-in workspace tools stripped.** In live `pi-acp --provider ACPx --model agy/gemini-helium`, `GetAgentScripts` (`agentScriptItem: bridge`) exposed only `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (neither `read_file` nor `run_command`), executed Pi's lent `read` tool over `lend.rs` (with hook-linked `roger/toolCallId` stamping), and cold `pi-acp -c` resumed the same cascade across a fresh `agy server run` process and recalled the witness codeword without tools.
+- **Full lifecycle, compaction, rewind, fork, archive, and dual-store delete.** Live `roger acp open agy/gemini-helium` verified `auth/status` + `auth/status_update` (`GetAuthStatus`), `quota/status` + `quota/status_update` (`RetrieveUserQuotaSummary`), `available_commands_update` + `/compact` (`compaction_update` `in_progress` → `completed` with summary), `session/fork` (`ForkConversation` at step cursor), `session/rewind` (`RevertToCascadeStep` with `conversationOnly: true` → `session_rewound`), `session/archive` / `session/unarchive` (`UpdateConversationAnnotations` `archived: true|false` + `session/list` `exclude|include|only` filtering and cursor validation), cold `session/resume` with `replayFrom` (`GetCascadeTrajectorySteps` → `replay_complete`), `session/status` (`open`, `saved`, `-32002`), and dual-store `session/delete` (`DeleteCascadeTrajectory` + `JetboxDeleteSummary`).
+- **Same-turn steering and checkpoint-grounded compaction settlement (26 December 2026).** `roger acp cascade` advertises `capabilities.session._meta["pi.sameTurnSteering"] = "messageId/1"`, validates steered `session/prompt` insertions against the active primary receipt, waits for the steered `clientMessageId` echo before settling on stale quiet frames, and gates hook-only `context_summary` compaction starts on explicit `/compact` while closing `CORTEX_STEP_TYPE_CHECKPOINT` items across `completed`, `failed`, `cancelled`, and turn-end boundaries (`0` `measure.py` findings against live `agy server run`, companion Pi-ACP `e2d44e999`).
+
+### Images and host skills · 26 December 2026
+
+The host supplies its own skills on Cascade. Leaving donor skill and command menus out of the bridge is intentional. Neither skills nor images require a second `agy acp` process.
+
+**Recognition.** Send a text instruction and an ACP image block in `session/prompt`. Roger sends the base64 bytes as `media[].inlineData` with `mimeType`. The older nested `imageData` shape was accepted but arrived empty. Through `roger acp open agy/gemini-4-neon`, Neon read eight random digits and their color from a PNG and called a lent host tool in the same response.
+
+**Generation is opt-in.** Add just this list to the staged bridge frontmatter, keeping `excludeDefaultComponents: true`, `mainAgent: true` and `subagent: false`:
+
+```yaml
+tools:
+  - generate_image
+```
+
+The test used a private target copy, with delegation off by default in `open`. The native tool named `gemini-nano-banana-3` and returned a generated file. Roger sent the image as `tool_call_update.content[].content` on completion. The decoded 1024 × 1024 JPEG matched the generated file byte for byte. One attempt returned HTTP 503 for model capacity; the failed call had no image. With the same tool enabled, a second recognition check returned the fresh digits, color and the exact value from a lent tool. This verifies the direct tool, not how the vendor runs it internally.
+
+For file-backed output Roger reads only a regular file in the session's own `brain/<id>` directory on Unix, not arbitrary paths supplied by a tool. It recognizes JPEG, PNG and WebP signatures up to 8 MiB. Missing or unsupported images leave the raw tool result intact.
+
+## Secondary route: `agy acp` with `sidecar_rpc`
+
+The table compares what each route offered. An advertised difference is not a reason to run a second process.
+
+| ACP feature | `agy acp`, 1.6.4 | `agy server run` through Roger |
+| --- | --- | --- |
+| Mode selector | `default`, `accept-edits`, `auto`, `plan` | Not offered |
+| Prompt content | Advertises images, audio and embedded resources | Text with optional images; other blocks, including `resource_link`, return `-32602` |
+| Commands | Listed `/plan`, `/learn`, `/usage` and installed skills beside `/compact` | Lists `/compact` only |
+| `auth/login`, `auth/logout` | Offers Google, Gemini API key and agent platform; Roger forwards both calls | `-32601` |
+
+The first three left-hand cells and the sign-in methods come from a live 25 December 2026 capture. They show what agy offered. Audio, embedded resources, the extra commands and sign-in were not exercised in it.
+
+Give this target its own ID to keep both routes. If two local entries share the ID `agy`, Roger uses the v2 one. Under another ID, set `"env": {"ROGER_ACP_LEND_STDIO": "agy"}` or Roger does not lend the Client's tools.
 
 Stock `agy acp --worker` sets `singleSession: true` and exits when its session closes; `agy acp --process-per-session` spawns an isolated worker per session and accepts multiple sessions on one connection. When hooks are active on the v1 route, Roger appends `hook_args` (`--agent=bridge`, `--include-default-customizations=false`, `--gemini-dir={overlay}/.gemini`), disables built-in workspace tools when MCP tools are lent (`setup_meta`), and reaches each worker's loopback Connect-RPC `LanguageServerService` via `sidecar_rpc` (including dual-store `delete` with `summary_path: "/exa.language_server_pb.LanguageServerService/JetboxDeleteSummary"` and `auth_status`):
 
@@ -217,57 +320,9 @@ Stock `agy acp --worker` sets `singleSession: true` and exits when its session c
 }
 ```
 
-### Staged `.gemini/config/agents/bridge.md`
+### Results on this route
 
-`excludeDefaultComponents: true` strips default built-in tools and subagent delegation (`manage_task` remains a fundamental component in `core.addFundamentalComponents`, so `bridge.md` explicitly instructs the model not to treat `manage_task` or `list_resources`/`read_resource` as workspace execution tools):
-
-````markdown
----
-name: bridge
-description: Antigravity agent for coding and file management
-mainAgent: true
-subagent: false
-excludeDefaultComponents: true
----
-
-# System Prompt
-<identity>
-You are an Antigravity agent. You help the user write code and manage files.
-</identity>
-
-<tools>
-Workspace tools are available through the MCP server `pi`. They can be lazy-loaded. Use `call_mcp_tool` directly with these case-sensitive fields and an object for Arguments:
-{"ServerName":"pi","ToolName":"read","Arguments":{"path":"README.md"}}
-{"ServerName":"pi","ToolName":"bash","Arguments":{"command":"pwd"}}
-If a tool has a direct declaration such as `mcp_pi_read`, use that declaration with just its arguments. `list_resources` and `read_resource` access MCP resources, not tools. `manage_task` tracks work; it does not execute commands.
-
-Tool names and arguments (optional fields marked ?):
-- read(path, offset?, limit?): text or images; line numbers start at 1.
-- bash(command, timeout?, background?): shell in the workspace; timeout in seconds.
-- bash_jobs(action, job_id?): list jobs, or use status or cancel with a job ID.
-- edit(path, edits): exact replacements using [{"oldText":"...","newText":"..."}]. Each match needs to be unique and non-overlapping.
-- write(path, content): create or replace a file.
-- ast_search(pattern, path?, lang?): find code by syntax.
-- ast_rewrite(pattern, replacement, path, lang?, dryRun?): preview first; dryRun:false applies the rewrite.
-- web_search(objective, search_queries): ranked sources and excerpts; give 1–3 short search phrases.
-- web_fetch(urls, objective?, full_content?): read known URLs.
-- web_check(state, questions): check claims about one public topic.
-- web_answer(question, effort?): request a cited answer asynchronously.
-- web_research(input, output_description?): request a background investigation.
-- web_recall(query?, reference?, handle?): retrieve prior results or stored evidence.
-
-The session controls which tools are enabled. For detailed arguments, use `read` on `~/.gemini/antigravity-cli/mcp/pi/<tool>.json`. Cached schemas do not grant access.
-</tools>
-
-<rules>
-- Follow the user's request and applicable project instructions. Read referenced skill files with `read`.
-- Use `bash` for ls, rg, fd, builds and tests. Inspect files with `read`, use `edit` for targeted changes and `write` for new files or complete rewrites.
-- Check results before reporting success. A job ID means work started, not that it finished. If a call fails, report the specific failure rather than assuming all tools are missing.
-- Answer directly and concisely. Show relevant file paths and verification results.
-</rules>
-````
-
-## The ten (in Pi-ACP)
+These grades belong to `agy acp --process-per-session` with `sidecar_rpc`, not to the main route.
 
 Measured on `agy` 1.6.3 (13-prompt Carbon session on Pi-ACP `183f8884d` / Roger `59b24be`, release check on Pi-ACP `e3ab0dc19` / Roger `3cc50dd`) and `agy` 1.6.4 controls (25 December 2026):
 
@@ -278,12 +333,3 @@ Measured on `agy` 1.6.3 (13-prompt Carbon session on Pi-ACP `183f8884d` / Roger 
 - **Session title — Pass (`Implemented`, note `session_files` overlay interaction).** Standard ACP `session/set_title` returns `-32601` on `agy acp`; `sidecar_rpc.title` calls `UpdateConversationAnnotations` (`mergeAnnotations: true`), emitting `session_info_update` and preserving unrelated `.pbtxt` fields (`last_user_view_time`, `marked_as_unread`). In the 13-prompt and smoke runs, `agy conversations list` retained the title after exit. On 1.6.4, staging `.gemini/antigravity-cli/annotations/{session_id}.pbtxt` under `hooks.overlay.session_files` materializes a private overlay `annotations/` directory on `session/new` that disappears on exit, whereas `session/resume` (or omitting that `session_files` entry) writes directly to `~/.gemini/antigravity-cli/annotations/{sid}.pbtxt`.
 - **Quota — Pass (`Implemented` / `Accessible`).** `sidecar_rpc.quota` (`RetrieveUserQuotaSummary`) delivered both unsolicited `quota/status_update` and zero-inference `quota/status` across 4 real pools (`gemini-weekly`, `gemini-5h`, `3p-weekly`, `3p-5h`).
 - **Model error — Gap (`Untested`).** No genuine model/provider failure occurred during the live sessions.
-
-## Live `roger acp cascade` (`agy server run`, `1.6.4`)
-
-Verified on 25 December 2026 against signed-in `agy` 1.6.4 and Pi-ACP `584b79c9c` (`0` `tests/acp-coverage/v2/measure.py` issues across live ACPv2 traces):
-
-- **Zero-inference catalog and options (`session/options`, `session/new`, `session/set_config_option`).** `roger acp list --stream --target agy` and `pi-acp --list-models agy` discovered `agy/gemini-4-neon`, `agy/gemini-4-carbon`, `agy/gemini-helium`, `agy/gemini-4-hydrogen`, `agy/claude-opus-5-5`, and `agy/claude-sonnet-5-5` (filtering `gemini-pro-orchestrator*`) from `GetCascadeModelConfigData`, projecting per-model `thought_level` (`[low, medium, high, xhigh]`) onto `plannerConfig.planModel`.
-- **Lent Pi tools with built-in workspace tools stripped.** In live `pi-acp --provider ACPx --model agy/gemini-helium`, `GetAgentScripts` (`agentScriptItem: bridge`) exposed only `call_mcp_tool`, `list_resources`, `read_resource`, and `manage_task` (neither `read_file` nor `run_command`), executed Pi's lent `read` tool over `lend.rs` (with hook-linked `roger/toolCallId` stamping), and cold `pi-acp -c` resumed the same cascade across a fresh `agy server run` process and recalled the witness codeword without tools.
-- **Full lifecycle, compaction, rewind, fork, archive, and dual-store delete.** Live `roger acp open agy/gemini-helium` verified `auth/status` + `auth/status_update` (`GetAuthStatus`), `quota/status` + `quota/status_update` (`RetrieveUserQuotaSummary`), `available_commands_update` + `/compact` (`compaction_update` `in_progress` → `completed` with summary), `session/fork` (`ForkConversation` at step cursor), `session/rewind` (`RevertToCascadeStep` with `conversationOnly: true` → `session_rewound`), `session/archive` / `session/unarchive` (`UpdateConversationAnnotations` `archived: true|false` + `session/list` `exclude|include|only` filtering and cursor validation), cold `session/resume` with `replayFrom` (`GetCascadeTrajectorySteps` → `replay_complete`), `session/status` (`open`, `saved`, `-32002`), and dual-store `session/delete` (`DeleteCascadeTrajectory` + `JetboxDeleteSummary`).
-- **Same-turn steering and checkpoint-grounded compaction settlement (26 December 2026).** `roger acp cascade` advertises `capabilities.session._meta["pi.sameTurnSteering"] = "messageId/1"`, validates steered `session/prompt` insertions against the active primary receipt, waits for the steered `clientMessageId` echo before settling on stale quiet frames, and gates hook-only `context_summary` compaction starts on explicit `/compact` while closing `CORTEX_STEP_TYPE_CHECKPOINT` items across `completed`, `failed`, `cancelled`, and turn-end boundaries (`0` `measure.py` findings against live `agy server run`, companion Pi-ACP `e2d44e999`).

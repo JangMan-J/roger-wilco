@@ -17,7 +17,7 @@ PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY4
 ACTIVE = '01a29c19-d324-7932-af33-00000000000b'
 CASES = ('resume', 'snapshot', 'silent', 'rebind', 'denied', 'active', 'during', 'early', 'overlap', 'released', 'withdraw',
          'fork', 'child', 'plan', 'subagent', 'roots', 'developer', 'stdio', 'image', 'combined',
-         'resource', 'cursor', 'retained', 'receipt', 'lost-ack', 'resume-starting', 'replay-overlap', 'replay-early', 'missing-history', 'close-starting', 'replay-cut', 'deepen')
+         'resource', 'cursor', 'retained', 'receipt', 'lost-ack', 'resume-starting', 'replay-overlap', 'replay-early', 'missing-history', 'close-starting', 'replay-cut', 'deepen', 'hook-refused', 'hook-unavailable')
 
 
 def check(ok, *detail):
@@ -200,8 +200,8 @@ async def exercise(proc, folder, case, log):
                 wanted = expect_error if expect_error is not None else (
                     -32602 if case in ('denied','cursor') and method=='session/resume' else None)
                 if wanted is not None:
-                    check(f['id']==serial and f.get('error',{}).get('code')==wanted, 'resume error', f)
-                    check(not rows, 'failed resume emitted updates', rows)
+                    check(f['id']==serial and f.get('error',{}).get('code')==wanted, method, 'wrong error', f)
+                    check(not rows, method, 'emitted updates on failure', rows)
                     return None, rows
                 check(f['id'] in pending and 'method' not in f and result is None and 'result' in f, method, f)
                 pending.remove(f['id'])
@@ -230,7 +230,12 @@ async def exercise(proc, folder, case, log):
         if case == 'deepen'
         else {}
     )
-    init,_ = await call('initialize', dict(protocolVersion=2, info=dict(name='fixture',version='1'), capabilities=init_caps))
+    handshake = dict(protocolVersion=2, info=dict(name='fixture',version='1'), capabilities=init_caps)
+    if case in ('hook-refused', 'hook-unavailable'):
+        await call('initialize', handshake, expect_error=-32603)
+        await call('session/new', dict(cwd=str(folder/'project'), mcpServers=[]), expect_error=-32600)
+        return
+    init,_ = await call('initialize', handshake)
     check(init['protocolVersion']==2, init)
     caps = init['capabilities']['session']
     setup = dict(cwd=str(folder/'project'), mcpServers=[])
@@ -699,7 +704,8 @@ async def run(binary, root, case, restart=False):
     try:
         mode = 'a' if restart else 'w'
         with (folder/'acp.jsonl').open(mode, buffering=1) as log, (folder/'stderr').open(mode) as err:
-            msp_args = ['acp', 'msp', *(['--client-hooks'] if case == 'deepen' else []), '--',
+            guarded = case in ('deepen', 'hook-refused', 'hook-unavailable')
+            msp_args = ['acp', 'msp', *(['--client-hooks'] if guarded else []), '--',
                         sys.executable, '-I', str(HERE/'acp_msp_lifecycle_peer.py'), case, str(folder)]
             proc = await asyncio.create_subprocess_exec(binary, *msp_args,
                 cwd=folder, env=env, stdin=asyncio.subprocess.PIPE,

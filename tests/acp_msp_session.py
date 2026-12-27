@@ -48,9 +48,14 @@ def peer():
         init, serverInfo=dict(name="fixture", version="1"), userAgent="fixture/1",
         museHome=os.environ["HOME"], platformFamily="unix", platformOs="linux",
         schema=dict(version=1, fingerprint="sha256:" + "0" * 64, compatibilityEpoch=2),
-        grantedCapabilities=["sessionMcp"], experimentalApi=False, sessionDurability="ephemeral",
+        grantedCapabilities=["sessionMcp"], experimentalApi=True, sessionDurability="ephemeral",
     )
     assert "id" not in read("initialized")
+    assert os.environ["MUSE_EXPERIMENTAL_MSP_CLIENT_HOOKS"] == "1"
+    guard = read("hook/declare")
+    hook, = guard["params"]["hooks"]
+    assert hook["event"] == "preToolUse" and hook["hookId"] == "mcp-loan-guard", hook
+    reply(guard)
     reply(read("usage/read"))
     start = read("session/start")
     assert start["params"]["workspaceRoot"] == os.getcwd(), start
@@ -194,7 +199,7 @@ async def exercise(binary, directory):
         private = directory / key.lower()
         private.mkdir(mode=0o700)
         env[key] = str(private)
-    args = ["acp", "msp", "--", sys.executable, "-I", str(Path(__file__).resolve()), "--peer"]
+    args = ["acp", "msp", "--client-hooks", "--", sys.executable, "-I", str(Path(__file__).resolve()), "--peer"]
     if os.name == "posix":
         config = directory / "targets.json"
         config.write_text(json.dumps({"include_defaults":False, "targets":[dict(

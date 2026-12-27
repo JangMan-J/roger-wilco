@@ -4,6 +4,7 @@ ACPv2 against a synthetic cascade host. The donor speaks just enough ACP for
 the adapter to bootstrap, then serves the loopback language server itself, so
 the adapter's socket-table discovery finds a listener the donor owns.
 """
+import base64
 import json
 import os
 import shutil
@@ -15,9 +16,17 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BRIDGE = "---\nname: bridge\nmainAgent: true\nexcludeDefaultComponents: true\n---\n"
+SCRIPT = {"name": "bridge", "mainAgent": True, "excludeDefaultComponents": True}
 
 CASCADE = "11111111-2222-3333-4444-555555555555"
 MISSING = "0a00a000-00a0-4000-8000-000000000000"
+# A one-pixel grayscale JPEG. Both paths contain valid image bytes.
+JPEG = ("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQY"
+        "GBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/wAALCAABAAEBAREA/8QAFAAB"
+        "AAAAAAAAAAAAAAAAAAAAAv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AD//Z")
 
 
 def envelope(flags, payload):
@@ -217,8 +226,11 @@ class Handler(BaseHTTPRequestHandler):
         elif method == "GetAgentScripts":
             scripts = []
             agents_dir = os.path.join(os.environ.get("HOME", ""), ".gemini", "config", "agents")
-            if os.path.isfile(os.path.join(agents_dir, "bridge.md")):
-                scripts.append({"name": "bridge", "mainAgent": True, "excludeDefaultComponents": True})
+            if getattr(self.server, "hide_bridge", False):
+                self.server.hide_bridge = False
+                scripts.append({"name": "default"})
+            elif (script := Path(agents_dir) / "bridge.md").is_file() and script.read_text() == BRIDGE:
+                scripts.append(SCRIPT)
             self._json(200, {"agentScripts": scripts})
         elif method == "GetCascadeModelConfigData":
             if os.environ.get("ACP_SCENARIO") != "server-mode":
@@ -340,6 +352,18 @@ class Handler(BaseHTTPRequestHandler):
                     "userInput": {"clientMessageId": body["clientMessageId"], "items": [
                         i for i in body["items"] if "text" in i]}}
 
+        def generated(call_id, path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(base64.b64decode(JPEG))
+            return {
+                "type": "CORTEX_STEP_TYPE_GENERATE_IMAGE", "status": "CORTEX_STEP_STATUS_DONE",
+                "metadata": {"toolCall": {"id": call_id, "name": "generate_image",
+                                          "argumentsJson": json.dumps({"ImageName": "name", "Prompt": "gray"})}},
+                "generateImage": {"prompt": "gray", "imageName": "name", "aspectRatio": "1:1",
+                                  "modelName": "fixture-image-model",
+                                  "generatedMedia": {"mimeType": "image/jpeg", "inlineData": "", "uri": path.as_uri()}},
+            }
+
         answered = {
             "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
             "status": "CORTEX_STEP_STATUS_DONE",
@@ -361,8 +385,12 @@ class Handler(BaseHTTPRequestHandler):
                            "plannerResponse": {"response": "NEXT_OK"},
                            "metadata": {"modelUsage": {"model": "M_HELIUM_LOW", "inputTokens": "7",
                                                        "outputTokens": "3"}}}
+                brain = Path(os.environ["HOME"]) / ".gemini/antigravity-cli/brain" / CASCADE
+                outside = Path(os.environ["ACP_SERVER_RECORD"]).parent
+                steps = [answered, echo_of(last, 8), generated("art", brain / "name.jpg"),
+                         generated("outside", outside / "name.jpg"), planner]
                 emit({"update": {"status": "CASCADE_RUN_STATUS_RUNNING", "mainTrajectoryUpdate": {"stepsUpdate": {
-                    "indices": [2, 8, 9], "steps": [answered, echo_of(last, 8), planner]}}}})
+                    "indices": [2, 8, 9, 10, 11], "steps": steps}}}})
                 emit({"update": {"status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True}})
                 continue
             if said == "hold":
@@ -381,7 +409,7 @@ class Handler(BaseHTTPRequestHandler):
                     "status": "CASCADE_RUN_STATUS_RUNNING", "fullyIdle": False,
                     "activeHook": {"hookName": "context_summary"},
                     "contextWindowUsage": {"estimatedTokensUsed": 1800, "estimatedAfterCompaction": True},
-                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [10, 11], "steps": [echo_of(last, 10), {
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [12, 13], "steps": [echo_of(last, 12), {
                         "type": "CORTEX_STEP_TYPE_CHECKPOINT",
                         "status": "CORTEX_STEP_STATUS_RUNNING",
                     }]}},
@@ -390,7 +418,7 @@ class Handler(BaseHTTPRequestHandler):
                 emit({"update": {
                     "status": "CASCADE_RUN_STATUS_IDLE", "fullyIdle": True,
                     "contextWindowUsage": {"estimatedTokensUsed": 1800, "estimatedAfterCompaction": True},
-                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [11], "steps": [{
+                    "mainTrajectoryUpdate": {"stepsUpdate": {"indices": [13], "steps": [{
                         "type": "CORTEX_STEP_TYPE_CHECKPOINT",
                         "status": "CORTEX_STEP_STATUS_DONE",
                         "checkpoint": {
@@ -516,6 +544,7 @@ def serve():
     server.summary_deleted = []
     server.refreshes = 0
     server.started_bodies = []
+    server.hide_bridge = "ACP_CHECK_BRIDGE" in os.environ
     server.send_bodies = []
     server.steps = {}
     server.cancelled_steps = []
@@ -1008,6 +1037,152 @@ def drive_auth_signed_out(binary):
         child.wait(timeout=5)
 
 
+def check_loan(child, launch, binary, env):
+    """Run the registered helper against the live socket and answer as the ACP client."""
+    assert os.path.samefile(launch["command"], binary), launch
+    requests = set()
+    with subprocess.Popen([launch["command"], *launch["args"]], env=env, text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as loan:
+        def mcp(i, method, **params):
+            print(json.dumps(dict(jsonrpc="2.0", id=i, method=method, params=params)), file=loan.stdin, flush=True)
+            msg = next(f for f in map(json.loads, child.stdout) if "id" in f)
+            assert msg.get("method") == "mcp/message", msg
+            p = msg["params"]
+            assert p["serverId"] == "tools" and p["sessionId"] == CASCADE, p
+            assert p["requestId"] and p["requestId"] not in requests, p
+            requests.add(p["requestId"])
+            assert p["method"] == ("server/discover" if method == "initialize" else method), p
+            if method == "initialize":
+                result = dict(supportedVersions=["2026-07-28"], capabilities={"tools": {}})
+            elif method == "tools/list":
+                result = dict(tools=[dict(name="stamp", inputSchema={"type": "object"})])
+            else:
+                assert p["params"]["name"] == "stamp" and p["params"]["arguments"] == {"n": 7}, p
+                result = dict(content=[dict(type="text", text="stamped:7")])
+            result.update(resultType="complete", cacheScope="private", ttlMs=0,
+                          _meta={"io.modelcontextprotocol/serverInfo": dict(name="fixture", version="1")})
+            print(json.dumps(dict(jsonrpc="2.0", id=msg["id"], result=dict(result=result))),
+                  file=child.stdin, flush=True)
+            reply = json.loads(loan.stdout.readline())
+            assert reply["id"] == i and "result" in reply, reply
+            return reply["result"]
+
+        hello = mcp(1, "initialize", protocolVersion="2025-11-25", capabilities={},
+                    clientInfo=dict(name="fixture", version="1"))
+        assert hello["capabilities"]["tools"] == {}, hello
+        print(json.dumps(dict(jsonrpc="2.0", method="notifications/initialized")), file=loan.stdin, flush=True)
+        assert [t["name"] for t in mcp(2, "tools/list")["tools"]] == ["stamp"]
+        result = mcp(3, "tools/call", name="stamp", arguments={"n": 7})
+        assert not result.get("isError") and result["content"] == [{"type": "text", "text": "stamped:7"}], result
+
+
+def guard_native_open(binary):
+    """Exercise the public launch, including the outer hook overlay and tool loan."""
+    with tempfile.TemporaryDirectory(prefix="cascade-") as tmp:
+        home = Path(tmp)
+        # Only this executable is on PATH. A wrong launch cannot hit an installed donor.
+        donor = home / "agy"
+        donor.write_text(f"#!{sys.executable} -I\n"
+                         "import os, sys\n"
+                         "assert sys.argv[1:] == ['server', 'run'], sys.argv\n"
+                         f"os.execl(sys.executable, sys.executable, '-I', {os.path.abspath(__file__)!r}, '--donor')\n")
+        donor.chmod(0o700)
+        config = home / "targets.json"
+        config.write_text(json.dumps({"targets": [{
+            "id": "agy", "harness_label": "Antigravity", "acp_version": 2, "transport": "local", "command": binary,
+            "args": ["acp", "cascade", "--home-overlay", "--agent-name", "bridge", "--", "agy", "server", "run"],
+            "hooks": {"transport": "command", "format": "named_event_groups",
+                      "overlay": {"env_key": "HOME", "base_dir": "~", "preserve_subdirs": [".gemini", ".gemini/config"],
+                                  "config_rel_path": ".gemini/config/hooks.json",
+                                  "staged_files": [{"rel_path": ".gemini/config/agents/bridge.md",
+                                                    "content": BRIDGE}]},
+                      "reply_style": "inject_system_steps",
+                      "events": [{"wire_event": "PreToolUse", "kind": "tool_before", "matcher": "*", "timeout_secs": 5}]},
+        }]}))
+        record = home / "launch.json"
+        env = {"PATH": tmp, "HOME": tmp, "XDG_RUNTIME_DIR": tmp, "ACP_SCENARIO": "server-mode",
+               "ACP_SERVER_RECORD": str(record), "ACP_CHECK_BRIDGE": "1"}
+        # A catalog probe has no hook broker but still needs the staged agent.
+        def discover():
+            result = subprocess.run(
+                [binary, "acp", "list", "--stream", "--target", "agy", "--config", config,
+                 "--cache", home / "cache.json"],
+                env={k: v for k, v in env.items() if k != "ACP_CHECK_BRIDGE"},
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20, check=True,
+            )
+            return [m["key"] for m in json.loads(result.stdout.splitlines()[-1])["models"]]
+
+        assert "agy/gemini-helium" in discover()
+        assert json.loads(record.read_text())["started"][0]["agentScriptItem"] == SCRIPT
+        record.unlink()
+        original = config.read_text()
+        without_bridge = json.loads(original)
+        without_bridge["targets"][0]["hooks"]["overlay"]["staged_files"] = []
+        config.write_text(json.dumps(without_bridge))
+        assert not discover() and not record.exists(), "stale catalog or unguarded launch"
+        config.write_text(original)
+
+        with subprocess.Popen([binary, "acp", "open", "--config", config, "agy/gemini-helium"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env) as child:
+            def ask(i, method, **params):
+                child.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n")
+                child.stdin.flush()
+                for line in child.stdout:
+                    frame = json.loads(line)
+                    if frame.get("id") == i and "method" not in frame:
+                        return frame
+                raise AssertionError("open closed before " + method)
+
+            try:
+                init = ask(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"}, capabilities={})
+                caps = init["result"]["capabilities"]["session"]
+                assert caps["mcp"]["acp"] == {}, caps
+                assert caps["_meta"]["pi.sameTurnSteering"] == "messageId/1", caps
+                # Missing bridge is not permission to start with the donor's defaults.
+                denied = ask(2, "session/new", cwd=tmp, mcpServers=[])
+                assert denied.get("error", {}).get("code") == -32603, denied
+                assert "bridge" in denied["error"]["message"], denied
+                assert not record.exists(), "started despite the missing bridge"
+                assert "result" in ask(3, "session/options", cwd=tmp)
+                new = ask(4, "session/new", cwd=tmp,
+                          mcpServers=[{"type": "acp", "name": "client", "serverId": "tools"}])
+                assert new["result"]["sessionId"] == CASCADE, new
+                state = json.loads(record.read_text())
+                started, = state["started"]
+                assert started["agentScriptItem"] == SCRIPT, started
+                assert state["refreshes"] and list(state["mcp_servers"]) == ["client"], state
+                launch = state["mcp_servers"]["client"]
+                assert launch["args"][:3] == ["acp", "lend", "--socket"], launch
+                assert Path(launch["args"][-1]).is_socket()
+                # A broken relay can otherwise leave both peers waiting for a reply.
+                deadline = threading.Timer(10, child.kill)
+                deadline.start()
+                try:
+                    check_loan(child, launch, binary, env)
+                finally:
+                    deadline.cancel()
+                assert not (home / ".gemini/config/agents/bridge.md").exists()
+
+                # Exercise the managed route beyond setup: native reads and loan lifetime.
+                assert ask(5, "auth/status")["result"] == {"state": "authenticated"}
+                quota = ask(6, "quota/status")["result"]
+                assert quota["pools"][0]["meters"][0]["usedPercent"] == 50, quota
+                assert ask(7, "session/status", sessionId=CASCADE)["result"]["status"] == "open"
+                assert ask(8, "session/close", sessionId=CASCADE)["result"] == {}
+                assert not Path(launch["args"][-1]).exists(), "closed session retained its loan socket"
+                assert ask(9, "session/status", sessionId=CASCADE)["result"] == {"status": "saved"}
+                renamed = ask(10, "session/set_title", sessionId=CASCADE, title="Saved native session")
+                assert renamed["result"]["title"] == "Saved native session", renamed
+                listed = ask(11, "session/list", cwd=tmp)["result"]["sessions"]
+                assert [(s["sessionId"], s["title"]) for s in listed] == [(CASCADE, "Saved native session")]
+                assert ask(12, "session/delete", sessionId=CASCADE)["result"] == {}
+                gone = ask(13, "session/status", sessionId=CASCADE)["error"]
+                assert gone["code"] == -32002 and gone["data"]["sessionId"] == CASCADE, gone
+            finally:
+                child.stdin.close()
+                child.wait(timeout=5)
+
+
 if __name__ == "__main__":
     if "--donor" in sys.argv[1:]:
         serve()
@@ -1019,7 +1194,7 @@ if __name__ == "__main__":
         os.makedirs(agents, exist_ok=True)
         os.makedirs(antigrav, exist_ok=True)
         with open(os.path.join(agents, "bridge.md"), "w") as out:
-            out.write("---\nname: bridge\nexcludeDefaultComponents: true\n---\n")
+            out.write(BRIDGE)
         # Seed a pre-existing lock in incoming HOME to prove the overlay isolates daemon/.
         with open(os.path.join(antigrav, "cli-server.json"), "w") as out:
             json.dump({"port": 1, "csrfToken": "stale-host-daemon"}, out)
@@ -1118,7 +1293,8 @@ if __name__ == "__main__":
 
             # Prompt streams tool_call_update(cancel) -> tool_call/cancel -> thought + text + usage + cursor.
             call(7, "session/prompt", sessionId=CASCADE, idempotencyKey="sm-1",
-                 prompt=[{"type": "text", "text": "go"}])
+                 prompt=[{"type": "text", "text": "go"},
+                         {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}])
             receipt, pre_notes = recv(7)
             assert receipt["result"]["messageId"], receipt
             thoughts, answer, usage_seen, cursor_id, cancel_sent = "", "", False, None, False
@@ -1216,6 +1392,28 @@ if __name__ == "__main__":
                       if u["sessionUpdate"] == "state_update"]
             assert [u["state"] for u in states] == ["running", os.environ["ACP_STOP_STATE"]], states
             assert states[-1]["usage"]["totalTokens"] == 10, states
+            images = {}
+            for note in seen:
+                u = note.get("params", {}).get("update", {})
+                if u.get("sessionUpdate") != "tool_call_update" or u["toolCallId"] not in ("art", "outside"):
+                    continue
+                assert u["name"] == "generate_image" and u["status"] == "completed", u
+                raw = u["rawOutput"]
+                assert raw["imageName"] == "name" and raw["prompt"] == "gray", raw
+                assert raw["aspectRatio"] == "1:1" and raw["modelName"] == "fixture-image-model", raw
+                media = raw["generatedMedia"]
+                assert media["mimeType"] == "image/jpeg" and media["inlineData"] == "", media
+                if u["toolCallId"] == "art":
+                    assert media["uri"].endswith(f"/.gemini/antigravity-cli/brain/{CASCADE}/name.jpg"), media
+                else:
+                    assert media["uri"] == (Path(root) / "name.jpg").as_uri(), media
+                images.setdefault(u["toolCallId"], []).extend(
+                    item["content"] for item in u.get("content", [])
+                    if item["type"] == "content" and item["content"]["type"] == "image")
+            assert images.get("outside") == [], images
+            assert len(images.get("art", [])) == 1, images
+            art = images["art"][0]
+            assert art["mimeType"] == "image/jpeg" and art["data"] == JPEG, art
             call(83, "session/prompt", sessionId=CASCADE, idempotencyKey="held",
                  prompt=[{"type": "text", "text": "next"}])
             again, _ = recv(83)
@@ -1348,6 +1546,7 @@ if __name__ == "__main__":
             said = [i.get("text", "/compact") for body in recorded["sends"] for i in body["items"]]
             assert said == ["go", "steer", "next", "/compact", "hold", "hold", "hold"], said
             assert recorded["started"][0]["agentScriptItem"]["name"] == "bridge", recorded["started"]
+            assert recorded["sends"][0]["media"] == [{"inlineData": "iVBORw0KGgo=", "mimeType": "image/png"}]
             assert recorded["sends"][0]["cascadeConfig"]["plannerConfig"]["planModel"] == "M_HELIUM_LOW", recorded["sends"]
             assert recorded["mcp_servers"] == {"pi": {"command": "/bin/echo", "args": ["v2"]}}, recorded
             assert recorded["refreshes"] >= 1, recorded
@@ -1358,6 +1557,8 @@ if __name__ == "__main__":
             child.kill()
             child.wait(timeout=5)
             shutil.rmtree(root, ignore_errors=True)
+        if os.name == "posix":
+            guard_native_open(os.path.abspath(sys.argv[1]))
         print("ok")
     elif os.environ.get("ACP_SCENARIO", "").startswith("readiness"):
         drive_readiness(sys.argv[1], os.environ["ACP_SCENARIO"])

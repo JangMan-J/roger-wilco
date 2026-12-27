@@ -128,6 +128,7 @@ pub(super) fn planner_config_with_prompt(
 pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
     let mut text_parts = Vec::new();
     let mut items = Vec::new();
+    let mut media = Vec::new();
     for block in p["prompt"].as_array().into_iter().flatten() {
         match block["type"].as_str() {
             Some("text") => {
@@ -136,8 +137,17 @@ pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
                 items.push(json!({"text": text}));
             }
             Some("image") => {
-                // Images travel as media, not text.
-                continue;
+                // Media.inlineData is a bytes field in the donor's JSON encoding.
+                // The deprecated ImageData shape is silently read as an empty file.
+                let data = block["data"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Missing image data")?;
+                let mime = block["mimeType"]
+                    .as_str()
+                    .filter(|s| s.starts_with("image/"))
+                    .ok_or("Missing image MIME type")?;
+                media.push(json!({"inlineData": data, "mimeType": mime}));
             }
             _ => return Err("Unsupported prompt block"),
         }
@@ -158,17 +168,6 @@ pub(super) fn prompt(sid: &str, p: &Value) -> Result<Value, &'static str> {
         })];
     }
     let mut request = json!({"cascadeId": sid, "items": items});
-    let mut media = Vec::new();
-    for block in p["prompt"].as_array().into_iter().flatten() {
-        if block["type"].as_str() == Some("image") {
-            media.push(json!({
-                "imageData": {
-                    "base64": block["data"].as_str().unwrap_or(""),
-                    "mimeType": block["mimeType"].as_str().unwrap_or("image/png"),
-                }
-            }));
-        }
-    }
     if !media.is_empty() {
         request["media"] = Value::Array(media);
     }

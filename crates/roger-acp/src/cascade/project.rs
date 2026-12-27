@@ -26,6 +26,7 @@ pub(super) struct Seen {
     planner_ids: HashMap<i64, String>,
     thought_ids: HashMap<i64, String>,
     tools: HashMap<String, ToolState>,
+    pub(super) daemon_dir: Option<std::path::PathBuf>,
     pub(super) tool_indices: HashMap<String, i64>,
     primary: String,
     pending_user: VecDeque<(String, String)>,
@@ -1133,12 +1134,79 @@ fn tool_updates(sid: &str, scope: &str, index: i64, step: &Value, seen: &mut See
     if !locations.is_empty() {
         body["locations"] = json!(locations);
     }
+    if scope.is_empty()
+        && step_type == "CORTEX_STEP_TYPE_GENERATE_IMAGE"
+        && status == "completed"
+        && let Some(image) = generated_image(
+            seen.daemon_dir.as_deref(),
+            sid,
+            &step["generateImage"]["generatedMedia"],
+        )
+    {
+        body["content"] = json!([{"type":"content", "content":image}]);
+    }
     if let Some(output) = output {
         body["rawOutput"] = output;
     }
     state.status = status.to_owned();
     state.output = output_text;
     vec![update(sid, body)]
+}
+
+// Preserve the raw receipt even when the generated file is gone. The URI often
+// names a previous temporary HOME, so it cannot be the authority for a read.
+fn generated_image(daemon: Option<&std::path::Path>, sid: &str, media: &Value) -> Option<Value> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    const MAX_BYTES: u64 = 8 << 20;
+    let bytes = if let Some(data) = media["inlineData"].as_str().filter(|s| !s.is_empty()) {
+        if data.len() as u64 > MAX_BYTES.div_ceil(3) * 4 {
+            return None;
+        }
+        STANDARD.decode(data).ok()?
+    } else {
+        #[cfg(not(unix))]
+        return None;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            use std::{fs::File, io::Read, path::Path};
+            let path = Path::new(media["uri"].as_str()?.strip_prefix("file://")?);
+            if !path.is_absolute()
+                || Path::new(sid).file_name()? != sid
+                || !path.parent()?.ends_with(Path::new("brain").join(sid))
+            {
+                return None;
+            }
+            // The overlay links brain to the saved store. Below that trusted
+            // directory, open exactly two components and follow no links.
+            let root = File::open(daemon?.parent()?.join("brain")).ok()?;
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let dir = openat(root, sid, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+            let name = path.file_name()?;
+            let fd = openat(dir, name, flags | OFlags::NONBLOCK, Mode::empty()).ok()?;
+            let file = File::from(fd);
+            let meta = file.metadata().ok()?;
+            if !meta.is_file() || meta.len() > MAX_BYTES {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+            bytes
+        }
+    };
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    let mime = if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        return None;
+    };
+    Some(json!({"type":"image", "mimeType": mime, "data":STANDARD.encode(bytes)}))
 }
 
 fn take_user(seen: &mut Seen, step: &Value) -> Option<Value> {
@@ -1267,9 +1335,17 @@ impl Tokens {
 }
 
 /// Replay historical steps on `session/resume` with `replayFrom`, ending with `replay_complete`.
-pub(super) fn replay_steps(sid: &str, steps: &[Value], rewind: bool) -> Vec<Value> {
+pub(super) fn replay_steps(
+    sid: &str,
+    steps: &[Value],
+    rewind: bool,
+    daemon_dir: Option<&std::path::Path>,
+) -> Vec<Value> {
     let mut out = Vec::new();
-    let mut seen = Seen::default();
+    let mut seen = Seen {
+        daemon_dir: daemon_dir.map(ToOwned::to_owned),
+        ..Default::default()
+    };
     for (idx, step) in steps.iter().enumerate() {
         let index = idx as i64;
         if step["type"].as_str() == Some("CORTEX_STEP_TYPE_USER_INPUT") {

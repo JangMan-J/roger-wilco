@@ -354,22 +354,7 @@ impl HookMount {
         chmod(&dir_path, 0o700).map_err(acp_error)?;
         let overlay = dir_path.join("overlay");
         fs::create_dir(&overlay).map_err(acp_error)?;
-        chmod(&overlay, 0o700).map_err(acp_error)?;
-        let base_dir = expand_home(&spec.overlay.base_dir);
-        link_entries(&base_dir, &overlay)?;
-        for path in &spec.overlay.preserve_subdirs {
-            ensure_real_dirs(&base_dir, &overlay, Path::new(path))?;
-        }
-        for file in std::iter::once(&spec.overlay.config_rel_path)
-            .chain(spec.overlay.managed_rel_path.iter())
-        {
-            if let Some(parent) = Path::new(file).parent() {
-                ensure_real_dirs(&base_dir, &overlay, parent)?;
-            }
-        }
-        for file in &spec.overlay.staged_files {
-            stage_file(&base_dir, &overlay, file)?;
-        }
+        let base_dir = spec.overlay.stage_files(&overlay)?;
         if let Some(deny) = &deny {
             deny.stage_native(&base_dir, &overlay)?;
         }
@@ -466,6 +451,28 @@ impl HookMount {
     /// Extra arguments appended to the target's command line.
     pub fn extra_args(&self) -> &[String] {
         &self.extra_args
+    }
+}
+
+impl OverlaySpec {
+    /// Populate an empty private directory from a validated spec, without
+    /// installing hooks or per-session files.
+    pub(crate) fn stage_files(&self, overlay: &Path) -> Result<PathBuf, Error> {
+        chmod(overlay, 0o700).map_err(acp_error)?;
+        let base_dir = expand_home(&self.base_dir);
+        link_entries(&base_dir, overlay)?;
+        for path in &self.preserve_subdirs {
+            ensure_real_dirs(&base_dir, overlay, Path::new(path))?;
+        }
+        for file in std::iter::once(&self.config_rel_path).chain(self.managed_rel_path.iter()) {
+            if let Some(parent) = Path::new(file).parent() {
+                ensure_real_dirs(&base_dir, overlay, parent)?;
+            }
+        }
+        for file in &self.staged_files {
+            stage_file(&base_dir, overlay, file)?;
+        }
+        Ok(base_dir)
     }
 }
 

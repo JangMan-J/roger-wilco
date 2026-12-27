@@ -100,6 +100,52 @@ fn catalog_flags_and_normalized_keys_reach_the_acp_dispatcher() {
     }
 }
 
+#[tokio::test]
+async fn agent_and_serve_launch_only_a_selected_program() {
+    let dir = tempfile::tempdir().unwrap();
+    // Nothing is on PATH, so a guessed program cannot reach an installed one.
+    for face in [
+        &["agent"][..],
+        &["serve"],
+        &["serve", "--discoverable"],
+        &["agent", "--arg", "acp"],
+    ] {
+        for spec in [None, Some("  ")] {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_roger"));
+            command
+                .arg("acp")
+                .args(face)
+                .stdin(Stdio::null())
+                .env("PATH", dir.path())
+                .env("HOME", dir.path())
+                .env_remove("ROGER_ACP_AGENT")
+                .envs(spec.map(|s| ("ROGER_ACP_AGENT", s)));
+            let output = command.output().unwrap();
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{face:?} {spec:?}: {said}");
+            for way in ["--target", "-- PROGRAM", "ROGER_ACP_AGENT"] {
+                assert!(said.contains(way), "{face:?} {spec:?}: {said}");
+            }
+        }
+    }
+
+    // The environment still selects one, with its own arguments.
+    std::fs::write(dir.path().join("agent.py"), PYTHON_ACP_AGENT).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .args(["acp", "agent"])
+        .current_dir(dir.path())
+        .env("ROGER_ACP_AGENT", "python3 -I agent.py")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let reply = read_initialize_response(&mut stdin, &mut stdout, 2).await;
+    assert_eq!(reply["result"]["info"]["name"], "python-acp-agent");
+}
+
 #[test]
 fn cold_local_candidate_is_filtered_without_a_probe_or_cache_entry() {
     let dir = tempfile::tempdir().unwrap();

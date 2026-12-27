@@ -78,7 +78,7 @@ impl SetupPlan {
 
 enum Pending {
     Init,
-    HookDeclare,
+    HookDeclare(Value),
     IgnoreRead,
     New(SetupPlan),
     Models(Value, Option<String>, SetupPlan),
@@ -944,6 +944,14 @@ impl Bridge {
             .collect()
     }
 
+    fn initialized(&mut self, id: Value, body: Value) -> Vec<Out> {
+        self.ready = true;
+        let mut out = vec![result(id, body)];
+        // Only an explicit cold quota/status may spend a refresh.
+        out.extend(self.send(Value::Null, Pending::QuotaSeed, "usage/read", json!({})));
+        out
+    }
+
     fn reply(&mut self, key: &str, f: &Value) -> Vec<Out> {
         if let Some(out) = self.cancels.reply(key, f) {
             return out;
@@ -955,12 +963,6 @@ impl Bridge {
             return vec![];
         };
         if matches!(step, Pending::IgnoreRead) {
-            return vec![];
-        }
-        if matches!(step, Pending::HookDeclare) {
-            if let Some(e) = f.get("error") {
-                eprintln!("MSP hook/declare rejected: {}", e["message"]);
-            }
             return vec![];
         }
         if matches!(step, Pending::Login) {
@@ -976,6 +978,7 @@ impl Bridge {
                     | Pending::SetupMode { .. }
                     | Pending::SetupSkills { .. }
                     | Pending::RefreshSkills(_)
+                    | Pending::HookDeclare(_)
                     | Pending::QuotaSeed
                     | Pending::Quota
                     | Pending::Auth
@@ -1035,14 +1038,30 @@ impl Bridge {
             return out;
         }
         match step {
-            Pending::IgnoreRead | Pending::HookDeclare => vec![],
+            Pending::IgnoreRead => vec![],
+            Pending::HookDeclare(body) => {
+                if f.get("error").is_some() || !v.is_object() {
+                    return vec![error(
+                        id,
+                        -32603,
+                        "MSP hook/declare failed for --client-hooks",
+                    )];
+                }
+                self.initialized(id, body)
+            }
             Pending::Init => {
                 let info = &v["serverInfo"];
                 if !info["name"].is_string() || !info["version"].is_string() {
                     return vec![error(id, -32603, "Invalid MSP handshake")];
                 }
-                self.ready = true;
                 self.experimental = v["experimentalApi"] == true;
+                if self.client_hooks && !self.experimental {
+                    return vec![error(
+                        id,
+                        -32603,
+                        "--client-hooks requires MSP experimentalApi",
+                    )];
+                }
                 self.ephemeral = v["sessionDurability"] == "ephemeral";
                 self.mcp = v["grantedCapabilities"]
                     .as_array()
@@ -1074,14 +1093,13 @@ impl Bridge {
                 if self.experimental && self.url {
                     body["authMethods"] = login::methods();
                 }
-                let mut out = vec![
-                    Out::Host(json!({"jsonrpc":"2.0","method":"initialized"})),
-                    result(id, body),
-                ];
-                if self.client_hooks && self.experimental {
+                let mut out = vec![Out::Host(json!({"jsonrpc":"2.0","method":"initialized"}))];
+                if self.client_hooks {
+                    // A host can lend tools immediately after initialization. Wait
+                    // for the donor to accept the guard before exposing the session.
                     out.extend(self.send(
-                        Value::Null,
-                        Pending::HookDeclare,
+                        id,
+                        Pending::HookDeclare(body),
                         "hook/declare",
                         json!({
                             "hooks": [{
@@ -1092,9 +1110,9 @@ impl Bridge {
                             }]
                         }),
                     ));
+                } else {
+                    out.extend(self.initialized(id, body));
                 }
-                // Only an explicit cold quota/status may spend a refresh.
-                out.extend(self.send(Value::Null, Pending::QuotaSeed, "usage/read", json!({})));
                 out
             }
             Pending::New(plan) => {
