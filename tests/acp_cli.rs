@@ -15,12 +15,8 @@ for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("method") == "initialize":
         assert msg["params"]["protocolVersion"] == 2, msg
-        version = 1 if "clientCapabilities" in msg["params"] else 2
         info = {"name": "python-acp-agent", "version": "0.1.0"}
-        if version == 2:
-            result = {"protocolVersion": version, "info": info, "capabilities": {"session": {"mcp": {"acp": {}}}}}
-        else:
-            result = {"protocolVersion": version, "agentCapabilities": {"mcpCapabilities": {"http": True}}, "agentInfo": info}
+        result = {"protocolVersion": 2, "info": info, "capabilities": {"session": {"mcp": {"acp": {}}}}}
     elif msg.get("method") == "session/new":
         server, = msg["params"]["mcpServers"]
         assert server == {"type": "acp", "name": "workspace", "serverId": "remote-tools"}
@@ -223,11 +219,11 @@ if (root / 'concurrent').exists():
     while len(list(root.glob('*.ready'))) < 2:
         assert time.monotonic() < deadline, 'probes serialized or missing'
         time.sleep(.01)
-{STRICT_V1_PEER}"#
+{STRICT_V2_PEER}"#
     );
     let local = |id: &str| {
         json!({
-            "id": id, "harness_label": id, "acp_version": 1, "transport": "local",
+            "id": id, "harness_label": id, "acp_version": 2, "transport": "local",
             "command": ["python3", "-u", "-c", peer],
             "env": {"PEER_COUNT_FILE": home.join(id)}
         })
@@ -309,7 +305,7 @@ fn check_catalog_command(command: &str) {
     let config = tmp.path().join("targets.json");
     let catalog = json!({"include_defaults":false,"targets":[{
         "id":"home","harness_label":"Home","transport":"remote","peer":"local",
-        "acp_version":1,"exclude_models":["family/preset*"],
+        "acp_version":2,"exclude_models":["family/preset*"],
         "models":[{"id":"family/model","name":"Model"},{"id":"family/preset-a","name":"Preset"}]
     }]});
     std::fs::write(&config, catalog.to_string()).unwrap();
@@ -333,7 +329,7 @@ fn check_catalog_command(command: &str) {
         .map(|m| m["key"].clone())
         .collect();
     assert_eq!(keys, [json!("home/family/model")]);
-    assert_eq!(result["models"][0]["acp_version"], 1);
+    assert_eq!(result["models"][0]["acp_version"], 2);
 
     let plain = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
         .args([command, "list", "--no-probe", "--config"])
@@ -361,13 +357,12 @@ const SNAKE_TWIN_AGENT: &str = r#"
 import json, sys
 msg = json.loads(sys.stdin.readline())
 caps = {
-    "loadSession": True, "load_session": True,
-    "mcpCapabilities": {"http": True}, "mcp_capabilities": {"http": True},
-    "promptCapabilities": {"embeddedContext": True, "embedded_context": True},
+    "loadSession": {}, "load_session": {},
+    "prompt": {"embeddedContext": {}, "embedded_context": {}},
     "vendor_only": 1,
     "_meta": {"vendor/a_b": 1, "aB": 2, "a_b": 3},
 }
-result = {"protocolVersion": 1, "agentInfo": {"name": "twins", "version": "1"}, "agentCapabilities": caps}
+result = {"protocolVersion": 2, "info": {"name": "twins", "version": "1"}, "capabilities": caps}
 print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 sys.stdin.read()
 "#;
@@ -392,14 +387,13 @@ async fn initialize_drops_snake_case_twins_only() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let response = read_initialize_response(&mut stdin, &mut stdout, 1).await;
-    let caps = &response["result"]["agentCapabilities"];
+    let response = read_initialize_response(&mut stdin, &mut stdout, 2).await;
+    let caps = &response["result"]["capabilities"];
     assert_eq!(
         caps,
         &json!({
-            "loadSession": true,
-            "mcpCapabilities": {"http": true, "acp": true},
-            "promptCapabilities": {"embeddedContext": true},
+            "loadSession": {},
+            "prompt": {"embeddedContext": {}},
             "vendor_only": 1,
             "_meta": {"vendor/a_b": 1, "aB": 2, "a_b": 3},
         }),
@@ -427,9 +421,9 @@ async fn agent_serves_acp_over_stdio() {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
-    let response = read_initialize_response(&mut stdin, &mut stdout, 1).await;
+    let response = read_initialize_response(&mut stdin, &mut stdout, 2).await;
     assert_eq!(
-        response["result"]["agentInfo"]["name"],
+        response["result"]["info"]["name"],
         json!("python-acp-agent")
     );
     drop(stdin);
@@ -480,59 +474,47 @@ async fn local_agent_and_client_speak_over_wilco_quic_via_home_peers() {
         .spawn()
         .unwrap();
 
-    for version in [1u8, 2u8] {
-        let mut connect = Command::new(env!("CARGO_BIN_EXE_roger"))
-            .arg("acp")
-            .arg("connect")
-            .arg("--data-dir")
-            .arg(&b_dir)
-            .arg("--socket")
-            .arg(&b_socket)
-            .arg("--peer")
-            .arg(a.id32())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+    let mut connect = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("acp")
+        .arg("connect")
+        .arg("--data-dir")
+        .arg(&b_dir)
+        .arg("--socket")
+        .arg(&b_socket)
+        .arg("--peer")
+        .arg(a.id32())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
 
-        let mut connect_in = connect.stdin.take().unwrap();
-        let mut connect_out = BufReader::new(connect.stdout.take().unwrap());
-        let response = tokio::time::timeout(
-            Duration::from_secs(20),
-            read_initialize_response(&mut connect_in, &mut connect_out, version),
-        )
-        .await
-        .expect("ACP over home peers deadline");
-        let name = if version == 2 {
-            &response["result"]["info"]["name"]
-        } else {
-            &response["result"]["agentInfo"]["name"]
-        };
-        assert_eq!(name, &json!("python-acp-agent"), "{response}");
-
-        if version == 1 {
-            assert_eq!(
-                response["result"]["agentCapabilities"]["mcpCapabilities"],
-                json!({"http": true, "acp": true}),
-                "{response}"
-            );
-        } else {
-            assert_eq!(
-                response["result"]["capabilities"]["session"]["mcp"],
-                json!({"acp": {}})
-            );
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                native_tool_round_trip(&mut connect_in, &mut connect_out),
-            )
-            .await
-            .expect("MCP over ACP deadline");
-        }
-        drop(connect_in);
-        let _ = connect.kill().await;
-    }
+    let mut connect_in = connect.stdin.take().unwrap();
+    let mut connect_out = BufReader::new(connect.stdout.take().unwrap());
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        read_initialize_response(&mut connect_in, &mut connect_out, 2),
+    )
+    .await
+    .expect("ACP over home peers deadline");
+    assert_eq!(
+        response["result"]["info"]["name"],
+        json!("python-acp-agent"),
+        "{response}"
+    );
+    assert_eq!(
+        response["result"]["capabilities"]["session"]["mcp"],
+        json!({"acp": {}})
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        native_tool_round_trip(&mut connect_in, &mut connect_out),
+    )
+    .await
+    .expect("MCP over ACP deadline");
+    drop(connect_in);
+    let _ = connect.kill().await;
     let _ = serve.kill().await;
 }
 
@@ -757,9 +739,9 @@ async fn native_tool_round_trip(
     assert_eq!(response["result"]["_meta"]["tools"], tools);
 }
 
-// A v1 peer that emits a notification before answering initialize, and offers
+// A v2 peer that emits a notification before answering initialize, and offers
 // a model select on session/new so discovery can advertise choices.
-const NOTIFY_FIRST_V1_AGENT: &str = r#"
+const NOTIFY_FIRST_V2_AGENT: &str = r#"
 import json, sys
 print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
     "sessionId": "s1", "update": {"sessionUpdate": "config_option_update", "configOptions": []}}}), flush=True)
@@ -767,20 +749,24 @@ for line in sys.stdin:
     msg = json.loads(line)
     method = msg.get("method")
     if method == "initialize":
-        result = {"protocolVersion": 1, "agentInfo": {"name": "notify-first", "version": "1"},
-                  "agentCapabilities": {"_meta": {"controls": {"enableSubagents": True}}}}
+        result = {"protocolVersion": 2, "info": {"name": "notify-first", "version": "1"},
+                  "capabilities": {"session": {}, "_meta": {"controls": {"enableSubagents": True}}}}
     elif method == "session/new":
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "s1", "update": {"sessionUpdate": "subagent_update", "sessionId": "child"}}}), flush=True)
         result = {"sessionId": "s1", "_meta": msg["params"].get("_meta", {}),
                   "configOptions": [{"type": "select", "category": "model",
-            "id": "model", "options": [{"value": "family/one", "name": "One"},
-                                       {"value": "family/two", "name": "Two"}]}]}
+            "configId": "model", "options": [{"value": "family/one", "name": "One"},
+                                             {"value": "family/two", "name": "Two"}]}]}
     elif method == "session/prompt":
         print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": "ok"}}}}), flush=True)
-        result = {"stopReason": "end_turn"}
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s1", "update": {
+                # // vocab-allow: ACP state_update wire value
+                "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}}}), flush=True)
+        result = {"messageId": "m1"}
     elif method in ("session/load", "session/resume", "session/close"):
         result = {}
     else:
@@ -911,18 +897,18 @@ async fn connect_local(dir: &std::path::Path, socket: &std::path::Path) -> tokio
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn default_discovery_advertises_and_serves_v2_over_v1() {
-    check_v1_discovery("--discoverable").await;
+async fn default_discovery_advertises_and_serves_v2() {
+    check_v2_discovery("--discoverable").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn explicit_acpx_discovery_adapts_a_v1_peer() {
-    check_v1_discovery("--discoverable=acpx").await;
+async fn explicit_acpx_discovery_serves_v2() {
+    check_v2_discovery("--discoverable=acpx").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn discoverable_v2_synthesizes_a_v1_peer_past_pre_reply_notifications() {
-    check_v1_discovery("--discoverable=2").await;
+async fn discoverable_v2_serves_past_pre_reply_notifications() {
+    check_v2_discovery("--discoverable=2").await;
 }
 
 async fn signed_body(client: &Client, group: &str) -> serde_json::Value {
@@ -971,13 +957,13 @@ async fn signed_body(client: &Client, group: &str) -> serde_json::Value {
     .expect("discovery offer deadline")
 }
 
-async fn check_v1_discovery(flag: &str) {
+async fn check_v2_discovery(flag: &str) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let socket = dir.join("peer.sock");
     let node = start_node(dir, &socket).await;
     let client = Client::create(dir, &socket).await.unwrap();
-    let mut serve = spawn_serve(dir, &socket, &[flag], NOTIFY_FIRST_V1_AGENT).await;
+    let mut serve = spawn_serve(dir, &socket, &[flag], NOTIFY_FIRST_V2_AGENT).await;
     let group = format!("{}.lfg.acpx", node.id32());
     let body = signed_body(&client, &group).await;
     assert_eq!(body["acp"], 2, "{body}");
@@ -1010,58 +996,6 @@ async fn check_v1_discovery(flag: &str) {
     )
     .await;
     assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
-    let (_, new) = exchange(
-        &mut stdin,
-        &mut stdout,
-        2,
-        "session/new",
-        json!({"cwd": dir, "mcpServers": []}),
-    )
-    .await;
-    assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    let (updates, prompt) = exchange(
-        &mut stdin,
-        &mut stdout,
-        3,
-        "session/prompt",
-        json!({
-        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]}),
-    )
-    .await;
-    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
-    assert!(
-        updates
-            .iter()
-            .any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"),
-        "{updates:?}"
-    );
-    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n").await.unwrap();
-    drop(stdin);
-    let _ = connect.kill().await;
-    let _ = serve.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let socket = dir.join("peer.sock");
-    let _node = start_node(dir, &socket).await;
-    let mut serve = spawn_serve(dir, &socket, &["--synthesize"], NOTIFY_FIRST_V1_AGENT).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let mut connect = connect_local(dir, &socket).await;
-    let mut stdin = connect.stdin.take().unwrap();
-    let mut stdout = BufReader::new(connect.stdout.take().unwrap());
-    let (_, init) = exchange(
-        &mut stdin,
-        &mut stdout,
-        1,
-        "initialize",
-        json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
-    )
-    .await;
-    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
     let (updates, new) = exchange(
         &mut stdin,
         &mut stdout,
@@ -1088,24 +1022,53 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
     assert!(
         updates
             .iter()
-            .any(|u| u["params"]["update"]["sessionUpdate"] == "user_message"),
+            .any(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk"),
         "{updates:?}"
     );
-    // The stopped state follows the reply; read until it arrives.
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let mut line = String::new();
-            stdout.read_line(&mut line).await.unwrap();
-            let frame: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-            let u = &frame["params"]["update"];
-            // vocab-allow: ACP state_update wire value
-            if u["state"] == "idle" && u["stopReason"] == "end_turn" {
-                return;
-            }
-        }
-    })
-    .await
-    .expect("stopped state deadline");
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n").await.unwrap();
+    drop(stdin);
+    let _ = connect.kill().await;
+    let _ = serve.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_picker_restricts_subagents_and_rejects_synthesize_flag() {
+    for sub in ["serve", "agent"] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+            .args(["acp", sub, "--synthesize", "--", "true"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{sub} should reject --synthesize");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let socket = dir.join("peer.sock");
+    let _node = start_node(dir, &socket).await;
+    let mut serve = spawn_serve(dir, &socket, &[], NOTIFY_FIRST_V2_AGENT).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut connect = connect_local(dir, &socket).await;
+    let mut stdin = connect.stdin.take().unwrap();
+    let mut stdout = BufReader::new(connect.stdout.take().unwrap());
+    let (_, init) = exchange(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        json!({
+        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
+    )
+    .await;
+    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
+    let (_, new) = exchange(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "session/new",
+        json!({"cwd": dir, "mcpServers": []}),
+    )
+    .await;
+    assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
     let (_, close) = exchange(
         &mut stdin,
         &mut stdout,
@@ -1167,64 +1130,7 @@ async fn serve_synthesize_flag_wraps_a_v1_peer_as_v2() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_synthesize_flag_wraps_a_v1_peer_as_v2() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
-        .args([
-            "acp",
-            "agent",
-            "--synthesize",
-            "--",
-            "python3",
-            "-u",
-            "-c",
-            NOTIFY_FIRST_V1_AGENT,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let (_, init) = exchange(
-        &mut stdin,
-        &mut stdout,
-        1,
-        "initialize",
-        json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
-    )
-    .await;
-    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    let (updates, new) = exchange(
-        &mut stdin,
-        &mut stdout,
-        2,
-        "session/new",
-        json!({"cwd": "/tmp", "mcpServers": []}),
-    )
-    .await;
-    assert_eq!(new["result"]["sessionId"], json!("s1"), "{new}");
-    assert!(updates.is_empty(), "updates before session ID: {updates:?}");
-    let first = setup_update(&mut stdout).await;
-    assert_eq!(first["sessionUpdate"], "subagent_update");
-    assert_eq!(first["sessionId"], "child");
-    let (_, prompt) = exchange(
-        &mut stdin,
-        &mut stdout,
-        3,
-        "session/prompt",
-        json!({
-        "sessionId": "s1", "prompt": [{"type": "text", "text": "hello"}]}),
-    )
-    .await;
-    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
-    drop(stdin);
-    let _ = child.kill().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn native_v2_missing_session_errors_are_repaired_like_v1() {
+async fn native_v2_missing_session_errors_are_repaired() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let socket = dir.join("peer.sock");
@@ -1327,26 +1233,6 @@ fn recorded(root: &std::path::Path) -> Vec<(String, serde_json::Value)> {
         .collect()
 }
 
-const ADAPTIVE_V1_PEER: &str = r#"
-import json, sys
-for line in sys.stdin:
-    msg = json.loads(line)
-    m = msg.get("method")
-    if m == "initialize":
-        r = {"protocolVersion": 1, "agentInfo": {"name": "adaptive-peer", "version": "1"},
-             "agentCapabilities": {}}
-    elif m == "session/new":
-        r = {"sessionId": "s1"}
-    elif m == "session/prompt":
-        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
-            "sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk",
-            "content": {"type": "text", "text": "ok"}}}}), flush=True)
-        r = {"stopReason": "end_turn"}
-    else:
-        continue
-    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": r}), flush=True)
-"#;
-
 const ADAPTIVE_V2_PEER: &str = r#"
 import json, sys
 for line in sys.stdin:
@@ -1396,16 +1282,16 @@ for line in sys.stdin:
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
+async fn normalized_open_serves_v2_peer_and_records_signed_exchange() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let peer = dir.join("peer.py");
-    std::fs::write(&peer, ADAPTIVE_V1_PEER).unwrap();
+    std::fs::write(&peer, ADAPTIVE_V2_PEER).unwrap();
     let config = dir.join("targets.json");
     std::fs::write(
         &config,
         json!({"targets": [{"id": "local", "harness_label": "Home", "adapter": "acp",
-            "acp_version": 1, "transport": "local",
+            "acp_version": 2, "transport": "local",
             "command": ["python3", "-u", peer.to_str().unwrap()],
             "subagents": true, "models": [{"id": "family/model", "name": "Model"}]}]})
         .to_string(),
@@ -1426,28 +1312,6 @@ async fn normalized_open_adapts_in_place_when_the_peer_upgrades_to_v2() {
             .spawn()
             .unwrap()
     };
-    // v1 peer behind a normalized key: synthesized, marker present.
-    let mut child = open("v1");
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let (_, init) = exchange(
-        &mut stdin,
-        &mut stdout,
-        1,
-        "initialize",
-        json!({
-        "protocolVersion": 2, "info": {"name": "test-client", "version": "1"}}),
-    )
-    .await;
-    assert_eq!(init["result"]["protocolVersion"], json!(2), "{init}");
-    assert!(
-        init["result"]["capabilities"]["_meta"]["roger.synthesis"].is_object(),
-        "{init}"
-    );
-    drop(stdin);
-    let _ = child.kill().await;
-    // Same targets.json, peer rewritten in place to v2: fully native, no marker.
-    std::fs::write(&peer, ADAPTIVE_V2_PEER).unwrap();
     let mut child = open("v2");
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
@@ -1684,7 +1548,7 @@ async fn native_v2_permission_hydrates_omitted_tool_call_fields_only() {
     let _ = serve.kill().await;
 }
 
-const STRICT_V1_PEER: &str = r#"
+const STRICT_V2_PEER: &str = r#"
 import json, os, sys
 count_file = os.environ.get("PEER_COUNT_FILE")
 seen = 0
@@ -1700,8 +1564,8 @@ for line in sys.stdin:
             print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {
                 "code": -32600, "message": "initialize was already received"}}), flush=True)
             continue
-        r = {"protocolVersion": 1, "agentInfo": {"name": "strict-peer", "version": "1"},
-             "agentCapabilities": {}}
+        r = {"protocolVersion": 2, "info": {"name": "strict-peer", "version": "1"},
+             "capabilities": {}}
     elif m == "session/new":
         r = {"sessionId": "s1"}
     elif m == "session/close":
@@ -1712,17 +1576,17 @@ for line in sys.stdin:
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn adaptive_v2_sends_exactly_one_initialize_to_a_strict_v1_peer() {
+async fn strict_v2_sends_exactly_one_initialize() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     let peer = dir.join("peer.py");
-    std::fs::write(&peer, STRICT_V1_PEER).unwrap();
+    std::fs::write(&peer, STRICT_V2_PEER).unwrap();
     let count = dir.join("count.txt");
     let config = dir.join("targets.json");
     std::fs::write(
         &config,
         json!({"targets": [{"id": "local", "harness_label": "Home", "adapter": "acp",
-            "acp_version": 1, "transport": "local",
+            "acp_version": 2, "transport": "local",
             "command": ["python3", "-u", peer.to_str().unwrap()],
             "models": [{"id": "family/model", "name": "Model"}]}]})
         .to_string(),
@@ -1966,23 +1830,16 @@ async fn unknown_session_invalid_params_repairs_id_anchored_only() {
 const CAPS_PEER: &str = r#"
 import json, os, sys
 mode = os.environ.get("CAPS_IMAGE", "true")
-ver = int(os.environ.get("CAPS_VERSION", "1"))
 window = os.environ.get("CAPS_WINDOW", "")
 secret = os.environ.get("CAPS_SECRET", "")
-key = "id" if ver == 1 else "configId"
+key = "configId"
 for line in sys.stdin:
     msg = json.loads(line)
     m = msg.get("method")
     if m == "initialize":
-        if ver == 1:
-            caps = {}
-            if mode != "absent":
-                caps["promptCapabilities"] = {"image": mode == "true", "audio": False}
-            r = {"protocolVersion": 1, "agentCapabilities": caps}
-        else:
-            sess = {} if mode == "absent" else {"prompt": {"image": {} if mode == "true" else None}}
-            r = {"protocolVersion": 2, "info": {"name": "caps-peer", "version": "1"},
-                 "capabilities": {"session": sess}}
+        sess = {} if mode == "absent" else {"prompt": {"image": {} if mode == "true" else None}}
+        r = {"protocolVersion": 2, "info": {"name": "caps-peer", "version": "1"},
+             "capabilities": {"session": sess}}
     elif m == "session/new":
         opts = [
             {key: "model", "type": "select", "category": "model", "currentValue": "m-1",
@@ -2065,12 +1922,12 @@ async fn read_offer_models(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn discovery_offer_and_catalog_list_carry_identical_capability_payloads() {
-    let v1 = assert_discovery_catalog_parity(1, "true").await;
-    let v2 = assert_discovery_catalog_parity(2, "false").await;
+    let yes = assert_discovery_catalog_parity(2, "true").await;
+    let no = assert_discovery_catalog_parity(2, "false").await;
     // The route labels are unchanged; the changed image evidence appears on both surfaces.
-    assert_eq!(v1["name"], v2["name"]);
-    assert_eq!(v1["supports_images"], true);
-    assert_eq!(v2["supports_images"], false);
+    assert_eq!(yes["name"], no["name"]);
+    assert_eq!(yes["supports_images"], true);
+    assert_eq!(no["supports_images"], false);
 }
 
 async fn assert_discovery_catalog_parity(version: u8, image: &str) -> serde_json::Value {
@@ -2081,9 +1938,9 @@ async fn assert_discovery_catalog_parity(version: u8, image: &str) -> serde_json
     let config = dir.join("targets.json");
     std::fs::write(
         &config,
-        json!({"targets": [{"id": "caps", "harness_label": "Caps", "acp_version": 1,
+        json!({"targets": [{"id": "caps", "harness_label": "Caps", "acp_version": version,
             "transport": "local", "command": ["python3", "-u", "-c", CAPS_PEER],
-            "env": {"CAPS_WINDOW": "size", "CAPS_VERSION": version.to_string(), "CAPS_IMAGE": image}}]})
+            "env": {"CAPS_WINDOW": "size", "CAPS_IMAGE": image}}]})
         .to_string(),
     )
     .unwrap();
@@ -2101,7 +1958,6 @@ async fn assert_discovery_catalog_parity(version: u8, image: &str) -> serde_json
         .arg("-c")
         .arg(CAPS_PEER)
         .env("CAPS_WINDOW", "size")
-        .env("CAPS_VERSION", version.to_string())
         .env("CAPS_IMAGE", image)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

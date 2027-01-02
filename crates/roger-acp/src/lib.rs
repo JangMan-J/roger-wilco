@@ -10,7 +10,6 @@ mod appserver;
 mod cascade;
 pub mod catalog;
 mod cli;
-mod compaction;
 #[cfg(unix)]
 mod group;
 mod hooks;
@@ -22,24 +21,22 @@ mod model_error;
 mod msp;
 mod observation;
 mod open_model;
-pub mod outcome;
 mod probe;
 mod proxy;
 mod records;
 mod recovery;
-pub mod sidecar;
 mod state;
 mod steering;
 mod streamjson;
-mod synthesis;
 mod target;
-mod vendor;
 
 pub use agent_client_protocol::AcpAgentConfig;
+#[cfg(feature = "peer")]
+use agent_client_protocol::Role;
 use agent_client_protocol::{
     Agent, BoxFuture, ByteStreams, Channel, ConnectTo, Error, RawJsonRpcError, RawJsonRpcId,
     RawJsonRpcMessage, RawJsonRpcNotification, RawJsonRpcParams, RawJsonRpcRequest,
-    RawJsonRpcResponse, Role, TransportFrame,
+    RawJsonRpcResponse, TransportFrame,
     schema::{MaybeUndefined, ProtocolVersion},
     v2,
 };
@@ -50,11 +47,15 @@ pub use hooks::{
     HookReplyStyle, HookRequest, HookServer, HookSpec, HookTransport, OverlaySpec, PendingHookCall,
     PendingHookCalls, SessionStager,
 };
+#[cfg(feature = "peer")]
 use roger::Client;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(feature = "peer")]
 use std::sync::Arc;
+#[cfg(feature = "peer")]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(feature = "peer")]
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 /// Launcher boundary for a local ACP agent process.
@@ -85,6 +86,39 @@ fn acp_error(error: impl std::fmt::Display) -> Error {
     Error::internal_error().data(error.to_string())
 }
 
+pub(crate) fn acp_exe() -> std::io::Result<std::path::PathBuf> {
+    if let Some(exe) = std::env::var_os("ROGER_ACP_EXE").filter(|s| !s.is_empty()) {
+        return Ok(std::path::PathBuf::from(exe));
+    }
+    std::env::current_exe()
+}
+
+pub(crate) fn fill_os_random(dest: &mut [u8]) -> Result<(), getrandom::Error> {
+    getrandom::fill(dest)
+}
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex_encode(&sha2::Sha256::digest(bytes))
+}
+
+pub(crate) fn is_id32(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn client_info() -> Value {
     json!({"name":"roger-acp","version":env!("CARGO_PKG_VERSION")})
 }
@@ -97,21 +131,10 @@ fn local_offer() -> Value {
     ))
 }
 
-// A legacy client or a v1 response pin does not change the outbound offer.
 fn complete_v2(request: &mut RawJsonRpcRequest) {
     if let Some(RawJsonRpcParams::Object(params)) = &mut request.params {
-        match params.get("protocolVersion").and_then(Value::as_u64) {
-            Some(1) => {
-                params.insert("protocolVersion".into(), json!(2));
-                if let Some(info) = params.get("clientInfo").cloned() {
-                    params.entry("info").or_insert(info);
-                }
-                params
-                    .entry("clientCapabilities")
-                    .or_insert_with(|| json!({}));
-            }
-            Some(2) => {}
-            _ => return,
+        if params.get("protocolVersion").and_then(Value::as_u64) != Some(2) {
+            return;
         }
         params.entry("info").or_insert_with(client_info);
         params.entry("capabilities").or_insert_with(|| json!({}));
@@ -122,6 +145,185 @@ fn complete_v2(request: &mut RawJsonRpcRequest) {
             }
         }
     }
+}
+
+pub(crate) fn to_frame(value: Value) -> Result<TransportFrame, Error> {
+    let message: RawJsonRpcMessage =
+        serde_json::from_value(value).map_err(|e| Error::internal_error().data(e.to_string()))?;
+    Ok(TransportFrame::Single(message))
+}
+
+pub(crate) fn rfc3339(ms: i64) -> Option<String> {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    Some(format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z"))
+}
+
+fn lower_setup(negotiated: &Value, setup: &mut Value, allow_subagents: bool) {
+    let Some(params) = setup.as_object_mut() else {
+        return;
+    };
+    let caps = &negotiated["capabilities"];
+    let session = &caps["session"];
+    if !allow_subagents {
+        restrict_subagents(caps, params);
+    }
+    let Some(meta) = caps.get("_meta").and_then(Value::as_object) else {
+        return;
+    };
+    let mcp_names: Vec<Value> = params
+        .get("mcpServers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("name").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .fold(Vec::new(), |mut acc, name| {
+            let v = Value::String(name.to_owned());
+            if !acc.contains(&v) {
+                acc.push(v);
+            }
+            acc
+        });
+    let session_has_prompt = matches!(
+        session.get("systemPrompt"),
+        Some(Value::Bool(true) | Value::Object(_))
+    );
+    let mut lowered_prompt = false;
+    let append_text = (!session_has_prompt
+        && params
+            .get("systemPrompt")
+            .and_then(|sp| sp.get("mode"))
+            .and_then(Value::as_str)
+            == Some("append"))
+    .then(|| {
+        params
+            .get("systemPrompt")
+            .and_then(|sp| sp.get("content"))
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b["type"] == "text")
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            })
+    })
+    .flatten();
+    for (ns, ext) in meta {
+        let Some(ext) = ext.as_object() else {
+            continue;
+        };
+        if matches!(
+            ext.get("eagerMcpServers"),
+            Some(Value::Bool(true) | Value::Object(_))
+        ) && !mcp_names.is_empty()
+        {
+            if !params.get("_meta").is_some_and(Value::is_object) {
+                params.insert("_meta".into(), json!({}));
+            }
+            if !params["_meta"].get(ns).is_some_and(Value::is_object) {
+                params["_meta"][ns] = json!({});
+            }
+            if params["_meta"][ns].get("eagerMcpServers").is_none() {
+                params["_meta"][ns]["eagerMcpServers"] = Value::Array(mcp_names.clone());
+            }
+        }
+        if ext.get("systemPrompt").and_then(|sp| sp.get("append")) == Some(&Value::Bool(true))
+            && let Some(text) = &append_text
+        {
+            if !params.get("_meta").is_some_and(Value::is_object) {
+                params.insert("_meta".into(), json!({}));
+            }
+            if !params["_meta"].get(ns).is_some_and(Value::is_object) {
+                params["_meta"][ns] = json!({});
+            }
+            if !params["_meta"][ns]
+                .get("systemPrompt")
+                .is_some_and(Value::is_object)
+            {
+                params["_meta"][ns]["systemPrompt"] = json!({});
+            }
+            if params["_meta"][ns]["systemPrompt"].get("append").is_none() {
+                params["_meta"][ns]["systemPrompt"]["append"] = Value::String(text.clone());
+            }
+            lowered_prompt = true;
+        }
+    }
+    if lowered_prompt {
+        params.remove("systemPrompt");
+    }
+}
+
+fn restrict_subagents(caps: &Value, params: &mut serde_json::Map<String, Value>) -> bool {
+    let Some(meta) = caps.get("_meta").and_then(Value::as_object) else {
+        return false;
+    };
+    let mut changed = false;
+    for (ns, ext) in meta {
+        let Some(ext) = ext.as_object() else {
+            continue;
+        };
+        for container in [
+            None,
+            Some("capabilitiesConfig"),
+            Some("capabilities_config"),
+        ] {
+            let Some(declared) = (match container {
+                None => Some(ext),
+                Some(key) => ext.get(key).and_then(Value::as_object),
+            }) else {
+                continue;
+            };
+            for (key, val) in [
+                ("enable_subagents", json!(false)),
+                ("enableSubagents", json!(false)),
+                ("max_subagent_depth", json!(1)),
+                ("maxSubagentDepth", json!(1)),
+                ("allowed_subagents", json!([])),
+                ("allowedSubagents", json!([])),
+            ] {
+                if matches!(
+                    declared.get(key),
+                    Some(Value::Bool(true) | Value::Object(_))
+                ) {
+                    if !params.get("_meta").is_some_and(Value::is_object) {
+                        params.insert("_meta".into(), json!({}));
+                    }
+                    if !params["_meta"].get(ns).is_some_and(Value::is_object) {
+                        params["_meta"][ns] = json!({});
+                    }
+                    let slot = match container {
+                        None => &mut params["_meta"][ns],
+                        Some(c) => {
+                            if !params["_meta"][ns].get(c).is_some_and(Value::is_object) {
+                                params["_meta"][ns][c] = json!({});
+                            }
+                            &mut params["_meta"][ns][c]
+                        }
+                    };
+                    if slot.get(key).is_none() {
+                        slot[key] = val;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// Serve one ACP transport, correcting only recognized native protocol errors.
@@ -166,76 +368,11 @@ pub async fn serve_catalog_stdio_with_auth(
     .await
 }
 
-/// Present a v2 face, synthesizing only when the live target needs v1.
-pub async fn serve_synthesized_stdio(config: AcpAgentConfig) -> Result<(), Error> {
-    serve_synthesized_with_transport(stdio(), config).await
-}
-
-/// Compatibility entry point for v2-first service over any transport.
-pub async fn serve_synthesized_with_transport<T: ConnectTo<Agent>>(
-    transport: T,
-    config: AcpAgentConfig,
-) -> Result<(), Error> {
-    serve_connection(
-        transport,
-        config,
-        ServeMode::SynthesizeV2,
-        None,
-        None,
-        true,
-        None,
-    )
-    .await
-}
-
-/// How inbound peer streams are served: native negotiation, one pinned
-/// protocol, or v1-to-v2 synthesis.
+/// How inbound peer streams are served: ACPv2 or one explicitly pinned version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServeMode {
     Auto,
     Pinned(u8),
-    /// Compatibility spelling of AdaptiveV2 for callers requesting synthesis.
-    SynthesizeV2,
-    AdaptiveV2,
-}
-
-/// Probe v2 first on the live connection and serve native v2 or splice
-/// synthesis in-band, without respawning the target.
-pub async fn serve_adaptive_v2_with_transport<T: ConnectTo<Agent>>(
-    transport: T,
-    config: AcpAgentConfig,
-) -> Result<(), Error> {
-    serve_connection(
-        transport,
-        config,
-        ServeMode::AdaptiveV2,
-        None,
-        None,
-        true,
-        None,
-    )
-    .await
-}
-
-/// Stdio face of the adaptive v2-first handshake.
-pub async fn serve_adaptive_v2_stdio(config: AcpAgentConfig) -> Result<(), Error> {
-    serve_adaptive_v2_stdio_with_auth(config, None).await
-}
-
-pub async fn serve_adaptive_v2_stdio_with_auth(
-    config: AcpAgentConfig,
-    auth: Option<Value>,
-) -> Result<(), Error> {
-    serve_connection(
-        stdio(),
-        config,
-        ServeMode::AdaptiveV2,
-        auth,
-        None,
-        true,
-        None,
-    )
-    .await
 }
 
 /// Serve one ACP transport with explicit mode, hook overlay specification, and subagent policy.
@@ -351,12 +488,9 @@ async fn ingest(
         host = replay(host, vec![first]);
     }
     let mut child = config.clone();
-    if let Some(spec) = open_policy.sidecar_rpc.clone() {
-        open_policy.sidecar_client = Some(sidecar::SidecarClient::prepare(&mut child, spec));
-    }
     let _lifetime = if let Some(spec) = spec {
         let (server, endpoint, pending, rx) = HookServer::bind(spec).await?;
-        let exe = std::env::current_exe().map_err(acp_error)?;
+        let exe = acp_exe().map_err(acp_error)?;
         let result = match state.policy.as_ref() {
             Some(policy) => HookMount::stage_with_policy(spec, &endpoint, &exe, policy.denied()),
             None => HookMount::stage(spec, &endpoint, &exe),
@@ -381,9 +515,6 @@ async fn ingest(
     } else {
         None
     };
-    if matches!(mode, ServeMode::AdaptiveV2 | ServeMode::SynthesizeV2) {
-        return serve_adaptive_endpoint(host, config, auth, child, state, open_policy).await;
-    }
     serve_endpoint(host, config, mode, auth, child, state, open_policy).await
 }
 
@@ -392,208 +523,6 @@ fn reject_offer(host: &Channel, id: RawJsonRpcId, error: Error) -> Result<(), Er
     host.tx
         .unbounded_send(TransportFrame::Single(reply.into()))
         .map_err(acp_error)
-}
-
-async fn serve_adaptive_endpoint(
-    host: Channel,
-    config: AcpAgentConfig,
-    auth: Option<Value>,
-    endpoint: AcpAgentConfig,
-    mut state: Ingress,
-    open_policy: open_model::OpenPolicy,
-) -> Result<(), Error> {
-    let detected = Arc::new(std::sync::atomic::AtomicU8::new(2));
-    let detected_for_serve = detected.clone();
-    let (mut client, observer) = Channel::duplex();
-    let (mut agent, ingress) = Channel::duplex();
-    let pid_slot = open_policy
-        .sidecar_client
-        .as_ref()
-        .map(|client| client.pid_slot());
-    let connect = target::connect(endpoint, ingress, pid_slot, open_policy.records.clone());
-    let vendor_rpc = open_policy.vendor_rpc.clone();
-    let wire_events = open_policy.wire_events.clone();
-    let context_usage = open_policy.context_usage.clone();
-    let compaction = open_policy
-        .sidecar_client
-        .clone()
-        .and_then(compaction::start);
-    let mut steering = open_policy.v1_steering;
-    let serve = async move {
-        let Some(mut first) = client.rx.next().await else {
-            return Ok(());
-        };
-        let init_request = match &mut first {
-            TransportFrame::Single(RawJsonRpcMessage::Request(request))
-                if request.method.as_ref() == "initialize" =>
-            {
-                if let Err(error) = state.prepare_offer(request) {
-                    let reply =
-                        RawJsonRpcResponse::new(request.id.clone(), Err(Box::new(error.into())));
-                    client
-                        .tx
-                        .unbounded_send(TransportFrame::Single(reply.into()))
-                        .map_err(acp_error)?;
-                    return Ok(());
-                }
-                steering &= matches!(&request.params, Some(RawJsonRpcParams::Object(p))
-                    if p.get("capabilities").is_some_and(|caps|
-                       caps["_meta"][steering::STEERING] == steering::STEERING_VERSION));
-                complete_v2(request);
-                if let Some(RawJsonRpcParams::Object(params)) = &mut request.params {
-                    synthesis::offer_compatibility(params);
-                }
-                request.clone()
-            }
-            _ => {
-                let wrap = replay(client, vec![first]);
-                return negotiate(wrap, agent, None, &config, state, auth).await;
-            }
-        };
-        agent.tx.unbounded_send(first).map_err(acp_error)?;
-        let mut agent_buffer = Vec::new();
-        let mut client_buffer = Vec::new();
-        let mut plain_retry = None;
-        let reply = loop {
-            tokio::select! {
-                frame = state.next_agent(&mut agent) => {
-                    let Some(frame) = frame else { return Ok(()) };
-                    if let TransportFrame::Single(RawJsonRpcMessage::Response(response)) = &frame
-                        && response.id() == &init_request.id
-                    {
-                        // A strict decoder may reject legacy aliases. Retry v2 without them.
-                        if plain_retry.is_none()
-                            && matches!(response, RawJsonRpcResponse::Error { error, .. } if error.code == -32602)
-                            && let Some(RawJsonRpcParams::Object(params)) = &init_request.params
-                            && params.get("protocolVersion").and_then(Value::as_u64) == Some(2)
-                        {
-                            let mut plain = init_request.clone();
-                            if let Some(RawJsonRpcParams::Object(params)) = &mut plain.params {
-                                params.remove("clientCapabilities");
-                                params.remove("clientInfo");
-                            }
-                            agent.tx.unbounded_send(TransportFrame::Single(plain.clone().into())).map_err(acp_error)?;
-                            plain_retry = Some(plain);
-                            continue;
-                        }
-                        break frame;
-                    }
-                    agent_buffer.push(frame);
-                }
-                // With configured auth, keep even a half-close behind login.
-                frame = client.rx.next(), if auth.is_none() => {
-                    let Some(frame) = frame else { return Ok(()) };
-                    client_buffer.push(frame);
-                }
-            }
-        };
-        // The selected version decides the wire, not an optional session marker.
-        // Keep malformed replies and unrelated errors on the original request.
-        let legacy = matches!(&reply,
-            TransportFrame::Single(RawJsonRpcMessage::Response(
-                RawJsonRpcResponse::Result { result, .. }
-            )) if result["protocolVersion"] == 1
-        );
-        if !legacy {
-            detected_for_serve.store(2, std::sync::atomic::Ordering::Relaxed);
-            state.pending.insert(
-                init_request.id.clone(),
-                Pending::Initialize(Some(plain_retry.unwrap_or(init_request))),
-            );
-            agent_buffer.push(reply);
-            let wrap = replay(agent, agent_buffer);
-            let client = replay(client, client_buffer);
-            negotiate(
-                client,
-                wrap,
-                Some(&[ProtocolVersion::V2]),
-                &config,
-                state,
-                auth,
-            )
-            .await
-        } else {
-            detected_for_serve.store(1, std::sync::atomic::Ordering::Relaxed);
-            // Reuse the negotiated connection. Synthesis consumes the saved reply.
-            let mut injected = vec![TransportFrame::Single(RawJsonRpcMessage::Request(
-                init_request,
-            ))];
-            injected.extend(client_buffer);
-            let client_wrap = replay(client, injected);
-            let (outer, inner) = Channel::duplex();
-            let (wrap, peer) = Channel::duplex();
-            tokio::spawn(swallow_initialize_pump(agent, peer, reply, agent_buffer));
-            state.setup_init = None;
-            tokio::try_join!(
-                synthesis::run(
-                    client_wrap,
-                    outer,
-                    state.hooks.take(),
-                    state.session_stager.take(),
-                    std::mem::take(&mut state.subagents),
-                    steering,
-                    vendor_rpc,
-                    wire_events,
-                    context_usage,
-                    compaction,
-                ),
-                negotiate(
-                    inner,
-                    wrap,
-                    Some(&[ProtocolVersion::V1]),
-                    &config,
-                    state,
-                    auth
-                )
-            )?;
-            Ok(())
-        }
-    };
-    observation::run(host, observer, open_policy, Some(detected), async {
-        tokio::try_join!(connect, serve)?;
-        Ok(())
-    })
-    .await
-}
-
-/// The target already answered the v2 offer with a v1 Result: swallow the
-/// lowered initialize synthesis emits, answer it with the tap reply re-anchored
-/// to the lowered id, then pump the live connection bidirectionally.
-async fn swallow_initialize_pump(
-    real: Channel,
-    mut peer: Channel,
-    reply: TransportFrame,
-    mut buffer: Vec<TransportFrame>,
-) {
-    if let Some(frame) = peer.rx.next().await {
-        let lowered_id = match &frame {
-            TransportFrame::Single(RawJsonRpcMessage::Request(request))
-                if request.method.as_ref() == "initialize" =>
-            {
-                Some(request.id.clone())
-            }
-            _ => {
-                let _ = real.tx.unbounded_send(frame);
-                None
-            }
-        };
-        let mut rewritten = reply;
-        if let Some(id) = lowered_id {
-            match &mut rewritten {
-                TransportFrame::Single(RawJsonRpcMessage::Response(
-                    RawJsonRpcResponse::Result { id: rid, .. },
-                )) => *rid = id,
-                TransportFrame::Single(RawJsonRpcMessage::Response(
-                    RawJsonRpcResponse::Error { id: rid, .. },
-                )) => *rid = id,
-                _ => {}
-            }
-        }
-        // Keep pre-initialize notifications ahead of the reply, not in the
-        // following session's setup stream.
-        buffer.push(rewritten);
-        replay_pump(real, peer, buffer).await;
-    }
 }
 
 async fn serve_endpoint(
@@ -605,31 +534,25 @@ async fn serve_endpoint(
     state: Ingress,
     open_policy: open_model::OpenPolicy,
 ) -> Result<(), Error> {
-    let detected = Arc::new(std::sync::atomic::AtomicU8::new(match mode {
-        ServeMode::Pinned(1) => 1,
-        _ => 2,
-    }));
     let versions: Option<&[ProtocolVersion]> = match mode {
-        ServeMode::Auto => None,
-        ServeMode::Pinned(1) => Some(&[ProtocolVersion::V1]),
-        ServeMode::Pinned(2) => Some(&[ProtocolVersion::V2]),
-        _ => return Err(Error::invalid_params().data("unknown ACP catalog version")),
+        ServeMode::Auto | ServeMode::Pinned(2) => Some(&[ProtocolVersion::V2]),
+        ServeMode::Pinned(v) => {
+            return Err(Error::invalid_params().data(format!(
+                "only ACP protocol version 2 is supported (got v{v})"
+            )));
+        }
     };
     let (client, observer) = Channel::duplex();
     let (agent, ingress) = Channel::duplex();
-    let pid_slot = open_policy
-        .sidecar_client
-        .as_ref()
-        .map(|client| client.pid_slot());
     let records = open_policy.records.clone();
     let serve = async move {
         tokio::try_join!(
-            target::connect(endpoint, ingress, pid_slot, records),
+            target::connect(endpoint, ingress, None, records),
             negotiate(client, agent, versions, &config, state, auth)
         )?;
         Ok::<(), Error>(())
     };
-    observation::run(host, observer, open_policy, Some(detected), serve).await
+    observation::run(host, observer, open_policy, serve).await
 }
 
 // A clean transport EOF can precede both the child's exit and its final
@@ -774,6 +697,7 @@ struct Ingress {
     permission_policy: catalog::PermissionPolicy,
     elicitation: Option<catalog::ElicitationPolicy>,
     forward_forms: bool,
+    forward_permissions: bool,
     question_serial: u64,
     msp_adapter: bool,
     own_adapter: bool,
@@ -923,7 +847,7 @@ impl Ingress {
             && let Some(RawJsonRpcParams::Object(params)) = &mut request.params
         {
             let mut setup = Value::Object(std::mem::take(params));
-            synthesis::lower_setup(init, &mut setup, self.subagents.allowed());
+            lower_setup(init, &mut setup, self.subagents.allowed());
             *params = setup
                 .as_object_mut()
                 .map(std::mem::take)
@@ -986,7 +910,7 @@ impl Ingress {
                             .unwrap_or(v2::schema::SessionArchiveFilter::Exclude),
                     })
                 }
-                "session/load" | "session/resume" if matches!(self.version, Some(1 | 2)) => {
+                "session/load" | "session/resume" if v2 => {
                     field("sessionId").map(|id| Pending::Restore {
                         id,
                         cwd: field("cwd").unwrap_or_default(),
@@ -1346,17 +1270,12 @@ fn missing_session(details: &str, id: &str) -> bool {
             )
 }
 
-fn headless_method(version: u8, init: &Value, params: &Value) -> Result<&'static str, String> {
-    let (method, key) = if version == 1 {
-        ("authenticate", "id")
-    } else {
-        ("auth/login", "methodId")
-    };
+fn headless_method(init: &Value, params: &Value) -> Result<&'static str, String> {
+    let method = "auth/login";
     let advertised = init["authMethods"].as_array().is_some_and(|methods| {
-        methods.iter().any(|m| {
-            m[key] == params["methodId"]
-                && (m["type"] == "agent" || (version == 1 && m.get("type").is_none()))
-        })
+        methods
+            .iter()
+            .any(|m| m["methodId"] == params["methodId"] && m["type"] == "agent")
     });
     if !advertised {
         return Err(format!(
@@ -1388,13 +1307,12 @@ async fn matching_response(
 async fn perform_headless_auth(
     ingress: &mut Ingress,
     agent: &mut Channel,
-    version: u8,
     init: &Value,
     params: Value,
     buffered: &mut Vec<TransportFrame>,
 ) -> Result<(), Box<RawJsonRpcError>> {
     let internal = |why: String| Box::new(RawJsonRpcError::from(acp_error(why)));
-    let method = headless_method(version, init, &params).map_err(internal)?;
+    let method = headless_method(init, &params).map_err(internal)?;
     let id = RawJsonRpcId::from("roger-headless-auth".to_owned());
     let request = RawJsonRpcRequest {
         id: id.clone(),
@@ -1482,7 +1400,7 @@ async fn negotiate(
                 if ingress.version==Some(2) {
                     for mut msg in ingress.tools.hook(hook.event) {
                         if ingress.subagents.retain_params(&mut msg["params"]) {
-                            client.tx.unbounded_send(synthesis::to_frame(msg)?).map_err(acp_error)?;
+                            client.tx.unbounded_send(to_frame(msg)?).map_err(acp_error)?;
                         }
                     }
                 }
@@ -1530,7 +1448,7 @@ async fn negotiate(
                     // pinned for the session; dropping here covers native v2 and the HTTP proxy.
                     continue;
                 }
-                ingress.tools.client(&frame, ingress.version);
+                ingress.tools.client(&frame);
                 #[cfg(unix)]
                 if let Some(relay) = &mut lend && relay.intercept(&frame) { continue; }
                 ingress.lower_setup(&mut frame);
@@ -1552,13 +1470,13 @@ async fn negotiate(
                 // Both adaptive replay paths and direct negotiation pass the first
                 // successful initialize through here, before the HTTP proxy attaches.
                 let mut buffered = Vec::new();
-                let login_id = if let Some(version) = ingress.version
+                let login_id = if ingress.version == Some(2)
                     && let Some(params) = auth.take()
                     && let TransportFrame::Single(RawJsonRpcMessage::Response(
                         RawJsonRpcResponse::Result { id, result }
                     )) = &frame
                 {
-                    if let Err(error) = perform_headless_auth(&mut ingress, &mut agent, version as u8, result, params, &mut buffered).await {
+                    if let Err(error) = perform_headless_auth(&mut ingress, &mut agent, result, params, &mut buffered).await {
                         let reply = RawJsonRpcResponse::Error { id: id.clone(), error };
                         ingress.deliver(&client, TransportFrame::Single(reply.into()))?;
                         for frame in buffered {
@@ -1610,12 +1528,7 @@ fn select_version(
         .find(|&&v| v <= requested)
         .copied()
         .ok_or_else(|| v2::schema::Error::unsupported_protocol_version(requested, versions))?;
-    // Pins constrain the reply; they do not authorize sending an older offer.
-    if selected == ProtocolVersion::V1 {
-        if let Some(RawJsonRpcParams::Object(params)) = &mut request.params {
-            synthesis::offer_compatibility(params);
-        }
-    } else if selected < requested {
+    if selected < requested {
         let original = serde_json::Value::Object(std::mem::take(params));
         *params = agent_client_protocol::util::initialize_params_for_version(&original, selected)?;
     }
@@ -1628,16 +1541,19 @@ pub async fn serve_agent_stdio(config: AcpAgentConfig) -> Result<(), Error> {
 }
 
 /// ACP transport over one ACP stream tunneled through the home peer.
+#[cfg(feature = "peer")]
 pub struct PeerAcpTransport {
     stream: roger::AcpStream,
 }
 
+#[cfg(feature = "peer")]
 impl PeerAcpTransport {
     pub fn new(stream: roger::AcpStream) -> Self {
         Self { stream }
     }
 }
 
+#[cfg(feature = "peer")]
 impl<Counterpart: Role> ConnectTo<Counterpart> for PeerAcpTransport {
     async fn connect_to(self, peer: impl ConnectTo<Counterpart::Counterpart>) -> Result<(), Error> {
         let stream = Arc::new(self.stream);
@@ -1691,11 +1607,13 @@ impl<Counterpart: Role> ConnectTo<Counterpart> for PeerAcpTransport {
 }
 
 /// Serve inbound ACP streams routed through the home peer to a local agent process.
+#[cfg(feature = "peer")]
 pub async fn serve_local_agent(client: &Client, launcher: impl AcpLauncher) -> Result<(), Error> {
     serve_local_agent_with_mode(client, launcher, ServeMode::Auto).await
 }
 
 /// Accept inbound peer streams and serve each launched agent in `mode`.
+#[cfg(feature = "peer")]
 pub async fn serve_local_agent_with_mode(
     client: &Client,
     launcher: impl AcpLauncher,
@@ -1704,6 +1622,7 @@ pub async fn serve_local_agent_with_mode(
     serve_local(client, launcher, mode, None, None, true).await
 }
 
+#[cfg(feature = "peer")]
 async fn serve_local(
     client: &Client,
     launcher: impl AcpLauncher,
@@ -1754,10 +1673,12 @@ async fn serve_local(
 }
 
 /// Bridge stdio to a served agent. `"local"` or the home ID stays on peer.sock.
+#[cfg(feature = "peer")]
 pub async fn connect_peer_stdio(client: &Client, peer: &str) -> Result<(), String> {
     connect_with_policy(client, peer, true, None).await
 }
 
+#[cfg(feature = "peer")]
 async fn connect_with_policy(
     client: &Client,
     peer: &str,
@@ -1774,12 +1695,14 @@ async fn connect_with_policy(
 }
 
 /// Bridge local stdio ACP lines directly to one tunneled ACP stream.
+#[cfg(feature = "peer")]
 pub async fn bridge_stdio(stream: roger::AcpStream) -> std::io::Result<()> {
     bridge_with_policy(stream, true, None).await
 }
 
 // A remote picker route tunnels lines rather than running local negotiation.
 // Leave unrelated lines opaque, including MCP messages nested in ACP.
+#[cfg(feature = "peer")]
 struct RemotePolicy {
     subagents: Subagents,
     model: open_model::OpenModel,
@@ -1787,6 +1710,7 @@ struct RemotePolicy {
     caps: Value,
 }
 
+#[cfg(feature = "peer")]
 impl RemotePolicy {
     fn request(&mut self, line: String) -> std::io::Result<String> {
         if self.subagents.allowed() && !self.model.enabled() && !line.contains("initialize") {
@@ -1798,10 +1722,6 @@ impl RemotePolicy {
         let before = request.params.clone();
         self.model.request(&mut request);
         if request.method.as_ref() == "initialize" {
-            if matches!(&request.params, Some(RawJsonRpcParams::Object(p)) if p.get("protocolVersion") == Some(&json!(1)))
-            {
-                complete_v2(&mut request);
-            }
             self.initialize = Some(request.id.clone());
             self.caps = Value::Null;
         } else if !self.subagents.allowed()
@@ -1810,7 +1730,7 @@ impl RemotePolicy {
                 "session/new" | "session/resume" | "session/load"
             )
             && let Some(RawJsonRpcParams::Object(params)) = &mut request.params
-            && synthesis::restrict_subagents(&self.caps, params)
+            && restrict_subagents(&self.caps, params)
         {
             return Ok(serde_json::to_string(&RawJsonRpcMessage::Request(request))?);
         }
@@ -1835,11 +1755,7 @@ impl RemotePolicy {
             if Some(reply.id()) == self.initialize.as_ref() {
                 self.initialize = None;
                 if let RawJsonRpcResponse::Result { result, .. } = reply {
-                    self.caps = if result["protocolVersion"] == 1 {
-                        result["agentCapabilities"].clone()
-                    } else {
-                        result["capabilities"].clone()
-                    };
+                    self.caps = result["capabilities"].clone();
                 }
             }
             if let Some(next) = self.model.response(reply).await {
@@ -1871,13 +1787,14 @@ impl RemotePolicy {
     }
 }
 
+#[cfg(feature = "peer")]
 async fn bridge_with_policy(
     stream: roger::AcpStream,
     allow_subagents: bool,
     default_model: Option<String>,
 ) -> std::io::Result<()> {
     let mut policy = RemotePolicy {
-        model: open_model::OpenModel::new(default_model.into(), None),
+        model: open_model::OpenModel::new(default_model.into()),
         subagents: Subagents::new(allow_subagents),
         initialize: None,
         caps: Value::Null,

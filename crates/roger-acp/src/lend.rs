@@ -1,5 +1,5 @@
 //! A donor-spawned MCP stdio child, connected to the ACP host over a private Unix socket.
-use crate::{AcpAgentConfig, Error, acp_error, synthesis};
+use crate::{AcpAgentConfig, Error, acp_error};
 use agent_client_protocol::{
     Channel, RawJsonRpcId as RequestId, RawJsonRpcMessage as Message, RawJsonRpcParams,
     RawJsonRpcResponse, TransportFrame,
@@ -27,16 +27,12 @@ const LIMIT_MS: u64 = 240_000;
 pub(super) enum Profile {
     Standard,
     Agy,
-    Grok,
-    Kimi,
 }
 
 impl Profile {
     pub(super) fn from_config(config: &AcpAgentConfig) -> Option<Self> {
         match config.environment().get(PROFILE)?.as_str() {
             "agy" => Some(Self::Agy),
-            "grok" => Some(Self::Grok),
-            "kimi" => Some(Self::Kimi),
             "1" => Some(Self::Standard),
             _ => None,
         }
@@ -50,15 +46,6 @@ impl Profile {
 
     pub(super) fn launch(self, command: &mut tokio::process::Command) {
         command.env_remove(PROFILE);
-        if self == Self::Kimi {
-            command.env("KIMI_MCP_TOOL_TIMEOUT_MS", LIMIT_MS.to_string());
-        }
-    }
-
-    fn configure(self, params: &mut Value, name: &str) {
-        if self == Self::Grok {
-            params["_meta"]["mcpConfig"][name]["toolTimeoutMs"] = json!(LIMIT_MS);
-        }
     }
 }
 
@@ -107,12 +94,12 @@ impl Relay {
         pending_hooks: Option<crate::PendingHookCalls>,
     ) -> Result<Self, Error> {
         let mut bytes = [0; 16];
-        roger::fill_os_random(&mut bytes).map_err(acp_error)?;
+        crate::fill_os_random(&mut bytes).map_err(acp_error)?;
         let (tx, events) = mpsc::unbounded_channel();
         Ok(Self {
             profile,
             pending_hooks,
-            prefix: format!("roger-lend:{}:", roger::hex_encode(&bytes)),
+            prefix: format!("roger-lend:{}:", crate::hex_encode(&bytes)),
             next: 0,
             loans: HashMap::new(),
             calls: HashMap::new(),
@@ -167,7 +154,6 @@ impl Relay {
         let Some(servers) = params.get_mut("mcpServers").and_then(Value::as_array_mut) else {
             return Ok(());
         };
-        let mut names = Vec::new();
         for decl in servers {
             if decl["type"] != "acp" {
                 continue;
@@ -188,7 +174,7 @@ impl Relay {
                 .map_err(acp_error)?;
             let sock = dir.path().join("mcp");
             let listener = UnixListener::bind(&sock).map_err(acp_error)?;
-            let exe = std::env::current_exe().map_err(acp_error)?;
+            let exe = crate::acp_exe().map_err(acp_error)?;
             *decl = json!({"type":"stdio", "name":name, "command":exe,
                 "args":["acp","lend","--socket",sock], "env":[]});
             let key = self.serial();
@@ -204,23 +190,6 @@ impl Relay {
                     setup: Some(req.id.clone()),
                 },
             );
-            names.push(name);
-        }
-        if !names.is_empty() && self.profile == Profile::Grok {
-            let mut value = Value::Object(std::mem::take(params));
-            if !value["_meta"].is_object() {
-                value["_meta"] = json!({});
-            }
-            if !value["_meta"]["mcpConfig"].is_object() {
-                value["_meta"]["mcpConfig"] = json!({});
-            }
-            for name in names {
-                if !value["_meta"]["mcpConfig"][&name].is_object() {
-                    value["_meta"]["mcpConfig"][&name] = json!({});
-                }
-                self.profile.configure(&mut value, &name);
-            }
-            *params = std::mem::take(value.as_object_mut().expect("object"));
         }
         Ok(())
     }
@@ -336,7 +305,7 @@ impl Relay {
             let Some(call) = self.calls.remove(&id) else {
                 continue;
             };
-            let frame = synthesis::to_frame(crate::acp::cancel(id))?;
+            let frame = crate::to_frame(crate::acp::cancel(id))?;
             host.tx.unbounded_send(frame).map_err(acp_error)?;
             if let Some((code, message)) = error {
                 let _ = call.output.send(failure(&call.id, code, message));
@@ -526,10 +495,8 @@ impl Relay {
 }
 
 pub(super) fn advertise(result: &mut Value) {
-    match result["protocolVersion"].as_u64() {
-        Some(1) => result["agentCapabilities"]["mcpCapabilities"]["acp"] = json!(true),
-        Some(2) => result["capabilities"]["session"]["mcp"]["acp"] = json!({}),
-        _ => {}
+    if result["protocolVersion"].as_u64() == Some(2) {
+        result["capabilities"]["session"]["mcp"]["acp"] = json!({});
     }
 }
 

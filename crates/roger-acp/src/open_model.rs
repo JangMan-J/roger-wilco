@@ -9,10 +9,6 @@ use agent_client_protocol::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
-};
 
 /// Adapter opt-in: this model option is applied during session/new, before bind.
 pub(super) const INITIAL_MODEL_OPTION: &str = "roger/initialModelOption";
@@ -20,7 +16,6 @@ pub(super) const INITIAL_MODEL_OPTION: &str = "roger/initialModelOption";
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OpenPolicy {
     pub records: Option<crate::records::Records>,
-    pub v1_steering: bool,
     pub local_interactions: bool,
     pub tool_policy: Option<crate::interaction::Policy>,
     pub permission_policy: crate::catalog::PermissionPolicy,
@@ -33,14 +28,6 @@ pub(crate) struct OpenPolicy {
     pub model_aliases: BTreeMap<String, String>,
     pub unlisted_models: bool,
     pub live_cache: Option<(crate::catalog::TargetSpec, PathBuf)>,
-    pub outcome_check: Option<crate::outcome::OutcomeSpec>,
-    pub diagnostic_rules: Vec<crate::outcome::DiagnosticRule>,
-    pub setup_meta: Option<crate::sidecar::SetupMetaSpec>,
-    pub sidecar_rpc: Option<crate::sidecar::SidecarRpcSpec>,
-    pub vendor_rpc: Option<crate::vendor::VendorRpcSpec>,
-    pub wire_events: Option<crate::vendor::WireEventsSpec>,
-    pub context_usage: Option<crate::vendor::ContextUsageSpec>,
-    pub sidecar_client: Option<Arc<crate::sidecar::SidecarClient>>,
 }
 
 impl From<Option<String>> for OpenPolicy {
@@ -134,7 +121,6 @@ pub(super) struct OpenModel {
     unlisted: bool,
     live_cache: Option<(crate::catalog::TargetSpec, PathBuf)>,
     cache_recorded: bool,
-    detected_version: Option<Arc<AtomicU8>>,
     init_result: Value,
     model_config_id: Option<String>,
     last_raw_selector: Option<Value>,
@@ -142,7 +128,7 @@ pub(super) struct OpenModel {
 }
 
 impl OpenModel {
-    pub fn new(policy: OpenPolicy, detected_version: Option<Arc<AtomicU8>>) -> Self {
+    pub fn new(policy: OpenPolicy) -> Self {
         Self {
             setup: policy.setup,
             default_model: policy.default_model,
@@ -150,7 +136,6 @@ impl OpenModel {
             model_aliases: policy.model_aliases,
             policy_unlisted: policy.unlisted_models,
             live_cache: policy.live_cache,
-            detected_version,
             ..Self::default()
         }
     }
@@ -410,18 +395,7 @@ impl OpenModel {
             return;
         };
         self.cache_recorded = true;
-        let version = self
-            .detected_version
-            .as_ref()
-            .map_or(target.acp_version, |v| v.load(Ordering::Relaxed));
-        crate::catalog::record_live_session(
-            &target,
-            &cache_path,
-            version,
-            &self.init_result,
-            session,
-        )
-        .await;
+        crate::catalog::record_live_session(&target, &cache_path, &self.init_result, session).await;
     }
 
     fn configured_to_wire(&self, requested: &str) -> String {

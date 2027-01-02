@@ -56,8 +56,8 @@ loan list restores native execution, and a host shell can start other programs.
 
 ## Prompts, skills and compaction
 
-- **Steer or wait.** The Agent advertises `pi.sameTurnSteering: "messageId/1"`
-  in session metadata. A prompt's `_meta["pi.sameTurnSteering"]` names the active
+- **Steer or wait.** The Agent advertises `roger.sameTurnSteering: "messageId/1"`
+  in session metadata. A prompt's `_meta["roger.sameTurnSteering"]` names the active
   primary receipt. Roger steers the active work and returns a new receipt without
   restarting the running state. A malformed marker gets `-32602`; a stale target
   gets `-32000`. With a lent tool held open, steering changed the first answer.

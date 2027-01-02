@@ -6,6 +6,7 @@ use crate::{Channel, ConnectTo, Error, TransportFrame, acp_error, drive_endpoint
 use agent_client_protocol::ConnectionDriver;
 use futures::StreamExt;
 use redb::{ReadableTable, TableDefinition};
+#[cfg(feature = "peer")]
 use roger::local::LocalClient;
 use serde::Serialize;
 use std::{io, sync::Arc};
@@ -21,9 +22,39 @@ pub(super) enum Direction {
     ToHost,
 }
 
+#[cfg(feature = "peer")]
+#[derive(Clone)]
+struct RecordDb(Arc<LocalClient>);
+
+#[cfg(not(feature = "peer"))]
+#[derive(Clone)]
+struct RecordDb(Arc<redb::Database>);
+
+impl RecordDb {
+    #[cfg(feature = "peer")]
+    fn database(&self) -> &redb::Database {
+        self.0.database()
+    }
+
+    #[cfg(not(feature = "peer"))]
+    fn database(&self) -> &redb::Database {
+        &self.0
+    }
+
+    #[cfg(feature = "peer")]
+    fn sign(&self, body: &[u8]) -> String {
+        self.0.sign_record(body)
+    }
+
+    #[cfg(not(feature = "peer"))]
+    fn sign(&self, body: &[u8]) -> String {
+        crate::sha256_hex(body)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Records {
-    client: Arc<LocalClient>,
+    client: RecordDb,
     donor: Arc<str>,
     model: Arc<str>,
     #[cfg(test)]
@@ -46,6 +77,7 @@ impl Records {
         let _root = state::private_directory(&root)?;
         let dir = root.join(uuid::Uuid::now_v7().to_string());
         let _dir = state::private_directory(&dir)?;
+        let db_path = dir.join("client.redb");
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -53,10 +85,16 @@ impl Records {
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
-                .open(dir.join("client.redb"))?;
+                .open(&db_path)?;
         }
+        #[cfg(feature = "peer")]
+        let client = RecordDb(Arc::new(LocalClient::register(&dir)?));
+        #[cfg(not(feature = "peer"))]
+        let client = RecordDb(Arc::new(
+            redb::Database::create(&db_path).map_err(io::Error::other)?,
+        ));
         Ok(Self {
-            client: Arc::new(LocalClient::register(&dir)?),
+            client,
             donor: donor.into(),
             model: model.into(),
             #[cfg(test)]
@@ -88,7 +126,7 @@ impl Records {
                 let line = frame.to_json()?;
                 let body = serde_json::to_vec(&(position, donor, model, direction, &line))
                     .map_err(acp_error)?;
-                let signature = self.client.sign_record(&body);
+                let signature = self.client.sign(&body);
                 let record = serde_json::json!({
                     "position": position, "donor": donor, "model": model,
                     "direction": direction, "line": line, "signature": signature
@@ -159,7 +197,12 @@ mod tests {
 
     fn test_records(dir: &std::path::Path, fail: bool) -> Records {
         std::fs::create_dir_all(dir).unwrap();
-        let client = Arc::new(LocalClient::register(dir).unwrap());
+        #[cfg(feature = "peer")]
+        let client = RecordDb(Arc::new(LocalClient::register(dir).unwrap()));
+        #[cfg(not(feature = "peer"))]
+        let client = RecordDb(Arc::new(
+            redb::Database::create(dir.join("client.redb")).unwrap(),
+        ));
         Records {
             client,
             donor: "fixture".into(),

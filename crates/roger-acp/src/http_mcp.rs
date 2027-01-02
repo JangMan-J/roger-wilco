@@ -20,38 +20,18 @@ pub(super) struct Handshake {
 }
 
 impl Handshake {
-    pub(super) fn capture(mut request: RawJsonRpcRequest, result: &Value) -> Option<Self> {
-        let Some(RawJsonRpcParams::Object(params)) = &mut request.params else {
+    pub(super) fn capture(request: RawJsonRpcRequest, result: &Value) -> Option<Self> {
+        let Some(RawJsonRpcParams::Object(params)) = &request.params else {
             return None;
         };
         let version = result["protocolVersion"].as_u64()?;
         let offered = params.get("protocolVersion")?.as_u64()?;
-        if offered == 2 && version == 1 {
-            // The in-process polyfill replays the selected dialect locally.
-            // Its initialize is consumed in serve(), not sent to the donor.
-            *params = agent_client_protocol::util::initialize_params_for_version(
-                &Value::Object(std::mem::take(params)),
-                crate::ProtocolVersion::V1,
-            )
-            .ok()?;
-        } else if offered != version {
+        if offered != 2 || version != 2 {
             return None;
         }
-        let mcp = match version {
-            1 => &result["agentCapabilities"]["mcpCapabilities"],
-            2 => &result["capabilities"]["session"]["mcp"],
-            _ => return None,
-        };
-        let http = if version == 1 {
-            mcp["http"] == true
-        } else {
-            mcp["http"].is_object()
-        };
-        let acp = if version == 1 {
-            mcp["acp"] == true
-        } else {
-            mcp["acp"].is_object()
-        };
+        let mcp = &result["capabilities"]["session"]["mcp"];
+        let http = mcp["http"].is_object();
+        let acp = mcp["acp"].is_object();
         if !http || acp {
             return None;
         }
@@ -77,8 +57,8 @@ impl Handshake {
         // Every bridged client goes through the version adapter, which relays
         // 2026-07-28 requests unchanged; no agent name or version is special.
         let mut bytes = [0; 32];
-        roger::fill_os_random(&mut bytes).map_err(acp_error)?;
-        let tag = roger::hex_encode(&bytes);
+        crate::fill_os_random(&mut bytes).map_err(acp_error)?;
+        let tag = crate::hex_encode(&bytes);
         service.spawn(serve(
             endpoint,
             agent,

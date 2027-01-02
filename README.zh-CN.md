@@ -129,15 +129,13 @@ roger-wilco = { version = "0.1.9", bins = ["roger", "wilco"], locked = true }
 
 这条路由用于文本提示词、实时的模型与推理强度选择、流式回复和原生工具控制。当工具可以手动转入后台、或已经在后台时，Roger 提供取消操作。它会等待宿主接受停止请求，并报告恰好那个条目已取消。转入后台和停止是两个独立操作：如果停止失败，工具可能仍在运行。Roger 不会以中断整个会话作为兜底。
 
-适配器把原生用量事实投影到 ACPv2：每次请求的词元计数在最终空闲状态时给出（自请求准入起的累计增量，推理词元单独求和）；上下文占用以 `usage_update` 呈现；订阅窗口以 `quota/status` 和 `quota/status_update` 呈现。`thought_level` 选择器把模型的推理档位映射到客户端的思考等级。同请求引导（steering）使用 `pi.sameTurnSteering` 标记对照正在运行的回执；过期标记会被拒绝。原生的用户输入提问以普通文本呈现并立即被谢绝，请求因此继续进行，不弹出模态窗口。`session/list` 和 `session/set_title` 映射到原生的列表与重命名。原生待办快照成为 `plan_update`，子智能体条目成为子会话上的 `subagent_update`。
+适配器把原生用量事实投影到 ACPv2：每次请求的词元计数在最终空闲状态时给出（自请求准入起的累计增量，推理词元单独求和）；上下文占用以 `usage_update` 呈现；订阅窗口以 `quota/status` 和 `quota/status_update` 呈现。`thought_level` 选择器把模型的推理档位映射到客户端的思考等级。同请求引导（steering）使用 `roger.sameTurnSteering` 标记对照正在运行的回执；过期标记会被拒绝。原生的用户输入提问以普通文本呈现并立即被谢绝，请求因此继续进行，不弹出模态窗口。`session/list` 和 `session/set_title` 映射到原生的列表与重命名。原生待办快照成为 `plan_update`，子智能体条目成为子会话上的 `subagent_update`。
 
 这条路由可以启动、列出、恢复和分叉会话。`session/resume` 把已提供的内联历史重放为 ACP 消息和工具更新，标记 `replay_complete` 边界，然后报告一份空闲快照；不带 `replayFrom` 游标时只绑定、不重放。`session/fork` 从一个切分点绑定新会话。建立会话时接受额外的工作区目录、开发者提示词、图像提示块，以及 HTTP 或 stdio MCP 服务器（后者仅在宿主授予会话级 MCP 支持时可用）。从本地模型目录打开会话时，与其他目标适用同样的一次性权限策略。它不会接入由另一个存活 ACP 连接拥有的会话。
 
 ### 引导进行中的 ACP 回合
 
-对于能同时处理两条 v1 提示词的本地智能体，在目标配置中设置 `"v1_steering": true`。Roger 通过 `roger acp open <key>` 启动智能体。只有智能体选择 v1 且客户端也启用此功能时，才能在进行中的回合里插入一条文本指令。Pi-ACP 会在 `/acpx-options` 中显示是否可以插入。
-
-在 `initialize` 时把 `capabilities._meta["pi.sameTurnSteering"]` 设为 `"messageId/1"`，并检查回复中 `capabilities.session._meta` 里的同一个值。发送额外的 `session/prompt` 时，使用新的 `idempotencyKey`、一个文本块，并把 `_meta["pi.sameTurnSteering"]` 设为**主**回执的 `messageId`。迟到的指令无法引导下一个回合。确认插入的指令有自己的回执，但共享主回合的最终空闲状态。有些智能体（包括通过 `agy acp` 运行的 Antigravity）会在被引导的回答仍在流式输出时就结束第一个请求。在那个 `end_turn` 之后，同一会话的前台输出会重新启动十秒等待，等第二个回复。模型目录和用量更新不会重启等待，取消之后的输出也不会。等待超时后，Roger 断开连接。不要把这条指令当作新提示词重发。
+在 `initialize` 时把 `capabilities._meta["roger.sameTurnSteering"]` 设为 `"messageId/1"`，并检查回复中 `capabilities.session._meta` 里的同一个值。发送额外的 `session/prompt` 时，使用新的 `idempotencyKey`、一个文本块，并把 `_meta["roger.sameTurnSteering"]` 设为**主**回执的 `messageId`。迟到的指令无法引导下一个回合。确认插入的指令有自己的回执，但共享主回合的最终空闲状态。有些智能体（包括通过 `agy acp` 运行的 Antigravity）会在被引导的回答仍在流式输出时就结束第一个请求。在那个 `end_turn` 之后，同一会话的前台输出会重新启动十秒等待，等第二个回复。模型目录和用量更新不会重启等待，取消之后的输出也不会。等待超时后，Roger 断开连接。不要把这条指令当作新提示词重发。
 
 最终空闲状态只携带一组词元计数。主结果完整时 Roger 采用主结果，否则在引导结果完整时采用引导结果。它不会把可能重叠的计数相加。如果主请求已经返回 `end_turn`，而剩余请求确认了一次会话级取消，空闲状态报告 `cancelled`。只取消指令本身，则主结果保持完整。
 

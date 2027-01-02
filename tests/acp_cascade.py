@@ -1268,7 +1268,7 @@ def guard_native_open(binary):
                 init = ask(1, "initialize", protocolVersion=2, info={"name": "probe", "version": "1"}, capabilities={})
                 caps = init["result"]["capabilities"]["session"]
                 assert caps["mcp"]["acp"] == {}, caps
-                assert caps["_meta"]["pi.sameTurnSteering"] == "messageId/1", caps
+                assert caps["_meta"]["roger.sameTurnSteering"] == "messageId/1", caps
                 # Missing bridge is not permission to start with the donor's defaults.
                 denied = ask(2, "session/new", cwd=tmp, mcpServers=[])
                 assert denied.get("error", {}).get("code") == -32603, denied
@@ -1356,7 +1356,7 @@ if __name__ == "__main__":
                  capabilities={"session": {"rewind": {}}})
             init, _ = recv(1)
             caps = init["result"]["capabilities"]
-            steering = "pi.sameTurnSteering"
+            steering = "roger.sameTurnSteering"
             assert caps["session"].get("_meta", {}).get(steering) == "messageId/1", caps
             assert caps["session"]["options"] == {}, caps
             assert caps["session"]["archive"] == {}, caps

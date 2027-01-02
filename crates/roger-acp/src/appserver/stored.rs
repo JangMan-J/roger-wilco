@@ -91,7 +91,7 @@ impl Listing {
             let at = t["recencyAt"].as_i64().or_else(|| t["updatedAt"].as_i64());
             if let Some(at) = at
                 .and_then(|s| s.checked_mul(1000))
-                .and_then(crate::vendor::rfc3339)
+                .and_then(crate::rfc3339)
             {
                 row["updatedAt"] = json!(at);
             }

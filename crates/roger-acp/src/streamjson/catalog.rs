@@ -284,7 +284,7 @@ impl Quota {
         for (id, limit) in info["unifiedWindows"].as_object().into_iter().flatten() {
             let resets = limit["resetsAt"]
                 .as_i64()
-                .and_then(|at| crate::vendor::rfc3339(at.checked_mul(1000)?));
+                .and_then(|at| crate::rfc3339(at.checked_mul(1000)?));
             if let (Some(used), Some(resets)) = (limit["utilization"].as_f64(), resets) {
                 // Events count in whole percents, a full read more finely.
                 let held = self

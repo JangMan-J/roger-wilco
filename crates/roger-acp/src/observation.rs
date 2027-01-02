@@ -1,204 +1,39 @@
-//! Observe tool patches before v1 permission shaping can lose explicit clears.
-//! Observe usage after synthesis, where receipts and completed states exist.
+//! Observe usage and tool calls on native ACPv2 sessions.
 //! Evidence about a tool is not permission to execute it.
 use crate::acp_error;
 use agent_client_protocol::{
-    Channel, Error, RawJsonRpcError, RawJsonRpcId as Id, RawJsonRpcMessage as Message,
+    Channel, Error, RawJsonRpcId as Id, RawJsonRpcMessage as Message,
     RawJsonRpcNotification as Notification,
     RawJsonRpcParams::Object,
     RawJsonRpcResponse as Reply,
     TransportFrame::{self, Single},
 };
-use futures::{StreamExt, stream::FuturesUnordered};
+use futures::StreamExt;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::pin::Pin;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU8, Ordering},
-};
 
 type Fields = Map<String, Value>;
 const MCP: &str = "roger/mcp";
 const WORK: &str = "roger/workUsage";
 
-/// Receipts and completed states exist only on the host side of synthesis.
 /// At client EOF, half-close the request stream and reduce the final replies too.
 pub(super) async fn run(
     mut host: Channel,
     mut peer: Channel,
     open_policy: crate::open_model::OpenPolicy,
-    detected_version: Option<Arc<AtomicU8>>,
     serve: impl Future<Output = Result<(), Error>>,
 ) -> Result<(), Error> {
     let pump = Box::pin(async move {
         let mut state = Accounting::default();
-        let mut outcomes = crate::outcome::OutcomeTracker::new(
-            open_policy.outcome_check.clone(),
-            open_policy.diagnostic_rules.clone(),
-        );
-        // A configured failure log is an event-only quota source. Serve
-        // only its last observed snapshot, and only in the absence of a
-        // native read. Do not infer remaining capacity from session tokens.
-        let quota_log = outcomes.enabled()
-            && open_policy
-                .diagnostic_rules
-                .iter()
-                .any(|rule| rule.class == "usage_limit");
-        let mut local_quota = false;
-        let mut last_quota = None;
-        let setup_meta = open_policy.setup_meta.clone();
-        let sidecar = open_policy.sidecar_client.clone();
-        let detected_for_sidecar = detected_version.clone();
-        let is_v1 = move || {
-            detected_for_sidecar
-                .as_ref()
-                .is_some_and(|v| v.load(Ordering::Relaxed) == 1)
-        };
-        let mut account_changes = HashSet::new();
-        let mut init_ids: HashSet<Id> = HashSet::new();
-        let mut setup_ids: HashSet<Id> = HashSet::new();
-        let mut sidecar_tasks: FuturesUnordered<
-            Pin<Box<dyn Future<Output = Vec<Message>> + Send>>,
-        > = FuturesUnordered::new();
-        let mut model = crate::open_model::OpenModel::new(open_policy, detected_version);
+        let mut model = crate::open_model::OpenModel::new(open_policy);
         let mut reading = true;
         // A piped client can half-close before setup responds. Keep the
         // request side alive for any setter still owed by session/new.
-        while reading || model.awaiting_setup() || !sidecar_tasks.is_empty() {
+        while reading || model.awaiting_setup() {
             tokio::select! {
-                Some(messages) = sidecar_tasks.next(), if !sidecar_tasks.is_empty() => {
-                    for msg in messages {
-                        if host.tx.unbounded_send(Single(msg)).is_err() {
-                            break;
-                        }
-                    }
-                }
                 frame = host.rx.next(), if reading => {
                     let Some(mut frame) = frame else { reading = false; continue };
                     if let Single(Message::Request(request)) = &mut frame {
-                        if request.method.as_ref() == "initialize" {
-                            init_ids.insert(request.id.clone());
-                        } else if local_quota && matches!(request.method.as_ref(),"auth/login"|"auth/logout") {
-                            account_changes.insert(request.id.clone());
-                        } else if matches!(
-                            request.method.as_ref(),
-                            "session/new" | "session/resume" | "session/load"
-                        ) {
-                            setup_ids.insert(request.id.clone());
-                        }
-                        if local_quota && request.method.as_ref() == "quota/status" {
-                            let snapshot = last_quota.clone().ok_or_else(||
-                                Error::internal_error().data("No quota snapshot observed"));
-                            host.tx.unbounded_send(Single(Message::response(request.id.clone(),snapshot))).map_err(acp_error)?;
-                            continue;
-                        }
-                        if let Some(meta_spec) = &setup_meta
-                            && let Some(Object(params)) = &mut request.params
-                        {
-                            meta_spec.apply_request(request.method.as_ref(), params);
-                        }
-                        if is_v1() && let Some(sc) = &sidecar {
-                            if request.method.as_ref() == "session/set_title" && sc.has_title() {
-                                let id = request.id.clone();
-                                let fields = if let Some(Object(p)) = &request.params {
-                                    p.get("sessionId").and_then(text)
-                                        .zip(p.get("title").and_then(Value::as_str))
-                                } else {
-                                    None
-                                };
-                                match fields {
-                                    Some((sid, title)) => {
-                                        let is_open = state.sessions.contains_key(sid);
-                                        let (sid, title, sc) =
-                                            (sid.to_owned(), title.to_owned(), sc.clone());
-                                        sidecar_tasks.push(Box::pin(async move {
-                                            sc.handle_title_request(id, sid, title, is_open).await
-                                        }));
-                                    }
-                                    None => {
-                                        let reply = Reply::Error {
-                                            id,
-                                            error: Box::new(RawJsonRpcError::new(
-                                                -32602,
-                                                "Expected sessionId and title",
-                                            )),
-                                        };
-                                        host.tx
-                                            .unbounded_send(Single(Message::Response(reply)))
-                                            .map_err(acp_error)?;
-                                    }
-                                }
-                                continue;
-                            }
-                            if request.method.as_ref() == "session/delete" && sc.has_delete() {
-                                let id = request.id.clone();
-                                let sid = if let Some(Object(p)) = &request.params {
-                                    p.get("sessionId").and_then(text).map(str::to_owned)
-                                } else {
-                                    None
-                                };
-                                match sid {
-                                    Some(sid) => {
-                                        state.sessions.remove(sid.as_str());
-                                        let sc = sc.clone();
-                                        sidecar_tasks.push(Box::pin(async move {
-                                            sc.handle_delete_request(id, sid).await
-                                        }));
-                                    }
-                                    None => {
-                                        let reply = Reply::Error {
-                                            id,
-                                            error: Box::new(RawJsonRpcError::new(
-                                                -32602,
-                                                "Expected sessionId",
-                                            )),
-                                        };
-                                        host.tx
-                                            .unbounded_send(Single(Message::Response(reply)))
-                                            .map_err(acp_error)?;
-                                    }
-                                }
-                                continue;
-                            }
-                            if request.method.as_ref() == "auth/status" && sc.has_auth_status() {
-                                let id = request.id.clone();
-                                let sc = sc.clone();
-                                sidecar_tasks.push(Box::pin(async move {
-                                    sc.handle_auth_status_request(id).await
-                                }));
-                                continue;
-                            }
-                            if request.method.as_ref() == "tool_call/cancel"
-                                && sc.has_step_cancel()
-                            {
-                                let id = request.id.clone();
-                                let params = match request.params.take() {
-                                    Some(Object(map)) => Some(map),
-                                    None => Some(Map::new()),
-                                    _ => None,
-                                };
-                                let sc = sc.clone();
-                                sidecar_tasks.push(Box::pin(async move {
-                                    vec![sc.handle_cancel_request(id, params).await]
-                                }));
-                                continue;
-                            }
-                            if request.method.as_ref() == "quota/status" && sc.has_quota() {
-                                let id = request.id.clone();
-                                let sc = sc.clone();
-                                sidecar_tasks.push(Box::pin(async move {
-                                    sc.handle_quota_request(id).await
-                                }));
-                                continue;
-                            }
-                        }
-                        if request.method.as_ref() == "session/prompt"
-                            && let Some(Object(params)) = &request.params
-                            && let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-                        {
-                            outcomes.begin_prompt(sid);
-                        }
                         model.request(request);
                     }
                     state.client(&frame);
@@ -215,78 +50,8 @@ pub(super) async fn run(
                         }
                         frame = Single(next);
                     }
-                    if let Single(Message::Response(Reply::Result { id, result })) = &mut frame {
-                        let was_init = init_ids.remove(id);
-                        let was_setup = setup_ids.remove(id);
-                        if is_v1() && let Some(sc) = &sidecar {
-                            if was_init {
-                                sc.annotate_initialize(result);
-                            }
-                            if was_setup && sc.has_quota() {
-                                let sc = sc.clone();
-                                sidecar_tasks.push(Box::pin(async move {
-                                    sc.background_quota_notification().await.into_iter().collect()
-                                }));
-                            }
-                            if was_setup && sc.has_auth_status() {
-                                let sc = sc.clone();
-                                sidecar_tasks.push(Box::pin(async move {
-                                    sc.background_auth_notification().await.into_iter().collect()
-                                }));
-                            }
-                        }
-                        if was_init && quota_log && result["protocolVersion"] == 2 {
-                            local_quota = !result["capabilities"]["quota"].is_object();
-                            if local_quota {
-                                result["capabilities"]["quota"] = json!({});
-                            }
-                            last_quota = None;
-                        }
-                        if account_changes.remove(id) {
-                            last_quota = None;
-                        }
-                    } else if let Single(Message::Response(Reply::Error { id, .. })) = &frame {
-                        account_changes.remove(id);
-                        init_ids.remove(id);
-                        setup_ids.remove(id);
-                    } else if let Single(Message::Notification(note)) = &mut frame {
+                    if let Single(Message::Notification(note)) = &mut frame {
                         model.notification(note);
-                        if note.method.as_ref() == "auth/status_update" {last_quota = None;}
-                        if note.method.as_ref() == "session/update"
-                            && let Some(Object(params)) = &mut note.params
-                        {
-                            let sid = params
-                                .get("sessionId")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned);
-                            if let Some(update) = params.get_mut("update") {
-                                if is_v1() && let Some(sc) = &sidecar {
-                                    sc.annotate_tool_update(update);
-                                    if sc.has_quota()
-                                        && update.get("sessionUpdate").and_then(Value::as_str)
-                                            == Some("state_update")
-                                        && update.get("stopReason").is_some_and(|v| !v.is_null())
-                                    {
-                                        let sc = sc.clone();
-                                        sidecar_tasks.push(Box::pin(async move {
-                                            sc.background_quota_notification()
-                                                .await
-                                                .into_iter()
-                                                .collect()
-                                        }));
-                                    }
-                                }
-                                if outcomes.enabled()
-                                    && let Some(sid) = &sid
-                                    && let Some(quota_note) = outcomes.inspect_completion(sid, update).await
-                                {
-                                    if local_quota {
-                                        last_quota = quota_note.params.clone().map(|p|p.into_value());
-                                    }
-                                    let _ = host.tx.unbounded_send(Single(Message::Notification(quota_note)));
-                                }
-                            }
-                        }
                     }
                     state.deliver(&host, frame)?;
                 }
@@ -296,36 +61,8 @@ pub(super) async fn run(
         while let Some(mut frame) = peer.rx.next().await {
             if let Single(Message::Notification(note)) = &mut frame {
                 model.notification(note);
-                if note.method.as_ref() == "session/update"
-                    && let Some(Object(params)) = &mut note.params
-                {
-                    let sid = params
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    if let Some(update) = params.get_mut("update") {
-                        if is_v1()
-                            && let Some(sc) = &sidecar
-                        {
-                            sc.annotate_tool_update(update);
-                        }
-                        if outcomes.enabled()
-                            && let Some(sid) = &sid
-                            && let Some(quota_note) = outcomes.inspect_completion(sid, update).await
-                        {
-                            let _ = host
-                                .tx
-                                .unbounded_send(Single(Message::Notification(quota_note)));
-                        }
-                    }
-                }
             }
             state.deliver(&host, frame)?;
-        }
-        while let Some(messages) = sidecar_tasks.next().await {
-            for msg in messages {
-                let _ = host.tx.unbounded_send(Single(msg));
-            }
         }
         Ok::<_, Error>(())
     });
@@ -337,7 +74,6 @@ pub(super) async fn run(
 pub(super) struct Tools {
     sessions: HashMap<String, Session>,
     setup: HashMap<Id, Setup>,
-    prompts: HashMap<Id, String>,
     compactions: u64,
     pub(super) pending_hooks: Option<crate::PendingHookCalls>,
 }
@@ -484,7 +220,7 @@ impl Tools {
             .chain(self.sessions.values_mut().flat_map(|s| &mut s.servers))
     }
 
-    pub(super) fn client(&mut self, frame: &TransportFrame, version: Option<u64>) {
+    pub(super) fn client(&mut self, frame: &TransportFrame) {
         match frame {
             Single(Message::Response(reply)) => {
                 for server in self.servers() {
@@ -492,7 +228,7 @@ impl Tools {
                 }
             }
             Single(Message::Request(r)) => {
-                if self.setup.remove(&r.id).is_some() || self.prompts.remove(&r.id).is_some() {
+                if self.setup.remove(&r.id).is_some() {
                     return;
                 }
                 let Some(Object(p)) = &r.params else { return };
@@ -513,12 +249,6 @@ impl Tools {
                                 servers,
                             },
                         );
-                    }
-                    // A v2 reply is a receipt, not the end of foreground work.
-                    "session/prompt" if version == Some(1) => {
-                        if let Some(sid) = sid {
-                            self.prompts.insert(r.id.clone(), sid.into());
-                        }
                     }
                     "session/close" => self.close(sid),
                     _ => {}
@@ -559,7 +289,7 @@ impl Tools {
             None if matches!(event, Subagent { .. }) && !self.setup.is_empty() => &mut None,
             None => return Vec::new(),
         };
-        crate::synthesis::hook_updates(event, &id, current, || {
+        hook_updates(event, &id, current, || {
             self.compactions += 1;
             format!("compact-{}", self.compactions)
         })
@@ -568,19 +298,12 @@ impl Tools {
     fn close(&mut self, sid: Option<&str>) {
         if let Some(sid) = sid {
             self.sessions.remove(sid);
-            self.prompts.retain(|_, pending| pending != sid);
             self.setup
                 .retain(|_, s| s.requested.as_deref() != Some(sid));
         }
     }
 
     fn response(&mut self, reply: &Reply) {
-        if let Some(sid) = self.prompts.remove(reply.id()) {
-            if let Some(session) = self.sessions.get_mut(&sid) {
-                session.finish_work();
-            }
-            return;
-        }
         let Some(setup) = self.setup.remove(reply.id()) else {
             return;
         };
@@ -593,7 +316,6 @@ impl Tools {
         if setup.requested.as_deref().is_some_and(|s| s != sid) {
             return;
         }
-        self.prompts.retain(|_, pending| pending != sid);
         self.sessions.insert(
             sid.into(),
             Session {
@@ -1713,6 +1435,131 @@ impl Usage {
     }
 }
 
+fn usage_update(used: Option<u64>, size: Option<u64>, counts: Option<Value>) -> Value {
+    let mut update = json!({"sessionUpdate": "usage_update"});
+    if let Some(used) = used {
+        update["used"] = json!(used);
+    }
+    if let Some(size) = size {
+        update["size"] = json!(size);
+    }
+    if let Some(counts) = counts {
+        update["usage"] = counts;
+    }
+    update
+}
+
+fn hook_updates(
+    event: crate::HookEvent,
+    sid: &str,
+    compaction: &mut Option<String>,
+    mut next: impl FnMut() -> String,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut emit = |body: Value| {
+        out.push(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":body}}));
+    };
+    match event {
+        crate::HookEvent::Subagent {
+            child_session_id: Some(child),
+            title,
+            description,
+            active,
+            stop_reason,
+            ..
+        } if child != sid => {
+            // vocab-allow: ACP state_update wire value
+            let mut state = json!({"state": if active { "running" } else { "idle" }});
+            if let Some(reason) = stop_reason {
+                state["stopReason"] = json!(reason);
+            }
+            let mut body = json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": child,
+                "state": state,
+            });
+            if let Some(title) = title {
+                body["title"] = json!(title);
+            }
+            if let Some(description) = description {
+                body["description"] = json!(description);
+            }
+            emit(body);
+        }
+        crate::HookEvent::Compaction {
+            active,
+            summary,
+            error,
+            used,
+            size,
+            ..
+        } => {
+            let id = compaction.take().unwrap_or_else(&mut next);
+            let status = if active {
+                *compaction = Some(id.clone());
+                "in_progress"
+            } else if error.is_some() {
+                "failed"
+            } else {
+                "completed"
+            };
+            let mut body = json!({
+                "sessionUpdate": "compaction_update",
+                "compactionId": id,
+                "status": status,
+            });
+            if let Some(summary) = summary {
+                body["summary"] = json!(summary);
+            }
+            if let Some(error) = error {
+                body["error"] = json!(error);
+            }
+            emit(body);
+            if used.is_some() || size.is_some() {
+                emit(usage_update(used, size, None));
+            }
+        }
+        crate::HookEvent::Notice {
+            severity,
+            title,
+            description,
+            ..
+        } => {
+            let mut body = json!({
+                "sessionUpdate": "notice",
+                "severity": severity,
+                "title": title,
+            });
+            if let Some(description) = description {
+                body["description"] = json!(description);
+            }
+            emit(body);
+        }
+        crate::HookEvent::Usage {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            cached_read_tokens,
+            cached_write_tokens,
+            thought_tokens,
+            ..
+        } => {
+            if let Some(counts) = token_counts(
+                input_tokens,
+                output_tokens,
+                total_tokens,
+                cached_read_tokens,
+                cached_write_tokens,
+                thought_tokens,
+            ) {
+                emit(usage_update(None, None, Some(counts)));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1912,7 +1759,7 @@ mod tests {
     fn nested_extension_usage_ignores_placeholders_around_a_positive_snapshot() {
         let mut accounting = Accounting::default();
         let (host, mut reader) = Channel::duplex();
-        let frame = |v| crate::synthesis::to_frame(v).unwrap();
+        let frame = |v| crate::to_frame(v).unwrap();
         let zero = json!({"inputTokens":0,"outputTokens":0,"totalTokens":0});
         let usage = json!({"inputTokens":7,"outputTokens":2,"totalTokens":9,"cachedReadTokens":3,"cacheCreationTokens":1,"reasoningTokens":2});
         for (id, positive) in [(1, false), (2, true)] {
@@ -1968,56 +1815,41 @@ mod tests {
 
     #[test]
     fn completed_work_releases_only_terminal_records() {
-        for version in [1, 2] {
-            let mut tools = registered();
-            let (host, _reader) = Channel::duplex();
-            let other = json!({"sessionUpdate":"tool_call_update","toolCallId":"done","status":"completed"});
-            tools.deliver(&host, update("other", other)).unwrap();
-            for step in 0..12 {
-                let prompt = json!({"jsonrpc":"2.0","method":"session/prompt","id":step,
-                    "params":{"sessionId":"s","prompt":[]}});
-                tools.client(
-                    &Single(serde_json::from_value(prompt).unwrap()),
-                    Some(version),
-                );
-                assert_eq!(tools.prompts.len(), usize::from(version == 1));
-                for (id, status) in [
-                    ("active", "in_progress"),
-                    ("done", "completed"),
-                    ("bad", "failed"),
-                    ("stopped", "cancelled"),
-                ] {
-                    link(&mut tools, id, id);
-                    let patch = json!({"sessionUpdate":"tool_call_update",
-                        "toolCallId":id,"status":status});
-                    tools.deliver(&host, update("s", patch)).unwrap();
-                }
-                let s = &tools.sessions["s"];
-                assert_eq!(
-                    (s.calls.len(), s.attributed.len(), s.servers[0].links.len()),
-                    (4, 4, 4)
-                );
-                let result = if version == 2 {
-                    Ok(json!({"messageId":"receipt"}))
-                } else if step % 2 == 0 {
-                    Err(Box::new(acp_error("denied").into()))
-                } else {
-                    Ok(json!({"stopReason":"end_turn"}))
-                };
-                tools.response(&Reply::new(step, result));
-                if version == 2 {
-                    assert_eq!(tools.sessions["s"].calls.len(), 4);
-                    // vocab-allow: ACP state_update wire value
-                    let stopped = json!({"sessionUpdate":"state_update","state":"idle"});
-                    tools.deliver(&host, update("s", stopped)).unwrap();
-                }
-                assert!(tools.prompts.is_empty());
-                assert!(tools.sessions["other"].calls.contains_key("done"));
-                let s = &tools.sessions["s"];
-                assert_eq!(s.calls.keys().collect::<Vec<_>>(), ["active"]);
-                assert_eq!(s.attributed.iter().collect::<Vec<_>>(), ["active"]);
-                assert_eq!(s.servers[0].links.keys().collect::<Vec<_>>(), ["active"]);
+        let mut tools = registered();
+        let (host, _reader) = Channel::duplex();
+        let other =
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"done","status":"completed"});
+        tools.deliver(&host, update("other", other)).unwrap();
+        for step in 0..12 {
+            let prompt = json!({"jsonrpc":"2.0","method":"session/prompt","id":step,
+                "params":{"sessionId":"s","prompt":[]}});
+            tools.client(&Single(serde_json::from_value(prompt).unwrap()));
+            for (id, status) in [
+                ("active", "in_progress"),
+                ("done", "completed"),
+                ("bad", "failed"),
+                ("stopped", "cancelled"),
+            ] {
+                link(&mut tools, id, id);
+                let patch = json!({"sessionUpdate":"tool_call_update",
+                    "toolCallId":id,"status":status});
+                tools.deliver(&host, update("s", patch)).unwrap();
             }
+            let s = &tools.sessions["s"];
+            assert_eq!(
+                (s.calls.len(), s.attributed.len(), s.servers[0].links.len()),
+                (4, 4, 4)
+            );
+            tools.response(&Reply::new(step, Ok(json!({"messageId":"receipt"}))));
+            assert_eq!(tools.sessions["s"].calls.len(), 4);
+            // vocab-allow: ACP state_update wire value
+            let stopped = json!({"sessionUpdate":"state_update","state":"idle"});
+            tools.deliver(&host, update("s", stopped)).unwrap();
+            assert!(tools.sessions["other"].calls.contains_key("done"));
+            let s = &tools.sessions["s"];
+            assert_eq!(s.calls.keys().collect::<Vec<_>>(), ["active"]);
+            assert_eq!(s.attributed.iter().collect::<Vec<_>>(), ["active"]);
+            assert_eq!(s.servers[0].links.keys().collect::<Vec<_>>(), ["active"]);
         }
     }
 

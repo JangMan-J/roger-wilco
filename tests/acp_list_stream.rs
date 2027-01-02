@@ -21,14 +21,14 @@ for line in sys.stdin:
     msg = json.loads(line)
     error = None
     if msg["method"] == "initialize":
-        result = {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": [
-            {"id": "login", "name": "Sign in", "type": "terminal", "args": ["login"]}]}
+        result = {"protocolVersion": 2, "capabilities": {}, "authMethods": [
+            {"methodId": "login", "name": "Sign in", "type": "terminal", "args": ["login"]}]}
     elif msg["method"] == "session/new":
         while mode.startswith("gated") and not os.path.exists(folder + "/release"):
             time.sleep(0.01)
         if mode == "signed-out":
             error = {"code": -32000, "message": "Authentication required"}
-        result = {"sessionId": "s", "configOptions": [{"id": "model", "category": "model", "type": "select",
+        result = {"sessionId": "s", "configOptions": [{"configId": "model", "category": "model", "type": "select",
             "currentValue": "m", "options": [{"value": "m", "name": mode}]}]}
         log("end")
     else:

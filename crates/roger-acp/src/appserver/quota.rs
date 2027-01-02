@@ -288,7 +288,7 @@ fn decimal(v: &Value) -> Option<f64> {
 fn reset_at(v: &Value) -> Option<String> {
     v.as_i64()
         .and_then(|s| s.checked_mul(1000))
-        .and_then(crate::vendor::rfc3339)
+        .and_then(crate::rfc3339)
 }
 
 /// Lay the values that were sent over the ones held. A null is not a value.

@@ -10,7 +10,6 @@ use crate::{
     catalog::TargetSpec,
     drive_endpoint, model_error, observation,
     records::Records,
-    synthesis,
 };
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
@@ -379,9 +378,8 @@ impl State {
                 if !key.is_empty() {
                     binding.failed.insert(key);
                 }
-                let mut state = synthesis::initial_state();
-                state["stopReason"] = json!("error");
-                state["error"] = json!(lost());
+                // vocab-allow: ACP state_update wire value
+                let state = json!({"sessionUpdate": "state_update", "state": "idle", "stopReason": "error", "error": lost()});
                 host.tx
                     .unbounded_send(observation::update(sid, state))
                     .map_err(acp_error)?;

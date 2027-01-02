@@ -1,19 +1,14 @@
-//! Bounded inventory probes. Each transport terminates here: HTTP and SSE
-//! traffic cannot become ACP messages or count as evidence for an ACP marker.
+//! Bounded inventory probes. HTTP traffic cannot become ACP messages
+//! or count as evidence for an ACP marker.
 
 use super::{Capability, Outcome, Probe};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Sse, sse::Event};
-use axum::{
-    Json as Body, Router,
-    routing::{get, post},
-};
-use futures::stream;
+use axum::response::IntoResponse;
+use axum::{Json as Body, Router, routing::post};
 use serde_json::{Value as Json, json};
-use std::convert::Infallible;
 use std::path::Path;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
@@ -50,8 +45,7 @@ impl Probe {
                     }
                 }
             } else {
-                let (declaration, inventory) =
-                    loopback(feature, cwd).await.ok_or(Outcome::Inconclusive)?;
+                let (declaration, inventory) = loopback(cwd).await.ok_or(Outcome::Inconclusive)?;
                 let setup = async {
                     let params = json!({"cwd":cwd,"mcpServers":[declaration]});
                     let opened = self.exchange("session/new", params, None).await?;
@@ -125,37 +119,14 @@ impl Registration {
 
 // Serve only an empty inventory on a per-probe loopback URL. No tool calls,
 // filesystem access, credentials or external MCP server configuration.
-async fn loopback(
-    feature: Capability,
-    cwd: &Path,
-) -> Option<(Json, impl Future<Output = Result<(), Outcome>>)> {
+async fn loopback(cwd: &Path) -> Option<(Json, impl Future<Output = Result<(), Outcome>>)> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.ok()?;
     let path = format!("/{}", cwd.file_name()?.to_str()?);
     let url = format!("http://{}{path}", listener.local_addr().ok()?);
-    let (events, receiver) = mpsc::channel::<Event>(4);
     let (listed, mut observed) = mpsc::channel(1);
-    let mut app = Router::new();
-    let (transport, messages, events) = if feature == Capability::Sse {
-        let messages = format!("{path}/messages");
-        let endpoint = Event::default().event("endpoint").data(messages.clone());
-        events.try_send(endpoint).ok()?;
-        let slot = Arc::new(Mutex::new(Some(receiver)));
-        app = app.route(
-            &path,
-            get(move || async move {
-                let rx = slot.lock().unwrap().take().ok_or(StatusCode::CONFLICT)?;
-                Ok::<_, StatusCode>(Sse::new(stream::unfold(rx, |mut rx| async move {
-                    Some((Ok::<_, Infallible>(rx.recv().await?), rx))
-                })))
-            }),
-        );
-        ("sse", messages, Some(events))
-    } else {
-        ("http", path, None)
-    };
     let initialized = Arc::new(AtomicBool::new(false));
-    let app = app.route(
-        &messages,
+    let app = Router::new().route(
+        &path,
         post(move |Body(request): Body<Json>| async move {
             if request["jsonrpc"] != "2.0" {
                 return StatusCode::BAD_REQUEST.into_response();
@@ -182,22 +153,14 @@ async fn loopback(
                 _ => reply["error"] = json!({"code":-32601,"message":"Method not found"}),
             }
             let inventory = reply["result"]["tools"].is_array();
-            let response = if let Some(tx) = events {
-                let event = Event::default().event("message").data(reply.to_string());
-                if tx.try_send(event).is_err() {
-                    return StatusCode::CONFLICT.into_response();
-                }
-                StatusCode::ACCEPTED.into_response()
-            } else {
-                Body(reply).into_response()
-            };
+            let response = Body(reply).into_response();
             if inventory {
                 let _ = listed.try_send(());
             }
             response
         }),
     );
-    let declaration = json!({"type":transport,"name":SERVER,"url":url,"headers":[]});
+    let declaration = json!({"type":"http","name":SERVER,"url":url,"headers":[]});
     let run = async move {
         tokio::select! {
             _ = axum::serve(listener, app) => Err(Outcome::Inconclusive),

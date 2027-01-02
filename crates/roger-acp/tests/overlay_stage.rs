@@ -509,26 +509,11 @@ for line in sys.stdin:
         send(id=mid, result={})
 "#;
 
-    for (mode, proto, sid, init_req) in [
-        (
-            ServeMode::AdaptiveV2,
-            "1",
-            "sess-v1-42",
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 2, "capabilities": {}}}),
-        ),
-        (
-            ServeMode::AdaptiveV2,
-            "2",
-            "sess-v2-42",
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 2, "capabilities": {}}}),
-        ),
-        (
-            ServeMode::Pinned(1),
-            "1",
-            "sess-p1-42",
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}}),
-        ),
+    for (mode, proto, sid) in [
+        (ServeMode::Auto, "2", "sess-auto-42"),
+        (ServeMode::Pinned(2), "2", "sess-v2-42"),
     ] {
+        let init_req = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 2, "capabilities": {}}});
         let temp = tempfile::tempdir().unwrap();
         let base = base_tree(temp.path());
         let before = snapshot(&base);
@@ -538,8 +523,6 @@ for line in sys.stdin:
             json!([{"rel_path": "notes/{session_id}.dat", "content": "session={session_id}\n"}]),
         );
         spec.extra_args.clear();
-        // Concurrent test processes may share XDG_STATE_HOME. Their synthesized
-        // sessions need distinct receipt locks even though their cwd differs.
         let sid = format!("{sid}-{}", std::process::id());
         let config = AcpAgentConfig::new("python3").args(["-u", "-c", PEER, proto, sid.as_str()]);
 
@@ -618,24 +601,6 @@ for line in sys.stdin:
         }
         assert!(saw_chunk);
 
-        // In synthesized v2 the reply acknowledges admission, not completion.
-        // Closing the reader at the first chunk races the final state write.
-        if proto == "1" && init_reply["result"]["protocolVersion"] == 2 {
-            let end = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                loop {
-                    let line = lines.next_line().await.unwrap().expect("final state");
-                    let frame: Value = serde_json::from_str(&line).unwrap();
-                    let update = &frame["params"]["update"];
-                    if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
-                        break update.clone();
-                    }
-                }
-            })
-            .await
-            .expect("missing completion");
-            assert_eq!(end["stopReason"], "end_turn");
-        }
-
         drop(lines);
         drop(cli_write);
         tokio::time::timeout(std::time::Duration::from_secs(5), server)
@@ -646,8 +611,8 @@ for line in sys.stdin:
         assert_eq!(snapshot(&base), before);
     }
 
-    // Unsafe sessionId returned by a target is rejected on session/new across both synthesis and native paths.
-    for proto in ["1", "2"] {
+    // Unsafe sessionId returned by a target is rejected on session/new.
+    for mode in [ServeMode::Auto, ServeMode::Pinned(2)] {
         let temp = tempfile::tempdir().unwrap();
         let base = base_tree(temp.path());
         let before = snapshot(&base);
@@ -657,14 +622,14 @@ for line in sys.stdin:
             json!([{"rel_path": "notes/{session_id}.dat", "content": "session={session_id}\n"}]),
         );
         spec.extra_args.clear();
-        let config = AcpAgentConfig::new("python3").args(["-u", "-c", PEER, proto, "../evil"]);
+        let config = AcpAgentConfig::new("python3").args(["-u", "-c", PEER, "2", "../evil"]);
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (srv_read, srv_write) = tokio::io::split(server_io);
         let server = tokio::spawn(async move {
             serve_with_hooks(
                 ByteStreams::new(srv_write.compat_write(), srv_read.compat()),
                 config,
-                ServeMode::AdaptiveV2,
+                mode,
                 Some(&spec),
                 false,
             )

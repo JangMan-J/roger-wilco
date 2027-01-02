@@ -35,7 +35,7 @@ controls used separate builds. Pi-ACP also verified a lent read and cold recall 
   delegation visible; disabling it in the catalogs removed it. Check a cold
   reconnect with a changed host inventory: a saved namespace mismatch on
   resume gives `-32002`, not a fresh conversation.
-- **Prompt admission.** `pi.sameTurnSteering` targeted the primary receipt
+- **Prompt admission.** `roger.sameTurnSteering` targeted the primary receipt
   while a lent call was pending. Steering changed the first answer;
   an ordinary prompt ran after settlement. The FIFO also holds prompts
   through compaction. `$/cancel_request` withdrew one held request with
@@ -104,7 +104,7 @@ verified a lent read and cold recall with Haiku. The older 13-prompt run used `c
   conversation under the saved ID. Follow-up store tests crossed a
   compaction boundary and matched assistant block IDs. Repeat that check
   in the host after a real automatic compaction.
-- **Intervention.** Scripted checks exercised `pi.sameTurnSteering`, FIFO
+- **Intervention.** Scripted checks exercised `roger.sameTurnSteering`, FIFO
   prompts, `$/cancel_request`, manual compaction, permission decisions,
   form questions and background stops. `tool_call/cancel` resolves a tracked
   task before calling `stop_task`; the native reply alone does not prove

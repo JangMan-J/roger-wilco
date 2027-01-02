@@ -696,7 +696,7 @@ class Face(unittest.TestCase):
         self.assertEqual((failed["error"]["code"], failed["error"]["message"]), (-32603, "The model is overloaded."))
 
         # Only a prompt naming the active receipt can steer. A resume keeps the active receipt.
-        steering = "pi.sameTurnSteering"
+        steering = "roger.sameTurnSteering"
         def prompt(rid, text, **extra):
             send(id=rid, method="session/prompt", params={"sessionId": "th1", "prompt": [{"type": "text", "text": text}], **extra})
 

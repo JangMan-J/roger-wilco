@@ -20,40 +20,27 @@ enum Capability {
     Options,
     Acp,
     Http,
-    Sse,
 }
 
 impl Capability {
-    fn path(self, version: u8) -> &'static str {
-        match (version, self) {
-            (1, Self::Status) => "/agentCapabilities/sessionCapabilities/status",
-            (1, Self::Options) => "/agentCapabilities/sessionCapabilities/options",
-            (1, Self::Acp) => "/agentCapabilities/mcpCapabilities/acp",
-            (1, Self::Http) => "/agentCapabilities/mcpCapabilities/http",
-            (1, Self::Sse) => "/agentCapabilities/mcpCapabilities/sse",
-            (2, Self::Status) => "/capabilities/session/status",
-            (2, Self::Options) => "/capabilities/session/options",
-            (2, Self::Acp) => "/capabilities/session/mcp/acp",
-            (2, Self::Http) => "/capabilities/session/mcp/http",
-            _ => unreachable!("not an ACP transport for this version"),
+    fn path(self) -> &'static str {
+        match self {
+            Self::Status => "/capabilities/session/status",
+            Self::Options => "/capabilities/session/options",
+            Self::Acp => "/capabilities/session/mcp/acp",
+            Self::Http => "/capabilities/session/mcp/http",
         }
     }
 
-    fn missing(self, init: &Json, version: u8) -> bool {
-        if self == Self::Sse && version != 1 {
-            return false;
-        }
-        let path = self.path(version);
+    fn missing(self, init: &Json) -> bool {
+        let path = self.path();
         let (parent, _) = path.rsplit_once('/').unwrap();
         let Some(siblings) = init.pointer(parent).and_then(Json::as_object) else {
             return false;
         };
         let related = match self {
             Self::Status | Self::Options => true, // session/new succeeded on this route
-            _ if version == 1 => ["http", "sse", "acp"]
-                .iter()
-                .any(|key| siblings.get(*key) == Some(&Json::Bool(true))),
-            _ => ["stdio", "http", "acp"]
+            Self::Acp | Self::Http => ["stdio", "http", "acp"]
                 .iter()
                 .any(|key| siblings.get(*key).is_some_and(Json::is_object)),
         };
@@ -64,7 +51,6 @@ impl Capability {
 // Only reviewed, version-specific client results belong here. Neither a target
 // config, the catalog cache nor a field supplied by the agent can add a record.
 struct Validation {
-    protocol: u8,
     name: &'static str,
     version: &'static str,
     feature: Capability,
@@ -78,69 +64,62 @@ pub(super) fn negotiated(init: &Json) -> Option<ProtocolVersion> {
     serde_json::from_value(init.get("protocolVersion")?.clone()).ok()
 }
 
-fn info(init: &Json, version: u8) -> &Json {
-    &init[if version == 1 { "agentInfo" } else { "info" }]
+fn info(init: &Json) -> &Json {
+    &init["info"]
 }
 
 impl Validation {
-    fn applies(&self, init: &Json, version: u8) -> bool {
-        let agent = info(init, version);
-        self.protocol == version
-            && !self.name.is_empty()
+    fn applies(&self, init: &Json) -> bool {
+        let agent = info(init);
+        !self.name.is_empty()
             && !self.version.is_empty()
             && !self.pi_evidence.trim().is_empty()
             && !self.cellar_evidence.trim().is_empty()
             && agent["name"] == self.name
             && agent["version"] == self.version
-            && self.feature.missing(init, version)
+            && self.feature.missing(init)
     }
 }
 
 /// Expand only on a matching, independently validated release and a fresh
 /// positive on the same launch configuration. Failure leaves native data intact.
 pub(super) async fn expand_advertisement(config: &AcpAgentConfig, init: &mut Json) {
-    let Some(version @ (1 | 2)) = init["protocolVersion"].as_u64() else {
+    if init["protocolVersion"].as_u64() != Some(2) {
         return;
-    };
-    let version = version as u8;
-    if !VALIDATED.iter().any(|v| v.applies(init, version)) {
+    }
+    if !VALIDATED.iter().any(|v| v.applies(init)) {
         return;
     }
     let Ok(Ok(probe)) = timeout(
         Duration::from_secs(5),
-        inspect(config, &[version], Scope::Recheck, None),
+        inspect(config, Scope::Recheck, None),
     )
     .await
     else {
         return;
     };
     for validation in VALIDATED {
-        validation.expand(init, version, &probe);
+        validation.expand(init, &probe);
     }
 }
 
 impl Validation {
-    fn expand(&self, init: &mut Json, version: u8, probe: &Inspection) {
-        if !self.applies(init, version)
-            || !self.applies(&probe.init, version)
+    fn expand(&self, init: &mut Json, probe: &Inspection) {
+        if !self.applies(init)
+            || !self.applies(&probe.init)
             || !probe.observed.contains(&self.feature)
         {
             return;
         }
-        let (parent, key) = self.feature.path(version).rsplit_once('/').unwrap();
+        let (parent, key) = self.feature.path().rsplit_once('/').unwrap();
         let Some(caps) = init.pointer_mut(parent).and_then(Json::as_object_mut) else {
             return;
         };
-        let marker = match (version, self.feature) {
-            (1, Capability::Acp | Capability::Http | Capability::Sse) => Json::Bool(true),
-            _ => json!({}),
-        };
-        caps.insert(key.into(), marker);
+        caps.insert(key.into(), json!({}));
     }
 }
 
 pub(super) struct Inspection {
-    pub version: u8,
     pub init: Json,
     pub session: Json,
     /// The peer refused setup until the user signs in.
@@ -161,17 +140,17 @@ pub(super) async fn catalog(
     refresh: bool,
     auth: Option<Json>,
 ) -> Result<Inspection, String> {
+    if configured_version != 2 {
+        return Err(format!(
+            "only ACP protocol version 2 is supported (got v{configured_version})"
+        ));
+    }
     let scope = if refresh {
         Scope::Discover(target)
     } else {
         Scope::Models
     };
-    let accepted: &[u8] = if configured_version == 2 {
-        &[2]
-    } else {
-        &[2, 1]
-    };
-    inspect(config, accepted, scope, auth).await
+    inspect(config, scope, auth).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -203,7 +182,7 @@ impl std::fmt::Display for Outcome {
     }
 }
 
-/// ACP's authentication-required error, in both protocol versions.
+/// ACP's authentication-required error.
 const AUTH_REQUIRED: i64 = -32000;
 
 struct Probe {
@@ -235,63 +214,46 @@ fn launch(config: &AcpAgentConfig) -> Result<(Target, Probe), String> {
 
 async fn inspect(
     config: &AcpAgentConfig,
-    accepted: &[u8],
     scope: Scope<'_>,
     auth: Option<Json>,
 ) -> Result<Inspection, String> {
     let cwd = tempfile::tempdir().map_err(|err| err.to_string())?;
-    let mut mixed = accepted.contains(&1);
-    loop {
-        let (mut target, mut probe) = launch(config)?;
-        let result = match probe.initialize(mixed).await {
-            // A strict decoder may exit on unfamiliar fields. Retry v2 without aliases.
-            Err(Outcome::Rejected(-32602)) if mixed => {
-                mixed = false;
-                continue;
-            }
-            Err(why) => Err(format!("wire v2 initialize: {why}")),
-            Ok(init) => probe.inspect(init, accepted, cwd.path(), scope, auth).await,
-        };
-        drop(probe);
-        let _ = timeout(Duration::from_secs(2), target.child.wait()).await;
-        return result;
-    }
+    let (mut target, mut probe) = launch(config)?;
+    let result = match probe.initialize().await {
+        Err(why) => Err(format!("wire v2 initialize: {why}")),
+        Ok(init) => probe.inspect(init, cwd.path(), scope, auth).await,
+    };
+    drop(probe);
+    let _ = timeout(Duration::from_secs(2), target.child.wait()).await;
+    result
 }
 
 impl Probe {
-    async fn initialize(&mut self, mixed: bool) -> Result<Json, Outcome> {
-        let mut params = crate::local_offer();
-        if mixed {
-            crate::synthesis::offer_compatibility(params.as_object_mut().unwrap());
-        }
-        self.request("initialize", params).await
+    async fn initialize(&mut self) -> Result<Json, Outcome> {
+        self.request("initialize", crate::local_offer()).await
     }
 
     async fn inspect(
         &mut self,
         init: Json,
-        accepted: &[u8],
         cwd: &Path,
         scope: Scope<'_>,
         auth: Option<Json>,
     ) -> Result<Inspection, String> {
         let negotiated = negotiated(&init).ok_or("missing or invalid ACP protocolVersion")?;
-        let version = accepted
-            .iter()
-            .copied()
-            .find(|&v| u16::from(v) == negotiated.as_u16())
-            .ok_or_else(|| {
-                format!("unexpected protocolVersion {negotiated} reply to wire v2 initialize")
-            })?;
+        if negotiated != ProtocolVersion::V2 {
+            return Err(format!(
+                "unexpected protocolVersion {negotiated} reply to wire v2 initialize"
+            ));
+        }
         let mut result = Inspection {
-            version,
             init,
             session: Json::Null,
             auth_required: false,
             observed: Vec::new(),
         };
         if let Some(params) = auth {
-            let method = crate::headless_method(version, &result.init, &params)?;
+            let method = crate::headless_method(&result.init, &params)?;
             self.request(method, params)
                 .await
                 .map_err(|why| format!("{method}: {why}"))?;
@@ -315,43 +277,34 @@ impl Probe {
         // An optional operation stalling must not discard the already resolved catalog.
         let _ = timeout(
             Duration::from_millis(3500),
-            self.discover(version, cwd, scope, &mut result, &id),
+            self.discover(cwd, scope, &mut result, &id),
         )
         .await;
-        apply_setup(&mut result.session, &id, &self.setup, version);
+        apply_setup(&mut result.session, &id, &self.setup);
         Ok(result)
     }
 
-    async fn discover(
-        &mut self,
-        version: u8,
-        cwd: &Path,
-        scope: Scope<'_>,
-        result: &mut Inspection,
-        id: &str,
-    ) {
-        let close = version == 2
-            || result.init["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
+    async fn discover(&mut self, cwd: &Path, scope: Scope<'_>, result: &mut Inspection, id: &str) {
         let check = |feature: Capability| match scope {
             Scope::Models => false,
-            Scope::Discover(_) => feature.missing(&result.init, version),
+            Scope::Discover(_) => feature.missing(&result.init),
             Scope::Recheck => VALIDATED
                 .iter()
-                .any(|v| v.feature == feature && v.applies(&result.init, version)),
+                .any(|v| v.feature == feature && v.applies(&result.init)),
         };
         let mut report = |feature: Capability, outcome| {
             if outcome == Outcome::Observed {
                 result.observed.push(feature);
             }
             if let Scope::Discover(target) = scope {
-                let kind = if feature.missing(&result.init, version) {
+                let kind = if feature.missing(&result.init) {
                     "unadvertised"
                 } else {
                     "control"
                 };
                 eprintln!(
-                    "roger acpx: {target} (wire v{version}) {kind} {}: {outcome}",
-                    feature.path(version)
+                    "roger acpx: {target} (wire v2) {kind} {}: {outcome}",
+                    feature.path()
                 );
             }
         };
@@ -377,25 +330,17 @@ impl Probe {
                 Outcome::check(reply, |r| r["configOptions"].as_array() == Some(options)),
             );
         }
-        if close {
-            self.close(id).await;
-        }
+        self.close(id).await;
         // When the ACP marker is missing, exercise declared alternatives on
         // their own transports. An HTTP inventory is not evidence for ACP.
         let controls = matches!(scope, Scope::Discover(_)) && check(Capability::Acp);
-        for feature in [Capability::Acp, Capability::Http, Capability::Sse] {
-            if feature == Capability::Sse && version == 2 {
-                continue;
-            }
-            let advertised = result.init.pointer(feature.path(version)).is_some_and(|v| {
-                if version == 1 {
-                    v == true
-                } else {
-                    v.is_object()
-                }
-            });
+        for feature in [Capability::Acp, Capability::Http] {
+            let advertised = result
+                .init
+                .pointer(feature.path())
+                .is_some_and(Json::is_object);
             if check(feature) || (controls && advertised) {
-                report(feature, self.probe_mcp(feature, cwd, close).await);
+                report(feature, self.probe_mcp(feature, cwd, true).await);
             }
         }
     }
@@ -481,48 +426,44 @@ impl Probe {
 }
 
 /// The model the disposable session selected, when the peer reports one.
-pub(super) fn current_model_id(session: &Json, version: u8) -> Option<String> {
-    selected_value(session, "model", version)
+pub(super) fn current_model_id(session: &Json) -> Option<String> {
+    selected_value(session, "model")
         .or_else(|| session["models"]["currentModelId"].as_str())
         .or_else(|| session["currentModelId"].as_str())
         .or_else(|| session["modelId"].as_str())
         .map(str::to_owned)
 }
 
-fn selector_key(version: u8) -> &'static str {
-    if version == 1 { "id" } else { "configId" }
-}
-
-fn selector_id(option: &Json, version: u8) -> Option<&str> {
+fn selector_id(option: &Json) -> Option<&str> {
     option["category"]
         .as_str()
-        .or_else(|| option[selector_key(version)].as_str())
+        .or_else(|| option["configId"].as_str())
 }
 
-fn selected_value<'a>(session: &'a Json, category: &str, version: u8) -> Option<&'a str> {
+fn selected_value<'a>(session: &'a Json, category: &str) -> Option<&'a str> {
     let option = session["configOptions"]
         .as_array()?
         .iter()
-        .find(|o| o["type"] == "select" && selector_id(o, version) == Some(category))?;
+        .find(|o| o["type"] == "select" && selector_id(o) == Some(category))?;
     option["currentValue"].as_str().filter(|s| !s.is_empty())
 }
 
-fn selected_mode(session: &Json, version: u8) -> Option<&str> {
-    selected_value(session, "mode", version).or_else(|| session["modes"]["currentModeId"].as_str())
+fn selected_mode(session: &Json) -> Option<&str> {
+    selected_value(session, "mode").or_else(|| session["modes"]["currentModeId"].as_str())
 }
 
 /// Apply setup snapshots for the disposable session only. Whole selector
 /// snapshots replace, and a model/mode change invalidates the previous window.
-fn apply_setup(session: &mut Json, id: &str, setup: &[Json], version: u8) {
-    let mut mode = selected_mode(session, version).map(str::to_owned);
+fn apply_setup(session: &mut Json, id: &str, setup: &[Json]) {
+    let mut mode = selected_mode(session).map(str::to_owned);
     for note in setup.iter().filter(|p| p["sessionId"] == id) {
         let update = &note["update"];
         match update["sessionUpdate"].as_str() {
             Some("config_option_update") if update["configOptions"].is_array() => {
-                let model = current_model_id(session, version);
+                let model = current_model_id(session);
                 session["configOptions"] = update["configOptions"].clone();
-                let new_mode = selected_value(session, "mode", version).map(str::to_owned);
-                if model != current_model_id(session, version) || new_mode != mode {
+                let new_mode = selected_value(session, "mode").map(str::to_owned);
+                if model != current_model_id(session) || new_mode != mode {
                     session["contextWindow"] = Json::Null;
                 }
                 mode = new_mode;
@@ -573,41 +514,21 @@ pub(super) fn flatten_values(selector: &Json) -> Vec<String> {
 pub(super) fn extract_capabilities(
     init: &Json,
     session: &Json,
-    version: u8,
 ) -> (
     crate::catalog::ModelCapabilities,
     crate::catalog::ModelCapabilities,
 ) {
     use crate::catalog::{ModeChoice, ModelCapabilities, SpeedSelector, SpeedValue};
     let mut agent = ModelCapabilities::default();
-    let (prompt, present) = if version == 1 {
-        (
-            &init["agentCapabilities"]["promptCapabilities"],
-            init["agentCapabilities"]["promptCapabilities"].is_object(),
-        )
-    } else {
-        (
-            &init["capabilities"]["session"]["prompt"],
-            init["capabilities"]["session"]["prompt"].is_object(),
-        )
-    };
-    if present {
-        let image = if version == 1 {
-            prompt["image"] == json!(true)
-        } else {
-            prompt["image"].is_object()
-        };
+    let prompt = &init["capabilities"]["session"]["prompt"];
+    if prompt.is_object() {
+        let image = prompt["image"].is_object();
         agent.supports_images = Some(image);
         let mut modalities = vec!["text".to_owned()];
         if image {
             modalities.push("image".to_owned());
         }
-        let audio = if version == 1 {
-            prompt["audio"] == json!(true)
-        } else {
-            prompt["audio"].is_object()
-        };
-        if audio {
+        if prompt["audio"].is_object() {
             modalities.push("audio".to_owned());
         }
         agent.input_modalities = Some(modalities);
@@ -617,7 +538,7 @@ pub(super) fn extract_capabilities(
         session["configOptions"]
             .as_array()?
             .iter()
-            .find(|o| selector_id(o, version).is_some_and(|id| ids.contains(&id)))
+            .find(|o| selector_id(o).is_some_and(|id| ids.contains(&id)))
     };
     if let Some(thought) = find(&[
         "thought_level",
@@ -631,9 +552,7 @@ pub(super) fn extract_capabilities(
         }
     }
     if let Some(speed) = find(&["speed", "fast"])
-        && let Some(id) = speed[selector_key(version)]
-            .as_str()
-            .filter(|id| !id.is_empty())
+        && let Some(id) = speed["configId"].as_str().filter(|id| !id.is_empty())
         && let Some(kind @ ("boolean" | "select")) = speed["type"].as_str()
     {
         let boolean = kind == "boolean";
@@ -713,9 +632,8 @@ pub(super) fn extract_capabilities(
 mod tests {
     use super::*;
 
-    fn receipt(protocol: u8) -> Validation {
+    fn receipt() -> Validation {
         Validation {
-            protocol,
             name: "test-agent",
             version: "1.0",
             feature: Capability::Acp,
@@ -727,72 +645,68 @@ mod tests {
     #[test]
     fn expansion_needs_both_clients_and_the_same_live_feature_and_version() {
         let native = json!({
-            "protocolVersion":1,
-            "agentInfo":{"name":"test-agent","version":"1.0"},
-            "agentCapabilities":{"mcpCapabilities":{"http":true, "_meta":{"vendor/field":7}}}
+            "protocolVersion":2,
+            "info":{"name":"test-agent","version":"1.0"},
+            "capabilities":{"session":{"mcp":{"http":{},"_meta":{"vendor/field":7}}}}
         });
         let mut result = native.clone();
         let mut probe = Inspection {
-            version: 1,
             init: native.clone(),
             session: Json::Null,
             auth_required: false,
             observed: vec![Capability::Http],
         };
-        let valid = receipt(1);
-        valid.expand(&mut result, 1, &probe);
+        let valid = receipt();
+        valid.expand(&mut result, &probe);
         assert_eq!(result, native);
         probe.observed.push(Capability::Acp);
         for mismatch in [
             Validation {
                 pi_evidence: "",
-                ..receipt(1)
+                ..receipt()
             },
             Validation {
                 cellar_evidence: "",
-                ..receipt(1)
+                ..receipt()
             },
             Validation {
                 version: "1.1",
-                ..receipt(1)
+                ..receipt()
             },
-            receipt(2),
         ] {
-            mismatch.expand(&mut result, 1, &probe);
+            mismatch.expand(&mut result, &probe);
             assert_eq!(result, native);
         }
-        probe.init["agentInfo"]["version"] = json!("2.0");
-        valid.expand(&mut result, 1, &probe);
+        probe.init["info"]["version"] = json!("2.0");
+        valid.expand(&mut result, &probe);
         assert_eq!(result, native);
         probe.init = native.clone();
-        valid.expand(&mut result, 1, &probe);
+        valid.expand(&mut result, &probe);
         let mut expected = native;
-        expected["agentCapabilities"]["mcpCapabilities"]["acp"] = json!(true);
+        expected["capabilities"]["session"]["mcp"]["acp"] = json!({});
         assert_eq!(result, expected);
-        result["agentCapabilities"]["mcpCapabilities"]["acp"] = json!(false);
-        valid.expand(&mut result, 1, &probe);
-        assert_eq!(result["agentCapabilities"]["mcpCapabilities"]["acp"], false);
+        result["capabilities"]["session"]["mcp"]["acp"] = json!(false);
+        valid.expand(&mut result, &probe);
+        assert_eq!(result["capabilities"]["session"]["mcp"]["acp"], false);
     }
 
     #[test]
     fn expansion_uses_object_markers_only_inside_existing_v2_sessions() {
         let mut native = json!({"protocolVersion":2,"info":{"name":"test-agent","version":"1.0"},"capabilities":{}});
-        let valid = receipt(2);
-        assert!(!valid.applies(&native, 2));
+        let valid = receipt();
+        assert!(!valid.applies(&native));
         native["capabilities"]["session"] = json!({"mcp":{"stdio":{},"acp":null}});
         let probe = Inspection {
-            version: 2,
             init: native.clone(),
             session: Json::Null,
             auth_required: false,
             observed: vec![Capability::Acp],
         };
         let mut result = native.clone();
-        valid.expand(&mut result, 2, &probe);
+        valid.expand(&mut result, &probe);
         native["capabilities"]["session"]["mcp"]["acp"] = json!({});
         assert_eq!(result, native);
-        assert!(!Capability::Sse.missing(&native, 2));
-        assert!(!valid.applies(&native, 2));
+        assert!(!valid.applies(&native));
     }
 
     /// A process may print a vendor status line and a JSON-RPC notification
@@ -808,17 +722,17 @@ for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("method") == "initialize":
         assert msg["params"]["protocolVersion"] == 2
-        result = {"protocolVersion": 1, "agentCapabilities": {}}
+        result = {"protocolVersion": 2, "capabilities": {}}
     elif msg.get("method") == "session/new":
-        result = {"sessionId": "s", "configOptions": [{"id": "model", "type": "select",
+        result = {"sessionId": "s", "configOptions": [{"configId": "model", "type": "select",
                   "currentValue": "m", "options": [{"value": "m", "name": "M"}]}]}
     else:
         result = {}
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#;
         let config = AcpAgentConfig::new("python3").args(["-c", peer]);
-        let result = inspect(&config, &[1], Scope::Models, None).await.unwrap();
-        assert_eq!(result.init["protocolVersion"], 1);
+        let result = inspect(&config, Scope::Models, None).await.unwrap();
+        assert_eq!(result.init["protocolVersion"], 2);
         assert_eq!(result.session["sessionId"], "s");
     }
 }

@@ -280,7 +280,7 @@ fn now_ms() -> i64 {
 fn now_rfc3339() -> String {
     let ms = now_ms();
     let sub = ms.rem_euclid(1000);
-    let base = crate::vendor::rfc3339(ms).unwrap_or_else(|| "1970-01-01T00:00:00Z".into());
+    let base = crate::rfc3339(ms).unwrap_or_else(|| "1970-01-01T00:00:00Z".into());
     if let Some(prefix) = base.strip_suffix('Z') {
         format!("{prefix}.{sub:03}Z")
     } else {
@@ -591,7 +591,7 @@ fn scan_summary(transcript: &Path, session_id: &str) -> Result<Option<SessionSum
         .or_else(|| first_string_field(&win.head, "cwd"));
     let archived = is_effectively_archived(transcript, session_id, &win);
     let updated_at = (win.mtime_ms > 0)
-        .then(|| crate::vendor::rfc3339(win.mtime_ms))
+        .then(|| crate::rfc3339(win.mtime_ms))
         .flatten();
     Ok(Some(SessionSummary {
         session_id: session_id.to_owned(),

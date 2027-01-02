@@ -1,8 +1,8 @@
-use roger_acp::catalog::{ListOptions, list_catalog, list_with_synthesis, parse_key, resolve_open};
+use roger_acp::catalog::{ListOptions, list_catalog, parse_key, resolve_open};
 use serde_json::json;
 
 #[tokio::test]
-async fn normalized_listing_preserves_filters_and_native_target_ownership() {
+async fn normalized_listing_preserves_filters_and_rejects_v1() {
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("targets.json");
     let local = |id: &str, version, model: &str| {
@@ -15,52 +15,44 @@ async fn normalized_listing_preserves_filters_and_native_target_ownership() {
     std::fs::write(
         &config,
         json!({"targets":[
-            local("worker",1,"family/a"),
-            local("both",1,"old"),
-            local("both",2,"native"),
-            local("empty",1,"fallback"),
-            local("empty",2,"hidden"),
-            {"id":"remote","harness_label":"Remote","acp_version":1,"transport":"remote",
+            local("worker",2,"family/a"),
+            {"id":"remote","harness_label":"Remote","acp_version":2,"transport":"remote",
             "peer":"local","models":[{"id":"a","name":"Remote"}]}
         ]})
         .to_string(),
     )
     .unwrap();
     let options = ListOptions {
-        config_path: Some(config),
+        config_path: Some(config.clone()),
         no_probe: true,
         cache_path: Some(tmp.path().join("cache")),
         ..Default::default()
     };
     let native = list_catalog(&options).await.unwrap();
-    let faces = list_with_synthesis(&options).await.unwrap();
-    assert_eq!(faces, native);
     assert_eq!(
-        faces
+        native
             .models
             .iter()
             .map(|row| (row.key.as_str(), row.acp_version))
             .collect::<Vec<_>>(),
-        [("worker/family/a", 1), ("both/native", 2), ("remote/a", 1)]
+        [("worker/family/a", 2), ("remote/a", 2)]
     );
-    assert_eq!(faces.models[0].display_name, "Model");
+    assert_eq!(native.models[0].display_name, "Model");
+
+    std::fs::write(
+        &config,
+        json!({"targets":[local("legacy",1,"m")]}).to_string(),
+    )
+    .unwrap();
+    let err = list_catalog(&options).await.unwrap_err();
+    assert!(err.contains("acp_version must be 2"), "{err}");
 }
 
 #[test]
-fn acpx_and_bare_routes_preserve_model_suffix_and_prefer_native_v2() {
-    let peer = Peer::new("session");
+fn acpx_and_bare_routes_preserve_model_suffix() {
+    let peer = Peer::new("native");
     let config = peer.options.config_path.as_deref();
     let keys = ["local/family/a", "acpx/local/family/a"];
-    for key in keys {
-        let plan = resolve_open(key, config).unwrap();
-        assert_eq!(plan.target.acp_version, 1);
-        assert_eq!(plan.model_id, "family/a");
-    }
-    peer.configure(|c| {
-        let mut native = c["targets"][0].clone();
-        native["acp_version"] = json!(2);
-        c["targets"].as_array_mut().unwrap().push(native);
-    });
     for key in keys {
         let plan = resolve_open(key, config).unwrap();
         assert_eq!(plan.target.id, "local");
@@ -120,30 +112,12 @@ fn picker_keys_require_a_target_and_model() {
     }
 }
 
-#[tokio::test]
-async fn native_twin_alone_probes_and_populates_the_shared_cache() {
-    let mut peer = Peer::new("session");
-    peer.configure(|c| {
-        let mut native = c["targets"][0].clone();
-        native["acp_version"] = json!(2);
-        native["env"]["PEER_MODELS"] = json!("native");
-        c["targets"].as_array_mut().unwrap().insert(0, native);
-    });
-    assert_eq!(peer.models().await, ["local/new"]);
-    assert_eq!(peer.launches(), 1);
-    peer.options.no_probe = true;
-    assert_eq!(peer.models().await, ["local/new"]);
-    assert_eq!(peer.launches(), 1);
-}
-
-/// Record offers separately from launches: a successful downgrade needs
-/// neither a fresh process nor a second handshake.
 const PEER: &str = r#"#!/usr/bin/env python3
 import json, os, sys
 with open(os.environ["PEER_LAUNCHES"], "a") as log:
     log.write("launch\n")
 mode = os.environ["PEER_MODELS"]
-if mode == "mode-only" and os.path.exists(os.environ["PEER_LAUNCHES"] + ".next"):
+if mode == "mode-only-v2" and os.path.exists(os.environ["PEER_LAUNCHES"] + ".next"):
     with open(os.environ["PEER_LAUNCHES"] + ".next") as f:
         mode = f.read()
 if mode == "silent":
@@ -159,23 +133,15 @@ for line in sys.stdin:
         version = msg["params"]["protocolVersion"]
         with open(os.environ["PEER_LAUNCHES"] + ".offers", "a") as log:
             print(version, file=log)
-        if mode == "strict":
-            if "clientInfo" in msg["params"] or "clientCapabilities" in msg["params"]:
-                print(json.dumps({"jsonrpc":"2.0","id":msg["id"],
-                                  "error":{"code":-32602,"message":"invalid params"}}), flush=True)
-                break
-            mode = "native"
-        if version == 2 and mode.startswith("-"):
+        if mode.startswith("-"):
             print(json.dumps({"jsonrpc":"2.0","id":msg["id"],
                               "error":{"code":int(mode),"message":"rejected"}}), flush=True)
             break
-        result = {"protocolVersion": 1, "agentCapabilities": {}}
-        if mode == "stall-mcp":
-            result["agentCapabilities"]["mcpCapabilities"] = {"http": True}
-        if mode in ("native", "sparse", "mode-only-v2") and version == 2:
-            result = {"protocolVersion":2,"capabilities":{"session":{}} if mode == "native" else {}}
-        if mode == "init":
-            result["_meta"] = {"modelState": {"currentModelId": "m-1", "availableModels": models}}
+        if mode == "legacy-reply":
+            result = {"protocolVersion": 1, "agentCapabilities": {}}
+        else:
+            sess = {"mcp": {"http": {}}} if mode == "stall-mcp" else {}
+            result = {"protocolVersion": 2, "capabilities": {} if mode == "sparse" else {"session": sess}}
     elif msg["method"] == "session/new":
         if mode == "stall-mcp" and msg["params"]["mcpServers"]:
             import time
@@ -187,17 +153,16 @@ for line in sys.stdin:
             print(json.dumps({"jsonrpc":"2.0","id":msg["id"],
                               "error":{"code":-32000,"message":"setup failed"}}), flush=True)
             continue
-        if mode in ("mode-only", "mode-only-v2", "empty-models"):
-            key = "configId" if mode == "mode-only-v2" else "id"
-            result["configOptions"] = [{key:"mode", "type":"select", "currentValue":"ask",
+        if mode in ("mode-only-v2", "empty-models"):
+            result["configOptions"] = [{"configId":"mode", "type":"select", "currentValue":"ask",
                                         "options":[{"value":"ask","name":"Ask"}]}]
             if mode == "empty-models":
-                result["configOptions"].append({key:"model", "type":"select", "options":[]})
+                result["configOptions"].append({"configId":"model", "type":"select", "options":[]})
         elif mode in ("native", "sparse"):
             result["configOptions"] = [{"configId":"model","type":"select","currentValue":"new",
                                         "options":[{"value":"new","name":"New"}]}]
-        elif mode != "init":
-            result["configOptions"] = [{"id": "model", "type": "select", "currentValue": "m-1",
+        else:
+            result["configOptions"] = [{"configId": "model", "type": "select", "currentValue": "m-1",
                 "options": [{"value": m["modelId"], "name": m["name"]} for m in models]}]
     else:
         result = {}
@@ -223,7 +188,7 @@ impl Peer {
         std::fs::write(
             &config,
             json!({"targets":[{
-                "id":"local", "harness_label":"Local", "acp_version":1, "transport":"local",
+                "id":"local", "harness_label":"Local", "acp_version":2, "transport":"local",
                 "command":[program],
                 "env":{"PEER_LAUNCHES": dir.path().join("launches"), "PEER_MODELS": models}
             }]})
@@ -278,7 +243,7 @@ async fn silent_target_times_out_without_losing_the_fast_sibling_or_its_cache() 
     });
     peer.options.refresh = true;
     let start = Instant::now();
-    let rows = list_with_synthesis(&peer.options).await.unwrap().models;
+    let rows = list_catalog(&peer.options).await.unwrap().models;
     let elapsed = start.elapsed();
     assert_eq!(peer.launches(), 2);
     assert!(
@@ -302,7 +267,7 @@ async fn stalled_mcp_discovery_preserves_setup_models_and_cache() {
     let mut peer = Peer::new("stall-mcp");
     peer.options.refresh = true;
     let start = Instant::now();
-    let rows = list_with_synthesis(&peer.options).await.unwrap().models;
+    let rows = list_catalog(&peer.options).await.unwrap().models;
     let elapsed = start.elapsed();
     assert_eq!(
         std::fs::read_to_string(peer.dir.path().join("launches.mcp")).unwrap(),
@@ -320,10 +285,7 @@ async fn stalled_mcp_discovery_preserves_setup_models_and_cache() {
 
     peer.options.refresh = false;
     peer.options.no_probe = true;
-    assert_eq!(
-        list_with_synthesis(&peer.options).await.unwrap().models,
-        rows
-    );
+    assert_eq!(list_catalog(&peer.options).await.unwrap().models, rows);
     assert_eq!(peer.launches(), 1);
 }
 
@@ -336,28 +298,16 @@ async fn upgraded_peer_lists_one_native_face_and_caches_the_detected_version() {
             .unwrap();
     assert_eq!(cache["entries"]["target/local"]["detected_acp_version"], 2);
     peer.options.no_probe = true;
-    let faces = list_with_synthesis(&peer.options).await.unwrap().models;
+    let faces = list_catalog(&peer.options).await.unwrap().models;
     assert_eq!(faces.len(), 1);
     assert_eq!(faces[0].key, "local/new");
     assert_eq!(faces[0].acp_version, 2);
     assert_eq!(peer.offers(), "2\n");
-
-    peer.configure(|c| {
-        c["targets"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":"local","harness_label":"Explicit",
-        "transport":"local","command":["not-launched"],"acp_version":2,
-        "models":[{"id":"fixed","name":"Fixed"}]}))
-    });
-    let faces = list_with_synthesis(&peer.options).await.unwrap().models;
-    assert_eq!(faces.len(), 1);
-    assert_eq!(faces[0].key, "local/fixed");
 }
 
 #[tokio::test]
-async fn omitted_version_negotiates_both_generations() {
-    for mode in ["native", "sparse", "session"] {
+async fn omitted_version_defaults_to_v2_and_rejects_v1_replies() {
+    for mode in ["native", "sparse"] {
         let peer = Peer::new(mode);
         peer.configure(|c| {
             c["targets"][0]
@@ -365,39 +315,17 @@ async fn omitted_version_negotiates_both_generations() {
                 .unwrap()
                 .remove("acp_version");
         });
-        let rows = list_with_synthesis(&peer.options).await.unwrap().models;
+        let rows = list_catalog(&peer.options).await.unwrap().models;
         let keys: Vec<_> = rows.iter().map(|row| row.key.as_str()).collect();
-        if mode != "session" {
-            assert_eq!(keys, ["local/new"]);
-            assert_eq!(rows[0].acp_version, 2);
-        } else {
-            assert_eq!(keys, ["local/m-1", "local/m-2"]);
-            assert!(rows.iter().all(|row| row.acp_version == 1));
-        }
+        assert_eq!(keys, ["local/new"]);
+        assert_eq!(rows[0].acp_version, 2);
         assert_eq!(peer.offers(), "2\n");
     }
-}
-
-#[tokio::test]
-async fn only_alias_rejection_retries_v2_and_native_pins_stay_strict() {
-    for (mode, offers) in [("-32022", "2\n"), ("-32602", "2\n2\n")] {
+    for mode in ["-32022", "-32602", "-32603", "legacy-reply"] {
         let peer = Peer::new(mode);
-        assert!(peer.models().await.is_empty());
-        assert_eq!(peer.offers(), offers);
+        assert!(peer.models().await.is_empty(), "{mode}");
+        assert_eq!(peer.offers(), "2\n");
     }
-    for (pin, offers) in [(1, "2\n2\n"), (2, "2\n")] {
-        let peer = Peer::new("strict");
-        peer.configure(|c| c["targets"][0]["acp_version"] = json!(pin));
-        assert_eq!(peer.models().await, ["local/new"]);
-        assert_eq!(peer.offers(), offers);
-    }
-    let peer = Peer::new("-32603");
-    assert!(peer.models().await.is_empty());
-    assert_eq!(peer.offers(), "2\n");
-    let peer = Peer::new("session");
-    peer.configure(|c| c["targets"][0]["acp_version"] = json!(2));
-    assert!(peer.models().await.is_empty());
-    assert_eq!(peer.offers(), "2\n");
 }
 
 #[tokio::test]
@@ -444,26 +372,24 @@ async fn a_changed_target_executable_is_probed_again_without_refresh() {
 
 #[tokio::test]
 async fn mode_only_sessions_expose_the_agent_default_without_claiming_a_model() {
-    for (mode, version) in [("mode-only", 1), ("mode-only-v2", 2)] {
-        let mut peer = Peer::new(mode);
-        let listing = list_catalog(&peer.options).await.unwrap();
-        assert_eq!(listing.models.len(), 1, "{mode}");
-        let row = &listing.models[0];
-        assert_eq!(row.key, "local/default");
-        assert_eq!(row.display_name, "Agent default");
-        assert!(row.agent_default);
-        assert_eq!(row.acp_version, version);
-        assert_eq!(row.capabilities.modes.as_ref().unwrap()[0].id, "ask");
-        peer.options.no_probe = true;
-        assert_eq!(list_catalog(&peer.options).await.unwrap(), listing);
-        assert_eq!(peer.offers(), "2\n");
-        peer.configure(|c| c["targets"][0]["exclude_models"] = json!(["default"]));
-        assert!(peer.models().await.is_empty());
-    }
+    let mut peer = Peer::new("mode-only-v2");
+    let listing = list_catalog(&peer.options).await.unwrap();
+    assert_eq!(listing.models.len(), 1);
+    let row = &listing.models[0];
+    assert_eq!(row.key, "local/default");
+    assert_eq!(row.display_name, "Agent default");
+    assert!(row.agent_default);
+    assert_eq!(row.acp_version, 2);
+    assert_eq!(row.capabilities.modes.as_ref().unwrap()[0].id, "ask");
+    peer.options.no_probe = true;
+    assert_eq!(list_catalog(&peer.options).await.unwrap(), listing);
+    assert_eq!(peer.offers(), "2\n");
+    peer.configure(|c| c["targets"][0]["exclude_models"] = json!(["default"]));
+    assert!(peer.models().await.is_empty());
     for mode in ["setup-error", "empty-models"] {
         assert!(Peer::new(mode).models().await.is_empty(), "{mode}");
     }
-    let peer = Peer::new("mode-only");
+    let peer = Peer::new("mode-only-v2");
     peer.configure(|c| {
         c["targets"][0]["models"] = json!([{"id":"default", "name":"Agent default"}])
     });
@@ -475,7 +401,7 @@ async fn mode_only_sessions_expose_the_agent_default_without_claiming_a_model() 
 
 #[tokio::test]
 async fn an_offline_default_does_not_hide_later_model_discovery() {
-    let peer = Peer::new("mode-only");
+    let peer = Peer::new("mode-only-v2");
     assert_eq!(peer.models().await, ["local/default"]);
     std::fs::write(peer.dir.path().join("launches.next"), "session").unwrap();
     assert_eq!(peer.models().await, ["local/m-1", "local/m-2"]);
@@ -485,7 +411,7 @@ async fn an_offline_default_does_not_hide_later_model_discovery() {
 
 #[tokio::test]
 async fn a_saved_agent_choice_stays_restorable_but_not_listed_as_a_model() {
-    let mut peer = Peer::new("mode-only");
+    let mut peer = Peer::new("mode-only-v2");
     let list = |listing: roger_acp::catalog::CatalogListing| serde_json::to_value(listing).unwrap();
     assert_eq!(peer.models().await, ["local/default"]);
     std::fs::write(peer.dir.path().join("launches.next"), "session").unwrap();
@@ -509,7 +435,7 @@ async fn a_saved_agent_choice_stays_restorable_but_not_listed_as_a_model() {
 
 #[tokio::test]
 async fn a_withdrawn_default_does_not_reappear_at_startup() {
-    let mut peer = Peer::new("mode-only");
+    let mut peer = Peer::new("mode-only-v2");
     assert_eq!(peer.models().await, ["local/default"]);
     std::fs::write(peer.dir.path().join("launches.next"), "empty-models").unwrap();
     assert!(peer.models().await.is_empty());
@@ -518,29 +444,21 @@ async fn a_withdrawn_default_does_not_reappear_at_startup() {
     assert_eq!(peer.launches(), 2);
 }
 
-#[tokio::test]
-async fn models_fall_back_to_initialize_metadata() {
-    let peer = Peer::new("init");
-    assert_eq!(peer.models().await, ["local/m-1", "local/m-2"]);
-    let init = json!({"_meta":{"modelState":{"availableModels":[
-        {"modelId":"m-1","name":"One"},{"modelId":"m-1","name":"Again"},{"modelId":"","name":"None"}]}}});
-    let session = json!({"sessionId":"s"});
-    let models = roger_acp::catalog::extract_catalog_models(&init, &session, 1);
-    assert_eq!(
-        models
-            .iter()
-            .map(|m| (m.id.as_str(), m.name.as_str()))
-            .collect::<Vec<_>>(),
-        [("m-1", "One")]
-    );
-    // Session choices win; v2 ignores v1 metadata.
+#[test]
+fn extract_catalog_models_reads_v2_session_choices() {
+    let init = json!({});
+    let empty = json!({"sessionId":"s"});
     let chosen = json!({"configOptions":[{"configId":"model","type":"select",
-        "options":[{"value":"v","name":"V"}]}]});
+        "options":[{"value":"v","name":"V"},{"value":"v","name":"Again"},{"value":"","name":"None"}]}]});
     assert_eq!(
-        roger_acp::catalog::extract_catalog_models(&init, &chosen, 2)[0].id,
+        roger_acp::catalog::extract_catalog_models(&init, &chosen)[0].id,
         "v"
     );
-    assert!(roger_acp::catalog::extract_catalog_models(&init, &session, 2).is_empty());
+    assert_eq!(
+        roger_acp::catalog::extract_catalog_models(&init, &chosen).len(),
+        1
+    );
+    assert!(roger_acp::catalog::extract_catalog_models(&init, &empty).is_empty());
 }
 
 /// Capability peer: env-driven image evidence, grouped/flat selectors,
@@ -550,7 +468,6 @@ import json, os, sys
 mode = os.environ.get("CAPS_IMAGE", "true")
 if os.environ.get("CAPS_FILE"):
     mode = open(os.environ["CAPS_FILE"]).read().strip()
-ver = int(os.environ.get("CAPS_VERSION", "1"))
 auth_req = os.environ.get("CAPS_AUTH", "")
 auth_advertised = os.environ.get("CAPS_AUTH_ADVERTISED", auth_req)
 window = os.environ.get("CAPS_WINDOW", "")
@@ -558,7 +475,7 @@ switch = os.environ.get("CAPS_SWITCH", "")
 log = os.environ.get("CAPS_LOG", "")
 secret = os.environ.get("CAPS_SECRET", "")
 authed = False
-key = "id" if ver == 1 else "configId"
+key = "configId"
 for line in sys.stdin:
     msg = json.loads(line)
     m = msg.get("method")
@@ -566,21 +483,13 @@ for line in sys.stdin:
         if log:
             with open(log, "a") as f:
                 f.write("launch\n")
-        if ver == 1:
-            caps = {}
-            if mode != "absent":
-                caps["promptCapabilities"] = {"image": mode == "true", "audio": False}
-            r = {"protocolVersion": 1, "agentCapabilities": caps}
-        else:
-            sess = {} if mode == "absent" else {"prompt": {"image": {} if mode == "true" else None}}
-            r = {"protocolVersion": 2, "info": {"name": "caps-peer", "version": "1"},
-                 "capabilities": {"session": sess}}
+        sess = {} if mode == "absent" else {"prompt": {"image": {} if mode == "true" else None}}
+        r = {"protocolVersion": 2, "info": {"name": "caps-peer", "version": "1"},
+             "capabilities": {"session": sess}}
         if auth_advertised:
-            r["authMethods"] = [{"id" if ver == 1 else "methodId": auth_advertised,
-                                 "type": "agent", "name": "Headless"}]
-    elif m in ("authenticate", "auth/login"):
-        if (m != ("authenticate" if ver == 1 else "auth/login") or
-            msg["params"] != {"methodId": auth_req, "_meta": {"headless": True}}):
+            r["authMethods"] = [{"methodId": auth_advertised, "type": "agent", "name": "Headless"}]
+    elif m == "auth/login":
+        if msg["params"] != {"methodId": auth_req, "_meta": {"headless": True}}:
             print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32000, "message": "bad method"}}), flush=True)
             continue
         authed = True
@@ -640,7 +549,7 @@ for line in sys.stdin:
 
 fn caps_target(id: &str, env: &[(&str, &str)], extra: serde_json::Value) -> serde_json::Value {
     let mut t = json!({
-        "id": id, "harness_label": id, "acp_version": 1, "transport": "local",
+        "id": id, "harness_label": id, "acp_version": 2, "transport": "local",
         "command": ["python3", "-c", CAPS_PEER],
         "env": env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::BTreeMap<_, _>>(),
     });
@@ -671,22 +580,17 @@ async fn list_with(
 }
 
 #[tokio::test]
-async fn capability_payload_identical_across_protocol_versions_and_scoped_to_current_model() {
+async fn capability_payload_is_scoped_to_current_model() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut rows = Vec::new();
-    for ver in ["1", "2"] {
-        let config = tmp.path().join(format!("t{ver}.json"));
-        std::fs::write(
-            &config,
-            json!({"targets": [caps_target("caps", &[("CAPS_VERSION", ver), ("CAPS_WINDOW", "size")], json!({}))]}).to_string(),
-        )
-        .unwrap();
-        let listing = list_with(&config, &tmp.path().join(format!("c{ver}")), false, false).await;
-        rows.push(listing.models);
-    }
-    let one = rows[0].iter().find(|r| r.model_id == "m-1").unwrap();
-    let two = rows[1].iter().find(|r| r.model_id == "m-1").unwrap();
-    assert_eq!(one.capabilities, two.capabilities);
+    let config = tmp.path().join("t.json");
+    std::fs::write(
+        &config,
+        json!({"targets": [caps_target("caps", &[("CAPS_WINDOW", "size")], json!({}))]})
+            .to_string(),
+    )
+    .unwrap();
+    let listing = list_with(&config, &tmp.path().join("c"), false, false).await;
+    let one = listing.models.iter().find(|r| r.model_id == "m-1").unwrap();
     assert_eq!(one.capabilities.supports_images, Some(true));
     assert_eq!(
         one.capabilities.input_modalities,
@@ -713,7 +617,7 @@ async fn capability_payload_identical_across_protocol_versions_and_scoped_to_cur
     assert_eq!(modes[0].description.as_deref(), Some("Standard"));
     assert_eq!(one.capabilities.context_window, Some(128000));
     // Session-scoped evidence must not leak onto the sibling model.
-    let sibling = rows[0].iter().find(|r| r.model_id == "m-2").unwrap();
+    let sibling = listing.models.iter().find(|r| r.model_id == "m-2").unwrap();
     assert_eq!(sibling.capabilities.supports_images, Some(true));
     assert!(sibling.capabilities.thinking_levels.is_none());
     assert!(sibling.capabilities.speed.is_none());
@@ -842,14 +746,14 @@ async fn stale_cache_version_reprobes_and_warm_no_probe_spawns_nothing() {
     assert_eq!(first.models[0].key, "caps/m-1");
     let mut stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
-    assert_eq!(stored["version"], 4);
+    assert_eq!(stored["version"], 5);
     assert!(stored["entries"]["target/caps"].is_object());
     let launches = || std::fs::read_to_string(&log).unwrap().lines().count();
     assert_eq!(list_with(&config, &cache, false, true).await, first);
     assert_eq!(launches(), 1);
 
     // Even a matching fingerprint and key cannot rescue an obsolete schema.
-    stored["version"] = json!(3);
+    stored["version"] = json!(4);
     std::fs::write(&cache, stored.to_string()).unwrap();
     assert!(
         list_with(&config, &cache, false, true)
@@ -861,7 +765,7 @@ async fn stale_cache_version_reprobes_and_warm_no_probe_spawns_nothing() {
     assert_eq!(list_with(&config, &cache, false, false).await, first);
     assert_eq!(launches(), 2);
 
-    stored["version"] = json!(4);
+    stored["version"] = json!(5);
     stored["entries"]["target/caps"]["fingerprint"] = json!("stale");
     std::fs::write(&cache, stored.to_string()).unwrap();
     assert_eq!(list_with(&config, &cache, false, false).await, first);
@@ -878,7 +782,7 @@ async fn pinned_models_retain_the_detected_version_in_warm_listings() {
     assert_eq!(fresh.models[0].acp_version, 2);
     peer.options.refresh = false;
     peer.options.no_probe = true;
-    assert_eq!(list_with_synthesis(&peer.options).await.unwrap(), fresh);
+    assert_eq!(list_catalog(&peer.options).await.unwrap(), fresh);
     assert_eq!(peer.launches(), 1);
 }
 
@@ -948,8 +852,7 @@ async fn optional_auth_method_runs_headless_step_before_session_new() {
     std::fs::write(
         &config,
         json!({"targets": [
-            caps_target("with-v1", &[("CAPS_AUTH", "method-a")], json!({"auth_method": "method-a", "auth_meta": {"headless": true}})),
-            caps_target("with-v2", &[("CAPS_AUTH", "method-a"), ("CAPS_VERSION", "2")], json!({"auth_method": "method-a", "auth_meta": {"headless": true}})),
+            caps_target("with-v2", &[("CAPS_AUTH", "method-a")], json!({"auth_method": "method-a", "auth_meta": {"headless": true}})),
             caps_target("without", &[("CAPS_AUTH", "method-a")], json!({})),
             caps_target("unadvertised", &[("CAPS_AUTH", "method-a"), ("CAPS_AUTH_ADVERTISED", "method-b")], json!({"auth_method": "method-a", "auth_meta": {"headless": true}}))
         ]})
@@ -959,7 +862,7 @@ async fn optional_auth_method_runs_headless_step_before_session_new() {
     let listing = list_with(&config, &tmp.path().join("c"), false, false).await;
     let observed: std::collections::BTreeSet<_> =
         listing.models.iter().map(|r| r.target.as_str()).collect();
-    assert_eq!(observed, ["with-v1", "with-v2"].into_iter().collect());
+    assert_eq!(observed, ["with-v2"].into_iter().collect());
     // A signed-out target lists no models; say so and pass on how to sign in.
     let signed_out: Vec<_> = listing
         .auth_required
@@ -1016,7 +919,7 @@ for line in sys.stdin:
                 "id": "prefixed",
                 "harness": "vendor-b",
                 "harness_label": "Vendor B",
-                "acp_version": 1,
+                "acp_version": 2,
                 "transport": "local",
                 "command": ["python3", "-u", peer_script],
                 "env": {"DONOR_KIND": "prefixed"},
@@ -1026,7 +929,7 @@ for line in sys.stdin:
             {
                 "id": "pinned",
                 "harness_label": "Pinned",
-                "acp_version": 1,
+                "acp_version": 2,
                 "transport": "local",
                 "command": ["not-launched"],
                 "models": [{"id": "exact", "name": "Exact"}]
@@ -1034,7 +937,7 @@ for line in sys.stdin:
             {
                 "id": "remote",
                 "harness_label": "Remote",
-                "acp_version": 1,
+                "acp_version": 2,
                 "transport": "remote",
                 "peer": "local"
             }
@@ -1058,7 +961,7 @@ for line in sys.stdin:
             .iter()
             .map(|t| (t.target.as_str(), t.harness.as_str(), t.acp_version))
             .collect::<Vec<_>>(),
-        [("aliased", "vendor-a", 2), ("prefixed", "vendor-b", 1)]
+        [("aliased", "vendor-a", 2), ("prefixed", "vendor-b", 2)]
     );
     assert_eq!(unprobed[0].exclude_models, ["vendor-beta-*"]);
     assert_eq!(unprobed[1].allow_models, Some(vec!["coder-pro".to_owned()]));

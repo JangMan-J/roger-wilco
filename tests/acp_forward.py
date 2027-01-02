@@ -15,7 +15,7 @@ import urllib.request
 
 STOP_STATE = os.environ["ACP_STOP_STATE"]
 VERSION = "2026-07-28"
-LEGACY_CLIENTS = ("legacy", "anonymous", "legacy2")
+LEGACY_CLIENTS = ("legacy2",)
 PV = "io.modelcontextprotocol/protocolVersion"
 CAPS = "io.modelcontextprotocol/clientCapabilities"
 INFO = {"name": "test", "version": "1"}
@@ -157,11 +157,10 @@ def reverse(method, rid, **fields):
         "method": method, "requestId": "inner:" + rid, "serverId": "one", "params": {}, **fields}}
 
 
-def reused_calls(native, msg, step):
+def reused_calls(msg, step):
     linked, plain = ("call-1", "call-2") if step % 2 == 0 else ("call-2", "call-1")
-    if native:
-        emit(id=msg["id"], result={"messageId": f"u{step}"})
-        emit(**report("state_update", state="running"))
+    emit(id=msg["id"], result={"messageId": f"u{step}"})
+    emit(**report("state_update", state="running"))
 
     def link():
         req = reverse("tools/call", str(step), sessionId="s", toolCallId=linked, params={"name": TOOL})
@@ -171,22 +170,18 @@ def reused_calls(native, msg, step):
     early = step % 4 < 2
     if early:
         link()
-    start = "tool_call_update" if native else "tool_call"
-    emit(**report(start, toolCallId=linked, name="a_b:c_d", status="in_progress",
+    emit(**report("tool_call_update", toolCallId=linked, name="a_b:c_d", status="in_progress",
                   rawInput={"step": step}, _meta={"clear": 1}))
-    emit(**report(start, toolCallId=plain, title="Local", status="in_progress"))
+    emit(**report("tool_call_update", toolCallId=plain, title="Local", status="in_progress"))
     emit(**report(toolCallId=linked, rawOutput={"step": step}, _meta={"clear": None}))
     if not early:
         link()
     emit(**report(toolCallId=plain, rawOutput={"local": step}, status="completed"))
     emit(**report(toolCallId=linked, status=("completed", "failed", "cancelled")[step % 3]))
-    if native:
-        emit(**report("state_update", state=STOP_STATE, stopReason="end_turn"))
-    else:
-        emit(id=msg["id"], result={"stopReason": "end_turn"})
+    emit(**report("state_update", state=STOP_STATE, stopReason="end_turn"))
 
 
-def scripted(name):
+def scripted():
     notes = []
     for line in sys.stdin:
         msg = json.loads(line)
@@ -198,7 +193,7 @@ def scripted(name):
         p = msg["params"]
         result = {}
         if msg["method"] == "initialize":
-            result = handshake("native" if name == "reports" else "native1")
+            result = handshake("native")
         elif msg["method"] in ("session/new", "session/resume", "session/load"):
             result = {"sessionId": p.get("sessionId", p.get("_meta", {}).get("sid", "s"))}
             for server in p["mcpServers"]:
@@ -225,48 +220,34 @@ def scripted(name):
             return
         elif msg["method"] == "_reports":
             for frame in p["frames"]:
-                if name == "reports1" and frame["method"] == "session/request_permission":
-                    params = frame["params"]
-                    params["toolCall"] = params.pop("subject")["toolCall"]
                 emit(**frame)
         elif msg["method"] == "session/prompt":
             text = p["prompt"][0].get("text", "")
             if text.startswith("reuse:"):
-                reused_calls(name == "reports", msg, int(text.split(":")[1]))
+                reused_calls(msg, int(text.split(":")[1]))
                 continue
             if text.startswith("counts:"):
                 usage = json.loads(text.split(":", 1)[1])
-                if name == "reports1":
-                    emit(id=msg["id"], result={"stopReason": "end_turn", "usage": usage})
-                    continue
                 emit(id=msg["id"], result={"messageId": "u"})
                 emit(**report("user_message", messageId="u", content=p["prompt"]))
                 emit(**report("state_update", state=STOP_STATE, stopReason="end_turn", usage=usage))
                 continue
-            if name == "reports":
-                emit(id=msg["id"], result={"messageId": "u"})
-                emit(**report("user_message", messageId="u", content=p["prompt"]))
-                emit(**report("state_update", state="running"))
+            emit(id=msg["id"], result={"messageId": "u"})
+            emit(**report("user_message", messageId="u", content=p["prompt"]))
+            emit(**report("state_update", state="running"))
             emit(**report("agent_message_chunk", content={"type": "text", "text": "answer"}))
-            if name == "reports1" and p["prompt"][0]["text"] == "completion":
-                for _ in range(2):
-                    emit(**report("usage_update", _meta={"details": {"turnUsage": COUNTS}}))
-                emit(id=msg["id"], result={"stopReason": "end_turn", "usage": {**COUNTS, "totalTokens": 20}})
-                continue
             for used in (60, 60, 70):
                 emit(**report("usage_update", used=used, size=100,
                               _meta={"details": {"turnUsage": COUNTS}}))
-            if name == "reports":
-                emit(**report("state_update", state=STOP_STATE, stopReason="end_turn", usage={"inputTokens": 8}))
-                continue
-            result = {"stopReason": "end_turn"}
+            emit(**report("state_update", state=STOP_STATE, stopReason="end_turn", usage={"inputTokens": 8}))
+            continue
         emit(id=msg["id"], result=result)
 
 
-def hook_peer(native):
+def hook_peer():
     if "APP_HOME" not in os.environ:
         init = json.loads(sys.stdin.readline())
-        result = handshake("http2" if native else "legacy")
+        result = handshake("http2")
         result["_meta"] = {"unmounted": True}
         emit(id=init["id"], result=result)
         for _ in sys.stdin:
@@ -301,11 +282,10 @@ def hook_peer(native):
         msg = json.loads(line)
         op, p = msg["method"], msg["params"]
         if op == "initialize":
-            result = handshake("http2" if native else "legacy")
-            if native:
-                result["capabilities"]["session"]["systemPrompt"] = {}
+            result = handshake("http2")
+            result["capabilities"]["session"]["systemPrompt"] = {}
         elif op == "session/new":
-            assert ("systemPrompt" in p) == native
+            assert "systemPrompt" in p
             server, = p["mcpServers"]
             child = {"conversationId": "kid", "rootConversationId": "s"}
             assert hook("Start", agentName="helper", **child) == {}
@@ -317,16 +297,15 @@ def hook_peer(native):
                 for kind, counts in [("response_completed", {"inputTokens": 0, "outputTokens": 0}),
                                      ("turn_completed", {**COUNTS, "cacheCreationTokens": 1, "reasoningTokens": 2})]:
                     emit(method="_event", params={"sessionId": "s", "update": {"sessionUpdate": kind, "usage": counts}})
-            if native:
-                emit(id=msg["id"], result={"messageId": "m"})
+            emit(id=msg["id"], result={"messageId": "m"})
             emit(**report("agent_message_chunk", content={"type": "text", "text": "begin"}, messageId="a"))
             assert hook("Stop", terminationReason="cancelled", **child) == {}
             assert hook("Begin") == {}
             assert hook("Finish", summary="short", estimatedTokenCount=12) == {}
             assert hook("Notify", message="ready") == {}
             assert hook("Stop") == {}
-            canonical = ("item" if native or own_id else "part1\npart2") if alias else "call"
-            call = report("tool_call_update" if native else "tool_call", toolCallId=canonical,
+            canonical = "item" if alias else "call"
+            call = report("tool_call_update", toolCallId=canonical,
                           _meta={"ns": {"providerToolCallId": "part1"}} if canonical == "item" else {},
                           name="a_b:demo", title="a_b:demo", kind="read", status="completed")
             if "--report-first" in sys.argv:
@@ -340,10 +319,8 @@ def hook_peer(native):
             if not alias:
                 assert hook("Stop", usage=COUNTS) == {}
             assert hook("Notify", message="done") == {}
-            if native:
-                emit(**report("state_update", state=STOP_STATE, stopReason="end_turn"))
-                continue
-            result = {"stopReason": "end_turn"}
+            emit(**report("state_update", state=STOP_STATE, stopReason="end_turn"))
+            continue
         else:
             result = {}
         emit(id=msg["id"], result=result)
@@ -542,10 +519,10 @@ def peer(name):
         return recovering_peer()
     if name in ("tracked", "declared"):
         return ingress_peer(name == "declared")
-    if name in ("hook1", "hook2"):
-        return hook_peer(name == "hook2")
-    if name in ("reports", "reports1"):
-        return scripted(name)
+    if name == "hook":
+        return hook_peer()
+    if name == "reports":
+        return scripted()
     init = handshake(name)
     for line in sys.stdin:
         msg = json.loads(line)
@@ -618,12 +595,12 @@ def emit(**msg):
 
 
 class Forward(unittest.TestCase):
-    def start(self, name, version, synthesize=True, stderr=None):
+    def start(self, name, version, stderr=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         config = pathlib.Path(tmp.name) / "targets.json"
         config.write_text(json.dumps({"targets": [{
-            "id": name, "harness_label": name, "transport": "local", "acp_version": 1 if name == "reports1" else version,
+            "id": name, "harness_label": name, "transport": "local", "acp_version": version,
             "command": [sys.executable, "-I", __file__, "--peer", name],
             **({"worker_stopped": STOPPED} if name == "recover" else {}),
             **({"tool_policy": {"deny": ["write"]}, "elicitation": "forward",
@@ -632,12 +609,7 @@ class Forward(unittest.TestCase):
                if name in ("tracked", "declared") else {})}]}))
         # Exercise permission hydration on the relay. Catalog opens now answer
         # locally, so there is no client-facing permission payload to inspect.
-        if name in ("reports", "reports1"):
-            route = ["agent", "--target", name]
-            if name == "reports1" and synthesize:
-                route.append("--synthesize")
-        else:
-            route = ["agent", "--target", name] if version == 1 else ["open", f"acpx/{name}/m"]
+        route = ["agent", "--target", name] if name == "reports" else ["open", f"acpx/{name}/m"]
         child = subprocess.Popen([ROGER, "acpx", *route, "--config", config],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, stderr=stderr,
                                  env={**os.environ, "XDG_STATE_HOME": tmp.name})
@@ -703,83 +675,79 @@ class Forward(unittest.TestCase):
                 out.append(p["update"])
 
     def test_patch_stream(self):
-        for name in ("reports", "reports1"):
-            with self.subTest(name=name):
-                self.start(name, 2)
-                self.setup_session([SERVER])
-                self.setup_session([], sid="other")
-                key = {"toolCallId": "t"}
-                item = {"type": "content", "content": {"type": "text", "text": "line"}}
-                frames = self.reports(
-                    report("tool_call", **key, title="Check", name="mcp_a_b_c_d", rawInput={"x": 1},
-                           locations=[{"path": "/old"}], kind="read", capabilities={"cancel": {}},
-                           _meta={CLAIM: {"fake": True}, "keep": 1, "gone": 2}),
-                    report(**key, sid="other", title="Other"),
-                    report(**key, status="in_progress", locations=[], rawOutput=3, _meta={"gone": None}),
-                    report("tool_call_content_chunk", **key, content=item, _meta={"chunk": True}),
-                    report(**key, status="completed"),
-                    ask({**key, "title": "Explicit", "kind": None}),
-                    report(**key, name=None, rawInput=None, capabilities=None, content=[]),
-                    report(**key), report(**key, sid="other"))
-                first, other, patch, chunk, snapshot, permission, _, cleared, last = frames
-                self.assertEqual(first["_meta"][CLAIM], ATTR)
-                self.assertEqual(patch["name"], "mcp_a_b_c_d")
-                self.assertEqual(patch["locations"], [])
-                self.assertEqual(chunk["content"], item)
-                self.assertEqual(snapshot["content"], [item])
-                self.assertEqual(snapshot["_meta"], {"keep": 1, CLAIM: ATTR})
-                self.assertEqual(permission, {**{k: v for k, v in snapshot.items() if k != "sessionUpdate"},
-                                              "title": "Explicit", "kind": None})
-                for field in ("name", "rawInput", "capabilities"):
-                    self.assertIsNone(cleared.get(field))
-                self.assertEqual(cleared["content"], [])
-                self.assertNotIn(CLAIM, cleared["_meta"])
-                self.assertEqual(last, other)
-                permission, = self.reports(ask(key))
-                self.assertIsNone(permission.get("name"))
-                self.assertIsNone(permission.get("rawInput"))
+        self.start("reports", 2)
+        self.setup_session([SERVER])
+        self.setup_session([], sid="other")
+        key = {"toolCallId": "t"}
+        item = {"type": "content", "content": {"type": "text", "text": "line"}}
+        frames = self.reports(
+            report("tool_call", **key, title="Check", name="mcp_a_b_c_d", rawInput={"x": 1},
+                   locations=[{"path": "/old"}], kind="read", capabilities={"cancel": {}},
+                   _meta={CLAIM: {"fake": True}, "keep": 1, "gone": 2}),
+            report(**key, sid="other", title="Other"),
+            report(**key, status="in_progress", locations=[], rawOutput=3, _meta={"gone": None}),
+            report("tool_call_content_chunk", **key, content=item, _meta={"chunk": True}),
+            report(**key, status="completed"),
+            ask({**key, "title": "Explicit", "kind": None}),
+            report(**key, name=None, rawInput=None, capabilities=None, content=[]),
+            report(**key), report(**key, sid="other"))
+        first, other, patch, chunk, snapshot, permission, _, cleared, last = frames
+        self.assertEqual(first["_meta"][CLAIM], ATTR)
+        self.assertEqual(patch["name"], "mcp_a_b_c_d")
+        self.assertEqual(patch["locations"], [])
+        self.assertEqual(chunk["content"], item)
+        self.assertEqual(snapshot["content"], [item])
+        self.assertEqual(snapshot["_meta"], {"keep": 1, CLAIM: ATTR})
+        self.assertEqual(permission, {**{k: v for k, v in snapshot.items() if k != "sessionUpdate"},
+                                      "title": "Explicit", "kind": None})
+        for field in ("name", "rawInput", "capabilities"):
+            self.assertIsNone(cleared.get(field))
+        self.assertEqual(cleared["content"], [])
+        self.assertNotIn(CLAIM, cleared["_meta"])
+        self.assertEqual(last, other)
+        permission, = self.reports(ask(key))
+        self.assertIsNone(permission.get("name"))
+        self.assertIsNone(permission.get("rawInput"))
 
     def test_reused_call_ids_across_completed_work(self):
-        for name in ("reports", "reports1"):
-            with self.subTest(name=name):
-                self.start(name, 2)
-                self.setup_session([SERVER])
-                for step in range(12):
-                    self.send(id=9, method="session/prompt", params={"sessionId": "s",
-                              "prompt": [{"type": "text", "text": f"reuse:{step}"}]})
-                    calls = {"call-1": [], "call-2": []}
-                    while True:
-                        msg = self.recv()
-                        if msg.get("method") == "mcp/message":
-                            self.assertEqual(msg["params"]["requestId"], f"inner:{step}")
-                            self.send(id=msg["id"], result={"result": {"content": []}})
-                        elif msg.get("id") == 9:
-                            self.assertIn("messageId", msg["result"])
-                        else:
-                            u = msg["params"]["update"]
-                            if u.get("state") == STOP_STATE:
-                                break
-                            if u.get("toolCallId"):
-                                calls[u["toolCallId"]].append(u)
-                    linked = calls["call-1" if step % 2 == 0 else "call-2"]
-                    plain = calls["call-2" if step % 2 == 0 else "call-1"]
-                    self.assertEqual(len(plain), 2, (step, plain))
-                    self.assertNotIn("rawOutput", plain[0])
-                    for event in plain:
-                        self.assertNotIn("rawInput", event)
-                        self.assertNotIn(CLAIM, event.get("_meta", {}))
-                    self.assertEqual(plain[-1]["rawOutput"], {"local": step})
-                    early = step % 4 < 2
-                    self.assertEqual(len(linked), 3 if early else 4, (step, linked))
-                    self.assertNotIn("rawOutput", linked[0])
-                    self.assertIsNone(linked[1]["_meta"]["clear"])
-                    self.assertNotIn("clear", linked[-1]["_meta"])
-                    for index, event in enumerate(linked):
-                        expected = {**ATTR, "requestId": f"inner:{step}"} if early or index >= 2 else ATTR
-                        self.assertEqual(event["_meta"][CLAIM], expected)
-                        self.assertEqual(event["rawInput"], {"step": step})
-                        if index:
-                            self.assertEqual(event["rawOutput"], {"step": step})
+        self.start("reports", 2)
+        self.setup_session([SERVER])
+        for step in range(12):
+            self.send(id=9, method="session/prompt", params={"sessionId": "s",
+                      "prompt": [{"type": "text", "text": f"reuse:{step}"}]})
+            calls = {"call-1": [], "call-2": []}
+            while True:
+                msg = self.recv()
+                if msg.get("method") == "mcp/message":
+                    self.assertEqual(msg["params"]["requestId"], f"inner:{step}")
+                    self.send(id=msg["id"], result={"result": {"content": []}})
+                elif msg.get("id") == 9:
+                    self.assertIn("messageId", msg["result"])
+                else:
+                    u = msg["params"]["update"]
+                    if u.get("state") == STOP_STATE:
+                        break
+                    if u.get("toolCallId"):
+                        calls[u["toolCallId"]].append(u)
+            linked = calls["call-1" if step % 2 == 0 else "call-2"]
+            plain = calls["call-2" if step % 2 == 0 else "call-1"]
+            self.assertEqual(len(plain), 2, (step, plain))
+            self.assertNotIn("rawOutput", plain[0])
+            for event in plain:
+                self.assertNotIn("rawInput", event)
+                self.assertNotIn(CLAIM, event.get("_meta", {}))
+            self.assertEqual(plain[-1]["rawOutput"], {"local": step})
+            early = step % 4 < 2
+            self.assertEqual(len(linked), 3 if early else 4, (step, linked))
+            self.assertNotIn("rawOutput", linked[0])
+            self.assertIsNone(linked[1]["_meta"]["clear"])
+            self.assertNotIn("clear", linked[-1]["_meta"])
+            for index, event in enumerate(linked):
+                expected = {**ATTR, "requestId": f"inner:{step}"} if early or index >= 2 else ATTR
+                self.assertEqual(event["_meta"][CLAIM], expected)
+                self.assertEqual(event["rawInput"], {"step": step})
+                if index:
+                    self.assertEqual(event["rawOutput"], {"step": step})
 
     def test_attribution_and_links(self):
         self.start("reports", 2)
@@ -811,40 +779,37 @@ class Forward(unittest.TestCase):
                 "rawInput": args}
         scope = {"serverId": SERVER["serverId"], "serverName": server, "scope": "server"}
         expected = {**scope, "scope": "tool", "toolName": "codemode"}
-        for name in ("reports", "reports1"):
-            self.start(name, 2)
-            self.setup_session([SERVER], listed="codemode")
-            start, patch, permission = self.reports(
-                report("tool_call", **call, status="in_progress"),
-                report(**call, status="pending"), ask(call))
-            for event in (start, patch, permission):
-                with self.subTest(name=name, event=event.get("sessionUpdate", "permission")):
-                    self.assertEqual(event.get("_meta", {}).get(CLAIM), expected)
-                    self.assertEqual(event["rawInput"], args)
-            server_only, = self.reports(ask({"toolCallId": "approval", "rawInput": {"ServerName": server}},
-                                            is_mcp_tool_approval=True))
-            with self.subTest(name=name, event="server"):
-                self.assertEqual(server_only.get("_meta", {}).get(CLAIM), scope)
-            for i, change in enumerate((
-                {"rawInput": {**args, "ToolName": "not_listed"}},
-                {"rawInput": {**args, "serverName": "other"}},
-                {"rawInput": {**args, "toolName": "first"}},
-                {"name": "write_file"},
-            )):
-                bad = {**call, **change, "toolCallId": str(i)}
-                update, permission = self.reports(report(**bad), ask(bad, is_mcp_tool_approval=True))
-                for event in (update, permission):
-                    self.assertNotIn(CLAIM, event.get("_meta", {}), event)
+        self.start("reports", 2)
+        self.setup_session([SERVER], listed="codemode")
+        start, patch, permission = self.reports(
+            report("tool_call", **call, status="in_progress"),
+            report(**call, status="pending"), ask(call))
+        for event in (start, patch, permission):
+            with self.subTest(event=event.get("sessionUpdate", "permission")):
+                self.assertEqual(event.get("_meta", {}).get(CLAIM), expected)
+                self.assertEqual(event["rawInput"], args)
+        server_only, = self.reports(ask({"toolCallId": "approval", "rawInput": {"ServerName": server}},
+                                        is_mcp_tool_approval=True))
+        with self.subTest(event="server"):
+            self.assertEqual(server_only.get("_meta", {}).get(CLAIM), scope)
+        for i, change in enumerate((
+            {"rawInput": {**args, "ToolName": "not_listed"}},
+            {"rawInput": {**args, "serverName": "other"}},
+            {"rawInput": {**args, "toolName": "first"}},
+            {"name": "write_file"},
+        )):
+            bad = {**call, **change, "toolCallId": str(i)}
+            update, permission = self.reports(report(**bad), ask(bad, is_mcp_tool_approval=True))
+            for event in (update, permission):
+                self.assertNotIn(CLAIM, event.get("_meta", {}), event)
 
     def test_permission_after_replacement(self):
-        for name in ("reports", "reports1"):
-            with self.subTest(name=name):
-                self.start(name, 2)
-                self.setup_session([SERVER])
-                self.reports(report(toolCallId="r", name="a_b:c_d", rawInput={"old": True}))
-                self.setup_session([], "session/resume")
-                fresh, = self.reports(ask({"toolCallId": "r"}))
-                self.assertEqual(fresh, {"toolCallId": "r"})
+        self.start("reports", 2)
+        self.setup_session([SERVER])
+        self.reports(report(toolCallId="r", name="a_b:c_d", rawInput={"old": True}))
+        self.setup_session([], "session/resume")
+        fresh, = self.reports(ask({"toolCallId": "r"}))
+        self.assertEqual(fresh, {"toolCallId": "r"})
 
     def test_registration_lifetime(self):
         self.start("reports", 2)
@@ -897,20 +862,6 @@ class Forward(unittest.TestCase):
         closed, = self.reports(ask({"toolCallId": "two"}))
         self.assertEqual(closed, {"toolCallId": "two"})
 
-    def test_scope_invalidation_synthesized(self):
-        # The same drop guards the v1 synthesized path (HTTP MCP polyfill), where the
-        # client notification would otherwise be adapted and forwarded to the donor.
-        self.start("reports1", 1)
-        self.setup_session([SERVER], progress=True)
-        self.send(method="mcp/message", params={"method": "notifications/tools/list_changed",
-                                               "serverId": "one", "requestId": "refresh", "params": {}})
-        self.send(method="mcp/message", params={"method": "notifications/progress",
-                                               "serverId": "one", "requestId": "r1", "params": {"progress": 1}})
-        self.send(id=9, method="_notes", params={})
-        seen = self.recv()["result"]["notes"]
-        self.assertEqual([(n["params"]["serverId"], n["params"]["requestId"]) for n in seen],
-                         [("one", "inner:0")])
-
     def test_counts_only_and_context(self):
         self.start("reports", 2)
         self.setup_session([])
@@ -940,29 +891,27 @@ class Forward(unittest.TestCase):
         self.assertEqual(native[-1]["usage"]["totalTokens"], 20)
 
     def test_usage(self):
-        for name in ("reports", "reports1"):
-            with self.subTest(name=name):
-                self.start(name, 2)
-                self.setup_session([])
-                self.send(id=9, method="session/prompt",
-                          params={"sessionId": "s", "prompt": [{"type": "text", "text": "go"}]})
-                usage = []
-                while True:
-                    msg = self.recv()
-                    if msg.get("id") == 9:
-                        receipt = msg["result"]["messageId"]
-                        continue
-                    u = msg["params"]["update"]
-                    if u["sessionUpdate"] == "usage_update":
-                        usage.append(u)
-                    if u.get("state") == STOP_STATE:
-                        break
-                self.assertEqual([v["used"] for v in usage], [60, 70])
-                self.assertEqual(u["usage"], {**COUNTS, "inputTokens": 8 if name == "reports" else 7})
-                self.setup_session([], "session/resume")
-                more = self.reports(report("user_message", messageId=receipt, content=[]),
-                                    report("state_update", state=STOP_STATE, usage=COUNTS))
-                self.assertNotIn("usage", more[-1])
+        self.start("reports", 2)
+        self.setup_session([])
+        self.send(id=9, method="session/prompt",
+                  params={"sessionId": "s", "prompt": [{"type": "text", "text": "go"}]})
+        usage = []
+        while True:
+            msg = self.recv()
+            if msg.get("id") == 9:
+                receipt = msg["result"]["messageId"]
+                continue
+            u = msg["params"]["update"]
+            if u["sessionUpdate"] == "usage_update":
+                usage.append(u)
+            if u.get("state") == STOP_STATE:
+                break
+        self.assertEqual([v["used"] for v in usage], [60, 70])
+        self.assertEqual(u["usage"], {**COUNTS, "inputTokens": 8})
+        self.setup_session([], "session/resume")
+        more = self.reports(report("user_message", messageId=receipt, content=[]),
+                            report("state_update", state=STOP_STATE, usage=COUNTS))
+        self.assertNotIn("usage", more[-1])
 
     def test_cached_tokens_are_counted_apart_from_input(self):
         # Some agents put cached tokens inside inputTokens, others beside them. Clients see one meaning:
@@ -978,56 +927,27 @@ class Forward(unittest.TestCase):
             (counts(12342, 1959, 86340, 0, 1351, 100641), 12342),
             (counts(9, 5, 4, None, 3, 17), 5),  # thoughts beside the output
         )
-        for name, version in (("reports", 2), ("reports1", 2), ("reports1", 1)):
-            for sent, separate in cases:
-                with self.subTest(name=name, version=version, sent=sent):
-                    self.start(name, version, synthesize=version == 2)
-                    self.setup_session([])
-                    self.send(id=9, method="session/prompt", params={
-                        "sessionId": "s", "prompt": [{"type": "text", "text": "counts:" + json.dumps(sent)}]})
-                    while True:
-                        msg = self.recv()
-                        done = msg.get("result", {}) if version == 1 else msg.get("params", {}).get("update", {})
-                        if "stopReason" in done:
-                            break
-                    self.assertEqual(done["usage"], {**sent, "inputTokens": separate})
-                    if name == "reports1" and version == 2:
-                        self.assertEqual(done["_meta"]["roger/v1Usage"], sent)
-
-    def test_synthesized_completion_usage_is_charged_once(self):
-        self.start("reports1", 2)
-        self.setup_session([])
-        params = {"sessionId": "s", "idempotencyKey": "completion",
-                  "prompt": [{"type": "text", "text": "completion"}]}
-        self.send(id=9, method="session/prompt", params=params)
-        receipt = None
-        updates = []
-        while True:
-            msg = self.recv()
-            if msg.get("id") == 9:
-                receipt = msg["result"]["messageId"]
-                continue
-            update = msg["params"]["update"]
-            updates.append(update)
-            if update.get("state") == STOP_STATE:
-                break
-        self.assertTrue(receipt)
-        self.assertEqual([u["usage"] for u in updates if "usage" in u], [{**COUNTS, "totalTokens": 20}])
-        self.assertFalse(any("roger/workUsage" in u.get("_meta", {}) for u in updates))
-        self.assertEqual(updates[-1]["_meta"]["roger/v1Usage"]["totalTokens"], 20)
-        self.send(id=10, method="session/prompt", params=params)
-        self.assertEqual(self.recv()["result"], {"messageId": receipt})
-        repeated, = self.reports(report("state_update", state=STOP_STATE, messageId=receipt, usage=COUNTS))
-        self.assertNotIn("usage", repeated)
+        for sent, separate in cases:
+            with self.subTest(sent=sent):
+                self.start("reports", 2)
+                self.setup_session([])
+                self.send(id=9, method="session/prompt", params={
+                    "sessionId": "s", "prompt": [{"type": "text", "text": "counts:" + json.dumps(sent)}]})
+                while True:
+                    msg = self.recv()
+                    done = msg.get("params", {}).get("update", {})
+                    if "stopReason" in done:
+                        break
+                self.assertEqual(done["usage"], {**sent, "inputTokens": separate})
 
     def test_live_hooks(self):
         flags = (False, True)
-        cases = itertools.product(("open", "agent"), flags, flags, ("direct", "alias", "own-id"))
-        for route, native, first, mode in itertools.chain(cases, [("open", True, True, "conflict")]):
-            with self.subTest(route=route, native=native, report_first=first, mode=mode), tempfile.TemporaryDirectory() as tmp:
+        cases = itertools.product(("open", "agent"), flags, ("direct", "alias", "own-id"))
+        for route, first, mode in itertools.chain(cases, [("open", True, "conflict")]):
+            with self.subTest(route=route, report_first=first, mode=mode), tempfile.TemporaryDirectory() as tmp:
                 alias = mode != "direct"
                 own_id = mode in ("own-id", "conflict")
-                canonical = ("item" if native or own_id else "part1\npart2") if alias else "call"
+                canonical = "item" if alias else "call"
                 base = pathlib.Path(tmp) / "base"
                 base.mkdir()
                 events = {"Start": "session_start", "Stop": "work_complete", "Notify": "notice",
@@ -1036,8 +956,8 @@ class Forward(unittest.TestCase):
                 hooks = {"transport": "command", "format": "named_event_groups", "reply_style": "inject_system_steps",
                          "extra_args": ["--extra"], "events": [{"wire_event": k, "kind": v} for k, v in events.items()],
                          "overlay": {"env_key": "APP_HOME", "base_dir": str(base), "config_rel_path": "hooks.json", "preserve_subdirs": []}}
-                target = {"id": "local", "harness_label": "fixture", "transport": "local", "acp_version": 2 if native else 1,
-                          "command": [sys.executable, "-I", __file__, "--peer", "hook2" if native else "hook1"],
+                target = {"id": "local", "harness_label": "fixture", "transport": "local", "acp_version": 2,
+                          "command": [sys.executable, "-I", __file__, "--peer", "hook"],
                           "hooks": hooks, "subagents": True}
                 if first:
                     target["command"].append("--report-first")
@@ -1046,8 +966,6 @@ class Forward(unittest.TestCase):
                 config = pathlib.Path(tmp) / "targets.json"
                 config.write_text(json.dumps({"targets": [target]}))
                 args = ["local/m"] if route == "open" else ["--target", "local"]
-                if route == "agent" and not native:
-                    args.append("--synthesize")
                 with subprocess.Popen([ROGER, "acpx", route, "--config", config, *args],
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
                                       env={**os.environ, "XDG_RUNTIME_DIR": tmp, "XDG_STATE_HOME": tmp}) as child:
@@ -1063,7 +981,7 @@ class Forward(unittest.TestCase):
                     while (msg := self.recv()).get("method") == "session/update":
                         updates.append(msg["params"]["update"])
                     meta = msg["result"]["_meta"]
-                    self.assertEqual(meta["context"], {} if native else {"injectSteps": [{"systemMessage": {"systemMessage": "parent"}}]})
+                    self.assertEqual(meta["context"], {})
                     self.assertTrue(pathlib.Path(meta["overlay"]).is_dir())
                     self.send(id=3, method="session/prompt", params={"sessionId": "s", "prompt": [{"type": "text", "text": "test"}]})
                     linked = None
@@ -1516,31 +1434,21 @@ class Forward(unittest.TestCase):
         self.assertEqual(reply["id"], "init")
         self.assertEqual(reply.get("error", {}).get("code"), -32022, reply)
 
-    def test_unbridged(self):
-        # An agent that already speaks MCP over ACP, or offers no HTTP MCP, keeps its handshake.
-        for name in ("native1", "nohttp"):
-            self.assertEqual(self.start(name, 1)["result"], handshake(name))
-
     def test_missing_version(self):
         reply = self.start("bad", 2)
         self.assertEqual(reply["id"], "init")
         self.assertEqual(reply["error"]["code"], -32600)
 
     def test_tools(self):
-        for name in ("stateless", "modern", "legacy", "anonymous", "unresumable", "http2", "legacy2", "setup2"):
+        for name in ("http2", "legacy2", "setup2"):
             with self.subTest(name=name):
-                version = handshake(name)["protocolVersion"]
-                init = self.start(name, version)["result"]
-                if version == 2:
-                    expected = handshake(name if name == "setup2" else "native")
-                    expected["capabilities"]["session"]["mcp"]["acp"] = {}
-                    expected["capabilities"]["session"]["status"] = {}
-                    self.assertEqual(init, expected)
-                else:
-                    self.assertIs(init["agentCapabilities"]["mcpCapabilities"].get("acp"), True, init)
+                init = self.start(name, 2)["result"]
+                expected = handshake(name if name == "setup2" else "native")
+                expected["capabilities"]["session"]["mcp"]["acp"] = {}
+                expected["capabilities"]["session"]["status"] = {}
+                self.assertEqual(init, expected)
                 seen = set()
-                ops = ("session/new",) if name == "unresumable" else ("session/new", "session/resume")
-                for op in ops:
+                for op in ("session/new", "session/resume"):
                     tool = {"type": "acp", "name": "tool", "serverId": op, "_meta": {"source": "client"}}
                     params = {"cwd": "/tmp", "mcpServers": [tool, HTTP]}
                     if op == "session/resume":
@@ -1591,10 +1499,9 @@ class Forward(unittest.TestCase):
                                                 "systemPrompt": {"append": op}}},
                             "hasPrompt": False,
                         })
-                    if version == 2:
-                        observed, = self.reports(report(toolCallId="r", name="tool:demo"))
-                        self.assertEqual(observed["_meta"][CLAIM], {"serverId": op, "serverName": "tool",
-                                                                    "scope": "tool", "toolName": "demo"})
+                    observed, = self.reports(report(toolCallId="r", name="tool:demo"))
+                    self.assertEqual(observed["_meta"][CLAIM], {"serverId": op, "serverName": "tool",
+                                                                "scope": "tool", "toolName": "demo"})
                     probes = msg["result"]["_meta"]["probes"]
                     # Refused locally, in this order: browser origin, missing key, then method.
                     self.assertEqual(probes["get_origin"][0], 403, probes)

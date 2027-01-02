@@ -11,7 +11,7 @@ use tokio::process::Command;
 
 pub(super) fn command(program: &Path) -> io::Result<(Command, UnixStream)> {
     let (parent, child) = UnixStream::pair()?;
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = Command::new(crate::acp_exe()?);
     command
         .arg("acp")
         .arg("__donor")

@@ -1475,8 +1475,8 @@ impl HookServer {
     > {
         spec.validate().map_err(|_| Error::invalid_params())?;
         let mut secret = [0u8; 32];
-        roger::fill_os_random(&mut secret).map_err(acp_error)?;
-        let token = roger::hex_encode(&secret);
+        crate::fill_os_random(&mut secret).map_err(acp_error)?;
+        let token = crate::hex_encode(&secret);
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(acp_error)?;
         let url = format!(
             "http://127.0.0.1:{}/hook",

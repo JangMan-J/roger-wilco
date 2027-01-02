@@ -1,46 +1,11 @@
 //! Present only the final refusal or failed work. The donor frame is already
 //! recorded; do not turn warnings, retry notices or failed tools into failures.
-use crate::{RawJsonRpcError, vendor::rfc3339};
+use crate::{RawJsonRpcError, rfc3339};
 use serde_json::{Value, json};
 
 const AIR: &str = "/_meta/jetbrains/air/sessionFailure";
 const QUOTA: i64 = -32003;
 const AUTH: i64 = -32000;
-
-/// This v1 server emits a complete warning as a step, then reports end_turn.
-/// Do not interpret ordinary answer text or fragments that mention limits.
-pub(super) fn quota_warning(agent: &str, update: &Value) -> Option<String> {
-    if agent != "Antigravity ACP Server"
-        || update["sessionUpdate"] != "agent_message_chunk"
-        || !update["messageId"].as_str()?.starts_with("step-")
-    {
-        return None;
-    }
-    let text = update["content"]["text"]
-        .as_str()?
-        .strip_prefix("\n⚠ ")?
-        .strip_suffix('\n')?;
-    if (text.starts_with("Individual quota reached. ")
-        || text.starts_with("5-hour third-party usage limit reached. "))
-        && text.contains(" Resets in ")
-        && !text.contains('\n')
-    {
-        return Some(text.to_owned());
-    }
-    None
-}
-
-/// With AIR, a v1 donor can return the terminal error on a successful receipt.
-pub(super) fn air_completion(completion: &mut Value) {
-    if completion["stopReason"] == "end_turn"
-        && let Some(failure) = completion.pointer(AIR)
-        && failure["severity"] == "error"
-        && let Some(title) = failure["title"].as_str()
-    {
-        completion["error"] = json!({"code":-32603, "message":title});
-        completion["stopReason"] = "error".into();
-    }
-}
 
 pub(super) fn rejection(label: &str, error: &mut RawJsonRpcError) {
     let mut value = json!(error);

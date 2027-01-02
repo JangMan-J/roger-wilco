@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-MARK = 'pi.sameTurnSteering'
+MARK = 'roger.sameTurnSteering'
 CASES = ('work', 'prior', 'thought', 'length', 'content_filter', 'context', 'quota', 'effort', 'switch', 'empty-list', 'notice', 'resumed', 'steer', 'question', 'form', 'exhausted')
 
 

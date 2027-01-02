@@ -22,8 +22,6 @@ def fixture(cwd, version):
         if method == 'initialize':
             assert 'roger.toolPolicy' not in line, msg
             result = dict(protocolVersion=version, info=dict(name='fixture', version='1'), capabilities=dict(session={}))
-            if version == 1:
-                result = dict(protocolVersion=1, agentInfo=dict(name='fixture', version='1'), agentCapabilities={})
         elif method == 'session/new':
             result = dict(sessionId='s1')
         elif method == 'session/prompt':
@@ -44,7 +42,7 @@ def fixture(cwd, version):
                                 denied = True
                 if not denied:
                     (cwd / marker).touch()
-            result = dict(stopReason='end_turn') if version == 1 else dict(messageId='turn')
+            result = dict(messageId='turn')
         elif method == 'session/set_config_option':
             result = {}
         else:
@@ -104,5 +102,5 @@ if __name__ == '__main__':
     if sys.argv[1] == '--fixture':
         fixture(Path(sys.argv[2]), int(sys.argv[3]))
     else:
-        for args in [(True, True, 1), (True, True, 2), (True, False, 2), (False, True, 2)]:
+        for args in [(True, True, 2), (True, False, 2), (False, True, 2)]:
             asyncio.run(exercise(sys.argv[1], *args))

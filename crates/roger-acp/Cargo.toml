@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["peer"]
+peer = ["dep:roger", "dep:roger-crypto"]
+
 [dependencies]
 agent-client-protocol = { version = "=5.10.0", features = ["process", "stdio", "unstable", "unstable_protocol_v2"] }
 agent-client-protocol-conductor = { version = "=5.10.0", features = ["unstable_protocol_v2"] }
@@ -19,11 +23,10 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 redb = "5.0"
-roger.workspace = true
-roger-crypto.workspace = true
+roger = { workspace = true, optional = true }
+roger-crypto = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }
 sha2.workspace = true
-similar = "3.3"
 # ACP usage_update.cost.amount must survive an f64 -> JSON -> f64 round trip.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tempfile.workspace = true
@@ -40,6 +43,8 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",

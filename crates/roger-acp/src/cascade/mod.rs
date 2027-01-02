@@ -5,8 +5,9 @@ mod lifecycle;
 mod profile;
 mod project;
 mod readiness;
+mod sidecar;
 
-use crate::sidecar::{SidecarClient, SidecarRpcSpec};
+use self::sidecar::{SidecarClient, SidecarRpcSpec};
 use crate::steering::{STEERING, STEERING_VERSION, steering_request};
 use serde_json::{Value, json};
 use std::{

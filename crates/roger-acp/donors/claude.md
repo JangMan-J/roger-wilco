@@ -70,8 +70,8 @@ elicitation were outside the live check.
 state `started` or a matching replayed user echo before issuing the prompt
 receipt and `user_message`. A discarded or cancelled submission gets no
 insertion receipt. Ordinary prompts wait in a per-session FIFO.
-`pi.sameTurnSteering: "messageId/1"` lets a prompt name the active primary
-receipt in `_meta["pi.sameTurnSteering"]` and join that work outside compaction.
+`roger.sameTurnSteering: "messageId/1"` lets a prompt name the active primary
+receipt in `_meta["roger.sameTurnSteering"]` and join that work outside compaction.
 
 **Stopping work.** `$/cancel_request` removes a held request by ID. For a
 submission already sent but not admitted, Roger asks `cancel_async_message`

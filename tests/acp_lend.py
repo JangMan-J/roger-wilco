@@ -32,12 +32,12 @@ def donor():
         method = frame.get('method')
         p = frame.get('params', {})
         if method == 'initialize':
-            result = {'protocolVersion':1, 'agentInfo':{'name':'lend-check','version':'1'},
-                      'agentCapabilities':{'mcpCapabilities':{'http':True},'sessionCapabilities':{'resume':{},'close':{}}}}
+            result = {'protocolVersion':2, 'info':{'name':'lend-check','version':'1'},
+                      'capabilities':{'session':{'mcp':{'http':{}}}}}
         elif method == 'session/new':
             server, = p['mcpServers']
             result = {'sessionId':'witness', '_meta':{'transport':server['type']}}
-            assert os.environ['KIMI_MCP_TOOL_TIMEOUT_MS']=='240000', 'Roger did not set the donor tool deadline'
+            assert 'ROGER_ACP_LEND_STDIO' not in os.environ, 'Roger leaked lend profile env'
             if server['type'] == 'stdio':
                 socket = Path(server['args'][-1])
                 assert socket.is_socket() and socket.parent.stat().st_mode & 0o777 == 0o700
@@ -51,6 +51,7 @@ def donor():
                 result['_meta']['helper'] = child.pid
         elif method == 'session/prompt':
             assert child is not None
+            put(sys.stdout.buffer, id=frame['id'], result={'messageId':'m1'})
             put(child.stdin,id=7,method='tools/call',params={'name':'bash','arguments':{'command':'known background job'}})
             notice=get(child.stdout)['result']['content'][0]['text']
             assert 'job-1122aabb' in notice and 'finish this turn now' in notice, notice
@@ -72,7 +73,9 @@ def donor():
             put(child.stdin,id=6,method='ping')
             ping = get(child.stdout)
             assert ping['id']==6 and ping['result']=={}, ping
-            result = {'stopReason':'end_turn'}
+            # vocab-allow: ACP state_update wire value
+            put(sys.stdout.buffer, method='session/update', params={'sessionId':'witness','update':{'sessionUpdate':'state_update','state':'idle','stopReason':'end_turn'}})
+            continue
         elif method == 'session/close':
             if child is not None:
                 child.stdin.close()
@@ -89,13 +92,15 @@ def host(roger):
     with tempfile.TemporaryDirectory() as scratch:
         p=Path(scratch)
         config=p/'targets.json'
-        config.write_text(json.dumps({'include_defaults':False,'targets':[{'id':'lend-check','harness_label':'Lend test','transport':'local','acp_version':1,'command':sys.executable,'args':[str(Path(__file__).resolve()),'--donor'],'env':{'ROGER_ACP_LEND_STDIO':'kimi'}}]}))
+        config.write_text(json.dumps({'include_defaults':False,'targets':[{'id':'lend-check','harness_label':'Lend test','transport':'local','acp_version':2,'command':sys.executable,'args':[str(Path(__file__).resolve()),'--donor'],'env':{'ROGER_ACP_LEND_STDIO':'1'}}]}))
         child=subprocess.Popen([roger,'acp','agent','--config',str(config),'--target','lend-check'],cwd=p,env={**os.environ,'XDG_STATE_HOME':scratch},stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0)
         served=[]
         cancelled=[]
         def ask(n,method,params):
             put(child.stdin,id=n,method=method,params=params)
             text=[]
+            done=False
+            receipt=None
             while True:
                 f=get(child.stdout)
                 if f.get('method')=='mcp/message' and 'id' in f:
@@ -134,15 +139,21 @@ def host(roger):
                 elif f.get('method')=='session/update':
                     u=f.get('params',{}).get('update',{})
                     if u.get('sessionUpdate')=='agent_message_chunk':text.append(u['content']['text'])
-                if f.get('id')==n and ('result' in f or 'error' in f):return f,text
+                    # vocab-allow: ACP state_update wire value
+                    elif method=='session/prompt' and u.get('sessionUpdate')=='state_update' and u.get('state')=='idle':
+                        done=u.get('stopReason')=='end_turn'
+                if f.get('id')==n and ('result' in f or 'error' in f):
+                    if method!='session/prompt':return f,text
+                    receipt=f
+                if method=='session/prompt' and done and receipt is not None:return receipt,text
         try:
-            init,_=ask(1,'initialize',{'protocolVersion':1,'clientCapabilities':{}})
-            assert init['result']['agentCapabilities']['mcpCapabilities']['acp'] is True, init
+            init,_=ask(1,'initialize',{'protocolVersion':2,'capabilities':{}})
+            assert init['result']['capabilities']['session']['mcp']['acp']=={}, init
             new,_=ask(2,'session/new',{'cwd':scratch,'mcpServers':[{'type':'acp','name':'private-host-tools','serverId':'host-one'}]})
             assert new['result']['_meta']['transport']=='stdio', new
             pid=new['result']['_meta']['helper']
             answer,text=ask(3,'session/prompt',{'sessionId':'witness','prompt':[{'type':'text','text':'Run the host tool'}]})
-            assert answer['result']['stopReason']=='end_turn' and text==['host-executed-token'], (answer,text)
+            assert answer['result']['messageId']=='m1' and text==['host-executed-token'], (answer,text)
             assert served==['server/discover','tools/list']+['tools/call']*5,served
             assert not cancelled, cancelled
             close,_=ask(4,'session/close',{'sessionId':'witness'})

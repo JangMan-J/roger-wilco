@@ -120,10 +120,23 @@ impl Ingress {
             return Ok(());
         };
         const MODE: &str = "roger.elicitation";
+        const PERMISSION_MODE: &str = "roger.permissions";
+        self.forward_permissions = false;
+        if let Some(caps) = params
+            .get_mut("capabilities")
+            .and_then(Value::as_object_mut)
+            && let Some(meta) = caps.get_mut("_meta").and_then(Value::as_object_mut)
+        {
+            self.forward_permissions = meta.remove(PERMISSION_MODE).is_some_and(|v| v == "forward");
+            if meta.is_empty() {
+                caps.remove("_meta");
+            }
+        }
         // A local adapter can be invoked through an alias or wrapper. Its
         // approval request still belongs to this connection in that case.
-        let request_permissions =
-            self.own_adapter || self.permission_policy == crate::catalog::PermissionPolicy::Deny;
+        let request_permissions = self.own_adapter
+            || self.permission_policy == crate::catalog::PermissionPolicy::Deny
+            || self.forward_permissions;
         if self.elicitation.is_some() || request_permissions {
             let caps = params
                 .entry("capabilities")
@@ -179,7 +192,9 @@ impl Ingress {
             };
             let mut replacement = None;
             let result = match request.method.as_ref() {
-                "session/request_permission" => crate::acp::permission(policy.option(params, self)),
+                "session/request_permission" if !self.forward_permissions => {
+                    crate::acp::permission(policy.option(params, self))
+                }
                 "elicitation/create"
                     if !self.forward_forms && !params.get("mode").is_some_and(|v| v == "url") =>
                 {

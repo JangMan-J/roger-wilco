@@ -1,7 +1,7 @@
 //! Same-turn insertions are addressed to the active prompt's receipt.
 use serde_json::Value;
 
-pub(crate) const STEERING: &str = "pi.sameTurnSteering";
+pub(crate) const STEERING: &str = "roger.sameTurnSteering";
 
 pub(crate) const STEERING_VERSION: &str = "messageId/1";
 

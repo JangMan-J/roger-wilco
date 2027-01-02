@@ -14,10 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::{
     AcpAgentConfig,
     hooks::{HookSpec, OverlaySpec},
-    outcome::{DiagnosticRule, OutcomeSpec},
     probe,
-    sidecar::{SetupMetaSpec, SidecarRpcSpec},
-    vendor::{ContextUsageSpec, VendorRpcSpec, WireEventsSpec},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -188,7 +185,6 @@ pub struct TargetSpec {
     #[serde(default)]
     pub harness: Option<String>,
     pub harness_label: String,
-    /// Minimum protocol. Local discovery offers v2 first; only a v2 pin forbids v1.
     #[serde(default = "minimum_version")]
     pub acp_version: u8,
     #[serde(flatten)]
@@ -201,7 +197,7 @@ pub struct TargetSpec {
     /// Model ids to hide. An entry ending in `*` matches a prefix.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_models: Vec<String>,
-    /// Optional headless auth step (`authenticate`/`auth/login` methodId) run
+    /// Optional headless auth step (`auth/login` methodId) run
     /// after initialize and before session/new. Vendor-neutral id only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
@@ -230,9 +226,6 @@ pub struct TargetSpec {
     /// Optional declarative target hooks served over a private loopback sideband.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HookSpec>,
-    /// Allow overlapping prompts when the local donor selects v1 and the host opts in.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub v1_steering: bool,
     /// Optional donor wire prefix stripped in catalog keys and restored on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_prefix: Option<String>,
@@ -242,36 +235,10 @@ pub struct TargetSpec {
     /// Permit model selection to pass unlisted canonical IDs to the donor setter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlisted_models: Option<bool>,
-    /// Declarative session-log check for post-completion failure outcomes.
-    // vocab-allow: declarative TargetSpec schema field name
-    #[serde(
-        rename = "turn_outcome",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub outcome_check: Option<OutcomeSpec>,
-    /// Declarative error-to-class and quota rules evaluated on failed outcomes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostic_rules: Vec<DiagnosticRule>,
-    /// Declarative `_meta.<namespace>` lowering for setup and fork requests.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub setup_meta: Option<SetupMetaSpec>,
-    /// Declarative loopback HTTP JSON RPC control endpoints owned by the donor.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sidecar_rpc: Option<SidecarRpcSpec>,
-    /// Declarative ACPv2 request -> donor vendor method translation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vendor_rpc: Option<VendorRpcSpec>,
-    /// Declarative vendor notification unwrapping into session updates.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wire_events: Option<WireEventsSpec>,
-    /// Declarative context occupancy read from the donor's prompt and setup replies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_usage: Option<ContextUsageSpec>,
 }
 
 fn minimum_version() -> u8 {
-    1
+    2
 }
 
 // Reserve retired prefixes too: an old picker key must not select an unrelated target.
@@ -364,18 +331,6 @@ impl TargetSpec {
                 ));
             }
         }
-        if self.v1_steering
-            && (self.acp_version != 1
-                || !matches!(
-                    self.route,
-                    TargetRoute::Local {
-                        adapter: LocalAdapter::Acp,
-                        ..
-                    }
-                ))
-        {
-            return Err("v1_steering requires a local adaptive ACP target".into());
-        }
         if reserved_target(&self.id) {
             return Err(format!(
                 "target id {:?} is a reserved route prefix",
@@ -390,9 +345,9 @@ impl TargetSpec {
         {
             return Err(format!("invalid target id {:?}", self.id));
         }
-        if !matches!(self.acp_version, 1 | 2) {
+        if self.acp_version != 2 {
             return Err(format!(
-                "target {:?}: acp_version must be 1 or 2, got {}",
+                "target {:?}: acp_version must be 2, got {}",
                 self.id, self.acp_version
             ));
         }
@@ -405,39 +360,6 @@ impl TargetSpec {
             && rule.message.trim().is_empty()
         {
             return Err("worker_stopped requires a nonempty message".into());
-        }
-        if let Some(outcome) = &self.outcome_check {
-            outcome
-                .validate()
-                .map_err(|message| format!("target {:?}: {message}", self.id))?;
-        }
-        for rule in &self.diagnostic_rules {
-            rule.validate()
-                .map_err(|message| format!("target {:?}: {message}", self.id))?;
-        }
-        if let Some(setup_meta) = &self.setup_meta {
-            setup_meta
-                .validate()
-                .map_err(|message| format!("target {:?}: {message}", self.id))?;
-        }
-        if let Some(sidecar) = &self.sidecar_rpc {
-            sidecar
-                .validate()
-                .map_err(|message| format!("target {:?}: {message}", self.id))?;
-        }
-        if let Some(vendor) = &self.vendor_rpc {
-            vendor
-                .validate()
-                .map_err(|message| format!("target {:?}: {message}", self.id))?;
-        }
-        if let Some(wire) = &self.wire_events {
-            wire.validate()
-                .map_err(|message| format!("target {:?}: {message}", self.id))?;
-        }
-        if let Some(context) = &self.context_usage {
-            context
-                .validate()
-                .map_err(|message| format!("target {:?}: {message}", self.id))?;
         }
         if self.harness_label.trim().is_empty() {
             return Err(format!(
@@ -482,14 +404,14 @@ impl TargetSpec {
                 }
             }
             TargetRoute::Remote { peer, target, .. } => {
-                if peer != "local" && !roger::is_id32(peer) {
+                if peer != "local" && !crate::is_id32(peer) {
                     return Err(format!(
                         "target {:?}: remote peer must be 'local' or an ID32",
                         self.id
                     ));
                 }
                 if let Some(t) = target
-                    && !roger::is_id32(t)
+                    && !crate::is_id32(t)
                 {
                     return Err(format!(
                         "target {:?}: remote target must be an ID32",
@@ -509,14 +431,14 @@ impl TargetSpec {
                 env,
                 ..
             } => {
-                let program = command.first()?;
+                let program = resolve_roger_program(command)?;
                 let args: Vec<String> = command.iter().skip(1).cloned().collect();
                 let envs = env.iter().map(|(k, v)| (k.clone(), v.clone()));
                 #[cfg(unix)]
                 let envs = envs.chain(
                     match self.id.as_str() {
-                        "agy" | "grok" | "kimi" => Some(self.id.as_str()),
-                        "muse" if self.acp_version == 2 => Some("1"),
+                        "agy" => Some("agy"),
+                        "muse" => Some("1"),
                         _ => None,
                     }
                     .map(|profile| (crate::lend::PROFILE.to_owned(), profile.to_owned()))
@@ -530,7 +452,9 @@ impl TargetSpec {
 
     pub(crate) fn fingerprint(&self) -> String {
         let resolved = match &self.route {
-            TargetRoute::Local { command, .. } => command.first().and_then(|p| find_executable(p)),
+            TargetRoute::Local { command, .. } => {
+                resolve_roger_program(command).and_then(|p| find_executable(&p))
+            }
             TargetRoute::Remote { .. } => None,
         };
         // An in-place rebuild or a swapped symlink keeps the path but changes the
@@ -565,7 +489,7 @@ impl TargetSpec {
                 obj.insert("unlisted_models".into(), json!(unlisted));
             }
         }
-        roger::sha256_hex(payload.to_string().as_bytes())
+        crate::sha256_hex(payload.to_string().as_bytes())
     }
 
     pub(crate) fn open_policy(
@@ -579,7 +503,6 @@ impl TargetSpec {
             .map(|path| (self.clone(), path));
         crate::open_model::OpenPolicy {
             records: None,
-            v1_steering: self.v1_steering,
             local_interactions: matches!(self.route, TargetRoute::Local { .. }),
             tool_policy: self.tool_policy.clone(),
             permission_policy: self.permission_policy.unwrap_or_default(),
@@ -597,14 +520,6 @@ impl TargetSpec {
             model_aliases: self.model_aliases.clone(),
             unlisted_models: self.unlisted_models == Some(true),
             live_cache,
-            outcome_check: self.outcome_check.clone(),
-            diagnostic_rules: self.diagnostic_rules.clone(),
-            setup_meta: self.setup_meta.clone(),
-            sidecar_rpc: self.sidecar_rpc.clone(),
-            vendor_rpc: self.vendor_rpc.clone(),
-            wire_events: self.wire_events.clone(),
-            context_usage: self.context_usage.clone(),
-            sidecar_client: None,
         }
     }
 
@@ -643,9 +558,23 @@ impl TargetSpec {
                             && rest.iter().any(|arg| arg == "--")
                             && (program == "roger"
                                 || std::env::current_exe()
-                                    .is_ok_and(|exe| exe == Path::new(program))))
+                                    .is_ok_and(|exe| exe == Path::new(program))
+                                || crate::acp_exe().is_ok_and(|exe| exe == Path::new(program))))
             )
     }
+}
+
+fn resolve_roger_program(command: &[String]) -> Option<String> {
+    let program = command.first()?;
+    if program == "roger"
+        && matches!(command.get(1).map(String::as_str), Some("acp" | "acpx"))
+        && (std::env::var_os("ROGER_ACP_EXE").is_some_and(|s| !s.is_empty())
+            || find_executable("roger").is_none())
+        && let Ok(exe) = crate::acp_exe()
+    {
+        return Some(exe.to_string_lossy().into_owned());
+    }
+    Some(program.clone())
 }
 
 fn live_cache_path(config_path: Option<&Path>) -> Option<PathBuf> {
@@ -866,7 +795,7 @@ impl Default for CatalogCache {
 
 /// Bumped when cached keys or evidence change; old readers miss cleanly and
 /// old caches are re-probed instead of being misread.
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedTarget {
@@ -1035,13 +964,12 @@ pub fn parse_key(key: &str) -> Result<(&str, &str), String> {
         })
 }
 
-/// Prefer a native v2 entry when both upstream versions are configured.
+/// Resolves a key in `<target>/<model>` or `acpx/<target>/<model>` format.
 pub fn resolve_open(key: &str, config_path: Option<&Path>) -> Result<OpenPlan, String> {
     let (target_id, model_id) = parse_key(key)?;
     let target = load_targets(config_path)?
         .into_iter()
-        .filter(|t| t.id == target_id)
-        .max_by_key(|t| t.acp_version)
+        .find(|t| t.id == target_id)
         .ok_or_else(|| format!("no ACPx target named {target_id:?} in catalog (key {key:?})"))?;
     Ok(OpenPlan {
         target,
@@ -1094,20 +1022,18 @@ async fn lock_file(path: &Path, patience: Duration) -> std::io::Result<std::fs::
 pub(crate) async fn record_live_session(
     target: &TargetSpec,
     cache_path: &Path,
-    detected_version: u8,
     init: &Json,
     session: &Json,
 ) {
     if session["sessionId"].as_str().is_none_or(str::is_empty) {
         return;
     }
-    let probed_models = extract_catalog_models(init, session, 2);
-    let (agent_caps, model_caps, current_model) = capabilities_from_inspection(init, session, 2);
+    let probed_models = extract_catalog_models(init, session);
+    let (agent_caps, model_caps, current_model) = capabilities_from_inspection(init, session);
     let agent_default = target.models.is_none()
         && probed_models.is_empty()
-        && model_selector(session, 2).is_none()
-        && session["models"]["availableModels"].is_null()
-        && init["_meta"]["modelState"]["availableModels"].is_null();
+        && model_selector(session).is_none()
+        && session["models"]["availableModels"].is_null();
     let models = match &target.models {
         Some(pinned) => pinned.clone(),
         None => probed_models,
@@ -1133,7 +1059,7 @@ pub(crate) async fn record_live_session(
     cache.entries.insert(
         cache_key,
         CachedTarget {
-            detected_acp_version: Some(detected_version),
+            detected_acp_version: Some(2),
             fingerprint: fp,
             probed_at_ms: now_ms,
             agent_default,
@@ -1155,19 +1081,21 @@ fn write_cache(path: &Path, cache: &CatalogCache) -> Result<(), String> {
     Ok(())
 }
 
-fn model_selector(session: &Json, version: u8) -> Option<&Json> {
-    let key = if version == 1 { "id" } else { "configId" };
+fn model_selector(session: &Json) -> Option<&Json> {
     session["configOptions"].as_array()?.iter().find(|option| {
         option["type"] == "select"
-            && option["category"].as_str().or_else(|| option[key].as_str()) == Some("model")
+            && option["category"]
+                .as_str()
+                .or_else(|| option["configId"].as_str())
+                == Some("model")
     })
 }
 
 /// Extract base model choices from an ACP `session/new` response, unfiltered.
 /// When a `category: model` select exists, that list is the catalog. Legacy
 /// `models.availableModels` (which can list model and effort pairs) is not consulted.
-pub fn extract_session_models(session: &Json, version: u8) -> Vec<CatalogModel> {
-    let selector = model_selector(session, version);
+pub fn extract_session_models(session: &Json) -> Vec<CatalogModel> {
+    let selector = model_selector(session);
     let mut models = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |choice: &Json, field: &str| {
@@ -1197,27 +1125,38 @@ pub fn extract_session_models(session: &Json, version: u8) -> Vec<CatalogModel> 
                 add(option, "value");
             }
         }
-    } else if version == 1
-        && let Some(legacy) = session["models"]["availableModels"].as_array()
-    {
-        for model in legacy {
-            add(model, "modelId");
-        }
     }
     models
 }
 
-/// Catalog models for one probe: the `session/new` choices, or for wire v1 the
-/// `initialize` metadata list (`_meta.modelState.availableModels`) when the
-/// session offers none.
-pub fn extract_catalog_models(init: &Json, session: &Json, version: u8) -> Vec<CatalogModel> {
-    let models = extract_session_models(session, version);
-    if !models.is_empty() || version != 1 {
-        return models;
-    }
-    let fallback =
-        json!({"models": {"availableModels": init["_meta"]["modelState"]["availableModels"]}});
-    extract_session_models(&fallback, version)
+/// Catalog models for one probe: the ACPv2 `session/new` choices.
+pub fn extract_catalog_models(_init: &Json, session: &Json) -> Vec<CatalogModel> {
+    extract_session_models(session)
+}
+
+pub(crate) fn auth_methods(init: &Json) -> Json {
+    init["authMethods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let mut m = m.as_object()?.clone();
+            if let Some(id) = m.remove("id") {
+                m.entry("methodId").or_insert(id);
+            }
+            m.entry("type").or_insert(json!("agent"));
+            if let Some(Json::Object(env)) = m.get("env").cloned() {
+                let pairs: Vec<Json> = env
+                    .into_iter()
+                    .filter_map(|(name, value)| {
+                        Some(json!({"name": name, "value": value.as_str()?}))
+                    })
+                    .collect();
+                m.insert("env".into(), Json::Array(pairs));
+            }
+            Some(Json::Object(m))
+        })
+        .collect()
 }
 
 async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Probed, String> {
@@ -1239,9 +1178,9 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Probed, Stri
     };
     let auth = target.auth_request();
     let result = probe::catalog(&config, target.acp_version, &target.id, refresh, auth).await?;
-    let models = extract_catalog_models(&result.init, &result.session, result.version);
+    let models = extract_catalog_models(&result.init, &result.session);
     let (agent_caps, model_caps, current_model) =
-        capabilities_from_inspection(&result.init, &result.session, result.version);
+        capabilities_from_inspection(&result.init, &result.session);
     // A session can have modes and commands but no model selector. Only the
     // picker needs a route key: do not invent a selector on the wire or treat
     // a failed setup or a deliberately empty model list as a usable default.
@@ -1250,16 +1189,15 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Probed, Stri
         && result.session["sessionId"]
             .as_str()
             .is_some_and(|id| !id.is_empty())
-        && model_selector(&result.session, result.version).is_none()
-        && result.session["models"]["availableModels"].is_null()
-        && result.init["_meta"]["modelState"]["availableModels"].is_null();
+        && model_selector(&result.session).is_none()
+        && result.session["models"]["availableModels"].is_null();
     let sign_in = result
         .auth_required
-        .then(|| crate::synthesis::auth_methods(&result.init))
+        .then(|| auth_methods(&result.init))
         // The code alone can be a generic server error; ACP requires the methods to go with it.
         .filter(|methods| methods.as_array().is_some_and(|m| !m.is_empty()));
     let resolved = ResolvedTarget {
-        version: result.version,
+        version: 2,
         agent_default,
         restore_agent_default: false,
         models,
@@ -1274,15 +1212,11 @@ async fn probe_target(target: &TargetSpec, refresh: bool) -> Result<Probed, Stri
 pub fn capabilities_from_inspection(
     init: &Json,
     session: &Json,
-    version: u8,
 ) -> (ModelCapabilities, ModelCapabilities, Option<String>) {
-    let (agent, sess) = probe::extract_capabilities(init, session, version);
-    let current = probe::current_model_id(session, version);
+    let (agent, sess) = probe::extract_capabilities(init, session);
+    let current = probe::current_model_id(session);
     (agent, sess, current)
 }
-
-/// Both listing entry points expose one normalized row per target and model.
-pub use list_catalog as list_with_synthesis;
 
 /// Probe uncached local targets on demand, or all local targets on refresh.
 pub async fn list_catalog(options: &ListOptions) -> Result<CatalogListing, String> {
@@ -1412,13 +1346,6 @@ impl Plan {
         if let Some(id) = &options.target {
             targets.retain(|target| target.id == *id);
         }
-        // Select ownership before probing: twins share a cache key, and a filtered
-        // or unreachable v2 target must not fall back to its v1 sibling.
-        let native_v2: HashSet<_> = targets
-            .iter()
-            .filter(|t| t.acp_version == 2)
-            .map(|t| t.id.as_str())
-            .collect();
         let cache_path = options.cache_path.clone().or_else(default_cache_path);
         let read_at_ms = now_ms();
         let cache = cache_path.as_deref().map(read_cache).unwrap_or_default();
@@ -1428,9 +1355,6 @@ impl Plan {
         let mut resolved: Vec<Option<ResolvedTarget>> = vec![None; targets.len()];
         let mut unprobed = Vec::new();
         for (index, target) in targets.iter().enumerate() {
-            if target.acp_version == 1 && native_v2.contains(target.id.as_str()) {
-                continue;
-            }
             let fingerprint = target.fingerprint();
             let cached = cache
                 .entries
