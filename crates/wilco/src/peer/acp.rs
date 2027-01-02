@@ -45,18 +45,19 @@ impl Node {
 
     /// Open an ACP bidirectional stream to an admitted peer over its live QUIC link.
     /// The peer must be admitted in `peer.redb`; the link is already mutually authenticated.
-    pub async fn open_acp(&self, peer: &str) -> Result<AcpStream, Reject> {
+    pub async fn open_acp(self: &std::sync::Arc<Self>, peer: &str) -> Result<AcpStream, Reject> {
         self.open_acp_to(peer, None).await
     }
 
     pub(crate) async fn open_acp_to(
-        &self,
+        self: &std::sync::Arc<Self>,
         peer: &str,
         target: Option<&str>,
     ) -> Result<AcpStream, Reject> {
         if self.db.admission(peer).map_err(Reject::from)?.is_none() {
             return Err(unauthorized("peer is not admitted"));
         }
+        self.ensure_peer_connected(peer).await;
         let link = self
             .link_to(peer)
             .ok_or_else(|| unavailable("no live link to peer"))?;
@@ -127,12 +128,26 @@ mod tests {
         }
 
         let mut incoming = b.take_acp_streams().expect("acp receiver");
-        a.dial_peer(&b.local_addr().to_string(), b.id32())
-            .await
+        // No startup dial was possible: admission happened after startup.
+        // A verified roster advertises B's current endpoint; the local hint is stale.
+        b.publish_board().await.unwrap();
+        let board = b.db().board(b.id32()).unwrap().unwrap();
+        a.db().put_board(b.id32(), &board, None).unwrap();
+        a.db()
+            .update_admission(b.id32(), Some("127.0.0.1:1"), Some("other"), true)
             .unwrap();
 
         let stream = a.open_acp(b.id32()).await.unwrap();
         assert_eq!(stream.peer(), b.id32());
+        let record = a.db().admission(b.id32()).unwrap().unwrap();
+        assert_eq!(
+            record.get("endpoint"),
+            Some(&roger_wire::canon::Value::str(b.local_addr().to_string()))
+        );
+        assert_eq!(
+            record.get("alias"),
+            Some(&roger_wire::canon::Value::str("other"))
+        );
 
         let received = tokio::time::timeout(Duration::from_secs(10), incoming.recv())
             .await

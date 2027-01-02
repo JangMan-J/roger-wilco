@@ -199,7 +199,7 @@ fn parse_serve(args: &[String]) -> Result<ServeArgs, String> {
                 home.data_dir = Some(PathBuf::from(next_value(&mut it, "--data-dir")?));
             }
             "--socket" => home.socket = Some(PathBuf::from(next_value(&mut it, "--socket")?)),
-            "--id" => home.id = Some(next_value(&mut it, "--id")?),
+            "--id" | "--as" => home.id = Some(next_value(&mut it, "--id")?),
             "--discoverable" => {
                 discover = true;
                 if it.as_slice().first().is_some_and(|v| is_acpx(v)) {
@@ -271,7 +271,7 @@ fn parse_connect(args: &[String]) -> Result<(HomeOptions, String), String> {
                 home.data_dir = Some(PathBuf::from(next_value(&mut it, "--data-dir")?));
             }
             "--socket" => home.socket = Some(PathBuf::from(next_value(&mut it, "--socket")?)),
-            "--id" => home.id = Some(next_value(&mut it, "--id")?),
+            "--id" | "--as" => home.id = Some(next_value(&mut it, "--id")?),
             "--local" | "--peer" if peer.is_some() => {
                 return Err("choose exactly one of --local or --peer ID32".into());
             }
@@ -288,22 +288,31 @@ fn parse_connect(args: &[String]) -> Result<(HomeOptions, String), String> {
 async fn open_home_client(home: HomeOptions) -> Result<Client, String> {
     let data_dir = roger::resolve_data_dir(home.data_dir).map_err(|e| e.to_string())?;
     let socket = roger::resolve_socket_path(home.socket, &data_dir);
-    if let Some(id) = home.id {
+    if let Some(name) = home.id.or_else(|| std::env::var("ROGER_ID").ok()) {
+        let id = roger::resolve_address(&data_dir, &socket, roger::AddressKind::Local, &name)
+            .await
+            .map_err(|e| e.to_string())?;
         return Client::open(&data_dir, &socket, &id)
             .await
             .map_err(|e| e.to_string());
     }
-    let identities = roger::list_identities(&data_dir, None)
+    // Do not borrow a running listener's address for a second service or caller.
+    let status = roger::daemon_status(&data_dir, &socket)
         .await
         .map_err(|e| e.to_string())?;
-    // Each client holds its mailbox lock. A local server and its callers
-    // share the home directory, but need independent identities.
-    for identity in identities {
-        match Client::open(&data_dir, &socket, &identity.id).await {
-            Ok(client) => return Ok(client),
-            Err(roger::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e.to_string()),
+    for entry in roger::local_addresses(&status, "self") {
+        if entry.acp_serving
+            || entry.connected
+            || !data_dir
+                .join("clients")
+                .join(format!("{}.key", entry.id))
+                .is_file()
+        {
+            continue;
         }
+        return Client::open(&data_dir, &socket, &entry.id)
+            .await
+            .map_err(|e| e.to_string());
     }
     Client::create(&data_dir, &socket)
         .await
@@ -651,7 +660,7 @@ async fn run_open(args: &[String]) -> Result<(), String> {
                 home.data_dir = Some(PathBuf::from(next_value(&mut it, "--data-dir")?));
             }
             "--socket" => home.socket = Some(PathBuf::from(next_value(&mut it, "--socket")?)),
-            "--id" => home.id = Some(next_value(&mut it, "--id")?),
+            "--id" | "--as" => home.id = Some(next_value(&mut it, "--id")?),
             other if other.starts_with('-') => {
                 return Err(format!("unknown argument {other:?}\n{USAGE}"));
             }

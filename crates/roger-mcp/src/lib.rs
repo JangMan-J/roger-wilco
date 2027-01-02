@@ -197,24 +197,44 @@ impl McpEngine {
 
     /// The pooled client for `id`, opening `clients/<id>.key` on first use.
     pub(crate) async fn client(&self, id: &str) -> Result<Arc<Client>, roger::Error> {
-        if !roger::is_id32(id) {
-            return Err(roger::Error::local(
-                "invalid_frame",
-                "id must be 64 lowercase hex characters",
-            ));
-        }
+        let resolved =
+            roger::resolve_address(&self.data_dir, &self.socket, roger::AddressKind::Local, id)
+                .await?;
+        let id = resolved.as_str();
         let mut pool = self.clients.lock().await;
         if let Some(c) = pool.get(id) {
             if !c.is_closed() {
                 return Ok(c.clone());
             }
-            // Release the old identity lock before reopening. Only a new
-            // call reconnects; in-flight submissions are not retried here.
+            // Only a new call reconnects; in-flight submissions are not retried.
             pool.remove(id);
         }
         let client = Arc::new(Client::open(&self.data_dir, &self.socket, id).await?);
         pool.insert(id.to_string(), client.clone());
         Ok(client)
+    }
+
+    pub(crate) async fn use_nick(&self, nick: &str) -> Result<Arc<Client>, roger::Error> {
+        match roger::resolve_address(
+            &self.data_dir,
+            &self.socket,
+            roger::AddressKind::Local,
+            nick,
+        )
+        .await
+        {
+            Ok(id) => {
+                if let Some(client) = self.clients.lock().await.get(&id)
+                    && !client.is_closed()
+                {
+                    return Ok(client.clone());
+                }
+            }
+            Err(e) if e.code() == Some("not_found") => {}
+            Err(e) => return Err(e),
+        }
+        let client = Client::use_nick(&self.data_dir, &self.socket, nick).await?;
+        Ok(self.adopt(client).await)
     }
 
     pub(crate) async fn adopt(&self, client: Client) -> Arc<Client> {
@@ -328,8 +348,8 @@ fn discover(version: &str) -> Value {
             },
         },
         "instructions": "Roger Mail, groups, offers and blobs for local identities. \
-            Every client-scoped tool takes the 64-hex `id` of a local identity \
-            (list them with the `identity` tool). Use events/stream with arguments.id for mail.",
+            Client-scoped tools accept a nickname, unique prefix or full local `id` \
+            (list them with the `who` tool). Omit id for the session mailbox. Subscribe to roger.mail with events/stream.",
     }))
 }
 
@@ -337,6 +357,8 @@ struct Args {
     data_dir: Option<PathBuf>,
     socket: Option<PathBuf>,
     event_id: Option<String>,
+    ephemeral: bool,
+    nick: Option<String>,
     http: Option<String>,
     endpoint: String,
     allow_origins: Vec<String>,
@@ -344,7 +366,7 @@ struct Args {
 
 fn usage() -> &'static str {
     "usage: roger mcp [--data-dir <dir>] [--socket <peer.sock>] [--http <127.0.0.1:port>] \
-     [--id <default-event-id>] [--endpoint </mcp>] [--allow-origin <origin>]..."
+     [--id <identity> | --ephemeral [--nick <pattern>]] [--endpoint </mcp>] [--allow-origin <origin>]..."
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
@@ -352,6 +374,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         data_dir: None,
         socket: None,
         event_id: None,
+        ephemeral: false,
+        nick: None,
         http: None,
         endpoint: "/mcp".to_string(),
         allow_origins: Vec::new(),
@@ -362,13 +386,9 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         match flag.as_str() {
             "mcp" => {}
             "--data-dir" => out.data_dir = Some(PathBuf::from(value()?)),
-            "--id" => {
-                let id = value()?;
-                if !roger::is_id32(&id) {
-                    return Err("invalid --id".into());
-                }
-                out.event_id = Some(id);
-            }
+            "--id" | "--as" => out.event_id = Some(value()?),
+            "--ephemeral" => out.ephemeral = true,
+            "--nick" => out.nick = Some(value()?),
             "--socket" => out.socket = Some(PathBuf::from(value()?)),
             "--http" => out.http = Some(value()?),
             "--endpoint" => out.endpoint = value()?,
@@ -377,7 +397,43 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}\n{}", usage())),
         }
     }
+    if out.ephemeral {
+        if out.event_id.is_some() || out.http.is_some() {
+            return Err("--ephemeral requires stdio and cannot be combined with --id/--as".into());
+        }
+    } else {
+        if out.nick.is_some() {
+            return Err("--nick requires --ephemeral".into());
+        }
+        out.event_id = out
+            .event_id
+            .or_else(|| std::env::var("ROGER_ID").ok().filter(|id| !id.is_empty()));
+    }
     Ok(out)
+}
+
+fn session_nick(pattern: Option<&str>) -> io::Result<String> {
+    let harness = std::env::var("ROGER_HARNESS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::vars_os().find_map(|(key, value)| {
+                if value != "true" {
+                    return None;
+                }
+                key.to_str()?
+                    .strip_suffix("_CODING_AGENT")
+                    .map(str::to_ascii_lowercase)
+            })
+        })
+        .unwrap_or_else(|| "agent".to_owned());
+    let cwd = std::env::current_dir()?;
+    let cwd = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("root");
+    Ok(pattern
+        .unwrap_or("{harness}-{cwd}")
+        .replace("{harness}", &harness)
+        .replace("{cwd}", cwd)
+        .replace(|c: char| c.is_whitespace() || c == '@', "-"))
 }
 
 /// Entry point for `roger mcp ...` (argv after the program name).
@@ -412,6 +468,32 @@ async fn serve(args: Args) -> io::Result<()> {
     let data_dir = roger::resolve_data_dir(args.data_dir)?;
     let socket = roger::resolve_socket_path(args.socket, &data_dir);
     let mut engine = McpEngine::new(data_dir, socket);
+    if args.ephemeral {
+        let base = session_nick(args.nick.as_deref())?;
+        let client = Client::available_nick(&engine.data_dir, &engine.socket, &base, true)
+            .await
+            .map_err(io::Error::other)?;
+        let id = client.id().to_owned();
+        Arc::get_mut(&mut engine).unwrap().event_id = Some(id.clone());
+        engine.adopt(client).await;
+        stdio::serve(engine.clone()).await?;
+        // EOF drains requests and joins stream tasks. Do not reopen a retired
+        // session or tear down a store still held by a background transfer.
+        if let Some(client) = engine.clients.lock().await.remove(&id) {
+            match Arc::try_unwrap(client) {
+                Ok(client) => {
+                    if let Err(e) = client.unenroll(false).await {
+                        eprintln!("roger mcp: retained {id}: {e}");
+                        if e.code() != Some("conflict") {
+                            return Err(io::Error::other(e));
+                        }
+                    }
+                }
+                Err(_) => eprintln!("roger mcp: retained {id}: active transfer"),
+            }
+        }
+        return Ok(());
+    }
     Arc::get_mut(&mut engine).unwrap().event_id = args.event_id;
     match args.http {
         None => stdio::serve(engine).await,

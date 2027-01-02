@@ -143,21 +143,32 @@ roger-wilco = { version = "0.1.9", bins = ["roger", "wilco"], locked = true }
 
 ## 接入 MCP 客户端
 
-在 `wilco` 运行时，通过 stdio 启动 `roger mcp`。用 `identity` 工具加 `action: "list"` 找到本地 ID。对支持在 `mcp.json` 里配置事件订阅的客户端，下面的配置会跟随新邮件：
+启动 `wilco` 后，在支持事件订阅的宿主的 `mcp.json` 中加入以下配置。把 `ROGER_HARNESS` 设为希望对方看到的名称。如果宿主默认只向子进程传递 `PATH`，还需要传入下面的目录设置。
 
 ```json
 {
   "mcpServers": {
     "roger": {
       "command": "roger",
-      "args": ["mcp", "--id", "<64-hex-local-id>"],
+      "args": ["mcp", "--ephemeral"],
+      "env": {
+        "HOME": "${HOME}",
+        "XDG_RUNTIME_DIR": "${XDG_RUNTIME_DIR:-}",
+        "ROGER_HARNESS": "editor"
+      },
       "subscribe": ["roger.mail"]
     }
   }
 }
 ```
 
-`--id` 只为事件提供默认值。要跟随多个身份，请在每个订阅里改传 `arguments.id`。用 `cursor: "0"` 可以包含信箱历史。读取事件不等于确认投递。
+每个 stdio 会话都会得到一个新信箱，例如 `editor-project`、`editor-project-2`。用 `who` 工具查找收件人，再用 `send` 发送，填写 `to: "sam@laptop"` 和 `body`。新邮件通过事件推送。读取事件不等于确认投递，请在保存处理结果后调用 `ack`。标准输入关闭时，Roger 会删除该会话的信箱；如果仍有其他会话、存储被锁定、有待发内容或未确认的邮件，则保留信箱。
+
+要使用持久信箱，先运行 `roger identity use sam`，再把 `--ephemeral` 换成 `--id sam`。两种模式都为工具和订阅提供默认身份。用 `arguments.id` 切换身份，用 `cursor: "0"` 包含历史邮件。
+
+在终端用 `roger who --reconnect` 重连已配对的对等节点。`roger who --nearby` 通过非交互式 SSH 探测 SSH 配置里的主机及同一 Tailnet 账号的在线设备。用 `roger join --ssh HOST --alias laptop` 配对一台主机，或用 `roger join --nearby` 配对探测到的可达、未配对主机。只等一封邮件可运行 `roger --as sam inbox --listen --once`。
+
+**删除操作：** `roger identity remove sam` 删除密钥和本地历史；加 `--force` 会一并丢弃未确认的邮件。不带过滤条件的 `roger identity prune` 会删除所有符合清理条件的离线身份，包括持久身份。可用 `--nick NAME` 或 `--unused-for 7d` 限定范围。
 
 [MCP 适配器](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface)还提供群组文章、资源与任务通知，以及三个指南：`roger-mail`、`roger-groups` 和 `roger-offers`。要用 HTTP，运行 `roger mcp --http 127.0.0.1:0`，它会打印端点地址。只在本地进程可以被信任持有与 Roger 相同的文件和密钥时使用它。它没有 Bearer 令牌校验。
 

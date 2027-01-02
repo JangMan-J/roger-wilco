@@ -118,7 +118,7 @@ pub(super) fn listen(node: &Arc<Node>) -> io::Result<()> {
     Ok(())
 }
 
-async fn neighbors() -> Option<Vec<Ipv4Addr>> {
+async fn tailnet() -> Option<serde_json::Value> {
     let mut cmd = Command::new("tailscale");
     let output = timeout(
         Duration::from_secs(2),
@@ -130,7 +130,30 @@ async fn neighbors() -> Option<Vec<Ipv4Addr>> {
     if !output.status.success() {
         return None;
     }
-    let status: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+pub(super) async fn host_name(addr: SocketAddr) -> Option<String> {
+    if let std::net::IpAddr::V4(ip) = addr.ip()
+        && !tail(ip)
+    {
+        return None;
+    }
+    let status = tailnet().await?;
+    let ip = addr.ip().to_string();
+    let peer = status["Peer"].as_object()?.values().find(|p| {
+        p["TailscaleIPs"]
+            .as_array()
+            .is_some_and(|ips| ips.iter().any(|v| v == &ip))
+    })?;
+    peer["HostName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+async fn neighbors() -> Option<Vec<Ipv4Addr>> {
+    let status = tailnet().await?;
     Some(
         status["Peer"]
             .as_object()?

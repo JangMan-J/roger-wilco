@@ -71,8 +71,8 @@ pub(crate) async fn serve(engine: Arc<McpEngine>) -> io::Result<()> {
                 }
                 Reply::Stream(mut stream) => tokio::select! {
                     _ = &mut stream => {},
-                    _ = closed.changed() => stream.abort(),
-                    _ = cancelled => stream.abort(),
+                    _ = closed.changed() => { stream.abort(); let _=stream.await; },
+                    _ = cancelled => { stream.abort(); let _=stream.await; },
                 },
                 Reply::None => {}
             }

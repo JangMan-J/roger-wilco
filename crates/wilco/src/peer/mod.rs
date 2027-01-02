@@ -65,7 +65,7 @@ pub struct OpenedPass {
 
 pub struct Node {
     id32: String,
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     identity: Mutex<SecretIdentity>,
     rpk: tls::LiveRpkResolver,
     owner_id: String,
@@ -80,6 +80,7 @@ pub struct Node {
     slots: Mutex<HashMap<u64, Slot>>,
     hlc: Mutex<i64>,
     board_lock: tokio::sync::Mutex<()>,
+    inflight_dials: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
     /// Live authenticated peer links, closed when their admission is removed.
     links: Mutex<HashMap<String, Vec<Arc<bulk::Link>>>>,
     /// Open authenticated `peer.sock` session counts per home client (presence).
@@ -197,6 +198,7 @@ impl Node {
             slots: Mutex::new(HashMap::new()),
             hlc: Mutex::new(hlc),
             board_lock: tokio::sync::Mutex::new(()),
+            inflight_dials: Mutex::default(),
             links: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()),
             dispatch_notify: Notify::new(),
@@ -574,6 +576,7 @@ impl Node {
         self.db
             .commit_admission(&chain, &owner_chain, &remote.to_string(), hlc)?;
         drop(_admission);
+        self.learn_alias(chain.id32(), remote).await;
         self.send_roger(chain.id32(), conn, send).await
     }
 
@@ -712,6 +715,8 @@ impl Node {
         }
         self.db.update_pin(&chain)?;
         self.db.update_pin(&owner_chain)?;
+        self.db
+            .update_admission(peer_id, Some(&addr.to_string()), None, false)?;
         let link = Arc::new(bulk::Link::new(conn, send, peer_id.to_string()));
         self.register_link(&link).await?;
         let node = self.clone();
@@ -721,19 +726,87 @@ impl Node {
             let _ = run_link.run(node.clone(), reader).await;
             node.unregister_link(&reg_link);
         });
+        self.learn_alias(peer_id, addr).await;
         Ok(())
     }
 
-    /// Reconnect to admitted peers with a known endpoint once at startup. Both
-    /// peers may dial; [`Node::register_link`] keeps a single link per pair.
-    async fn reconnect_admitted(self: Arc<Self>) {
-        for (peer, record) in self.db.admitted_records().unwrap_or_default() {
-            if let Some(endpoint) = record.get("endpoint").and_then(Value::as_str)
-                && let Err(e) = self.dial_peer(endpoint, &peer).await
+    async fn learn_alias(&self, peer: &str, addr: SocketAddr) {
+        if let Some(alias) = discovery::host_name(addr).await {
+            let _ = self.db.update_admission(peer, None, Some(&alias), false);
+        }
+    }
+
+    pub(crate) async fn ensure_peer_connected(self: &Arc<Self>, peer: &str) {
+        if self.link_to(peer).is_some() || !matches!(self.db.admission(peer), Ok(Some(_))) {
+            return;
+        }
+        // Closing the sender releases all current waiters, including on failure.
+        // The next independent demand may immediately try again.
+        let mut done = {
+            let mut flights = self.inflight_dials.lock().unwrap();
+            if let Some(active) = flights.get(peer) {
+                active.subscribe()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(());
+                flights.insert(peer.to_owned(), tx);
+                let node = self.clone();
+                let id = peer.to_owned();
+                tokio::spawn(async move {
+                    node.dial_candidates(&id).await;
+                    node.inflight_dials.lock().unwrap().remove(&id);
+                });
+                rx
+            }
+        };
+        let _ = done.changed().await;
+    }
+
+    async fn dial_candidates(self: &Arc<Self>, peer: &str) {
+        let Ok(Some(record)) = self.db.admission(peer) else {
+            return;
+        };
+        let mut endpoints = Vec::new();
+        if let Ok(Some(board)) = self.db.board(peer)
+            && let Some(addrs) = board
+                .get("board")
+                .and_then(|b| b.get("endpoints"))
+                .and_then(Value::as_arr)
+        {
+            for addr in addrs
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|a| a.parse::<SocketAddr>().ok())
+                .take(8)
             {
-                eprintln!("wilco: reconnect {peer}: {e:?}");
+                if !addr.ip().is_unspecified() && !endpoints.contains(&addr.to_string()) {
+                    endpoints.push(addr.to_string());
+                }
             }
         }
+        if let Some(addr) = record.get("endpoint").and_then(Value::as_str)
+            && !endpoints.iter().any(|s| s == addr)
+        {
+            endpoints.push(addr.to_owned());
+        }
+        for addr in endpoints {
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(3), self.dial_peer(&addr, peer)).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+        }
+    }
+
+    pub(crate) async fn reconnect_admitted(self: Arc<Self>) {
+        let mut tasks = tokio::task::JoinSet::new();
+        for peer in self.db.admitted_peers().unwrap_or_default() {
+            let node = self.clone();
+            tasks.spawn(async move {
+                node.ensure_peer_connected(&peer).await;
+            });
+        }
+        while tasks.join_next().await.is_some() {}
     }
 
     /// Owner `open`: allocate a monotonic slot and an in-memory pass.
@@ -861,6 +934,7 @@ impl Node {
             return Err(rej);
         }
         let peer_id = chain.id32().to_string();
+        let remote = conn.remote_address();
         let link = Arc::new(bulk::Link::new(conn, send, peer_id.clone()));
         self.register_link(&link).await?;
         let node = self.clone();
@@ -869,6 +943,8 @@ impl Node {
             let _ = run_link.run(node.clone(), reader).await;
             node.unregister_link(&link);
         });
+        self.learn_alias(&peer_id, remote).await;
+        self.wait_roster(&peer_id, None).await?;
         Ok((peer_id, endpoint))
     }
 

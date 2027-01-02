@@ -46,7 +46,7 @@ const CHANNELS: [(&str, &str, &str); 5] = [
 ];
 
 fn schema(channel: &str, default_id: bool) -> Value {
-    let mut fields = json!({"id":{"type":"string","pattern":"^[0-9a-f]{64}$"}});
+    let mut fields = json!({"id":{"type":"string","minLength":1}});
     let mut required = Vec::new();
     if !default_id {
         required.push("id");
@@ -54,7 +54,7 @@ fn schema(channel: &str, default_id: bool) -> Value {
     match channel {
         "mail" => {
             fields["kind"] = json!({"type":"string","enum":["direct","group"]});
-            fields["from"] = fields["id"].clone();
+            fields["from"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$"});
             fields["pattern"] = json!({"type":"string","minLength":1});
         }
         "gap" => {
@@ -270,7 +270,7 @@ pub(crate) fn notification(method: &str, id: &Value, mut params: Value) -> Value
 /// `events/stream`: attach a native follow and stream notifications on `sink`
 /// until the client leaves (sink closed), a bounded replay completes, or an error.
 pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, sink: Sink) -> Reply {
-    let req = match parse(&params, false, engine.event_id.as_deref()) {
+    let mut req = match parse(&params, false, engine.event_id.as_deref()) {
         Ok(r) => r,
         Err((code, msg)) => return Reply::Now(rpc_error(&id, code, msg)),
     };
@@ -292,6 +292,19 @@ pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, si
             Ok(c) => c,
             Err(e) => return fail(e.code().unwrap_or("unavailable"), e.to_string()),
         };
+        if let Some(peer) = &req.filter.peer {
+            match roger::resolve_address(
+                &engine2.data_dir,
+                &engine2.socket,
+                roger::AddressKind::Peer,
+                peer,
+            )
+            .await
+            {
+                Ok(id) => req.filter.peer = Some(id),
+                Err(e) => return fail("invalid_frame", e.to_string()),
+            }
+        }
         let heartbeat_ms = req.opts.heartbeat_ms;
         let (active, mut follow) = match client.follow(req.channel, req.filter, req.opts).await {
             Ok(v) => v,
@@ -370,7 +383,19 @@ pub(crate) async fn stream(engine: &Arc<McpEngine>, id: Value, params: Value, si
 
 /// `events/poll`: a bounded replay returned as one result.
 pub(crate) async fn poll(engine: &Arc<McpEngine>, params: &Value) -> Result<Value, (i64, String)> {
-    let req = parse(params, true, engine.event_id.as_deref())?;
+    let mut req = parse(params, true, engine.event_id.as_deref())?;
+    if let Some(peer) = &req.filter.peer {
+        req.filter.peer = Some(
+            roger::resolve_address(
+                &engine.data_dir,
+                &engine.socket,
+                roger::AddressKind::Peer,
+                peer,
+            )
+            .await
+            .map_err(|e| invalid(e.to_string()))?,
+        );
+    }
     let max = match params.get("maxEvents") {
         None => POLL_MAX_EVENTS,
         Some(n) => n

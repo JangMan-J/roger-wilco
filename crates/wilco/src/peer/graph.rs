@@ -314,6 +314,32 @@ impl Node {
             .map_err(|_| unauthorized("author home is not verified by a roster"))?
     }
 
+    pub(crate) async fn wait_roster(&self, peer: &str, nick: Option<&str>) -> io::Result<()> {
+        let wait = async {
+            while self.link_to(peer).is_some() {
+                let changed = self.commit_notify.notified();
+                if let Some(row) = self.db().board(peer)?
+                    && nick.is_none_or(|name| {
+                        row.get("board")
+                            .and_then(|b| b.get("addresses"))
+                            .and_then(Value::as_arr)
+                            .is_some_and(|rows| {
+                                rows.iter()
+                                    .any(|a| a.get("nick").and_then(Value::as_str) == Some(name))
+                            })
+                    })
+                {
+                    break;
+                }
+                changed.await;
+            }
+            Ok(())
+        };
+        tokio::time::timeout(ROSTER_DEADLINE, wait)
+            .await
+            .unwrap_or(Ok(()))
+    }
+
     /// Disconnected but admitted peers can still be spool destinations. Walk
     /// membership edges, not live edges, and start from the admission table
     /// rather than a possibly older snapshot of this daemon's neighbors.
@@ -365,6 +391,10 @@ impl Node {
     /// Shortest usable next hop toward `target` over `connected:true` edges rooted
     /// at local admissions (`None` when target is self or unreachable).
     pub(crate) fn route_next_hop(&self, target: &str) -> io::Result<Option<String>> {
+        self.next_hop(target, true)
+    }
+
+    pub(crate) fn next_hop(&self, target: &str, live_only: bool) -> io::Result<Option<String>> {
         if target == self.id32() {
             return Ok(None);
         }
@@ -377,12 +407,20 @@ impl Node {
             let neighbors: Vec<String> = if x == self.id32() {
                 admitted
                     .iter()
-                    .filter(|p| live.contains(*p))
+                    .filter(|p| !live_only || live.contains(*p))
                     .cloned()
                     .collect()
             } else {
                 match self.db().board(&x)? {
-                    Some(record) => board_peers_connected(&record),
+                    Some(record) if live_only => board_peers_connected(&record),
+                    Some(record) => record
+                        .get("board")
+                        .and_then(|b| b.get("peers"))
+                        .and_then(Value::as_arr)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|p| Some(p.get("peer")?.as_str()?.to_owned()))
+                        .collect(),
                     None => Vec::new(),
                 }
             };

@@ -243,10 +243,21 @@ impl Greeted {
     }
 
     /// Send client-role `wilco` proving control of `who`'s active key.
-    pub async fn authenticate(mut self, who: &SecretIdentity, nick: Option<&str>) -> Result<Ipc> {
+    pub async fn authenticate(self, who: &SecretIdentity, nick: Option<&str>) -> Result<Ipc> {
+        self.authenticate_mode(who, nick, false).await
+    }
+    pub async fn authenticate_mode(
+        mut self,
+        who: &SecretIdentity,
+        nick: Option<&str>,
+        transient: bool,
+    ) -> Result<Ipc> {
         let Value::Obj(mut pairs) = crate::local::proof(who, self.home.id32(), &self.nonce)? else {
             unreachable!()
         };
+        if transient {
+            pairs.push(("transient".into(), Value::Bool(true)));
+        }
         if let Some(n) = nick {
             pairs.push(("nick".into(), Value::str(n)));
         }

@@ -138,6 +138,15 @@ async fn native_follow_reconnect_watermark_bounded_and_scanned_heartbeat() {
         }
     );
 
+    // A quiet follower should not own the mailbox store between deliveries.
+    let concurrent = Client::open(&reader_dir, &daemon.socket, &reader_id).await;
+    assert!(concurrent.is_ok(), "waiting for mail held the client lock");
+    concurrent
+        .unwrap()
+        .send_body(sender.id(), None, &[], "ready")
+        .await
+        .unwrap();
+
     for seq in 1..=12u64 {
         sender
             .send_body(
@@ -338,6 +347,27 @@ async fn native_follow_reconnect_watermark_bounded_and_scanned_heartbeat() {
     .await
     .unwrap();
     assert_eq!(scanned_pos, 17);
+    // The application keeps its store outside the daemon's directory. Even
+    // force cannot drop a locally committed but not yet submitted message.
+    let outbound_dir = tmp.path().join("outbound");
+    let outbound = Client::create(&outbound_dir, &daemon.socket).await.unwrap();
+    let outbound_id = outbound.id().to_owned();
+    outbound
+        .prepare_body(&reader_id, Some("held"), &[], "pending")
+        .await
+        .unwrap();
+    let refusal = outbound.unenroll(true).await.unwrap_err();
+    assert_eq!(refusal.code(), Some("conflict"));
+    let outbound = Client::open(&outbound_dir, &daemon.socket, &outbound_id)
+        .await
+        .unwrap();
+    assert!(outbound.submit_pending().await.unwrap()[0].1.is_ok());
+    outbound.unenroll(false).await.unwrap();
+    assert!(
+        !outbound_dir
+            .join(format!("clients/{outbound_id}.key"))
+            .exists()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -455,6 +485,36 @@ async fn roger_cli_end_to_end_live_rotation_and_ipc_version_skew() {
     assert_eq!(ids.len(), 1);
     assert_eq!(ids[0].get("nick").and_then(Value::as_str), Some("alice"));
 
+    let duplicate = roger_fail(
+        &f.data_dir,
+        &f.socket,
+        &["identity", "create", "--nick", "alice"],
+    );
+    assert!(
+        duplicate.contains("conflict") && duplicate.contains(&alice),
+        "{duplicate}"
+    );
+    let offline = roger::list_identities(&f.data_dir, None).await.unwrap();
+    assert_eq!(offline.len(), 1);
+    assert_eq!(offline[0].nick.as_deref(), Some("alice"));
+    let owner = roger::OwnerAuthority::open(&f.data_dir, &f.socket)
+        .await
+        .unwrap();
+    let lock = std::fs::File::open(f.data_dir.join(format!("clients/{alice}.lock"))).unwrap();
+    lock.try_lock().unwrap();
+    roger_json(&f, &["--id", "alice", "group", "list"]);
+    roger_json(&f, &["offers"]);
+    assert_eq!(str_field(&roger_json(&f, &["status"]), "id"), f_id);
+    assert!(roger_fail(&f.data_dir, &f.socket, &["identity", "use", "alice"]).contains("conflict"));
+    drop((owner, lock));
+    assert_eq!(
+        str_field(&roger_json(&f, &["identity", "use", "alice"]), "id"),
+        alice
+    );
+
+    let qualified = roger_json(&f, &["--id", "alice@self", "inbox"]);
+    assert_eq!(str_field(&qualified, "id"), alice);
+
     // Open pass on Y; free client Alice joins F -> Y via CLI.
     let pass_y = roger_json(&y, &["pass"]);
     let uri_y = str_field(&pass_y, "uri").to_string();
@@ -495,15 +555,25 @@ async fn roger_cli_end_to_end_live_rotation_and_ipc_version_skew() {
     .await
     .expect("Y.peer board with Bob propagated to F");
 
+    roger_json(&f, &["peers", "alias", &y_id[..10], "remote"]);
+    let who = roger_json(&f, &["who", "--reconnect"]);
+    let people = who.get("clients").and_then(Value::as_arr).unwrap();
+    assert!(
+        people
+            .iter()
+            .any(|a| str_field(a, "handle") == "bob@remote")
+    );
+    assert!(people.iter().any(|a| str_field(a, "id") == alice));
+
     // Pre-rotation send `m-pre` from Alice (on F) to Bob (on Y).
     let pre_sent = roger_json(
         &f,
         &[
+            "--as",
+            "alice",
             "send",
-            "--id",
-            &alice,
             "--to",
-            &bob,
+            "bob@remote",
             "--mail",
             "m-pre",
             "--header",
@@ -528,6 +598,74 @@ async fn roger_cli_end_to_end_live_rotation_and_ipc_version_skew() {
     .await
     .unwrap();
     let pre_env = str_field(&pre_sent, "envelope_sha256").to_string();
+    let first = roger_json(&y, &["--as", "bob", "inbox", "--listen", "--once"]);
+    assert_eq!(first.get("seq"), Some(&Value::Int(1)));
+    let refused = roger_fail(&y.data_dir, &y.socket, &["identity", "remove", "bob"]);
+    assert!(refused.contains("unacknowledged"), "{refused}");
+    let prune = roger_json(&y, &["identity", "prune", "--nick", "bob"]);
+    assert_eq!(
+        prune.get("skipped").and_then(Value::as_arr).unwrap().len(),
+        1
+    );
+    let unused = roger_json(&y, &["identity", "create", "--nick", "unused"]);
+    let idle_id = str_field(&unused, "id");
+    assert!(roger_fail(&y.data_dir, &y.socket, &["inbox"]).contains("choose a mailbox"));
+    let listener = Client::open(&y.data_dir, &y.socket, idle_id).await.unwrap();
+    let serving = listener.serve_acp().await.unwrap();
+    let status = roger_json(&y, &["status"]);
+    assert!(
+        status
+            .get("clients")
+            .and_then(Value::as_arr)
+            .unwrap()
+            .iter()
+            .any(|r| str_field(r, "id") == idle_id
+                && r.get("acp_serving") == Some(&Value::Bool(true)))
+    );
+    assert!(
+        roger_fail(
+            &y.data_dir,
+            &y.socket,
+            &["send", "--as", "bob", "--to", "unused", "--body", "blocked"]
+        )
+        .contains("--force")
+    );
+    assert!(
+        roger_fail(
+            &y.data_dir,
+            &y.socket,
+            &["identity", "remove", "unused", "--force"]
+        )
+        .contains("conflict")
+    );
+    let inbox = roger_json(&y, &["inbox"]);
+    assert_eq!(str_field(&inbox, "id"), bob);
+    let alternate = roger_json(&y, &["identity", "use", "unused", "--auto-suffix"]);
+    assert_eq!(str_field(&alternate, "nick"), "unused-2");
+    let err = roger_fail(
+        &y.data_dir,
+        &y.socket,
+        &["identity", "prune", "--id", "unused-2"],
+    );
+    assert!(err.contains("--nick"), "{err}");
+    roger_json(&y, &["identity", "remove", "unused-2"]);
+    drop(serving);
+    listener.unenroll(false).await.unwrap();
+    assert!(!y.node.db().is_enrolled(idle_id).unwrap());
+    for ext in ["key", "lock", "redb"] {
+        assert!(!y.data_dir.join(format!("clients/{idle_id}.{ext}")).exists());
+    }
+    let kept = roger_json(&y, &["identity", "create", "--nick", "unused"]);
+    let kept_id = str_field(&kept, "id");
+    // A lost key does not hide the dangling enrollment from its owner.
+    std::fs::remove_file(y.data_dir.join(format!("clients/{kept_id}.key"))).unwrap();
+    let prune = roger_json(&y, &["identity", "prune", "--unused-for", "7d"]);
+    assert_eq!(prune.get("removed"), Some(&Value::Arr(vec![])));
+    let prune = roger_json(&y, &["identity", "prune"]);
+    assert_eq!(
+        prune.get("removed"),
+        Some(&Value::Arr(vec![Value::str(kept_id)]))
+    );
 
     // Rotate client (--id), owner (--owner), and live daemon TLS key (--peer) on F!
     let rot_c = roger_json(&f, &["identity", "rotate", "--id", &alice]);
@@ -816,4 +954,44 @@ async fn roger_cli_end_to_end_live_rotation_and_ipc_version_skew() {
 
     let left = roger_json(&k, &["leave", "--all"]);
     assert_eq!(str_field(&left, "state"), "free");
+
+    // Admissions committed after startup: no active link or cached remote board.
+    // A single send must dial, wait for the pushed roster, then resolve the nick.
+    let z = LiveDaemon::start(&tmp.path().join("z")).await;
+    let remote = roger_json(&z, &["identity", "use", "alice"]);
+    for (from, to) in [(&f.node, &z.node), (&z.node, &f.node)] {
+        from.db()
+            .commit_admission(
+                to.identity().chain(),
+                &to.owner_chain().unwrap(),
+                &to.local_addr().to_string(),
+                from.tick_hlc().unwrap(),
+            )
+            .unwrap();
+    }
+    roger_json(&f, &["peers", "alias", z.node.id32(), "cold"]);
+    let sent = roger_json(
+        &f,
+        &[
+            "send",
+            "--as",
+            "alice",
+            "--to",
+            "alice@cold",
+            "--body",
+            "hello",
+        ],
+    );
+    assert_eq!(str_field(&sent, "type"), "accepted");
+    let queued = roger_json(&z, &["inbox", "--id", &str_field(&remote, "id")[..10]]);
+    assert_eq!(queued.get("high_water"), Some(&Value::Int(1)));
+    let ambiguous = roger_fail(
+        &f.data_dir,
+        &f.socket,
+        &["send", "--as", "alice", "--to", "alice", "--body", "no"],
+    );
+    assert!(
+        ambiguous.contains("alice@cold") && ambiguous.contains("connected="),
+        "{ambiguous}"
+    );
 }

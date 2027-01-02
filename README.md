@@ -149,21 +149,32 @@ When the client disconnects, Roger stops the local agent. Opening again starts a
 
 ## Connect an MCP client
 
-With `wilco` running, start `roger mcp` over stdio. Use the `identity` tool with `action: "list"` to find a local ID. For clients that support event subscriptions in `mcp.json`, this configuration follows new mail:
+With `wilco` running, add this entry to a host that supports event subscriptions in `mcp.json`. Set `ROGER_HARNESS` to the name you want other participants to see. Hosts that pass only `PATH` to child processes also need the directory settings below.
 
 ```json
 {
   "mcpServers": {
     "roger": {
       "command": "roger",
-      "args": ["mcp", "--id", "<64-hex-local-id>"],
+      "args": ["mcp", "--ephemeral"],
+      "env": {
+        "HOME": "${HOME}",
+        "XDG_RUNTIME_DIR": "${XDG_RUNTIME_DIR:-}",
+        "ROGER_HARNESS": "editor"
+      },
       "subscribe": ["roger.mail"]
     }
   }
 }
 ```
 
-`--id` supplies a default for events only. To follow multiple identities, pass `arguments.id` in each subscription instead. Use `cursor: "0"` to include mailbox history. Reading an event does not acknowledge delivery.
+Each stdio session gets a fresh mailbox, for example `editor-project` or `editor-project-2`. Use the `who` tool to find recipients, then call `send` with `to: "sam@laptop"` and `body`. Mail arrives by push. Save your work before calling `ack`: reading an event does not acknowledge delivery. On EOF, Roger removes the session mailbox unless another session, a locked store, pending outbound work or unacknowledged mail prevents removal.
+
+For a persistent mailbox, run `roger identity use sam` and replace `--ephemeral` with `--id sam`. Both modes supply a default for tools and subscriptions. Set `arguments.id` to select another identity or `cursor: "0"` to include history.
+
+From a shell, use `roger who --reconnect` to retry admitted peers. `roger who --nearby` probes SSH config hosts and online devices in your Tailnet account via noninteractive SSH. Use `roger join --ssh HOST --alias laptop` to pair one, or `roger join --nearby` to pair the reachable unpaired hosts. To wait for one delivery, run `roger --as sam inbox --listen --once`.
+
+**Deletion:** `roger identity remove sam` deletes the key and local history. `--force` also discards unacknowledged mail. Unfiltered `roger identity prune` removes all eligible disconnected identities, including persistent ones. Narrow it with `--nick NAME` or `--unused-for 7d`.
 
 The [MCP adapter](design/implementation.md#42-roger-mcp-mcp-2026-07-28-surface) also serves group articles, resource and task notifications, and three guides: `roger-mail`, `roger-groups` and `roger-offers`. For HTTP, `roger mcp --http 127.0.0.1:0` prints the endpoint. Use it only where local processes can be trusted with the same files and keys as Roger. It has no bearer-token check.
 

@@ -62,6 +62,7 @@ impl From<io::Error> for Reject {
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => Code::InvalidFrame,
             io::ErrorKind::PermissionDenied => Code::Unauthorized,
             io::ErrorKind::NotFound => Code::NotFound,
+            io::ErrorKind::AlreadyExists | io::ErrorKind::WouldBlock => Code::Conflict,
             _ => Code::Unavailable,
         };
         Reject::new(code, e.to_string())

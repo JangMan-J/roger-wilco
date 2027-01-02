@@ -319,6 +319,55 @@ async fn mcp_stream_resume_replay_only_webhooks_and_loopback_auth() {
     assert_eq!(with_owner["result"], without_owner["result"]);
     assert!(with_owner["result"]["tools"].as_array().unwrap().len() >= 12);
 
+    let use_nick = json!({"name":"identity","arguments":{"action":"use","nick":"mcp-reader"}});
+    let open = rpc(&mcp, "tools/call", use_nick.clone()).await;
+    let reused = rpc(&mcp, "tools/call", use_nick).await;
+    let local = open["result"]["structuredContent"]["id"].as_str().unwrap();
+    assert_eq!(reused["result"]["structuredContent"]["id"], local);
+    let who = rpc(&mcp, "tools/call", json!({"name":"who","arguments":{}})).await;
+    assert!(
+        who["result"]["structuredContent"]["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == local && c["connected"] == true)
+    );
+    let sent=rpc(&mcp,"tools/call",json!({"name":"send","arguments":{"as":"mcp-reader","to":"mcp-reader@self","body":"hello"}})).await;
+    assert_eq!(
+        sent["result"]["structuredContent"]["status"], "accepted",
+        "{sent}"
+    );
+    let outgoing = Command::new(env!("CARGO_BIN_EXE_roger"))
+        .arg("--data-dir")
+        .arg(&daemon.data_dir)
+        .arg("--socket")
+        .arg(&daemon.socket)
+        .args([
+            "--as",
+            "mcp-reader",
+            "send",
+            "--to",
+            "mcp-reader",
+            "--body",
+            "second",
+        ])
+        .output()
+        .unwrap();
+    assert!(outgoing.status.success(), "{outgoing:?}");
+
+    let inbox = rpc(
+        &mcp,
+        "tools/call",
+        json!({"name":"inbox","arguments":{"id":"mcp-reader"}}),
+    )
+    .await;
+    assert_eq!(
+        inbox["result"]["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     // Deliveries 1..=12, followed from the start and detached at cursor 12.
     for i in 1..=12 {
         sender
@@ -416,8 +465,8 @@ async fn mcp_stream_resume_replay_only_webhooks_and_loopback_auth() {
     );
 }
 
-#[test]
-fn mcp_stdio_serves_the_same_static_tools() {
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stdio_serves_the_same_static_tools() {
     let tmp = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_roger"))
         .args(["mcp", "--data-dir"])
@@ -459,6 +508,159 @@ fn mcp_stdio_serves_the_same_static_tools() {
             .any(|t| t["name"] == "join")
     );
     assert_eq!(replies[2]["error"]["code"], -32026);
+
+    // Two stdio transports share a nickname pattern but each stream and tool
+    // defaults to its own live mailbox, without an id in the subscription.
+    let daemon = LiveDaemon::start(&tmp.path().join("sessions")).await;
+    let start = || {
+        let mut session = tokio::process::Command::new(env!("CARGO_BIN_EXE_roger"))
+            .args([
+                "mcp",
+                "--ephemeral",
+                "--nick",
+                "{harness}-{cwd}",
+                "--data-dir",
+            ])
+            .env("ROGER_HARNESS", "editor")
+            .arg(&daemon.data_dir)
+            .arg("--socket")
+            .arg(&daemon.socket)
+            .current_dir(&daemon.data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = session.stdin.take().unwrap();
+        let output = BufReader::new(session.stdout.take().unwrap()).lines();
+        (session, input, output)
+    };
+    async fn write(input: &mut tokio::process::ChildStdin, id: u64, method: &str, params: Value) {
+        let (_, msg) =
+            mcp_wire::request(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        input
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    async fn next(output: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(5), output.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("stdio reply");
+        serde_json::from_str(&line).unwrap()
+    }
+    let (mut a, mut a_in, mut a_out) = start();
+    write(
+        &mut a_in,
+        1,
+        "events/stream",
+        json!({"name":"roger.mail","arguments":{}}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut a_out).await["method"],
+        "notifications/events/active"
+    );
+    let (mut b, mut b_in, mut b_out) = start();
+    write(&mut b_in, 1, "events/stream", json!({"name":"roger.mail"})).await;
+    assert_eq!(
+        next(&mut b_out).await["method"],
+        "notifications/events/active"
+    );
+    let status = roger::daemon_status(&daemon.data_dir, &daemon.socket)
+        .await
+        .unwrap();
+    let clients = roger::local_addresses(&status, "self");
+    assert_eq!(clients.len(), 2);
+    assert!(clients.iter().all(|c| c.connected));
+    let first = clients
+        .iter()
+        .find(|a| a.nick.as_deref() == Some("editor-data"))
+        .unwrap();
+    let second = clients
+        .iter()
+        .find(|a| a.nick.as_deref() == Some("editor-data-2"))
+        .unwrap();
+    write(
+        &mut b_in,
+        2,
+        "tools/call",
+        json!({"name":"send","arguments":{"to":"editor-data","body":"hello"}}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut b_out).await["result"]["structuredContent"]["id"],
+        second.id
+    );
+    let push = next(&mut a_out).await;
+    assert_eq!(push["method"], "notifications/events/event");
+    assert_eq!(push["params"]["eventId"], format!("mail:{}:1", first.id));
+    write(
+        &mut a_in,
+        2,
+        "tools/call",
+        json!({"name":"inbox","arguments":{}}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut a_out).await["result"]["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    write(
+        &mut a_in,
+        3,
+        "tools/call",
+        json!({"name":"ack","arguments":{"seq":1}}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut a_out).await["result"]["structuredContent"]["settled_through"],
+        1
+    );
+    write(
+        &mut a_in,
+        4,
+        "tools/call",
+        json!({"name":"send","arguments":{"to":"editor-data-2","body":"keep"}}),
+    )
+    .await;
+    assert_eq!(
+        next(&mut a_out).await["result"]["structuredContent"]["status"],
+        "accepted"
+    );
+    assert_eq!(
+        next(&mut b_out).await["method"],
+        "notifications/events/event"
+    );
+    drop((a_in, b_in));
+    for session in [&mut a, &mut b] {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), session.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(!daemon._node.db().is_enrolled(&first.id).unwrap());
+    assert!(daemon._node.db().is_enrolled(&second.id).unwrap());
+    assert!(
+        !daemon
+            .data_dir
+            .join(format!("clients/{}.key", first.id))
+            .exists()
+    );
+    assert!(
+        daemon
+            .data_dir
+            .join(format!("clients/{}.key", second.id))
+            .is_file()
+    );
 }
 
 fn declared(extensions: Value, elicitation: bool) -> Value {

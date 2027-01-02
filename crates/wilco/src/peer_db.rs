@@ -84,6 +84,17 @@ pub(crate) fn decode(bytes: &[u8]) -> io::Result<Value> {
     parse_json_value(text)
 }
 
+pub(crate) fn last_seen(rec: &Value) -> i64 {
+    rec.get("last_seen_ms")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            rec.get("enrolled_hlc")
+                .and_then(Value::as_i64)
+                .map(roger_wire::hlc::hlc_wall_ms)
+        })
+        .unwrap_or(i64::MAX)
+}
+
 fn i64_bytes(v: i64) -> [u8; 8] {
     v.to_be_bytes()
 }
@@ -268,11 +279,50 @@ impl PeerDb {
             merge_pin(&mut pins, peer_chain)?;
             merge_pin(&mut pins, owner_chain)?;
             let mut peers = txn.open_table(ADMITTED_PEERS).map_err(db_err)?;
+            let mut record = record;
+            if let Some(old) = peers.get(peer_chain.id32()).map_err(db_err)? {
+                let old = decode(old.value())?;
+                if let Some(alias) = old.get("alias") {
+                    record = set_field(&record, "alias", alias.clone())?;
+                }
+            }
             peers
                 .insert(peer_chain.id32(), canon_bytes(&record)?.as_slice())
                 .map_err(db_err)?;
             let mut meta = txn.open_table(META).map_err(db_err)?;
             meta.insert(META_HLC_LAST, i64_bytes(hlc).as_slice())
+                .map_err(db_err)?;
+        }
+        txn.commit().map_err(db_err)
+    }
+
+    pub(crate) fn update_admission(
+        &self,
+        peer: &str,
+        endpoint: Option<&str>,
+        alias: Option<&str>,
+        explicit: bool,
+    ) -> io::Result<()> {
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut peers = txn.open_table(ADMITTED_PEERS).map_err(db_err)?;
+            let mut rec = decode(
+                peers
+                    .get(peer)
+                    .map_err(db_err)?
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "peer not admitted"))?
+                    .value(),
+            )?;
+            if let Some(endpoint) = endpoint {
+                rec = set_field(&rec, "endpoint", Value::str(endpoint))?;
+            }
+            if let Some(alias) = alias
+                && (explicit || rec.get("alias").is_none())
+            {
+                rec = set_field(&rec, "alias", Value::str(alias))?;
+            }
+            peers
+                .insert(peer, canon_bytes(&rec)?.as_slice())
                 .map_err(db_err)?;
         }
         txn.commit().map_err(db_err)
@@ -308,12 +358,43 @@ impl PeerDb {
                 .map_err(db_err)?
                 .map(|v| decode(v.value()))
                 .transpose()?;
+            if let Some(name) = nick
+                && existing
+                    .as_ref()
+                    .and_then(|r| r.get("nick"))
+                    .and_then(Value::as_str)
+                    != Some(name)
+            {
+                for row in clients.iter().map_err(db_err)? {
+                    let (id, value) = row.map_err(db_err)?;
+                    if decode(value.value())?.get("nick").and_then(Value::as_str) == Some(name) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("nickname {name:?} belongs to {}", id.value()),
+                        ));
+                    }
+                }
+            }
+            let seen = Value::Int(roger_wire::hlc::hlc_wall_ms(hlc));
             match existing {
                 None => {
+                    if txn
+                        .open_table(META)
+                        .map_err(db_err)?
+                        .get(format!("retired:{}", chain.id32()).as_str())
+                        .map_err(db_err)?
+                        .is_some()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "identity was retired",
+                        ));
+                    }
                     let inception = chain.inception().to_value();
                     let field = |k: &str| inception.get(k).cloned().unwrap_or(Value::Null);
                     let record = Value::obj(vec![
                         ("enrolled_hlc".to_string(), Value::Int(hlc)),
+                        ("last_seen_ms".into(), seen),
                         ("next_pk_hash_0".to_string(), field("next_pk_hash_0")),
                         ("next_seq".to_string(), Value::Int(1)),
                         ("nick".to_string(), nick.map_or(Value::Null, Value::str)),
@@ -327,14 +408,89 @@ impl PeerDb {
                         .map_err(db_err)?;
                 }
                 Some(rec) => {
+                    let mut updated = set_field(&rec, "last_seen_ms", seen)?;
                     if let Some(n) = nick {
-                        let updated = set_field(&rec, "nick", Value::str(n))?;
-                        clients
-                            .insert(chain.id32(), canon_bytes(&updated)?.as_slice())
-                            .map_err(db_err)?;
+                        updated = set_field(&updated, "nick", Value::str(n))?;
+                    }
+                    clients
+                        .insert(chain.id32(), canon_bytes(&updated)?.as_slice())
+                        .map_err(db_err)?;
+                }
+            }
+        }
+        txn.commit().map_err(db_err)
+    }
+
+    /// Retain proofs, pins and settlements for historical verification. A retired
+    /// key cannot log back in and restart the same mailbox at sequence one.
+    pub(crate) fn unenroll_client(
+        &self,
+        client: &str,
+        force: bool,
+        before: Option<i64>,
+    ) -> io::Result<()> {
+        let conflict = |why| io::Error::new(io::ErrorKind::AlreadyExists, why);
+        let txn = self.db.begin_write().map_err(db_err)?;
+        {
+            let mut clients = txn.open_table(ENROLLED_CLIENTS).map_err(db_err)?;
+            let rec = clients
+                .remove(client)
+                .map_err(db_err)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not enrolled"))?;
+            if let Some(before) = before
+                && last_seen(&decode(rec.value())?) > before
+            {
+                return Err(conflict("identity used recently"));
+            }
+            for table in [ORIGIN_OUTBOX_SENDS, ORIGIN_OUTBOX_OPS] {
+                for row in txn
+                    .open_table(table)
+                    .map_err(db_err)?
+                    .iter()
+                    .map_err(db_err)?
+                {
+                    if str_field(&decode(row.map_err(db_err)?.1.value())?, "from")? == client {
+                        return Err(conflict("pending outbound custody"));
                     }
                 }
             }
+            let mut queue = txn.open_table(MAILBOX_QUEUE).map_err(db_err)?;
+            let envelopes = txn.open_table(ENVELOPES).map_err(db_err)?;
+            for row in queue
+                .range((client, 0)..=(client, u64::MAX))
+                .map_err(db_err)?
+            {
+                let item = decode(row.map_err(db_err)?.1.value())?;
+                if item.get("settled_hlc").is_none_or(Value::is_null) {
+                    if !force {
+                        return Err(conflict("unacknowledged mail"));
+                    }
+                    let key = (str_field(&item, "from")?, str_field(&item, "mail")?);
+                    let saved = decode(
+                        envelopes
+                            .get(key)
+                            .map_err(db_err)?
+                            .ok_or_else(|| db_err("missing envelope"))?
+                            .value(),
+                    )?;
+                    if let Some(blob) = saved.get("envelope").and_then(|v| v.get("blob")) {
+                        crate::blob_store::release(&txn, blob)?;
+                    }
+                }
+            }
+            queue.retain(|(id, _), _| id != client).map_err(db_err)?;
+            txn.open_table(MAILBOX_DEDUP)
+                .map_err(db_err)?
+                .retain(|(id, _, _), _| id != client)
+                .map_err(db_err)?;
+            txn.open_table(SUBS_LOCAL)
+                .map_err(db_err)?
+                .retain(|(id, _), _| id != client)
+                .map_err(db_err)?;
+            txn.open_table(META)
+                .map_err(db_err)?
+                .insert(format!("retired:{client}").as_str(), b"1".as_slice())
+                .map_err(db_err)?;
         }
         txn.commit().map_err(db_err)
     }

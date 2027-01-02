@@ -39,6 +39,8 @@ use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 
+mod retire;
+
 const GREETING_DEADLINE: Duration = Duration::from_secs(30);
 const DEFAULT_HEARTBEAT_MS: u64 = 15_000;
 
@@ -195,7 +197,7 @@ impl AcpBroker {
         ))
     }
 
-    async fn open(&self, node: &Node, peer: &str) -> Result<AcpRoute, Reject> {
+    async fn open(&self, node: &Arc<Node>, peer: &str) -> Result<AcpRoute, Reject> {
         let (peer, target) = match peer.split_once('/') {
             Some((peer, id)) if roger_wire::wire::is_id32(id) => (peer, Some(id)),
             Some(_) => return Err(invalid_frame("expected ACP target client ID32")),
@@ -250,7 +252,7 @@ pub async fn accept_loop(node: Arc<Node>, listener: UnixListener) {
 async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
     let (read, mut write) = tokio::io::split(stream);
     let mut reader = FrameReader::new(read);
-    let session = match tokio::time::timeout(
+    let (session, transient) = match tokio::time::timeout(
         GREETING_DEADLINE,
         authenticate(&node, &mut reader, &mut write),
     )
@@ -265,23 +267,18 @@ async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
         }
     };
 
-    let client_id = match &session {
-        Session::Client(c) => Some(c.id32().to_string()),
-        Session::Owner(_) => None,
-    };
-    if let Some(id) = &client_id {
-        let became_present = {
-            let mut presence = node.presence.lock().unwrap();
-            let count = presence.entry(id.clone()).or_insert(0);
-            *count += 1;
-            *count == 1
-        };
-        if became_present {
-            let n = node.clone();
-            tokio::spawn(async move {
-                let _ = n.publish_board().await;
-            });
-        }
+    let client_id = session
+        .client()
+        .filter(|_| !transient)
+        .map(|c| c.id32().to_owned());
+    if client_id
+        .as_ref()
+        .is_some_and(|id| node.presence.lock().unwrap().get(id) == Some(&1))
+    {
+        let n = node.clone();
+        tokio::spawn(async move {
+            let _ = n.publish_board().await;
+        });
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
@@ -297,6 +294,7 @@ async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
     let acp_inputs: Arc<Mutex<HashMap<i64, mpsc::UnboundedSender<Value>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut tasks = JoinSet::new();
+    let mut retirement = None;
 
     loop {
         while tasks.try_join_next().is_some() {}
@@ -312,6 +310,30 @@ async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
             let _ = tx.send(invalid_frame("requests carry an integer req").frame(None));
             continue;
         };
+        if transient
+            && !matches!(
+                frame_type(&frame),
+                "status"
+                    | "peers"
+                    | "alias"
+                    | "resolve"
+                    | "groups"
+                    | "articles"
+                    | "op_status"
+                    | "unenroll"
+                    | "follow"
+                    | "unfollow"
+            )
+        {
+            let _ = tx.send(unauthorized("transient session").frame(Some(req)));
+            continue;
+        }
+        // A client can retire itself as its final operation. Drain tasks and
+        // release presence first, then perform the same checks as the owner.
+        if client_id.is_some() && frame_type(&frame) == "unenroll" {
+            retirement = Some((frame, req));
+            break;
+        }
         if frame_type(&frame) == "unfollow" {
             let target = frame.get("target_req").and_then(Value::as_i64).unwrap_or(0);
             if let Some(handle) = follows.lock().unwrap().remove(&target) {
@@ -324,6 +346,13 @@ async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
                 ("target_req", Value::Int(target)),
                 ("type", Value::str("unfollowed")),
             ]));
+            continue;
+        }
+        if transient
+            && frame_type(&frame) == "follow"
+            && frame.get("channel").and_then(Value::as_str) != Some("articles")
+        {
+            let _ = tx.send(unauthorized("transient session").frame(Some(req)));
             continue;
         }
         if frame_type(&frame) == "follow" {
@@ -404,8 +433,9 @@ async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
         let node2 = node.clone();
         let session2 = session.clone();
         let tx2 = tx.clone();
+        let broker2 = broker.clone();
         tasks.spawn(async move {
-            let reply = dispatch(&node2, &session2, &frame, req).await;
+            let reply = dispatch(&node2, &session2, &broker2, &frame, req).await;
             let out = reply.unwrap_or_else(|rej| {
                 let err = rej.frame(Some(req));
                 match (frame_type(&frame), frame.get("mail"), err) {
@@ -426,8 +456,6 @@ async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
     }
     while tasks.join_next().await.is_some() {}
     drop(acp_inputs);
-    drop(tx);
-    let _ = writer_task.await;
 
     if let Some(id) = &client_id {
         let departed = {
@@ -451,6 +479,14 @@ async fn serve(node: Arc<Node>, stream: Transport, broker: Arc<AcpBroker>) {
             });
         }
     }
+    if let Some((frame, req)) = retirement {
+        let reply = retire::remove(&node, &session, &frame, req)
+            .await
+            .unwrap_or_else(|e| e.frame(Some(req)));
+        let _ = tx.send(reply);
+    }
+    drop(tx);
+    let _ = writer_task.await;
 }
 
 async fn relay_acp_stream(route: AcpRoute, req: i64, tx: FrameTx, inputs: AcpInputs) {
@@ -546,7 +582,7 @@ async fn authenticate(
     node: &Node,
     reader: &mut FrameReader<tokio::io::ReadHalf<Transport>>,
     write: &mut tokio::io::WriteHalf<Transport>,
-) -> Result<Option<Session>, Reject> {
+) -> Result<Option<(Session, bool)>, Reject> {
     let mut nonce = [0u8; 32];
     fill_os_random(&mut nonce)?;
     let nonce_b64 = b64_encode(&nonce);
@@ -599,14 +635,33 @@ async fn authenticate(
         ),
     };
 
+    let transient = frame.get("transient").and_then(Value::as_bool) == Some(true);
     if chain.home_peer() == Some(node.id32()) {
-        let hlc = node.tick_hlc()?;
-        node.db().enroll_client_with_nick(&chain, hlc, nick)?;
-        Ok(Some(Session::Client(chain)))
+        let mut presence = node.presence.lock().unwrap();
+        if transient {
+            if !node.db().is_enrolled(chain.id32())?
+                || node.db().pin(chain.id32())?.is_none_or(|p| {
+                    p.active_key_seq() != key_seq || p.to_value() != chain.to_value()
+                })
+            {
+                return Err(unauthorized("not the enrolled client key"));
+            }
+        } else {
+            let hlc = node.tick_hlc()?;
+            node.db().enroll_client_with_nick(&chain, hlc, nick)?;
+            *presence.entry(chain.id32().to_owned()).or_default() += 1;
+        }
+        Ok(Some((Session::Client(chain), transient)))
     } else if chain.id32() == node.owner_id32() {
-        let self_chain = node.chain();
-        node.db().init_identity(&self_chain, &chain)?;
-        Ok(Some(Session::Owner(chain)))
+        if transient {
+            chain
+                .verify_against_pin(&node.owner_chain()?, true)
+                .map_err(|_| unauthorized("owner key does not match"))?;
+        } else {
+            let self_chain = node.chain();
+            node.db().init_identity(&self_chain, &chain)?;
+        }
+        Ok(Some((Session::Owner(chain), transient)))
     } else {
         Err(unauthorized(
             "chain is neither homed at this peer nor its owner",
@@ -617,10 +672,33 @@ async fn authenticate(
 async fn dispatch(
     node: &Arc<Node>,
     session: &Session,
+    broker: &AcpBroker,
     frame: &Value,
     req: i64,
 ) -> Result<Value, Reject> {
     match frame_type(frame) {
+        "unenroll" => retire::remove(node, session, frame, req).await,
+        "alias" => {
+            if !matches!(session, Session::Owner(_)) {
+                return Err(unauthorized("only the owner sets peer aliases"));
+            }
+            let peer = req_str(frame, "peer")?;
+            let alias = req_str(frame, "alias")?;
+            if alias.is_empty()
+                || alias.len() > 255
+                || alias.contains(['@', '/'])
+                || alias.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(invalid_frame("invalid alias"));
+            }
+            node.db().update_admission(peer, None, Some(alias), true)?;
+            Ok(obj(vec![
+                ("type", Value::str("alias")),
+                ("peer", Value::str(peer)),
+                ("alias", Value::str(alias)),
+                ("req", Value::Int(req)),
+            ]))
+        }
         "status" => {
             let admitted = node
                 .db()
@@ -634,6 +712,22 @@ async fn dispatch(
                 .into_iter()
                 .map(|(id, rec)| {
                     obj(vec![
+                        (
+                            "connected",
+                            Value::Bool(node.presence.lock().unwrap().contains_key(&id)),
+                        ),
+                        (
+                            "acp_serving",
+                            Value::Bool(
+                                broker
+                                    .listeners
+                                    .lock()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|l| l.client == id),
+                            ),
+                        ),
+                        ("last_seen_ms", Value::Int(crate::peer_db::last_seen(&rec))),
                         ("id", Value::str(id)),
                         ("nick", rec.get("nick").cloned().unwrap_or(Value::Null)),
                     ])
@@ -799,6 +893,31 @@ async fn dispatch(
         }
         "resolve" => crate::mailbox::resolve(node, frame, req),
         "peers" => {
+            if frame.get("reconnect").and_then(Value::as_bool) == Some(true) {
+                if let Some(peer) = frame.get("peer").and_then(Value::as_str) {
+                    node.ensure_peer_connected(peer).await;
+                    node.wait_roster(peer, frame.get("nick").and_then(Value::as_str))
+                        .await?;
+                } else {
+                    node.clone().reconnect_admitted().await;
+                }
+            }
+            let admissions = node
+                .db()
+                .admitted_records()?
+                .into_iter()
+                .map(|(peer, rec)| {
+                    obj(vec![
+                        ("connected", Value::Bool(node.link_to(&peer).is_some())),
+                        ("peer", Value::str(peer)),
+                        ("alias", rec.get("alias").cloned().unwrap_or(Value::Null)),
+                        (
+                            "endpoint",
+                            rec.get("endpoint").cloned().unwrap_or(Value::Null),
+                        ),
+                    ])
+                })
+                .collect();
             let boards: Vec<Value> = node
                 .reachable_boards()?
                 .into_iter()
@@ -825,6 +944,7 @@ async fn dispatch(
                 ("state", Value::str(node.state()?)),
                 ("admitted", Value::Arr(admitted)),
                 ("boards", Value::Arr(boards)),
+                ("admissions", Value::Arr(admissions)),
                 ("req", Value::Int(req)),
             ]))
         }
@@ -1039,10 +1159,10 @@ async fn run_follow(
     }
 
     // 2. Register commit listener BEFORE reading `watermark` (`protocol.md` §6.1).
-    let init_notified = node.commit_notify.notified();
-    tokio::pin!(init_notified);
+    let changed = node.commit_notify.notified();
+    tokio::pin!(changed);
     if !bounded {
-        init_notified.as_mut().enable();
+        changed.as_mut().enable();
     }
 
     // 3. Capture watermark & effective `after`.
@@ -1144,16 +1264,27 @@ async fn run_follow(
     }
 
     let heartbeat = Duration::from_millis(heartbeat_ms);
-    // no-poll: stream scanned-cursor heartbeat
+    // Only a commit resumes reads. Re-arm before scanning for concurrent commits.
+    // no-poll: heartbeat reports the cursor without scanning storage.
     let hb_timer = tokio::time::sleep(heartbeat);
     tokio::pin!(hb_timer);
-    let mut first_wait = Some(init_notified);
-
     loop {
-        let loop_notified = node.commit_notify.notified();
-        tokio::pin!(loop_notified);
-        loop_notified.as_mut().enable();
-
+        tokio::select! {
+            _ = &mut hb_timer => {
+                if tx.send(obj(vec![
+                    ("position", Value::Int(last_scanned as i64)),
+                    ("req", Value::Int(req)),
+                    ("type", Value::str("scanned")),
+                ])).is_err() {
+                    return Ok(());
+                }
+                hb_timer.as_mut().reset(tokio::time::Instant::now() + heartbeat);
+                continue;
+            }
+            _ = &mut changed => {}
+        }
+        changed.set(node.commit_notify.notified());
+        changed.as_mut().enable();
         let (alive, emitted) = drain_channel(
             node,
             session,
@@ -1171,48 +1302,9 @@ async fn run_follow(
             return Ok(());
         }
         if emitted {
-            first_wait = None;
             hb_timer
                 .as_mut()
                 .reset(tokio::time::Instant::now() + heartbeat);
-            continue;
-        }
-
-        if let Some(init) = first_wait.take() {
-            tokio::select! {
-                biased;
-                _ = &mut hb_timer => {
-                    if tx.send(obj(vec![
-                        ("position", Value::Int(last_scanned as i64)),
-                        ("req", Value::Int(req)),
-                        ("type", Value::str("scanned")),
-                    ])).is_err() {
-                        return Ok(());
-                    }
-                    hb_timer
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + heartbeat);
-                }
-                _ = init => {}
-                _ = loop_notified => {}
-            }
-        } else {
-            tokio::select! {
-                biased;
-                _ = &mut hb_timer => {
-                    if tx.send(obj(vec![
-                        ("position", Value::Int(last_scanned as i64)),
-                        ("req", Value::Int(req)),
-                        ("type", Value::str("scanned")),
-                    ])).is_err() {
-                        return Ok(());
-                    }
-                    hb_timer
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + heartbeat);
-                }
-                _ = loop_notified => {}
-            }
         }
     }
 }

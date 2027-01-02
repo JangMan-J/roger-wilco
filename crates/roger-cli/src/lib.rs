@@ -1,11 +1,15 @@
 //! Operator & participant CLI (`design/implementation.md` §§4.1, 5).
 //! Depends strictly on `crates/roger` with zero direct `peer.sock` or crypto wire code.
 
+mod handles;
+mod nearby;
+
 use roger::{
-    Client, Destination, Error, FollowEvent, FollowFilter, FollowOptions, MAX_BLOB_SLICE_BYTES,
-    MailClaimRef, OfferOptions, OwnerAuthority, Payload, Value, b64_encode, canon_string,
-    compact_mail_record, daemon_peers, daemon_status, has_owner_key, is_id32, list_identities,
-    parse_offer_listing, resolve_data_dir, resolve_socket_path, verify_offer_listing,
+    AddressKind, Client, Destination, Error, FollowEvent, FollowFilter, FollowOptions,
+    MAX_BLOB_SLICE_BYTES, MailClaimRef, OfferOptions, OwnerAuthority, Payload, Value, b64_encode,
+    canon_string, compact_mail_record, daemon_peers, daemon_status, has_owner_key, is_id32,
+    list_identities, parse_offer_listing, resolve_address, resolve_data_dir, resolve_socket_path,
+    verify_offer_listing,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
@@ -18,17 +22,21 @@ Usage: roger [options] <command>
 
 Peers
   status              Show your local peer and owner
-  peers               Inspect peers in your network
+  peers               List peers; --reconnect or alias <peer> <name>
   pass                Create a one-time pairing invitation
-  join [URI]          Join a peer using its invitation
+  join [URI | --ssh HOST | --nearby] [--alias NAME]  Pair via pass or trusted SSH
+  who [--reconnect] [--nearby]  List local and remote handles and presence
   leave <peer>        Remove a peer from your local admissions
 
 Identity and mail
   identity create     Create a client identity with its own mailbox
   identity list       List local client identities and nicknames
+  identity use NICK [--auto-suffix]  Reuse or create a mailbox
+  identity remove <id|nick> [--force]  Retire a disconnected mailbox
+  identity prune [--nick NAME | --unused-for 7d]  Remove disconnected mailboxes without custody
   identity rotate     Rotate a client, owner, or peer signing key
-  send                Send a message or file to a client or group
-  inbox               Read or follow incoming mail
+  send [--force]      Send mail; --force allows an ACP listener as recipient
+  inbox [--listen [--once | --count N]]  Read or wait for incoming mail
   ack                 Acknowledge mailbox deliveries
   receipt             Check whether another peer accepted a message
   blob                Read or export an attachment
@@ -51,7 +59,8 @@ Offers
 
 Other
   acpx (alias: acp)   Run, serve or connect ACP agents (roger acpx --help)
-  mcp                 Run the Roger MCP server
+  mcp [--ephemeral [--nick NAME]]  Run the Roger MCP server
+  --id, --as NAME     Local nickname, id or prefix (default: $ROGER_ID)
   --json              Print machine-readable output
   --data-dir DIR      Use a different directory for Roger state
   --socket PATH       Connect to a different Wilco socket
@@ -66,6 +75,8 @@ struct Global {
     data_dir: PathBuf,
     socket: PathBuf,
     json: bool,
+    id: Option<String>,
+    as_nick: bool,
 }
 
 enum CliError {
@@ -87,7 +98,7 @@ impl From<io::Error> for CliError {
 }
 
 pub fn run(args: Vec<String>) -> i32 {
-    let rt = match tokio::runtime::Builder::new_multi_thread()
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
@@ -156,29 +167,24 @@ fn req_opt<T>(opt: Option<T>, flag: &str) -> std::result::Result<T, CliError> {
     opt.ok_or_else(|| CliError::Usage(format!("missing required flag {flag}")))
 }
 
-async fn resolve_client_id(
-    g: &Global,
-    id: Option<String>,
-) -> std::result::Result<String, CliError> {
-    if let Some(id) = id {
-        return Ok(id);
+async fn resolve_client_id(g: &Global) -> Result<String, CliError> {
+    if let Some(name) = &g.id {
+        return Ok(resolve_address(&g.data_dir, &g.socket, AddressKind::Local, name).await?);
     }
-    let ids = list_identities(&g.data_dir, Some(&g.socket)).await?;
-    ids.into_iter().next().map(|one| one.id).ok_or_else(|| {
-        Error::local(
-            "unauthorized",
-            "no local client identity; run `roger identity create`",
-        )
-        .into()
-    })
+    Ok(roger::default_identity(&g.data_dir, &g.socket).await?)
 }
 
-async fn open_client(
-    g: &Global,
-    id: Option<String>,
-) -> std::result::Result<(Client, String), CliError> {
-    let id = resolve_client_id(g, id).await?;
-    let client = Client::open(&g.data_dir, &g.socket, &id).await?;
+async fn open_client(g: &Global) -> Result<(Client, String), CliError> {
+    let client = match g.id.as_deref() {
+        Some(nick) if g.as_nick && !roger::id_prefix(nick) && !nick.contains('@') => {
+            Client::use_nick(&g.data_dir, &g.socket, nick).await?
+        }
+        _ => {
+            let id = resolve_client_id(g).await?;
+            Client::open(&g.data_dir, &g.socket, &id).await?
+        }
+    };
+    let id = client.id().to_owned();
     Ok((client, id))
 }
 
@@ -251,6 +257,8 @@ async fn dispatch(raw_args: Vec<String>) -> std::result::Result<(), CliError> {
     let mut explicit_dir: Option<PathBuf> = None;
     let mut explicit_sock: Option<PathBuf> = None;
     let mut json = false;
+    let mut id = None;
+    let mut as_nick = false;
     let mut rest = Vec::with_capacity(raw_args.len());
 
     let mut it = raw_args.into_iter();
@@ -259,6 +267,17 @@ async fn dispatch(raw_args: Vec<String>) -> std::result::Result<(), CliError> {
             "--data-dir" => explicit_dir = Some(PathBuf::from(take_val(&mut it, "--data-dir")?)),
             "--socket" => explicit_sock = Some(PathBuf::from(take_val(&mut it, "--socket")?)),
             "--json" => json = true,
+            "--id" | "--as" => {
+                if id.is_some() {
+                    return Err(CliError::Usage("choose one of --id and --as".into()));
+                }
+                as_nick = arg == "--as";
+                id = Some(take_val(&mut it, &arg)?);
+            }
+            "--body" | "--nick" | "--header" | "--to" | "--alias" | "--file" => {
+                let val = take_val(&mut it, &arg)?;
+                rest.extend([arg, val]);
+            }
             "-h" | "--help" => return Err(CliError::Help),
             _ => rest.push(arg),
         }
@@ -273,6 +292,8 @@ async fn dispatch(raw_args: Vec<String>) -> std::result::Result<(), CliError> {
         data_dir,
         socket,
         json,
+        id: id.or_else(|| std::env::var("ROGER_ID").ok().filter(|s| !s.is_empty())),
+        as_nick,
     };
 
     let mut it = rest.into_iter();
@@ -291,27 +312,22 @@ async fn dispatch(raw_args: Vec<String>) -> std::result::Result<(), CliError> {
                     .get("admitted")
                     .and_then(Value::as_arr)
                     .map_or(0, <[_]>::len);
-                format!("peer={id} state={state} owner={owner} admitted={admitted}")
+                let mut out = format!(
+                    "self={} peer={id} state={state} owner={owner} admitted={admitted}",
+                    roger::hostname()
+                );
+                for a in roger::local_addresses(&st, &roger::hostname())
+                    .iter()
+                    .filter(|a| a.acp_serving)
+                {
+                    out.push_str(&format!("\n{} ACP-serving {}", a.handle(), &a.id[..12]));
+                }
+                out
             })
         }
-        "peers" => {
-            if it.next().is_some() {
-                return Err(CliError::Usage("peers takes no arguments".into()));
-            }
-            let peers = daemon_peers(&g.data_dir, &g.socket).await?;
-            emit(&g, &peers, || {
-                let self_id = peers.get("self").and_then(Value::as_str).unwrap_or("?");
-                let admitted = peers
-                    .get("admitted")
-                    .and_then(Value::as_arr)
-                    .map_or(0, <[_]>::len);
-                let boards = peers
-                    .get("boards")
-                    .and_then(Value::as_arr)
-                    .map_or(0, <[_]>::len);
-                format!("self={self_id} admitted={admitted} boards={boards}")
-            })
-        }
+        "peers" => handles::peers(&g, it.collect()).await,
+        "who" => handles::who(&g, it.collect()).await,
+
         "pass" => cmd_pass(&g, it).await,
         "join" => cmd_join(&g, it).await,
         "leave" => cmd_leave(&g, it).await,
@@ -364,10 +380,12 @@ async fn cmd_join(
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
     let mut pass: Option<String> = None;
-    let mut client_id: Option<String> = None;
+    let (mut alias, mut ssh, mut nearby) = (None, None, false);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => client_id = Some(take_val(&mut it, "--id")?),
+            "--alias" => alias = Some(take_val(&mut it, "--alias")?),
+            "--ssh" => ssh = Some(take_val(&mut it, "--ssh")?),
+            "--nearby" => nearby = true,
             s if s.starts_with('-') => {
                 return Err(CliError::Usage(format!("unexpected join flag {s:?}")));
             }
@@ -379,24 +397,33 @@ async fn cmd_join(
             }
         }
     }
+    if usize::from(pass.is_some()) + usize::from(ssh.is_some()) + usize::from(nearby) > 1
+        || (nearby && alias.is_some())
+    {
+        return Err(CliError::Usage(
+            "join accepts a pass, --ssh HOST or --nearby".into(),
+        ));
+    }
+    if alias.is_some() && !has_owner_key(&g.data_dir) {
+        return Err(CliError::Usage("--alias requires owner.key".into()));
+    }
+    if nearby {
+        return nearby::join_all(g).await;
+    }
+    if let Some(host) = ssh.as_ref() {
+        pass = Some(nearby::pass(host).await?);
+        if alias.is_none()
+            && has_owner_key(&g.data_dir)
+            && host.parse::<std::net::IpAddr>().is_err()
+        {
+            alias = Some(host.rsplit('@').next().unwrap().to_owned());
+        }
+    }
     let pass = match pass {
         Some(p) => p,
         None => prompt_pass_tty()?,
     };
-    let joined = if let Some(id) = client_id {
-        let client = Client::open(&g.data_dir, &g.socket, &id).await?;
-        client.join(&pass).await?
-    } else if has_owner_key(&g.data_dir) {
-        let owner = OwnerAuthority::open(&g.data_dir, &g.socket).await?;
-        owner.join(&pass).await?
-    } else {
-        let ids = list_identities(&g.data_dir, None).await?;
-        let Some(first) = ids.first() else {
-            return Err(Error::local("unauthorized", "mount owner.key to join").into());
-        };
-        let client = Client::open(&g.data_dir, &g.socket, &first.id).await?;
-        client.join(&pass).await?
-    };
+    let joined = join_one(g, &pass, alias.as_deref()).await?;
     emit(g, &joined, || {
         let peer = joined.get("peer").and_then(Value::as_str).unwrap_or("?");
         let endpoint = joined
@@ -407,7 +434,24 @@ async fn cmd_join(
         format!("joined peer={peer} endpoint={endpoint} state={state}")
     })
 }
-
+async fn join_one(g: &Global, pass: &str, alias: Option<&str>) -> Result<Value, CliError> {
+    let joined = if g.id.is_none() && has_owner_key(&g.data_dir) {
+        OwnerAuthority::open(&g.data_dir, &g.socket)
+            .await?
+            .join(pass)
+            .await?
+    } else {
+        open_client(g).await?.0.join(pass).await?
+    };
+    if let Some(alias) = alias {
+        let peer = joined
+            .get("peer")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::local("invalid_frame", "missing joined peer"))?;
+        roger::alias_peer(&g.data_dir, &g.socket, peer, alias).await?;
+    }
+    Ok(joined)
+}
 fn prompt_pass_tty() -> std::result::Result<String, CliError> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
@@ -452,6 +496,9 @@ async fn cmd_leave(
         ));
     }
     let owner = OwnerAuthority::open(&g.data_dir, &g.socket).await?;
+    if let Some(name) = target {
+        target = Some(resolve_address(&g.data_dir, &g.socket, AddressKind::Peer, &name).await?);
+    }
     let left = owner.leave(target.as_deref()).await?;
     emit(g, &left, || {
         let state = left.get("state").and_then(Value::as_str).unwrap_or("?");
@@ -467,10 +514,12 @@ async fn cmd_identity(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let sub = it
-        .next()
-        .ok_or_else(|| CliError::Usage("expected identity create|list|rotate".into()))?;
+    let sub = it.next().ok_or_else(|| {
+        CliError::Usage("expected identity create|use|list|rotate|remove|prune".into())
+    })?;
     match sub.as_str() {
+        "use" => handles::use_identity(g, it).await,
+        "remove" | "prune" => handles::retire(g, &sub, it).await,
         "create" => {
             let mut nick: Option<String> = None;
             while let Some(arg) = it.next() {
@@ -533,12 +582,10 @@ async fn cmd_identity(
             })
         }
         "rotate" => {
-            let mut client_id: Option<String> = None;
             let mut owner_mode = false;
             let mut peer_mode = false;
-            while let Some(arg) = it.next() {
+            for arg in it {
                 match arg.as_str() {
-                    "--id" => client_id = Some(take_val(&mut it, "--id")?),
                     "--owner" => owner_mode = true,
                     "--peer" => peer_mode = true,
                     other => {
@@ -551,7 +598,7 @@ async fn cmd_identity(
             if owner_mode && peer_mode {
                 return Err(CliError::Usage("specify at most one rotation mode".into()));
             }
-            if client_id.is_some() && (owner_mode || peer_mode) {
+            if g.id.is_some() && (owner_mode || peer_mode) {
                 return Err(CliError::Usage("specify at most one rotation mode".into()));
             }
             if owner_mode {
@@ -580,7 +627,7 @@ async fn cmd_identity(
                 ]);
                 emit(g, &out, || format!("rotated peer {id} key_seq={seq}"))
             } else {
-                let id = resolve_client_id(g, client_id).await?;
+                let id = resolve_client_id(g).await?;
                 let mut client = Client::open(&g.data_dir, &g.socket, &id).await?;
                 let seq = client.rotate().await?;
                 let out = obj(vec![
@@ -603,7 +650,7 @@ async fn cmd_send(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
+    let mut force = false;
     let mut to: Option<String> = None;
     let mut group: Option<String> = None;
     let mut body: Option<String> = None;
@@ -615,7 +662,7 @@ async fn cmd_send(
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
+            "--force" => force = true,
             "--to" => to = Some(take_val(&mut it, "--to")?),
             "--group" => group = Some(take_val(&mut it, "--group")?),
             "--body" => body = Some(take_val(&mut it, "--body")?),
@@ -666,7 +713,15 @@ async fn cmd_send(
         Payload::Blob(blob.as_deref().unwrap())
     };
 
-    let (client, _id) = open_client(g, id).await?;
+    if to.is_some() == group.is_some() {
+        return Err(CliError::Usage(
+            "specify exactly one of --to or --group".into(),
+        ));
+    }
+    if let Some(name) = to {
+        to = Some(roger::mail_recipient(&g.data_dir, &g.socket, &name, force).await?);
+    }
+    let (client, _) = open_client(g).await?;
     let qualified_group = group
         .as_deref()
         .map(|gr| qualify_group(gr, client.home_peer()));
@@ -693,21 +748,37 @@ async fn cmd_inbox(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
     let mut after: u64 = 0;
     let mut limit: u64 = 50;
     let mut listen = false;
+    let mut count = None;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--after" => after = parse_u64(&take_val(&mut it, "--after")?, "--after")?,
             "--limit" => limit = parse_u64(&take_val(&mut it, "--limit")?, "--limit")?,
-            "--listen" => listen = true,
+            "--listen" | "--follow" => listen = true,
+            "--once" | "--count" => {
+                let n = if arg == "--once" {
+                    1
+                } else {
+                    parse_u64(&take_val(&mut it, "--count")?, "--count")?
+                };
+                if n == 0 || count.replace(n).is_some() {
+                    return Err(CliError::Usage(
+                        "choose --once or a positive --count".into(),
+                    ));
+                }
+            }
             other => return Err(CliError::Usage(format!("unexpected inbox flag {other:?}"))),
         }
     }
-    let (client, id) = open_client(g, id).await?;
+    if count.is_some() && !listen {
+        return Err(CliError::Usage(
+            "--once and --count require --listen".into(),
+        ));
+    }
+    let (client, id) = open_client(g).await?;
     if listen {
         let (_, mut stream) = client
             .follow(
@@ -735,6 +806,12 @@ async fn cmd_inbox(
                     )?;
                 }
                 out.flush()?;
+                if let Some(left) = count.as_mut() {
+                    *left -= 1;
+                    if *left == 0 {
+                        return Ok(());
+                    }
+                }
             }
         }
         return Ok(());
@@ -786,12 +863,10 @@ async fn cmd_ack(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
     let mut seq: Option<u64> = None;
     let mut through: Option<u64> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--seq" => seq = Some(parse_u64(&take_val(&mut it, "--seq")?, "--seq")?),
             "--through" => {
                 through = Some(parse_u64(&take_val(&mut it, "--through")?, "--through")?)
@@ -799,7 +874,7 @@ async fn cmd_ack(
             other => return Err(CliError::Usage(format!("unexpected ack flag {other:?}"))),
         }
     }
-    let (client, id) = open_client(g, id).await?;
+    let (client, id) = open_client(g).await?;
     let settled = match (seq, through) {
         (Some(s), None) => {
             client.settle_ack(s).await?;
@@ -826,14 +901,12 @@ async fn cmd_receipt(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
     let mut from: Option<String> = None;
     let mut mail: Option<String> = None;
     let mut authority: Option<String> = None;
     let mut after_recipient: Option<String> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--from" => from = Some(take_val(&mut it, "--from")?),
             "--mail" => mail = Some(take_val(&mut it, "--mail")?),
             "--authority" => authority = Some(take_val(&mut it, "--authority")?),
@@ -845,7 +918,7 @@ async fn cmd_receipt(
             }
         }
     }
-    let (client, id) = open_client(g, id).await?;
+    let (client, id) = open_client(g).await?;
     let from = from.unwrap_or_else(|| id.clone());
     let mail = req_opt(mail, "--mail")?;
     let auth = authority.unwrap_or_else(|| client.home_peer().to_string());
@@ -865,7 +938,6 @@ async fn cmd_blob(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
     let mut root: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut offset: Option<u64> = None;
@@ -873,7 +945,6 @@ async fn cmd_blob(
     let mut authority: Option<String> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--root" => root = Some(take_val(&mut it, "--root")?),
             "--out" => out_path = Some(PathBuf::from(take_val(&mut it, "--out")?)),
             "--offset" => offset = Some(parse_u64(&take_val(&mut it, "--offset")?, "--offset")?),
@@ -890,7 +961,7 @@ async fn cmd_blob(
             other => return Err(CliError::Usage(format!("unexpected blob flag {other:?}"))),
         }
     }
-    let (client, id) = open_client(g, id).await?;
+    let (client, id) = open_client(g).await?;
     let root = req_opt(root, "--root")?;
     let authority = authority.unwrap_or_else(|| client.home_peer().to_string());
     match (out_path.as_deref(), offset, len) {
@@ -950,12 +1021,10 @@ async fn cmd_group(
         .ok_or_else(|| CliError::Usage("missing group subcommand".into()))?;
     match sub.as_str() {
         "create" => {
-            let mut id: Option<String> = None;
             let mut name: Option<String> = None;
             let mut op_id: Option<String> = None;
             while let Some(arg) = it.next() {
                 match arg.as_str() {
-                    "--id" => id = Some(take_val(&mut it, "--id")?),
                     "--name" => name = Some(take_val(&mut it, "--name")?),
                     "--op-id" => op_id = Some(take_val(&mut it, "--op-id")?),
                     other => {
@@ -965,7 +1034,7 @@ async fn cmd_group(
                     }
                 }
             }
-            let (client, _) = open_client(g, id).await?;
+            let (client, _) = open_client(g).await?;
             let res = client
                 .create_group(&req_opt(name, "--name")?, op_id.as_deref())
                 .await?;
@@ -980,12 +1049,10 @@ async fn cmd_group(
             })
         }
         "list" => {
-            let mut id: Option<String> = None;
             let mut peer: Option<String> = None;
             let mut prefix: Option<String> = None;
             while let Some(arg) = it.next() {
                 match arg.as_str() {
-                    "--id" => id = Some(take_val(&mut it, "--id")?),
                     "--peer" => peer = Some(take_val(&mut it, "--peer")?),
                     "--prefix" => prefix = Some(take_val(&mut it, "--prefix")?),
                     other => {
@@ -995,7 +1062,7 @@ async fn cmd_group(
                     }
                 }
             }
-            let (client, _) = open_client(g, id).await?;
+            let client = Client::reader(&g.data_dir, &g.socket, g.id.as_deref()).await?;
             let items = browse_groups(&client, peer.as_deref(), prefix.as_deref()).await?;
             let nicks = client_nicks(&client).await;
             let mut groups = Vec::new();
@@ -1034,14 +1101,12 @@ async fn cmd_group(
             )
         }
         "articles" => {
-            let mut id: Option<String> = None;
             let mut group: Option<String> = None;
             let mut after: u64 = 0;
             let mut limit: u64 = 50;
             let mut follow = false;
             while let Some(arg) = it.next() {
                 match arg.as_str() {
-                    "--id" => id = Some(take_val(&mut it, "--id")?),
                     "--group" => group = Some(take_val(&mut it, "--group")?),
                     "--after" => after = parse_u64(&take_val(&mut it, "--after")?, "--after")?,
                     "--limit" => limit = parse_u64(&take_val(&mut it, "--limit")?, "--limit")?,
@@ -1053,7 +1118,8 @@ async fn cmd_group(
                     }
                 }
             }
-            let (client, id) = open_client(g, id).await?;
+            let client = Client::reader(&g.data_dir, &g.socket, g.id.as_deref()).await?;
+            let id = client.id();
             let group = qualify_group(&req_opt(group, "--group")?, client.home_peer());
             if follow {
                 let (_, mut stream) = client
@@ -1094,7 +1160,7 @@ async fn cmd_group(
             let val = obj(vec![
                 ("articles", Value::Arr(items)),
                 ("group", Value::str(&group)),
-                ("id", Value::str(&id)),
+                ("id", Value::str(id)),
             ]);
             emit(g, &val, || {
                 if articles.is_empty() {
@@ -1108,11 +1174,9 @@ async fn cmd_group(
             })
         }
         "subscribe" | "unsubscribe" => {
-            let mut id: Option<String> = None;
             let mut pattern: Option<String> = None;
             while let Some(arg) = it.next() {
                 match arg.as_str() {
-                    "--id" => id = Some(take_val(&mut it, "--id")?),
                     "--pattern" => pattern = Some(take_val(&mut it, "--pattern")?),
                     other => {
                         return Err(CliError::Usage(format!(
@@ -1121,7 +1185,7 @@ async fn cmd_group(
                     }
                 }
             }
-            let (client, _) = open_client(g, id).await?;
+            let (client, _) = open_client(g).await?;
             let pat = qualify_group(&req_opt(pattern, "--pattern")?, client.home_peer());
             let res = if sub == "subscribe" {
                 client.subscribe(&pat).await?
@@ -1131,18 +1195,12 @@ async fn cmd_group(
             emit(g, &res, || format!("{sub}d pattern={pat}"))
         }
         "subscriptions" => {
-            let mut id: Option<String> = None;
-            while let Some(arg) = it.next() {
-                match arg.as_str() {
-                    "--id" => id = Some(take_val(&mut it, "--id")?),
-                    other => {
-                        return Err(CliError::Usage(format!(
-                            "unexpected group subscriptions flag {other:?}"
-                        )));
-                    }
-                }
+            if let Some(other) = it.next() {
+                return Err(CliError::Usage(format!(
+                    "unexpected group subscriptions flag {other:?}"
+                )));
             }
-            let (client, id) = open_client(g, id).await?;
+            let (client, id) = open_client(g).await?;
             let patterns = client.subscriptions().await?;
             let val = obj(vec![
                 ("id", Value::str(&id)),
@@ -1160,12 +1218,10 @@ async fn cmd_group(
             })
         }
         "ack-gap" => {
-            let mut id: Option<String> = None;
             let mut group: Option<String> = None;
             let mut through: Option<u64> = None;
             while let Some(arg) = it.next() {
                 match arg.as_str() {
-                    "--id" => id = Some(take_val(&mut it, "--id")?),
                     "--group" => group = Some(take_val(&mut it, "--group")?),
                     "--through" => {
                         through = Some(parse_u64(&take_val(&mut it, "--through")?, "--through")?)
@@ -1177,7 +1233,7 @@ async fn cmd_group(
                     }
                 }
             }
-            let (client, _) = open_client(g, id).await?;
+            let (client, _) = open_client(g).await?;
             let gr = qualify_group(&req_opt(group, "--group")?, client.home_peer());
             let th = req_opt(through, "--through")?;
             let res = client.ack_gap(&gr, th).await?;
@@ -1274,17 +1330,16 @@ async fn browse_groups(
 }
 
 async fn cmd_offers(g: &Global, mut it: std::vec::IntoIter<String>) -> Result<(), CliError> {
-    let (mut id, mut peer, mut group) = (None, None, None);
+    let (mut peer, mut group) = (None, None);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--peer" => peer = Some(take_val(&mut it, "--peer")?),
             "--group" => group = Some(take_val(&mut it, "--group")?),
             other => return Err(CliError::Usage(format!("unexpected offers flag {other:?}"))),
         }
     }
 
-    let (client, _) = open_client(g, id).await?;
+    let client = Client::reader(&g.data_dir, &g.socket, g.id.as_deref()).await?;
     let groups = browse_groups(&client, peer.as_deref(), group.as_deref()).await?;
     let nicks = client_nicks(&client).await;
     let mut offers = Vec::new();
@@ -1391,7 +1446,6 @@ async fn cmd_offer(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
     let mut host: Option<String> = None;
     let mut op_id: Option<String> = None;
     let mut ttl_ms: Option<i64> = None;
@@ -1403,7 +1457,6 @@ async fn cmd_offer(
     let mut mail: Option<String> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--host" => host = Some(take_val(&mut it, "--host")?),
             "--op-id" => op_id = Some(take_val(&mut it, "--op-id")?),
             "--ttl-ms" => ttl_ms = Some(parse_i64(&take_val(&mut it, "--ttl-ms")?, "--ttl-ms")?),
@@ -1430,7 +1483,7 @@ async fn cmd_offer(
     } else {
         blob.as_deref().map(Payload::Blob)
     };
-    let (client, id) = open_client(g, id).await?;
+    let (client, id) = open_client(g).await?;
     let host = host.unwrap_or_else(|| client.home_peer().to_string());
     let group = group.map(|gr| qualify_group(&gr, client.home_peer()));
     let outcome = client
@@ -1499,14 +1552,12 @@ async fn cmd_claim(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
     let mut host: Option<String> = None;
     let mut issuer: Option<String> = None;
     let mut offer: Option<String> = None;
     let mut op_id: Option<String> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--host" => host = Some(take_val(&mut it, "--host")?),
             "--issuer" => issuer = Some(take_val(&mut it, "--issuer")?),
             "--offer" => offer = Some(take_val(&mut it, "--offer")?),
@@ -1514,7 +1565,7 @@ async fn cmd_claim(
             other => return Err(CliError::Usage(format!("unexpected claim flag {other:?}"))),
         }
     }
-    let (client, id) = open_client(g, id).await?;
+    let (client, id) = open_client(g).await?;
     let host = host.unwrap_or_else(|| client.home_peer().to_string());
     let issuer = issuer.unwrap_or_else(|| id.clone());
     let res = client
@@ -1532,20 +1583,18 @@ async fn cmd_close(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
     let mut host: Option<String> = None;
     let mut offer: Option<String> = None;
     let mut op_id: Option<String> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--host" => host = Some(take_val(&mut it, "--host")?),
             "--offer" => offer = Some(take_val(&mut it, "--offer")?),
             "--op-id" => op_id = Some(take_val(&mut it, "--op-id")?),
             other => return Err(CliError::Usage(format!("unexpected close flag {other:?}"))),
         }
     }
-    let (client, _) = open_client(g, id).await?;
+    let (client, _) = open_client(g).await?;
     let host = host.unwrap_or_else(|| client.home_peer().to_string());
     let res = client
         .close(&host, &req_opt(offer, "--offer")?, op_id.as_deref())
@@ -1557,13 +1606,11 @@ async fn cmd_op_status(
     g: &Global,
     mut it: std::vec::IntoIter<String>,
 ) -> std::result::Result<(), CliError> {
-    let mut id: Option<String> = None;
     let mut host: Option<String> = None;
     let mut from: Option<String> = None;
     let mut op_id: Option<String> = None;
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "--id" => id = Some(take_val(&mut it, "--id")?),
             "--host" => host = Some(take_val(&mut it, "--host")?),
             "--from" => from = Some(take_val(&mut it, "--from")?),
             "--op-id" => op_id = Some(take_val(&mut it, "--op-id")?),
@@ -1574,7 +1621,7 @@ async fn cmd_op_status(
             }
         }
     }
-    let (client, id) = open_client(g, id).await?;
+    let (client, id) = open_client(g).await?;
     let host = host.unwrap_or_else(|| client.home_peer().to_string());
     let from = from.unwrap_or_else(|| id.clone());
     let res = client

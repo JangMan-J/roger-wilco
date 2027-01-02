@@ -20,7 +20,7 @@ Default data directory (`--data-dir` or `$ROGER_DATA_DIR`, falling back to `$XDG
 │   ├── chunks/<aa>/<sha256>        # immutable content-addressed chunk files (first byte hex fanout)
 │   └── manifests/<root_sha256>     # immutable verified binary manifests (36 * chunk_count bytes, >500 chunks)
 └── clients/
-    ├── <id32>.lock                 # 0600 exclusive lock for standalone client store access
+    ├── <id32>.lock                 # 0600 exclusive lock per store operation, not per stream
     ├── <id32>.key                  # 0600 client active secret key + next secret key (immutable home_peer)
     └── <id32>.redb                 # redb 5.0 client store (pending sends/ops/joins, settled deliveries, cursors)
 ```
@@ -51,8 +51,8 @@ Keys use fixed-width big-endian integers (`u64`, `i64`, `[u8; 32]`) and UTF-8 st
 | Table (`TableDefinition`) | Key type | Value layout | Purpose |
 | --- | --- | --- | --- |
 | `META` | `&str` | `&[u8]` | `"self_chain"`, `"owner_chain"`, `"hlc_last"` (`i64`), `"last_leave_hlc"` (`i64`), `"host_clock_hwm_ms"` (`i64`), `"default_offer_ttl_ms"` (`i64`) |
-| `ADMITTED_PEERS` | `&str` (`peer_id32`) | `C({admitted_hlc,endpoint,peer})` | Mutual peer admissions; `len() == 0` is **free**, `len() >= 1` is **bound** |
-| `ENROLLED_CLIENTS` | `&str` (`client_id32`) | `C({enrolled_hlc,next_pk_hash_0,next_seq,nick,pk_0})` | Locally enrolled home clients and per-mailbox monotonic `next_seq` counter (`starts at 1`) |
+| `ADMITTED_PEERS` | `&str` (`peer_id32`) | `C({admitted_hlc,endpoint,peer,[alias]})` | Mutual peer admissions; `len() == 0` is **free**, `len() >= 1` is **bound** |
+| `ENROLLED_CLIENTS` | `&str` (`client_id32`) | `C({enrolled_hlc,[last_seen_ms],next_pk_hash_0,next_seq,nick,pk_0})` | Locally enrolled home clients and per-mailbox monotonic `next_seq` counter (`starts at 1`) |
 | `PINS` | `&str` (`id32`) | `C(KeyChain)` | Verified monotonic key histories for daemons, owners, and remote cell clients |
 | `ENVELOPES` | `(&str, &str)` (`from, mail`) | `C({accepted_hlc,accepted_reply,envelope,envelope_sha256,[group,article]})` | Lifetime Mail deduplication, full verified envelope, and signed `accepted` proof |
 | `MAILBOX_QUEUE` | `(&str, u64)` (`client_id32, seq`) | `C({from,mail,[group,article],settled_hlc})` | Ordered home-client delivery queue (`settled_hlc: null` while unsettled) |
@@ -78,7 +78,7 @@ Keys use fixed-width big-endian integers (`u64`, `i64`, `[u8; 32]`) and UTF-8 st
 
 | Table (`TableDefinition`) | Key type | Value layout | Purpose |
 | --- | --- | --- | --- |
-| `CLIENT_META` | `&str` | `&[u8]` | `"chain"`, `"hlc_last"` (`i64`), `"next_out_order"` (`u64`) |
+| `CLIENT_META` | `&str` | `&[u8]` | `"chain"`, `"nick"`, `"hlc_last"` (`i64`), `"next_out_order"` (`u64`) |
 | `PENDING_SENDS` | `(&str, u64)` (`target_peer, order`) | `C({blob_source,envelope_sha256,from,mail,send_frame})` | Committed outbound Mail waiting for signed `accepted`/`receipt` from `target_peer` |
 | `SEND_OUTBOX_INDEX` | `(&str, &str)` (`from, mail`) | `(&str, u64)` (`target_peer, order`) | Secondary lookup by Mail identity |
 | `SENT_PROOFS` | `(&str, &str)` (`from, mail`) | `C({accepted_or_receipt,envelope_sha256,target_peer})` | Verified custody proofs retained after clearing `PENDING_SENDS` |
@@ -161,25 +161,31 @@ wilco [--data-dir <dir>] [--socket <peer.sock>] [--bind <ip:port>] [--no-discove
 
 # Client & MCP executable (`roger` — owner.key when present authorizes pass / bound join / leave)
 roger status
-roger peers                                                 # lists admitted peers + reachable .peer cell graph
+roger peers [--reconnect]
+roger peers alias <peer> <name>
+roger who [--reconnect] [--nearby]
 roger pass [--ttl-ms <ms>]                                  # owner.key required; prints <slot>-<phrase> and rpp:// URI
-roger join [<pass-or-uri>] [--id <client-id32>]             # client-signed when free, or owner.key (prompts on TTY if pass omitted)
+roger join [<pass-or-uri> | --ssh <host>] [--alias <name>] [--id <client>]
+roger join --nearby
 roger leave [<peer-id32> | --all]                           # owner.key required
 
 roger identity create [--nick <name>]
+roger identity use <nick> [--auto-suffix]
+roger identity remove <client> [--force]
+roger identity prune [--nick <name>] [--unused-for <duration>]
 roger identity list
 roger identity rotate [--id <client-id32> | --owner | --peer]
 
-roger send --id <client-id32> (--to <id32> | --group <peer.local>) (--body <text> | --file <path> | --blob <root_sha256>)
+roger send [--as <client>] [--force] (--to <recipient> | --group <peer.local>) (--body <text> | --file <path> | --blob <root_sha256>)
            [--mail <mail-id>] [--header <k=v>]... [--claim <host>/<issuer>/<offer>]
-roger inbox --id <client-id32> [--after <seq>] [--limit <1..200>] [--listen]
+roger inbox --id <client-id32> [--after <seq>] [--limit <1..200>] [--listen [--once | --count <n>]]
 roger ack --id <client-id32> (--seq <n> | --through <n>)
 roger receipt --id <client-id32> --from <id32> --mail <mail-id> [--authority <peer-id32>] [--after-recipient <id32>]
 roger blob --id <client-id32> --root <root_sha256> (--out <path> | --offset <u64> --len <1..65536>) [--authority <peer-id32>]
 
 roger group create --id <client-id32> --name <local-name> [--op-id <id>]
-roger group list --id <client-id32> [--peer <peer-id32>] [--prefix <seg-prefix>]
-roger group articles --id <client-id32> --group <peer.local> [--after <n>] [--limit <1..500>] [--follow]
+roger group list [--id <client>] [--peer <peer>] [--prefix <seg-prefix>]
+roger group articles [--id <client>] --group <peer.local> [--after <n>] [--limit <1..500>] [--follow]
 roger group subscribe --id <client-id32> --pattern <peer.pattern>
 roger group unsubscribe --id <client-id32> --pattern <peer.pattern>
 roger group subscriptions --id <client-id32>
@@ -191,7 +197,14 @@ roger close --id <client-id32> --host <peer-id32> --offer <offer-id> [--op-id <i
 roger op-status --id <client-id32> --host <peer-id32> --from <id32> --op-id <id>
 
 roger mcp [--data-dir <dir>] [--socket <path>] [--id <id32>] [--http <127.0.0.1:port>] [--endpoint </mcp>] [--allow-origin <origin>]...
+roger mcp --ephemeral [--nick <pattern>]
 ```
+
+Local selection accepts a nickname, a unique hex prefix (8+ digits) or a full ID. `--id` and `--as` override `ROGER_ID`. With no selector, mailbox commands require one unlocked, non-ACP mailbox. `status`, `peers`, group browsing and offer browsing use transient authentication without opening a client database or advertising presence.
+
+For `nick@peer`, resolve the peer by local alias, prefix or ID. A missing nickname at an admitted peer requests a dial and waits on board commits up to the roster deadline. Concurrent demands share the dial. The daemon tries signed board endpoints before the admission endpoint and saves a verified address. Aliases stay in local storage.
+
+`unenroll` on local IPC accepts the owner or the mailbox itself. The daemon excludes active sessions and checks store locks, local pending sends and operations, origin outboxes and unsettled mail. Force bypasses only mail settlement. The removal transaction drops enrollment, subscriptions, queue and dedup rows, and records a retired ID in `META` to prevent sequence reuse. The daemon republishes the roster and removes the key, database and lock. Unfiltered prune applies these checks to all enrollments accessible to the caller.
 
 ### 4.2 `roger mcp` (`MCP 2026-07-28`) surface
 
@@ -201,16 +214,17 @@ HTTP checks the bind and peer addresses for loopback and rejects an `Origin` out
 
 **Requests.** Use `server/discover` for capabilities. Modern requests carry `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities` in `params._meta`. HTTP routing headers `MCP-Protocol-Version`, `Mcp-Method` and, for named calls, `Mcp-Name` identify the same operation as the body. The compatibility path accepts `initialize` for `2025-11-25`. List results use `nextCursor`; catalog pages are private with `ttlMs: 0`.
 
-**Tools.** `tools/list` exposes the same input and output schemas with or without `owner.key`. Pass a 64-character lowercase hexadecimal client `id` to identity-scoped tools. Schema errors return `-32602`; domain errors return `isError: true` with a structured `error`. A join elicitation retry carries the original arguments, a single-use `requestState` valid for five minutes and `inputResponses.pass`.
+**Tools.** `tools/list` exposes the same input and output schemas with or without `owner.key`. Identity-scoped tools accept a local nickname, prefix or full `id`. Stdio `--ephemeral` reserves a fresh `{harness}-{cwd}` nickname with a numeric suffix on collision. The pooled client supplies the default for tools and streams. EOF drains requests, cancels streams and attempts `unenroll` without force. Schema errors return `-32602`; domain errors return `isError: true` with a structured `error`. A join elicitation retry carries the original arguments, a single-use `requestState` valid for five minutes and `inputResponses.pass`.
 
 | MCP Tool | Key parameters | Behavior & return (`structuredContent`) |
 | --- | --- | --- |
 | `status` | optional `id` | Inspect home peer state, admissions and clients. The result’s `id` identifies the peer. |
-| `identity` | `action: "list" \| "create" \| "rotate"`, optional `id`, `nick` | Lists local enrolled client `id32`s (and whether local `owner.key` is mounted), creates a locally enrolled client on the home daemon, or rotates `<id32>.key`. |
+| `identity` | `action: "list" \| "create" \| "use" \| "rotate" \| "remove" \| "prune"` | Manage local mailboxes. `remove` takes `id` and optional `force`; `prune` accepts `nick` and `unused_for_ms`. |
 | `pass` | optional `ttl_ms` | Requires mounted `owner.key` (returns `unauthorized` otherwise); opens a pass on the home daemon and returns `{slot, phrase, uri, expires_ms}`. |
 | `join` | optional `id`, optional `pass` | If `pass` is omitted, triggers `SEP-2322` `elicitation/create` asking for `<slot>-<phrase>` or `rpp://` URI. Signs `rpp-join/1` with `owner.key` when mounted (required when `bound`) or `clients/<id>.key` when `free`, pairs, and returns `{peer, endpoint, state: "bound"}`. |
 | `leave` | optional `peer` | Requires mounted `owner.key` (returns `unauthorized` otherwise); signs `rpp-leave/1`, removes one or all peer admissions, and returns `{removed, state}`. |
-| `peers` | optional `id` | Returns `{self, admitted[], boards[]}` from the home daemon. |
+| `peers` | optional `id`, `reconnect`, `peer`, `alias` | Lists admissions and boards; the owner can set a local alias. |
+| `who` | optional `reconnect` | Lists handles, presence and local ACP listeners. |
 | `send` | `id`, `to` or `group`, `body` or `file` or `root_sha256`, optional `mail`, `headers`, `claim` | Auto-selects `body` (`<= 16,384` UTF-8 B) vs. `blob` (`> 16,384` B). Inline sends return `{id, mail, envelope_sha256, status: "accepted" \| "queued", proof}`; large `file` uploads spawn an async `SEP-2663` Task (`{id, mail, taskId, status: "working"}`) resolving to the verified `accepted` or `queued` proof. |
 | `inbox` | `id`, optional `after`, `limit` | Non-settling page from the home mailbox (`{id, messages[], next_after, high_water, has_more}`), delivering compact blob descriptors `{root_sha256, total_bytes, chunk_count}`. |
 | `ack` | `id`, `seq` or `through_seq` | Verifies the record and any required blob bytes for the covered deliveries are durable locally (either in `<id>.redb` / `blobs/` or previously written via `blob`), sends `ack` / `ack_through`, and returns `{id, settled_through}`. |
@@ -219,7 +233,7 @@ HTTP checks the bind and peer addresses for loopback and rejects an `Origin` out
 | `group` | `id`, `action: "create" \| "list" \| "articles" \| "subscribe" \| "unsubscribe" \| "subscriptions" \| "ack_gap"`, `group` / `name` / `pattern`, optional `op_id`, `after`, `limit`, `through_article` | Executes the corresponding §4 group operation; `articles` returns verified author + `rpp-art/1` proofs and compact blob descriptors. |
 | `offer` | `id`, `action: "open" \| "claim" \| "close" \| "status"`, `host`, optional `op_id`, `issuer`, `offer`, `ttl_ms`, `body`, `file`, `root_sha256`, `group`, `publish`, `mail` | Executes `op` (`offer`, `claim`, `close`) or non-mutating `op_status`, returning verified `rpp-outcome/1` `proof` (plus `opening` on `claimed`/`closed`). On `open`, attaches optional inline body or blob (spawning a `SEP-2663` Task for large files when declared) and publishes a listing article to `group` by default, reporting `opening` and `publication` separately. |
 
-**Named events.** `events/list` describes the push and poll filters. Pass `arguments.id` or configure the event default with `--id`. An explicit ID takes precedence. The flag does not restrict access to other identities.
+**Named events.** `events/list` describes the push and poll filters. Pass `arguments.id` or configure the session default with `--id` or `--ephemeral`. An explicit ID takes precedence. The flag does not restrict access to other identities.
 
 | Event | Native channel | Selection |
 | --- | --- | --- |

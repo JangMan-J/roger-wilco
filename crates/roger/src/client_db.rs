@@ -42,6 +42,7 @@ const TRANSFER_EVENTS: TableDefinition<u64, (&str, &[u8])> =
 const TRANSFER_HISTORY: u64 = 1024;
 
 pub(super) const META_CHAIN: &str = "chain";
+const META_NICK: &str = "nick";
 const META_HLC_LAST: &str = "hlc_last";
 const META_NEXT_OUT_ORDER: &str = "next_out_order";
 
@@ -112,9 +113,48 @@ pub(crate) struct PendingOp {
 
 pub(crate) struct ClientDb {
     pub(super) db: Database,
+    // Drop redb before releasing the interprocess lock.
+    _lock: Option<std::fs::File>,
 }
 
 impl ClientDb {
+    pub fn existing(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            db: Database::open(path).map_err(db_err)?,
+            _lock: None,
+        })
+    }
+
+    pub fn acquire(path: &Path) -> io::Result<Self> {
+        let lock = super::wait_lock(&path.with_extension("lock"))?;
+        let db = Database::open(path).map_err(db_err)?;
+        Ok(Self {
+            db,
+            _lock: Some(lock),
+        })
+    }
+
+    pub fn nick(&self) -> io::Result<Option<String>> {
+        let txn = self.db.begin_read().map_err(db_err)?;
+        let meta = txn.open_table(CLIENT_META).map_err(db_err)?;
+        meta.get(META_NICK)
+            .map_err(db_err)?
+            .map(|v| String::from_utf8(v.value().to_vec()).map_err(db_err))
+            .transpose()
+    }
+
+    pub fn cache_nick(&self, nick: &str) -> io::Result<()> {
+        if self.nick()?.as_deref() != Some(nick) {
+            let txn = self.db.begin_write().map_err(db_err)?;
+            txn.open_table(CLIENT_META)
+                .map_err(db_err)?
+                .insert(META_NICK, nick.as_bytes())
+                .map_err(db_err)?;
+            txn.commit().map_err(db_err)?;
+        }
+        Ok(())
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::initialize(Database::create(path).map_err(db_err)?)
     }
@@ -159,7 +199,7 @@ impl ClientDb {
             }
         }
         txn.commit().map_err(db_err)?;
-        Ok(Self { db })
+        Ok(Self { db, _lock: None })
     }
 
     pub fn tick_hlc(&self) -> io::Result<i64> {

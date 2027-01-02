@@ -16,10 +16,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-const ID_PATTERN: &str = "^[0-9a-f]{64}$";
-
 fn id_prop() -> Value {
-    json!({"type": "string", "pattern": ID_PATTERN, "description": "Local client identity (id32)."})
+    json!({"type":"string","minLength":1,"description":"Local nickname, unique hex prefix (8+ digits), or id32."})
 }
 
 // Stable, action-independent result fields. Additional fields carry the
@@ -35,6 +33,7 @@ fn output_schema(name: &str) -> Value {
             ],
             &[],
         ),
+        "who" => (&[("clients", "array")], &["clients"]),
         "status" => (
             &[
                 ("state", "string"),
@@ -128,7 +127,7 @@ fn output_schema(name: &str) -> Value {
     }
     let success = match name {
         "identity" => {
-            json!({"anyOf":[{"required":["identities","owner_key"]},{"required":["id","key_seq"]}]})
+            json!({"anyOf":[{"required":["identities","owner_key"]},{"required":["id","key_seq"]},{"required":["removed"]},{"required":["client"]}]})
         }
         "blob" => {
             json!({"required":["id"],"anyOf":[{"required":["path","total_bytes"]},{"required":["offset","length","data_base64"]}]})
@@ -200,11 +199,12 @@ fn definitions() -> Vec<Value> {
         ),
         tool(
             "identity",
-            "List local identities, create one enrolled at the home peer, or rotate a key.",
+            "List, create, reuse by nick, rotate or remove a mailbox. Unfiltered prune deletes all eligible disconnected mailboxes, including persistent keys and local history.",
             json!({
-                "action": {"type": "string", "enum": ["list", "create", "rotate"]},
+                "action": {"type": "string", "enum": ["list","create","use","rotate","remove","prune"]},
                 "id": id_prop(),
-                "nick": s("Optional nickname for a new identity."),
+                "nick": s("Nickname for create, use or prune."),
+                "force":{"type":"boolean"}, "unused_for_ms":n("Minimum time since last authentication for pruning."),
             }),
             &["action"],
         ),
@@ -228,8 +228,14 @@ fn definitions() -> Vec<Value> {
         ),
         tool(
             "peers",
-            "Show the home peer, its admitted peers and reachable boards.",
-            json!({"id": id_prop()}),
+            "Show peers, reconnect, or set a local alias.",
+            json!({"id": id_prop(),"peer":s("Peer id, prefix or alias."),"alias":s("New local alias."),"reconnect":{"type":"boolean"}}),
+            &[],
+        ),
+        tool(
+            "who",
+            "List client handles, presence and local ACP listeners.",
+            json!({"reconnect":{"type":"boolean"}}),
             &[],
         ),
         tool(
@@ -237,7 +243,9 @@ fn definitions() -> Vec<Value> {
             "Sign, store and send direct Mail (`to`) or a group post (`group`). Text up to 16,384 bytes goes inline; larger files run as a task.",
             json!({
                 "id": id_prop(),
-                "to": s("Recipient address (id32)."),
+                "as":id_prop(),
+                "force": {"type":"boolean","description":"Allow sending to a local ACP listener."},
+                "to": s("Recipient id, prefix, nick or nick@peer."),
                 "group": s("Concrete group <peer>.<name>."),
                 "body": s("Text body."),
                 "file": s("Local file path."),
@@ -246,19 +254,19 @@ fn definitions() -> Vec<Value> {
                 "headers": {"type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}},
                 "claim": {"type": "object", "properties": {"host": {"type": "string"}, "issuer": {"type": "string"}, "offer": {"type": "string"}}},
             }),
-            &["id"],
+            &[],
         ),
         tool(
             "inbox",
             "Read a non-settling mailbox page; verified items are stored locally so they can be acknowledged.",
             json!({"id": id_prop(), "after": n("Read after this sequence."), "limit": n("1-200 items.")}),
-            &["id"],
+            &[],
         ),
         tool(
             "ack",
             "Settle stored deliveries at the home peer (`seq`, or the contiguous prefix through `through_seq`).",
             json!({"id": id_prop(), "seq": n("One sequence."), "through_seq": n("Contiguous prefix end.")}),
-            &["id"],
+            &[],
         ),
         tool(
             "receipt",
@@ -270,7 +278,7 @@ fn definitions() -> Vec<Value> {
                 "authority": s("Accepting peer id32 (default: home peer)."),
                 "after_recipient": s("Settlement page cursor."),
             }),
-            &["id", "from", "mail"],
+            &["from", "mail"],
         ),
         tool(
             "blob",
@@ -283,7 +291,7 @@ fn definitions() -> Vec<Value> {
                 "length": {"type": "integer", "minimum": 1, "maximum": 65536},
                 "authority": s("Peer holding the blob."),
             }),
-            &["id", "root_sha256"],
+            &["root_sha256"],
         ),
         tool(
             "group",
@@ -301,7 +309,7 @@ fn definitions() -> Vec<Value> {
                 "limit": n("1-500 articles."),
                 "through_article": n("Gap acknowledged through."),
             }),
-            &["id", "action"],
+            &["action"],
         ),
         tool(
             "offer",
@@ -322,7 +330,7 @@ fn definitions() -> Vec<Value> {
                 "publish": {"type": "boolean", "description": "Open: publish listing article to group (default: true when group is named)."},
                 "mail": s("Open: optional Mail ID for the listing article (reused on retry)."),
             }),
-            &["id", "action", "host"],
+            &["action", "host"],
         ),
     ]
 }
@@ -437,13 +445,18 @@ pub(crate) async fn call(engine: &Arc<McpEngine>, params: &Value) -> protocol::R
             return Err((crate::INTERNAL_ERROR, format!("invalid {name} result")));
         }
         match name {
-            "identity" if args["action"] == "create" => {
+            "identity"
+                if matches!(
+                    args["action"].as_str(),
+                    Some("create" | "use" | "remove" | "prune")
+                ) =>
+            {
                 let _ = engine.changes.send(Change::ResourceList);
             }
             "ack" => {
                 let _ = engine.changes.send(Change::Updated(format!(
                     "roger://{}/inbox",
-                    args["id"].as_str().unwrap()
+                    output["id"].as_str().unwrap()
                 )));
             }
             _ => {}
@@ -467,6 +480,7 @@ async fn execute(engine: &Arc<McpEngine>, params: &Value) -> Value {
         "join" => return join(engine, params, &args, caps).await,
         "leave" => leave(engine, &args).await,
         "peers" => peers(engine, &args).await,
+        "who" => who(engine, &args).await,
         "send" => send(engine, &args, caps).await,
         "inbox" => inbox(engine, &args).await,
         "ack" => ack(engine, &args).await,
@@ -488,9 +502,14 @@ async fn client_for(
     engine: &Arc<McpEngine>,
     args: &Value,
 ) -> Result<(String, Arc<Client>), ToolError> {
-    let id = need(args, "id")?.to_string();
-    let client = engine.client(&id).await?;
-    Ok((id, client))
+    let client = match arg_str(args, "id").or(engine.event_id.as_deref()) {
+        Some(id) => engine.client(id).await?,
+        None => {
+            let id = roger::default_identity(&engine.data_dir, &engine.socket).await?;
+            engine.client(&id).await?
+        }
+    };
+    Ok((client.id().to_owned(), client))
 }
 
 async fn owner(engine: &Arc<McpEngine>) -> Result<OwnerAuthority, ToolError> {
@@ -515,18 +534,82 @@ async fn identity(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
                 .collect();
             Ok(json!({"identities": ids, "owner_key": engine.owner_key_present()}))
         }
-        "create" => {
-            let client =
-                Client::create_with_nick(&engine.data_dir, &engine.socket, arg_str(args, "nick"))
-                    .await?;
-            let client = engine.adopt(client).await;
+        "prune" => {
+            if args.get("id").is_some() || args["force"] == true || args["nick"] == "" {
+                return Err(bad(
+                    "prune accepts a non-empty nick or unused_for_ms, not id or force",
+                ));
+            }
+            let before = arg_u64(args, "unused_for_ms")?
+                .map(|age| roger::now_unix_ms().map(|now| now - age as i64))
+                .transpose()?;
+            Ok(to_json(
+                &roger::prune_identities(
+                    &engine.data_dir,
+                    &engine.socket,
+                    arg_str(args, "nick"),
+                    before,
+                )
+                .await?,
+            ))
+        }
+        "remove" => {
+            let id = roger::resolve_address(
+                &engine.data_dir,
+                &engine.socket,
+                roger::AddressKind::Local,
+                need(args, "id")?,
+            )
+            .await?;
+            let force = args["force"] == true;
+            let mut pool = engine.clients.lock().await;
+            if let Some(client) = pool.remove(&id) {
+                match Arc::try_unwrap(client) {
+                    Ok(client) => {
+                        drop(pool);
+                        return Ok(to_json(&client.unenroll(force).await?));
+                    }
+                    Err(client) => {
+                        pool.insert(id, client);
+                        return Err(
+                            roger::Error::local("conflict", "active streams or transfers").into(),
+                        );
+                    }
+                }
+            }
+            drop(pool);
+            Ok(to_json(
+                &roger::remove_identity(&engine.data_dir, &engine.socket, &id, force, None).await?,
+            ))
+        }
+        "use" | "create" => {
+            let client = if args["action"] == "use" {
+                engine.use_nick(need(args, "nick")?).await?
+            } else {
+                engine
+                    .adopt(
+                        Client::create_with_nick(
+                            &engine.data_dir,
+                            &engine.socket,
+                            arg_str(args, "nick"),
+                        )
+                        .await?,
+                    )
+                    .await
+            };
             Ok(
                 json!({"id": client.id(), "home_peer": client.home_peer(), "key_seq": client.key_seq()}),
             )
         }
         "rotate" => {
-            let id = need(args, "id")?;
-            let mut client = engine.take(id).await?;
+            let id = roger::resolve_address(
+                &engine.data_dir,
+                &engine.socket,
+                roger::AddressKind::Local,
+                need(args, "id")?,
+            )
+            .await?;
+            let mut client = engine.take(&id).await?;
             let key_seq = client.rotate().await?;
             engine.adopt(client).await;
             Ok(json!({"id": id, "key_seq": key_seq}))
@@ -626,12 +709,24 @@ async fn join(engine: &Arc<McpEngine>, params: &Value, args: &Value, caps: crate
 
 async fn leave(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     let owner = owner(engine).await?;
-    Ok(to_json(&owner.leave(arg_str(args, "peer")).await?))
+    let peer = match arg_str(args, "peer") {
+        Some(name) => Some(
+            roger::resolve_address(
+                &engine.data_dir,
+                &engine.socket,
+                roger::AddressKind::Peer,
+                name,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    Ok(to_json(&owner.leave(peer.as_deref()).await?))
 }
 
 async fn status(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     if arg_str(args, "id").is_some() {
-        let (_, client) = client_for(engine, args).await?;
+        let client = Client::reader(&engine.data_dir, &engine.socket, arg_str(args, "id")).await?;
         return Ok(to_json(&client.status().await?));
     }
     Ok(to_json(
@@ -639,15 +734,37 @@ async fn status(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     ))
 }
 
+async fn who(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
+    let clients = roger::directory(&engine.data_dir, &engine.socket, args["reconnect"] == true)
+        .await?
+        .into_iter()
+        .map(|a| {
+            json!({
+                "id": a.id, "nick": a.nick, "handle": a.handle(),
+                "alias": a.alias, "peer": a.peer, "connected": a.connected,
+                "acp_serving": a.acp_serving,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"clients": clients, "self": roger::hostname(), "default_id": engine.event_id}))
+}
+
 async fn peers(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
-    let v = match arg_str(args, "id") {
-        Some(_) => {
-            let (id, client) = client_for(engine, args).await?;
-            with_id(&id, to_json(&client.peers().await?))
-        }
-        None => to_json(&roger::daemon_peers(&engine.data_dir, &engine.socket).await?),
-    };
-    Ok(v)
+    if let Some(alias) = arg_str(args, "alias") {
+        roger::alias_peer(&engine.data_dir, &engine.socket, need(args, "peer")?, alias).await?;
+    }
+    if args["reconnect"] == true {
+        return Ok(to_json(
+            &roger::reconnect(&engine.data_dir, &engine.socket, None, None).await?,
+        ));
+    }
+    let client = Client::reader(&engine.data_dir, &engine.socket, arg_str(args, "id")).await?;
+    let peers = to_json(&client.peers().await?);
+    Ok(if arg_str(args, "id").is_some() {
+        with_id(client.id(), peers)
+    } else {
+        peers
+    })
 }
 
 fn parse_headers(args: &Value) -> Result<Vec<(String, String)>, ToolError> {
@@ -673,11 +790,34 @@ fn parse_claim(args: &Value) -> Result<Option<MailClaimRef>, ToolError> {
 }
 
 async fn send(engine: &Arc<McpEngine>, args: &Value, caps: crate::Caps) -> ToolResult {
-    let (id, client) = client_for(engine, args).await?;
+    let (id, client) = if let Some(name) = arg_str(args, "as") {
+        if arg_str(args, "id").is_some() {
+            return Err(bad("choose id or as"));
+        }
+        let c = if roger::id_prefix(name) || name.contains('@') {
+            engine.client(name).await?
+        } else {
+            engine.use_nick(name).await?
+        };
+        (c.id().to_owned(), c)
+    } else {
+        client_for(engine, args).await?
+    };
     let headers = parse_headers(args)?;
     let claim = parse_claim(args)?;
     let mail = arg_str(args, "mail").map(str::to_string);
-    let to = arg_str(args, "to").map(str::to_string);
+    let to = match arg_str(args, "to") {
+        Some(name) => Some(
+            roger::mail_recipient(
+                &engine.data_dir,
+                &engine.socket,
+                name,
+                args["force"] == true,
+            )
+            .await?,
+        ),
+        None => None,
+    };
     let group = arg_str(args, "group").map(str::to_string);
     if let Some(file) = arg_str(args, "file") {
         let path = PathBuf::from(file);
@@ -845,7 +985,17 @@ pub(crate) fn article_json(a: &roger::Article) -> Value {
 
 async fn group(engine: &Arc<McpEngine>, args: &Value) -> ToolResult {
     let action = need(args, "action")?;
-    let (id, client) = client_for(engine, args).await?;
+    let (id, client) = if matches!(action, "list" | "articles") {
+        let c = Client::reader(
+            &engine.data_dir,
+            &engine.socket,
+            arg_str(args, "id").or(engine.event_id.as_deref()),
+        )
+        .await?;
+        (c.id().to_owned(), Arc::new(c))
+    } else {
+        client_for(engine, args).await?
+    };
     let v = match action {
         "create" => to_json(
             &client

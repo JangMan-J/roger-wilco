@@ -287,6 +287,17 @@ impl Submission {
         }
         let node = node.clone();
         Some(tokio::spawn(async move {
+            if !route_event {
+                let target = match &self {
+                    Self::Mail(m) => &m.target,
+                    Self::Op(op) => &op.host,
+                };
+                if let Ok(None) = node.route_next_hop(target)
+                    && let Ok(Some(hop)) = node.next_hop(target, false)
+                {
+                    node.ensure_peer_connected(&hop).await;
+                }
+            }
             loop {
                 let result = match &self {
                     Self::Mail(item) => dispatch_send(&node, item).await,

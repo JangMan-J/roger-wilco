@@ -7,6 +7,8 @@
 //! its `ack`.
 
 mod client_db;
+mod directory;
+pub use directory::*;
 mod ipc_client;
 pub mod local;
 
@@ -33,7 +35,7 @@ pub use roger_wire::wire::{
     is_peer_board_group, is_valid_local_group_name, is_valid_token_id, now_unix_ms,
     peer_board_group, validate_group_name, validate_group_pattern,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -188,22 +190,24 @@ pub async fn list_identities(
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
 
-    if let Some(sock) = socket
-        && let Ok(status) = daemon_status(data_dir, sock).await
-        && let Some(clients) = status.get("clients").and_then(Value::as_arr)
-    {
-        let mut nicks: HashMap<&str, &str> = HashMap::new();
-        for c in clients {
-            if let (Some(id), Some(nick)) = (
-                c.get("id").and_then(Value::as_str),
-                c.get("nick").and_then(Value::as_str),
-            ) {
-                nicks.insert(id, nick);
-            }
-        }
-        for item in &mut out {
-            if let Some(&nick) = nicks.get(item.id.as_str()) {
-                item.nick = Some(nick.to_string());
+    let status = match socket {
+        Some(sock) => daemon_status(data_dir, sock).await.ok(),
+        None => None,
+    };
+    for item in &mut out {
+        item.nick = status
+            .as_ref()
+            .and_then(|s| status_nick(s, &item.id))
+            .map(str::to_owned);
+        let (_, lock, path) = client_paths(data_dir, &item.id);
+        if path.is_file()
+            && let Ok(_guard) = lock_file(&lock)
+            && let Ok(db) = ClientDb::existing(&path)
+        {
+            if let Some(nick) = &item.nick {
+                db.cache_nick(nick)?;
+            } else if status.is_none() {
+                item.nick = db.nick()?;
             }
         }
     }
@@ -213,13 +217,8 @@ pub async fn list_identities(
 /// Query home-daemon `status` using `owner.key` if mounted, else any local client
 /// identity, falling back to the verified `roger` greeting if no local key exists yet.
 pub async fn daemon_status(data_dir: &Path, socket: &Path) -> Result<Value> {
-    if has_owner_key(data_dir) {
-        let owner = OwnerAuthority::open(data_dir, socket).await?;
-        return owner.status().await;
-    }
-    if let Some(first_id) = first_client_id(data_dir)? {
-        let client = Client::open(data_dir, socket, &first_id).await?;
-        return client.status().await;
+    if let Some(key) = query_key(data_dir)? {
+        return query(socket, &key, obj(vec![("type", Value::str("status"))])).await;
     }
     let greeted = Greeted::connect(socket).await?;
     Ok(obj(vec![
@@ -235,24 +234,12 @@ pub async fn daemon_status(data_dir: &Path, socket: &Path) -> Result<Value> {
 
 /// Query home-daemon `peers` using `owner.key` if mounted, else any local client identity.
 pub async fn daemon_peers(data_dir: &Path, socket: &Path) -> Result<Value> {
-    if has_owner_key(data_dir) {
-        let owner = OwnerAuthority::open(data_dir, socket).await?;
-        return owner.peers().await;
-    }
-    if let Some(first_id) = first_client_id(data_dir)? {
-        let client = Client::open(data_dir, socket, &first_id).await?;
-        return client.peers().await;
-    }
-    Err(Error::local(
-        "unauthorized",
-        "create a client identity or mount owner.key to query peers",
-    ))
+    daemon_request(data_dir, socket, obj(vec![("type", Value::str("peers"))])).await
 }
-
-fn first_client_id(data_dir: &Path) -> io::Result<Option<String>> {
+fn client_ids(data_dir: &Path) -> io::Result<Vec<String>> {
     let dir = data_dir.join("clients");
     if !dir.is_dir() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut ids = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
@@ -265,7 +252,7 @@ fn first_client_id(data_dir: &Path) -> io::Result<Option<String>> {
         }
     }
     ids.sort();
-    Ok(ids.into_iter().next())
+    Ok(ids)
 }
 
 /// Replace any inline `blob.chunks` array in a Mail record with a compact
@@ -763,7 +750,7 @@ enum StreamBackend {
         done: bool,
     },
     Transfers {
-        db: Arc<ClientDb>,
+        path: PathBuf,
         watermark: u64,
         rx: watch::Receiver<()>,
         last_scanned: u64,
@@ -887,7 +874,7 @@ impl FollowStream {
                 }
             }
             StreamBackend::Transfers {
-                db,
+                path,
                 watermark,
                 rx,
                 last_scanned,
@@ -902,7 +889,7 @@ impl FollowStream {
                 loop {
                     if *last_scanned < *watermark {
                         let position = *last_scanned + 1;
-                        let (key, transfer) = db.transfer_at(position)?;
+                        let (key, transfer) = ClientDb::acquire(path)?.transfer_at(position)?;
                         *last_scanned = position;
                         *next_deadline = tokio::time::Instant::now() + *heartbeat;
                         return Ok(Some(FollowEvent::Transfer {
@@ -928,7 +915,7 @@ impl FollowStream {
                                 *done = true;
                                 return Ok(None);
                             }
-                            *watermark = db.transfer_window(None, None)?.watermark;
+                            *watermark = ClientDb::acquire(path)?.transfer_window(None, None)?.watermark;
                         }
                     }
                 }
@@ -1089,12 +1076,11 @@ pub struct Client {
     socket: PathBuf,
     identity: SecretIdentity,
     home: KeyChain,
-    db: Arc<ClientDb>,
+    db_path: Option<PathBuf>,
     ipc: Arc<Ipc>,
     peer_files: BlobFiles,
     local_files: BlobFiles,
     transfer_tx: watch::Sender<()>,
-    _lock: File,
 }
 
 fn client_paths(data_dir: &Path, id: &str) -> (PathBuf, PathBuf, PathBuf) {
@@ -1106,7 +1092,7 @@ fn client_paths(data_dir: &Path, id: &str) -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
-fn lock_file(path: &Path) -> io::Result<File> {
+fn open_lock(path: &Path) -> io::Result<File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -1119,7 +1105,11 @@ fn lock_file(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.share_mode(0);
     }
-    let file = opts.open(path)?;
+    opts.open(path)
+}
+
+fn lock_file(path: &Path) -> io::Result<File> {
+    let file = open_lock(path)?;
     file.try_lock().map_err(|e| {
         io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -1127,6 +1117,28 @@ fn lock_file(path: &Path) -> io::Result<File> {
         )
     })?;
     Ok(file)
+}
+
+fn wait_lock(path: &Path) -> io::Result<File> {
+    let file = open_lock(path)?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+    }
+    // Only a contended transaction needs a blocking flock. Bound the caller's
+    // wait even for a legacy process holding the lock for its entire lifetime.
+    // If the caller times out, the waiter drops the file upon acquisition.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(file.lock().map(|()| file));
+    })?;
+    rx.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("{} is locked", path.display()),
+        )
+    })?
 }
 
 fn random_mail_id() -> io::Result<String> {
@@ -1158,25 +1170,30 @@ impl Client {
         let identity = SecretIdentity::create_client(greeted.home.id32())?;
         let (key, lock, db) = client_paths(data_dir, identity.id32());
         std::fs::create_dir_all(data_dir.join("clients"))?;
-        let lock = lock_file(&lock)?;
         identity.save_0600(&key)?;
-        Self::finish(data_dir, socket, identity, greeted, lock, &db, nick).await
+        let result = Self::finish(data_dir, socket, identity, greeted, Some(&db), nick).await;
+        if matches!(&result, Err(Error::Rejected {code,..}) if code == "conflict" || code == "invalid_frame")
+        {
+            std::fs::remove_file(key)?;
+            let _ = std::fs::remove_file(db);
+            let _ = std::fs::remove_file(lock);
+        }
+        result
     }
 
     /// Open an existing client identity `id`.
     pub async fn open(data_dir: &Path, socket: &Path, id: &str) -> Result<Self> {
         check_id32(id, "client id")?;
-        let (key, lock, db) = client_paths(data_dir, id);
+        let (key, _, db) = client_paths(data_dir, id);
         if !key.is_file() {
             return Err(Error::local(
                 "not_found",
                 format!("unknown local client identity {id}"),
             ));
         }
-        let lock = lock_file(&lock)?;
         let identity = SecretIdentity::load(&key)?;
         let greeted = Greeted::connect(socket).await?;
-        Self::finish(data_dir, socket, identity, greeted, lock, &db, None).await
+        Self::finish(data_dir, socket, identity, greeted, Some(&db), None).await
     }
 
     async fn finish(
@@ -1184,23 +1201,32 @@ impl Client {
         socket: &Path,
         identity: SecretIdentity,
         greeted: Greeted,
-        lock: File,
-        db_path: &Path,
+        db_path: Option<&Path>,
         nick: Option<&str>,
     ) -> Result<Self> {
-        if identity.chain().home_peer() != Some(greeted.home.id32()) {
+        if identity.chain().home_peer() != Some(greeted.home.id32())
+            && !(db_path.is_none() && greeted.home.owner_id32() == Some(identity.id32()))
+        {
             return Err(Error::local(
                 "unauthorized",
                 "peer.sock is served by a daemon other than this identity's home peer",
             ));
         }
         let home = greeted.home.clone();
-        let db = ClientDb::open(db_path)?;
-        db.save_chain(&identity.chain().to_canon_bytes()?)?;
-        let ipc = greeted.authenticate(&identity, nick).await?;
+        let ipc = greeted
+            .authenticate_mode(&identity, nick, db_path.is_none())
+            .await?;
         let status = ipc
             .request(obj(vec![("type", Value::str("status"))]))
             .await?;
+        if let Some(path) = db_path {
+            let _guard = wait_lock(&path.with_extension("lock"))?;
+            let db = ClientDb::open(path)?;
+            db.save_chain(&identity.chain().to_canon_bytes()?)?;
+            if let Some(nick) = status_nick(&status, identity.id32()).or(nick) {
+                db.cache_nick(nick)?;
+            }
+        }
         let peer_files = BlobFiles(PathBuf::from(reply_str(&status, "blob_dir")?));
         let local_files = BlobFiles(peer_files.0.join("local").join(identity.id32()));
         let (transfer_tx, _) = watch::channel(());
@@ -1211,10 +1237,9 @@ impl Client {
             local_files,
             identity,
             home,
-            db: Arc::new(db),
+            db_path: db_path.map(Path::to_path_buf),
             ipc: Arc::new(ipc),
             transfer_tx,
-            _lock: lock,
         })
     }
 
@@ -1240,22 +1265,43 @@ impl Client {
         self.ipc.request(frame).await
     }
 
+    fn path(&self) -> Result<&Path> {
+        self.db_path
+            .as_deref()
+            .ok_or_else(|| Error::local("unauthorized", "read-only session"))
+    }
+
+    fn db(&self) -> Result<ClientDb> {
+        Ok(ClientDb::acquire(self.path()?)?)
+    }
+
     pub async fn status(&self) -> Result<Value> {
-        Ok(self
+        let status = self
             .request(obj(vec![("type", Value::str("status"))]))
             .await?
-            .without_keys(&["req"])?)
+            .without_keys(&["req"])?;
+        if self.db_path.is_some()
+            && let Some(nick) = status_nick(&status, self.id())
+        {
+            self.db()?.cache_nick(nick)?;
+        }
+        Ok(status)
     }
 
     /// Rotate `<data-dir>/clients/<id>.key` (`0600` file-before-redb) and re-greet
     /// `peer.sock` to advance the home daemon's pinned `KeyChain`.
     pub async fn rotate(&mut self) -> Result<u64> {
-        let hlc = self.db.tick_hlc()?;
+        let path = self.path()?.to_owned();
+        let _guard = wait_lock(&path.with_extension("lock"))?;
+        let key_path = path.with_extension("key");
+        self.identity = SecretIdentity::load(&key_path)?;
+        let db = ClientDb::open(&path)?;
+        let hlc = db.tick_hlc()?;
         let seq = self.identity.rotate(hlc)?;
-        let (key_path, _, _) = client_paths(&self.data_dir, self.id());
         self.identity.save_0600(&key_path)?;
-        self.db
-            .save_chain(&self.identity.chain().to_canon_bytes()?)?;
+        db.save_chain(&self.identity.chain().to_canon_bytes()?)?;
+        drop(db);
+        drop(_guard);
         let greeted = Greeted::connect(&self.socket).await?;
         self.home = greeted.home.clone();
         let ipc = greeted.authenticate(&self.identity, None).await?;
@@ -1272,7 +1318,7 @@ impl Client {
         let home_id = self.home_peer().to_string();
         let client_id = self.id().to_string();
         let key_seq = self.identity.active_key_seq();
-        let (hlc, join_frame) = self.db.commit_pending_join(pass_or_uri, |hlc| {
+        let (hlc, join_frame) = self.db()?.commit_pending_join(pass_or_uri, |hlc| {
             let input = join_signing_input(&client_id, &home_id, pass_or_uri, key_seq, hlc)?;
             let sig = b64_encode(&self.identity.sign(&input));
             let record = obj(vec![
@@ -1289,7 +1335,7 @@ impl Client {
             ]))
         })?;
         let reply = self.request(join_frame).await?;
-        self.db.clear_pending_join(hlc)?;
+        self.db()?.clear_pending_join(hlc)?;
         Ok(reply.without_keys(&["req"])?)
     }
 
@@ -1382,8 +1428,19 @@ impl Client {
         headers: &[(String, String)],
         claim: Option<&MailClaimRef>,
     ) -> Result<CommitSend> {
+        let resolved;
         let (kind, field, to, authority) = match dest {
-            Destination::Direct(to) => ("direct", "to", to, self.resolve(to).await?),
+            Destination::Direct(to) => {
+                resolved =
+                    resolve_address(&self.data_dir, &self.socket, AddressKind::Recipient, to)
+                        .await?;
+                (
+                    "direct",
+                    "to",
+                    resolved.as_str(),
+                    self.resolve(&resolved).await?,
+                )
+            }
             Destination::Group(group) => (
                 "group",
                 "group",
@@ -1404,7 +1461,7 @@ impl Client {
             Some(m) => m.to_string(),
             None => random_mail_id()?,
         };
-        let committed = self.db.commit_pending(&authority, |hlc| {
+        let committed = self.db()?.commit_pending(&authority, |hlc| {
             let mut fields = vec![
                 payload,
                 ("from", Value::str(self.id())),
@@ -1585,7 +1642,8 @@ impl Client {
     /// its first send. Returns `(mail, outcome)` per submission.
     pub async fn submit_pending(&self) -> Result<Vec<(String, Result<Value>)>> {
         let mut out = Vec::new();
-        for pending in self.db.pending_sends()? {
+        let rows = self.db()?.pending_sends()?;
+        for pending in rows {
             let outcome = self.submit(&pending).await;
             out.push((pending.mail.clone(), outcome));
         }
@@ -1604,7 +1662,7 @@ impl Client {
                     ));
                 }
                 let proof = reply.without_keys(&["req"])?;
-                self.db.record_proof(pending, &proof)?;
+                self.db()?.record_proof(pending, &proof)?;
                 Ok(proof)
             }
             Some("queued") => {
@@ -1906,7 +1964,7 @@ impl Client {
         ]);
         let from = self.id().to_string();
         Ok(self
-            .db
+            .db()?
             .commit_pending_op(host, || Ok((from, id, request_sha256, op_frame)))?)
     }
 
@@ -1922,7 +1980,7 @@ impl Client {
                     pending.op_frame.get("body"),
                 )?;
                 let stored = reply.without_keys(&["req"])?;
-                self.db.record_op_proof(pending, &stored)?;
+                self.db()?.record_op_proof(pending, &stored)?;
                 Ok(stored)
             }
             Some("queued") => {
@@ -1950,7 +2008,8 @@ impl Client {
     /// Resend every stored `op` that lacks a decision proof.
     pub async fn submit_pending_ops(&self) -> Result<Vec<(String, Result<Value>)>> {
         let mut out = Vec::new();
-        for pending in self.db.pending_ops()? {
+        let rows = self.db()?.pending_ops()?;
+        for pending in rows {
             let outcome = self.dispatch_op(&pending).await;
             out.push((pending.id.clone(), outcome));
         }
@@ -2060,7 +2119,7 @@ impl Client {
         if verified_group != group || verified_through != through {
             return Err(bad());
         }
-        self.db.ack_gap(group, from, through)?;
+        self.db()?.ack_gap(group, from, through)?;
         Ok(reply.without_keys(&["req"])?)
     }
 
@@ -2079,9 +2138,13 @@ impl Client {
         peer: Option<&str>,
         seg_prefix: Option<&str>,
     ) -> Result<Value> {
-        if let Some(p) = peer {
-            check_id32(p, "peer")?;
-        }
+        let resolved;
+        let peer = if let Some(p) = peer {
+            resolved = resolve_address(&self.data_dir, &self.socket, AddressKind::Peer, p).await?;
+            Some(resolved.as_str())
+        } else {
+            None
+        };
         let combined = match (peer, seg_prefix) {
             (Some(p), Some(s)) => {
                 let prefix_dot = format!("{p}.");
@@ -2148,11 +2211,11 @@ impl Client {
             // Subscribe before reading the watermark. The watch only signals a
             // reader; coalesced writes are recovered by position from redb.
             let rx = self.transfer_tx.subscribe();
-            let active = self.db.transfer_window(opts.after, opts.lookback_ms)?;
+            let active = self.db()?.transfer_window(opts.after, opts.lookback_ms)?;
             let heartbeat = Duration::from_millis(opts.heartbeat_ms.max(1));
             let stream = FollowStream {
                 backend: StreamBackend::Transfers {
-                    db: self.db.clone(),
+                    path: self.path()?.to_owned(),
                     watermark: active.watermark,
                     rx,
                     last_scanned: active.after,
@@ -2225,26 +2288,26 @@ impl Client {
         filter: &FollowFilter,
     ) -> Result<()> {
         Ok(self
-            .db
+            .db()?
             .save_stream_cursor(stream_key, after, &filter.to_value())?)
     }
 
     pub fn load_stream_cursor(&self, stream_key: &str) -> Result<Option<(u64, Value)>> {
-        Ok(self.db.load_stream_cursor(stream_key)?)
+        Ok(self.db()?.load_stream_cursor(stream_key)?)
     }
 
     pub fn record_transfer(&self, key: &str, record: &Value) -> Result<u64> {
-        let pos = self.db.put_transfer(key, record)?;
+        let pos = self.db()?.put_transfer(key, record)?;
         self.transfer_tx.send_replace(());
         Ok(pos)
     }
 
     pub fn get_transfer(&self, key: &str) -> Result<Option<Value>> {
-        Ok(self.db.get_transfer(key)?)
+        Ok(self.db()?.get_transfer(key)?)
     }
 
     pub fn list_transfers(&self) -> Result<Vec<(String, Value)>> {
-        Ok(self.db.list_transfers()?)
+        Ok(self.db()?.list_transfers()?)
     }
 
     /// Read and verify a decision proof by `(host, from, id)`.
@@ -2320,7 +2383,7 @@ impl Client {
             };
             self.local_files.import(source, &d, &source.entries(&d)?)?;
         }
-        Ok(self.db.store_delivery(
+        Ok(self.db()?.store_delivery(
             delivery.seq,
             &delivery.from,
             &delivery.mail,
@@ -2331,7 +2394,7 @@ impl Client {
 
     /// Locally stored deliveries: `(seq, ack_confirmed, record)`.
     pub fn inbox(&self) -> Result<Vec<(u64, bool, Value)>> {
-        Ok(self.db.inbox()?)
+        Ok(self.db()?.inbox()?)
     }
 
     /// Settle one already-stored delivery at the home peer.
@@ -2366,7 +2429,7 @@ impl Client {
             ));
         }
         let stored: BTreeSet<u64> = self
-            .db
+            .db()?
             .inbox()?
             .into_iter()
             .map(|(seq, _, _)| seq)
@@ -2403,7 +2466,7 @@ impl Client {
                             ));
                         }
                     }
-                    self.db.store_delivery(
+                    self.db()?.store_delivery(
                         delivery.seq,
                         &delivery.from,
                         &delivery.mail,
@@ -2419,7 +2482,7 @@ impl Client {
 
     async fn ack_range(&self, first: u64, through: u64) -> Result<()> {
         let stored: BTreeSet<u64> = self
-            .db
+            .db()?
             .inbox()?
             .into_iter()
             .map(|(seq, _, _)| seq)
@@ -2447,7 +2510,7 @@ impl Client {
         if reply.get("type").and_then(Value::as_str) != Some("acked") {
             return Err(Error::local("invalid_frame", "expected acked"));
         }
-        self.db.confirm_acks(first, through)?;
+        self.db()?.confirm_acks(first, through)?;
         Ok(())
     }
 
@@ -2455,7 +2518,8 @@ impl Client {
     /// (after a restart), one sequence at a time.
     pub async fn resend_unconfirmed_acks(&self) -> Result<Vec<u64>> {
         let mut settled = Vec::new();
-        for (seq, confirmed, _) in self.db.inbox()? {
+        let rows = self.db()?.inbox()?;
+        for (seq, confirmed, _) in rows {
             if !confirmed {
                 self.ack(seq).await?;
                 settled.push(seq);
@@ -2621,6 +2685,13 @@ impl AcpServe {
 impl Client {
     /// Open an ACP stream through the home peer to an admitted remote peer.
     pub async fn open_acp(&self, peer: &str) -> Result<AcpStream> {
+        let (name, suffix) = peer.split_at(peer.find('/').unwrap_or(peer.len()));
+        let peer = if name == "local" {
+            peer.to_owned()
+        } else {
+            let id = resolve_address(&self.data_dir, &self.socket, AddressKind::Peer, name).await?;
+            format!("{id}{suffix}")
+        };
         let raw = self
             .ipc
             .open_stream(obj(vec![

@@ -157,7 +157,17 @@ async fn queued_send_and_op_dispatch_after_reconnect() {
     let still_pending = sender.submit_pending().await.unwrap();
     assert_eq!(still_pending.len(), 1);
     assert_eq!(s(still_pending[0].1.as_ref().unwrap(), "type"), "queued");
-    drop(sender);
+    let err = sender.unenroll(true).await.unwrap_err();
+    assert_eq!(err.code(), Some("conflict"));
+    assert!(err.to_string().contains("pending local outbound"), "{err}");
+    let err = roger::remove_identity(&f.root.join("data"), &f.socket(), &sender_id, true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Some("conflict"), "{err}");
+    assert!(
+        err.to_string().contains("pending outbound custody"),
+        "{err}"
+    );
 
     // J reconnects on a fresh ephemeral port; the board propagates and F dispatches without polling.
     let j = Daemon::spawn(&j_root);
